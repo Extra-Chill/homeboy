@@ -37,7 +37,7 @@ const ACTIVE_TASK_SCOPE_QUERY: &str = r#"
     FROM runs INDEXED BY idx_runs_status_started_at_desc
     WHERE status = 'running' AND kind = 'agent-task'
       AND json_extract(metadata_json, '$.agent_task_run.state') IN ('queued', 'running')
-      AND json_extract(metadata_json, '$.agent_task_run.metadata.client_context.caller_context') = ?1
+      AND json_extract(metadata_json, '$.agent_task_run.controller_record.client.caller_context') = ?1
       AND (json_type(metadata_json, '$.agent_task_run.cook_workspace_binding.caller_workspace') = 'object'
            OR json_extract(metadata_json, '$.agent_task_run.cook_workspace_binding.caller_checkout_pending') = 1
            OR json_type(metadata_json, '$.agent_task_run.detached_handoff') = 'object'
@@ -3002,7 +3002,7 @@ mod tests {
                 "caller_workspace": repo.map(|repo| serde_json::json!({ "repository": repo, "working_directory": format!("/fixtures/{repo}") })),
                 "caller_checkout_pending": repo.is_none(),
             },
-            "metadata": { "client_context": { "caller_context": caller } }
+            "controller_record": { "client": { "caller_context": caller } }
         }});
         run
     }

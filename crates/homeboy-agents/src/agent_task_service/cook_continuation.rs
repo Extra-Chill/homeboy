@@ -119,9 +119,11 @@ pub(super) fn external_candidate_publication(
 ) -> Option<serde_json::Value> {
     use homeboy_core::git;
 
-    let candidate = record.candidate.as_ref()?;
+    let candidate = record.candidate()?;
     if recipe.finalization["no_finalize"] != false
-        || super::CookDelivery::from_run_metadata(&record.metadata)
+        || record
+            .cook_delivery()
+            .delivery()
             .is_some_and(|delivery| delivery.published())
     {
         return None;

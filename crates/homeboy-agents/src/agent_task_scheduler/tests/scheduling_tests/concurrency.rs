@@ -71,7 +71,7 @@ pub(super) mod concurrency_tests {
     }
 
     #[test]
-    fn policy_denied_terminalization_records_post_provider_cleanup_without_retrying() {
+    fn policy_denied_terminalization_ends_the_provider_execution_without_retrying() {
         let _home = homeboy_core::test_support::HomeGuard::new();
         let run_id = "policy-denied-terminalization";
         let plan = plan_with_tasks(1);
@@ -89,11 +89,12 @@ pub(super) mod concurrency_tests {
         );
         let record =
             crate::agent_task_lifecycle::reconcile_status(run_id).expect("durable terminal record");
-        let execution = &record.metadata["provider_executions"][0];
-        assert_eq!(execution["state"], "failed");
-        assert!(execution["finished_at"].is_string());
-        assert!(execution["post_provider_cleanup_elapsed_ms"].is_u64());
-        assert!(execution["post_provider_cleanup_finished_at"].is_string());
+        let execution = &record.provider_executions()[0];
+        assert_eq!(
+            execution.state,
+            crate::agent_task_lifecycle::ProviderExecutionState::Failed
+        );
+        assert!(execution.finished_at.is_some());
         assert!(
             !crate::agent_task_lifecycle::has_active_provider_execution_in_store(
                 &crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()

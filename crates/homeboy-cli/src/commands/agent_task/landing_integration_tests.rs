@@ -23,7 +23,7 @@ fn publish(cook: &str, number: usize) {
     lifecycle::rewrite_record_for_test(cook, |record| {
         record.set_cook_membership_for_test(cook, 1);
         homeboy_agents::agent_task_service::set_cook_delivery_artifact_for_test(
-            &mut record.metadata,
+            record.cook_delivery_for_test(),
             "/finalization",
             json!({"status": "draft_published", "pr_url": pr(number),
                 "publication_proof": {"publication_sha": format!("pub-{number}")}}),
@@ -56,6 +56,17 @@ fn publish(cook: &str, number: usize) {
         queue: Default::default(),
     };
     lifecycle::record_run_aggregate_in_store(&store, cook, &plan, &aggregate).unwrap();
+}
+
+/// A published Cook whose candidate passed its gates, so it can be repaired.
+#[cfg(unix)]
+fn publish_gated(cook: &str, number: usize) {
+    publish(cook, number);
+    lifecycle::rewrite_record_for_test(cook, |record| {
+        let proof = json!({"publication_sha": format!("pub-{number}")});
+        record.set_cook_delivery_for_test(super::tests::gated_cook(proof));
+    })
+    .unwrap();
 }
 
 #[test]
@@ -117,18 +128,11 @@ fn fanout_help_names_ship_batch_input() {
         .contains("homeboy agent-task ship --batch <instance>"));
 }
 
-#[cfg(unix)]
-fn run_ordered_ship(closed: bool, skip_blocked: bool) -> (Value, i32, Vec<String>) {
-    let mut flags = vec!["--ordered"];
-    if skip_blocked {
-        flags.push("--skip-blocked");
-    }
-    let files: &[&str] = if closed { &["closed"] } else { &[] };
-    run_ship(&flags, files, 0, 3)
-}
-
 /// Run Ship against a fake forge. `files` toggle forge behavior, `merged_before`
 /// advances the base tip before Ship starts, and `children` are PRs 1..=n.
+/// Returned actions hold each update, ready and merge, and `wait` where Ship sat out a
+/// poll interval; the interval itself does not pass, since only Ship's own
+/// reads and actions change the fake forge.
 #[cfg(unix)]
 fn run_ship(
     flags: &[&str],
@@ -136,18 +140,30 @@ fn run_ship(
     merged_before: usize,
     children: usize,
 ) -> (Value, i32, Vec<String>) {
+    use super::super::{AgentTaskArgs, AgentTaskCommand};
     use homeboy::core::test_support::EnvVarGuard;
+    use std::io::Write;
 
     // Model a base that changes with each merge. A branch update creates a
     // real-looking merge lineage, so Ship must authenticate each updated head.
     const FORGE: &str = r#"#!/bin/sh
 set -eu
 cd "${SHIP_FORGE_DIR:?}"
+# With a `cut-NAME` file, the first $2 calls that reach this point lose GitHub.
+cut() {
+  [ -f "cut-$1" ] || return 0
+  echo x >> "cut-$1"
+  [ "$(wc -l < "cut-$1")" -le "$2" ] || return 0
+  printf 'error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com\n' >&2
+  exit 1
+}
+# The client makes 4 calls per poll: 16 calls are 4 polls.
+cut all 16
 base=$(wc -l < merges | tr -d ' ')
 case "$1 $2" in
   'pr view')
     n=${3##*/}
-    state=OPEN status=CLEAN check=SUCCESS head=pub-$n
+    state=OPEN status=CLEAN name=test check=SUCCESS head=pub-$n
     if [ -f "head-$n" ]; then head=$(cat "head-$n"); fi
     if grep -qx "$n" merges; then
       state=MERGED
@@ -155,6 +171,11 @@ case "$1 $2" in
       state=CLOSED
     elif [ "$n" = 1 ] && [ -f red ] && [ "$head" = pub-1 ]; then
       check=FAILURE
+    elif [ "$head" = update-1-1 ] && { [ -f red-again ] || [ -f red-other ]; }; then
+      # The updated head fails too, and the base has moved again.
+      echo 0 >> merges
+      check=FAILURE
+      if [ -f red-other ]; then name=lint; fi
     elif [ "$n" = 1 ] && [ -f busy ] && [ "$base" -lt 4 ]; then
       # The base moves again on every look at a pending head.
       echo 0 >> merges
@@ -163,21 +184,60 @@ case "$1 $2" in
       touch seen-1
       check=PENDING
     fi
+    draft=false
+    if [ -f draft ]; then draft=true; fi
+    if [ -f staged ] && [ "$state" = OPEN ]; then
+      # The test job is listed only after the job it needs has finished.
+      echo look >> "looks-$head"
+      case $(wc -l < "looks-$head" | tr -d ' ') in
+        1) name=detect; if [ "$check" = PENDING ]; then check=SUCCESS; fi ;;
+        2) check=PENDING ;;
+      esac
+    fi
+    printf '%s %s' "$name" "$check" > "listed-$head"
     # No strict branch protection: both cached baseRefOid and CLEAN can lag.
-    printf '{"state":"%s","baseRefName":"main","baseRefOid":"base-0","headRefOid":"%s","mergeStateStatus":"%s","statusCheckRollup":[{"name":"test","state":"%s"}]}' "$state" "$head" "$status" "$check"
+    printf '{"state":"%s","isDraft":%s,"baseRefName":"main","baseRefOid":"base-0","headRefOid":"%s","mergeStateStatus":"%s","statusCheckRollup":[{"name":"%s","detailsUrl":"https://github.com/o/r/actions/runs/5/job/7","state":"%s"}]}' "$state" "$draft" "$head" "$status" "$name" "$check"
     ;;
   'pr update-branch')
     n=${3##*/}
-    printf 'update %s base-%s\n' "$n" "$base" >> actions
-    printf 'update-%s-%s\n' "$n" "$base" > "head-$n"
+    cut update 4
+    if ! grep -qx "update-$n-$base" "head-$n" 2>/dev/null; then
+      printf 'update %s base-%s\n' "$n" "$base" >> actions
+      printf 'update-%s-%s\n' "$n" "$base" > "head-$n"
+    fi
+    cut update-reply 4
     ;;
+  'pr ready')
+    cut ready 4
+    if [ -f draft ]; then rm draft; echo "ready ${3##*/}" >> actions; fi
+    cut ready-reply 4
+    ;;
+  'pr diff') echo src/lib.rs ;;
+  'run view') [ "$4" = 7 ] && echo 'assertion failed in the branch' ;;
   'pr merge')
     n=${3##*/}
-    printf 'merge %s\n' "$n" >> actions
-    printf '%s\n' "$n" >> merges
+    cut merge 4
+    if ! grep -qx "$n" merges; then
+      printf 'merge %s\n' "$n" >> actions
+      printf '%s\n' "$n" >> merges
+    fi
+    cut merge-reply 4
     ;;
   'api repos/o/r/'*)
     case "$2" in
+      */actions/runs\?head_sha=*)
+        head=${2#*head_sha=}
+        head=${head%%&*}
+        run=completed
+        case $(cat "listed-$head") in
+          # The listed check already holds Ship; this call would be wasted.
+          *PENDING) exit 2 ;;
+          detect*) run=in_progress ;;
+        esac
+        printf '{"workflow_runs":[{"name":"CI","status":"%s"},{"name":"Lint","status":"completed"}]}' "$run"
+        ;;
+      */commits/main/check-runs*) printf '{"check_runs":[]}' ;;
+      */commits/update-*/check-runs*) printf '{"check_runs":[{"id":7,"name":"test","details_url":"https://github.com/o/r/actions/runs/5/job/7"}]}' ;;
       */commits/pub-*) printf '{"commit":{"tree":{"sha":"publication-tree"}}}' ;;
       */commits/update-*)
         head=${2##*/}
@@ -223,13 +283,23 @@ esac
         argv.extend(flags.iter().map(|flag| flag.to_string()));
         for number in 1..=children {
             let cook = format!("cook-{number}");
-            publish(&cook, number);
+            publish_gated(&cook, number);
             argv.extend(["--child".to_string(), format!("{cook}={}", pr(number))]);
         }
-        let Commands::AgentTask(args) = Cli::try_parse_from(argv).unwrap().command else {
+        let Commands::AgentTask(AgentTaskArgs {
+            command: AgentTaskCommand::Ship(args),
+        }) = Cli::try_parse_from(argv).unwrap().command
+        else {
             unreachable!()
         };
-        let (result, code) = super::super::run(args).unwrap();
+        let (result, code) = super::land_with(args, |_| {
+            let mut actions = std::fs::OpenOptions::new()
+                .append(true)
+                .open(root.join("actions"))
+                .unwrap();
+            writeln!(actions, "wait").unwrap();
+        })
+        .unwrap();
         let actions = std::fs::read_to_string(root.join("actions")).unwrap();
         (result, code, actions.lines().map(str::to_string).collect())
     })
@@ -237,40 +307,29 @@ esac
 
 #[cfg(unix)]
 #[test]
-fn ordered_ship_refreshes_each_green_child_only_on_its_turn() {
-    let (result, code, actions) = run_ordered_ship(false, false);
-    assert_eq!(code, 0, "{result}");
-    assert_eq!(
-        actions,
-        [
-            "merge 1",
-            "update 2 base-1",
-            "merge 2",
-            "update 3 base-2",
-            "merge 3"
-        ]
-    );
-    let children = result["children"].as_array().unwrap();
-    assert!(children.iter().all(|child| child["state"] == "merged"));
-    assert!(children[2]["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|event| event["detail"]["reason"]
-            == "checks green; awaiting earlier children in the ordered queue"));
-}
-
-#[cfg(unix)]
-#[test]
 fn ordered_ship_stops_on_a_block_unless_skipping_is_explicit() {
     for skip in [false, true] {
-        let (result, code, actions) = run_ordered_ship(true, skip);
+        let mut flags = vec!["--ordered"];
+        if skip {
+            flags.push("--skip-blocked");
+        }
+        let (result, code, actions) = run_ship(&flags, &["closed"], 0, 3);
         assert_eq!(code, 1);
         let blocked = &result["children"][0];
         assert_eq!(blocked["state"], "blocked");
         assert_eq!(blocked["operator_reason"], "PR is closed without merging");
         if skip {
-            assert_eq!(actions, ["merge 2", "update 3 base-1", "merge 3"]);
+            assert_eq!(
+                actions,
+                [
+                    "merge 2",
+                    "wait",
+                    "update 3 base-1",
+                    "wait",
+                    "merge 3",
+                    "wait"
+                ]
+            );
         } else {
             assert!(actions.is_empty(), "{actions:?}");
             assert_eq!(result["children"][1]["timed_out"], false);
@@ -286,13 +345,33 @@ fn ship_updates_a_stale_head_only_once_its_checks_finish_on_its_turn() {
     // The fake forge's protection is unreadable, so a green head must update.
     let green = "base protection requires up-to-date branches";
     let failed = "a check failed and the head is behind its base";
-    let rows: [(&str, &[&str], &[&str], usize, &[&str], &str); 4] = [
+    // Each head first lists one finished check, then the pending test job.
+    let staged = &[
+        "wait",
+        "wait",
+        "update 1 base-1",
+        "wait",
+        "wait",
+        "wait",
+        "merge 1",
+        "wait",
+    ];
+    let rows: [(&str, &[&str], &[&str], usize, &[&str], &str); 9] = [
         (
             "pending while the base moves",
             &[],
             &["busy"],
             1,
-            &["update 1 base-4", "merge 1"],
+            &[
+                "wait",
+                "wait",
+                "wait",
+                "wait",
+                "update 1 base-4",
+                "wait",
+                "merge 1",
+                "wait",
+            ],
             green,
         ),
         (
@@ -300,7 +379,17 @@ fn ship_updates_a_stale_head_only_once_its_checks_finish_on_its_turn() {
             &["--ordered"],
             &[],
             2,
-            &["update 1 base-1", "merge 1", "update 2 base-2", "merge 2"],
+            &[
+                "wait",
+                "update 1 base-1",
+                "wait",
+                "merge 1",
+                "wait",
+                "update 2 base-2",
+                "wait",
+                "merge 2",
+                "wait",
+            ],
             green,
         ),
         (
@@ -308,7 +397,7 @@ fn ship_updates_a_stale_head_only_once_its_checks_finish_on_its_turn() {
             &[],
             &[],
             1,
-            &["update 1 base-1", "merge 1"],
+            &["wait", "update 1 base-1", "wait", "merge 1", "wait"],
             green,
         ),
         (
@@ -316,29 +405,110 @@ fn ship_updates_a_stale_head_only_once_its_checks_finish_on_its_turn() {
             &[],
             &["red"],
             1,
-            &["update 1 base-1", "merge 1"],
+            // The updated head's checks start pending.
+            &["update 1 base-1", "wait", "wait", "merge 1", "wait"],
+            failed,
+        ),
+        (
+            "failed again after the update",
+            &["--max-updates", "2"],
+            &["red", "red-again"],
+            1,
+            // Repaired, not updated a second time.
+            &["update 1 base-1", "wait"],
+            failed,
+        ),
+        (
+            "failed again after an update whose reply was lost",
+            &["--max-updates", "2"],
+            &["red", "red-again", "cut-update-reply"],
+            1,
+            &["update 1 base-1", "wait"],
+            failed,
+        ),
+        (
+            "another check failed after the update",
+            &["--max-updates", "2"],
+            &["red", "red-other"],
+            1,
+            &[
+                "update 1 base-1",
+                "wait",
+                "update 1 base-2",
+                "wait",
+                "wait",
+                "merge 1",
+                "wait",
+            ],
+            failed,
+        ),
+        (
+            "green while the workflow has jobs to come",
+            &[],
+            &["staged"],
+            1,
+            staged,
+            green,
+        ),
+        (
+            "failed while the workflow has jobs to come",
+            &[],
+            &["staged", "red"],
+            1,
+            staged,
             failed,
         ),
     ];
     for (row, flags, files, children, expected, reason) in rows {
         let (result, code, actions) = run_ship(flags, files, 1, children);
-        assert_eq!(code, 0, "{row}: {result}");
-        assert_eq!(actions, expected, "{row}");
+        assert_eq!(actions, expected, "{row}: {result}");
+        let repaired = files.contains(&"red-again");
+        assert_eq!(code, i32::from(repaired), "{row}: {result}");
+        for child in result["children"].as_array().unwrap() {
+            assert_eq!(child["state"] == "merged", !repaired, "{row}: {child}");
+        }
+        if flags.contains(&"--ordered") {
+            // The green second child was seen, and held for the first.
+            let queued = result["children"][1]["events"].as_array().unwrap();
+            let held = "checks green; awaiting earlier children in the ordered queue";
+            assert!(
+                queued.iter().any(|e| e["detail"]["reason"] == held),
+                "{row}: {queued:?}"
+            );
+        }
         let events = result["children"][0]["events"].as_array().unwrap();
         let update = events.iter().position(|e| e["action"] == "update").unwrap();
         assert_eq!(events[update]["detail"]["reason"], reason, "{row}");
-        if files != ["red"] {
+        if files.contains(&"red") {
+            assert_eq!(events[update]["detail"]["checks"], json!(["test"]), "{row}");
+        }
+        if !files.contains(&"red") || files.contains(&"staged") {
             assert!(update > 0, "{row}: pending checks are observed first");
         }
-        for wait in &events[..update] {
-            assert_eq!(wait["detail"]["reason"], "checks pending: test", "{row}");
+        let repair = events.iter().find(|e| e["action"] == "repair");
+        assert_eq!(repair.is_some(), repaired, "{row}");
+        if let Some(repair) = repair {
+            assert_eq!(repair["detail"]["failure"], "check:test", "{row}");
+            assert_eq!(repair["detail"]["sha"], "update-1-1", "{row}");
+            let feedback = repair["detail"]["feedback"].as_str().unwrap();
+            assert!(
+                feedback.contains("assertion failed in the branch"),
+                "{row}: {feedback}"
+            );
+        }
+        for (at, wait) in events[..update].iter().enumerate() {
+            let held_by = match (files.contains(&"staged"), at) {
+                (true, 0) => "checks pending: workflow CI",
+                _ => "checks pending: test",
+            };
+            assert_eq!(wait["detail"]["reason"], held_by, "{row}");
         }
     }
 
     // Without an update budget the stale head is blocked, never merged.
     let (result, code, actions) = run_ship(&["--max-updates", "0"], &[], 1, 1);
     assert_eq!(code, 1);
-    assert!(actions.is_empty(), "{actions:?}");
+    assert_eq!(actions, ["wait"]);
     let child = &result["children"][0];
     assert_eq!(child["state"], "blocked");
     assert!(child["operator_reason"]
@@ -349,6 +519,71 @@ fn ship_updates_a_stale_head_only_once_its_checks_finish_on_its_turn() {
         .as_str()
         .unwrap()
         .contains("stale_base"));
+}
+
+/// Losing GitHub is a wait, whether it lasts for many polls or cuts a write
+/// off before or after it landed: each write takes effect once and stays
+/// within the default budget of one update. A closed PR blocks at once.
+#[cfg(unix)]
+#[test]
+fn ship_waits_out_a_github_outage_and_still_blocks_on_a_closed_pr() {
+    let writes = ["update 1 base-1", "ready 1", "merge 1"];
+    let cut_off = ["update", "ready", "merge"];
+    let closed = Some("PR is closed without merging");
+    // Rows are (forge files, forge writes, writes cut off, blocked reason).
+    let rows: [(&[&str], &[&str], &[&str], Option<&str>); 5] = [
+        (&["draft", "cut-all"], &writes, &[], None),
+        (
+            &["draft", "cut-update", "cut-ready", "cut-merge"],
+            &writes,
+            &cut_off,
+            None,
+        ),
+        (
+            &[
+                "draft",
+                "cut-update-reply",
+                "cut-ready-reply",
+                "cut-merge-reply",
+            ],
+            &writes,
+            &cut_off,
+            None,
+        ),
+        (&["closed"], &[], &[], closed),
+        (&["closed", "cut-all"], &[], &[], closed),
+    ];
+    for (files, expected, cut_off, blocked) in rows {
+        let (result, code, mut actions) = run_ship(&[], files, 1, 1);
+        let child = &result["children"][0];
+        assert_eq!(code, i32::from(blocked.is_some()), "{files:?}: {result}");
+        // How often Ship waited is not the contract; what it wrote is.
+        actions.retain(|action| action != "wait");
+        assert_eq!(actions, expected, "{files:?}: {child}");
+        assert_eq!(child["operator_reason"].as_str(), blocked, "{files:?}");
+        let events = child["events"].as_array().unwrap();
+        let unconfirmed = events
+            .iter()
+            .filter(|event| event["action"] == "unconfirmed")
+            .map(|event| event["detail"]["action"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(unconfirmed, cut_off, "{files:?}: {child}");
+        let lost = |event: &Value| {
+            event["action"] == "waiting"
+                && event["detail"]["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("error connecting to api.github.com")
+        };
+        let outage = files.iter().any(|file| file.starts_with("cut-"));
+        assert_eq!(events.iter().any(lost), outage, "{files:?}: {child}");
+        if blocked.is_some() {
+            // Only the outage delays the block.
+            let (last, before) = events.split_last().unwrap();
+            assert_eq!(last["action"], "blocked", "{files:?}: {child}");
+            assert!(before.iter().all(lost), "{files:?}: {child}");
+        }
+    }
 }
 
 /// A red child's repair retry that ends without publishing never sends ship to
@@ -373,6 +608,7 @@ case "$1 $2" in
   'pr diff') echo src/lib.php ;;
   'run view') printf 'php\ttest\tfailed\n' ;;
   'api repos/o/r/compare/main...pub?per_page=1') printf '{"base_commit":{"sha":"base"},"behind_by":0}' ;;
+  'api repos/o/r/actions/runs?head_sha='*) printf '{"total_count":0,"workflow_runs":[]}' ;;
   'api repos/o/r/commits/main/check-runs?per_page=100') printf '{"total_count":0,"check_runs":[]}' ;;
   'api repos/o/r/commits/pub/check-runs?per_page=100') printf '{"total_count":1,"check_runs":[{"id":77,"name":"php","details_url":"https://github.com/o/r/actions/runs/55/job/77"}]}' ;;
   *) echo "No commit found for SHA: $*" >&2; exit 1 ;;
@@ -391,10 +627,10 @@ esac
         lifecycle::record_cook_attempt_in_store(&store, "cook", 1, "run-1").unwrap();
         lifecycle::rewrite_record_for_test("run-1", |record| {
             let mut delivery = gated_cook(json!({"publication_sha": "pub"}));
-            delivery["cook_delivery"]["delivery"]["publication"] = json!({
+            delivery["delivery"]["publication"] = json!({
                 "status": "published", "published": true, "draft": false, "pr_url": url,
             });
-            record.metadata["cook_delivery"] = delivery["cook_delivery"].take();
+            record.set_cook_delivery_for_test(delivery);
         })
         .unwrap();
         // A gateless retry that finished in its workspace and never published.
@@ -410,14 +646,13 @@ esac
             lifecycle::rewrite_record_for_test(run, |record| {
                 record.set_state_for_test(RunExecutionState::Succeeded);
                 let local = format!("local-{run}");
-                record.metadata["cook_delivery"] = json!({
-                    "schema": homeboy::agents::agent_task_service::COOK_DELIVERY_SCHEMA,
+                record.set_cook_delivery_for_test(json!({
                     "delivery": {"state": "verified", "gates": [], "candidate": {
                         "promotion": "applied", "target_applied": true,
                         "candidate": {"base_sha": "b", "candidate_sha": local, "tree_sha": "t"},
                     }},
                     "artifacts": {"finalization": {"publication_proof": {"publication_sha": local}}},
-                });
+                }));
             })
             .unwrap();
         };
@@ -494,7 +729,7 @@ esac
 #[cfg(unix)]
 #[test]
 fn ship_judges_each_check_by_its_latest_run() {
-    use super::{advance, tests::gated_cook, Child, ShipArgs};
+    use super::{advance, Child, ShipArgs};
     use clap::{Args, FromArgMatches};
     use homeboy::core::test_support::EnvVarGuard;
 
@@ -505,15 +740,19 @@ case "$1 $2" in
   'pr view') cat pr.json ;;
   'pr merge') ;;
   'pr diff') echo src/lib.php ;;
-  'run view') echo "log of job $4" ;;
+  'run view')
+    if grep -q Offline pr.json; then echo 'error connecting to api.github.com' >&2; exit 1; fi
+    echo "log of job $4" ;;
   'api -X') ;;
   'api repos/o/r/compare/main...pub-'*) printf '{"base_commit":{"sha":"base"},"behind_by":0}' ;;
+  'api repos/o/r/actions/runs?head_sha=pub-'*) cat workflow-runs.json ;;
   'api repos/o/r/commits/main/check-runs?per_page=100') printf '{"total_count":0,"check_runs":[]}' ;;
   'api repos/o/r/commits/pub-'*'/check-runs?per_page=100') cat runs.json ;;
   *) echo "unexpected forge command: $*" >&2; exit 1 ;;
 esac
 "#;
-    // Runs are (workflow, conclusion) in start order; "" is still running.
+    // Runs are (workflow, conclusion) in start order; "" is still running, and
+    // "UNLISTED" is still running with no job in the rollup yet.
     // The outcome is the last event's action and what its text must name.
     type Row = (
         &'static str,
@@ -521,7 +760,7 @@ esac
         &'static str,
         &'static str,
     );
-    let rows: [Row; 5] = [
+    let rows: [Row; 8] = [
         (
             "cancelled then passed",
             &[("CI", "CANCELLED"), ("CI", "SUCCESS")],
@@ -542,10 +781,28 @@ esac
             "checks pending: test",
         ),
         (
+            "passed while another workflow lists no job",
+            &[("CI", "SUCCESS"), ("Nightly", "UNLISTED")],
+            "waiting",
+            "checks pending: workflow Nightly",
+        ),
+        (
+            "failed while another workflow lists no job",
+            &[("CI", "FAILURE"), ("Nightly", "UNLISTED")],
+            "waiting",
+            "checks pending: workflow Nightly",
+        ),
+        (
             "two workflows share a job name",
             &[("CI", "FAILURE"), ("Nightly", "SUCCESS")],
             "repair",
             "/job/1",
+        ),
+        (
+            "failed, but GitHub is lost before its log is read",
+            &[("Offline", "FAILURE")],
+            "waiting",
+            "error connecting to api.github.com",
         ),
     ];
     crate::test_support::with_isolated_home(|home| {
@@ -556,17 +813,19 @@ esac
         for (index, (row, runs, action, names)) in rows.into_iter().enumerate() {
             let number = index + 1;
             let cook = format!("cook-{number}");
-            publish(&cook, number);
-            lifecycle::rewrite_record_for_test(&cook, |record| {
-                let proof = json!({"publication_sha": format!("pub-{number}")});
-                record.metadata["cook_delivery"] = gated_cook(proof)["cook_delivery"].take();
-            })
-            .unwrap();
+            publish_gated(&cook, number);
             let job = |id: usize| format!("https://github.com/o/r/actions/runs/{id}/job/{id}");
             let mut rollup = Vec::new();
             let mut check_runs = Vec::new();
+            let mut workflow_runs = Vec::new();
             for (at, (workflow, conclusion)) in runs.iter().enumerate() {
                 let id = at + 1;
+                let running = matches!(*conclusion, "" | "UNLISTED");
+                let run_status = if running { "in_progress" } else { "completed" };
+                workflow_runs.push(json!({"name": workflow, "status": run_status}));
+                if *conclusion == "UNLISTED" {
+                    continue;
+                }
                 let status = if conclusion.is_empty() {
                     "IN_PROGRESS"
                 } else {
@@ -585,6 +844,8 @@ esac
             std::fs::write(root.join("pr.json"), view.to_string()).unwrap();
             let runs = json!({"total_count": check_runs.len(), "check_runs": check_runs});
             std::fs::write(root.join("runs.json"), runs.to_string()).unwrap();
+            let runs = json!({"workflow_runs": workflow_runs});
+            std::fs::write(root.join("workflow-runs.json"), runs.to_string()).unwrap();
             let args = ShipArgs::from_arg_matches(
                 &ShipArgs::augment_args(clap::Command::new("ship"))
                     .try_get_matches_from(["ship", "--child", &pr(number)])

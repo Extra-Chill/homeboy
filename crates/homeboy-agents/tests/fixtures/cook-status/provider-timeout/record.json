@@ -6,5 +6,6 @@
   "submitted_at":"2026-10-19T13:18:00Z",
   "updated_at":"2026-10-19T14:18:01Z",
   "plan_path":"plan.json",
-  "metadata":{"cook_progress":{"phase":"terminal"}}
+  "cook_progress":{"current":{"phase":"terminal", "updated_at":"2026-10-19T14:18:01Z"}},
+  "metadata":{}
 }

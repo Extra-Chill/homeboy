@@ -1187,10 +1187,9 @@ mod tests {
             agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("submit");
             agent_task_lifecycle::mark_running(run_id).expect("controller running");
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-                record.metadata["provider_executions"] = serde_json::json!([{
-                    "state": "running",
-                    "owner_identity": "exited-provider"
-                }]);
+                record.set_provider_execution_for_test(
+                    agent_task_lifecycle::ProviderExecutionState::Running,
+                );
                 record.set_run_owner_for_test(agent_task_lifecycle::StoredRunOwner::for_test(
                     agent_task_lifecycle::RunOwnerRole::Provider,
                     999_999,
@@ -1435,7 +1434,6 @@ mod tests {
                 "materializing",
                 None,
                 None,
-                None,
                 Some(&plan),
             )
             .expect("planned runner submission recorded");
@@ -1594,14 +1592,6 @@ mod tests {
                 Some("provider budget is 120 seconds; ensure remains active after 20 seconds"),
             )
             .expect("controller heartbeat");
-            agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-                record.metadata["cook_progress"]["started_at"] = serde_json::json!(
-                    (chrono::Utc::now() - chrono::Duration::seconds(21)).to_rfc3339()
-                );
-                record.metadata["cook_progress"]["provider_budget_ms"] =
-                    serde_json::json!(120_000u64);
-            })
-            .expect("record slow provider evidence");
 
             let status =
                 agent_task_lifecycle::reconcile_status(run_id).expect("status while ensure runs");
@@ -1611,12 +1601,8 @@ mod tests {
             );
             assert!(!status.is_stale_running());
             assert_eq!(
-                status.metadata["cook_progress"]["phase"],
-                "worktree_provider_ensure"
-            );
-            assert_eq!(
-                status.metadata["cook_progress"]["provider_budget_ms"],
-                120_000
+                status.cook_progress_phase(),
+                Some("worktree_provider_ensure")
             );
 
             let report = homeboy_core::daemon::orchestration::reconcile_stale_active_runs()
@@ -1756,10 +1742,7 @@ mod tests {
                     crate::agent_task_lifecycle::RunOwnerRole::Runner,
                 );
                 record.set_runner_binding_for_test(Some("homeboy-lab"), None);
-                record.metadata["cook_progress"] = serde_json::json!({
-                    "phase": "runner_submission",
-                    "attempt": 1,
-                });
+                record.cook_progress_for_test().phase = "runner_submission".into();
             })
             .expect("runner submission without PID");
 
@@ -1796,11 +1779,7 @@ mod tests {
                     crate::agent_task_lifecycle::RunOwnerRole::Runner,
                 );
                 record.set_cook_id_for_test(cook_id);
-                let metadata = record.metadata.as_object_mut().expect("metadata object");
-                metadata.insert(
-                    "cook_progress".to_string(),
-                    serde_json::json!({"phase": "worktree_provider_lookup", "attempt": 1}),
-                );
+                record.cook_progress_for_test().phase = "worktree_provider_lookup".into();
             })
             .expect("queued pre-spawn attempt");
 
@@ -1859,11 +1838,9 @@ mod tests {
                 let old = (now - chrono::Duration::minutes(31)).to_rfc3339();
                 agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
                     record.set_runner_binding_for_test(Some("fixture-lab"), None);
-                    record.metadata["cook_progress"] = serde_json::json!({
-                        "phase": phase,
-                        "attempt": 1,
-                        "updated_at": now.to_rfc3339(),
-                    });
+                    let progress = record.cook_progress_for_test();
+                    progress.phase = phase.into();
+                    progress.updated_at = now.to_rfc3339();
                     // Runner-targeted progress can be newer than the run-level
                     // timestamp before a runner job id exists.
                     record.updated_at = Some(old.clone());
@@ -1882,7 +1859,7 @@ mod tests {
                 );
 
                 agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-                    record.metadata["cook_progress"]["updated_at"] = serde_json::json!(old);
+                    record.cook_progress_for_test().updated_at = old.clone();
                 })
                 .expect("expire controller heartbeat");
                 let expired = reconcile_stale_active_runs(false).expect("expired watchdog pass");
@@ -2173,7 +2150,7 @@ mod tests {
                 .and_then(|c| c.provenance.as_ref())
                 .is_none());
             assert!(
-                retained.metadata.get("stale_running").is_none(),
+                retained.metadata().get("stale_running").is_none(),
                 "reconcile never persists a stale-running latch"
             );
 
@@ -2239,13 +2216,15 @@ mod tests {
             let stdout = home.path().join("provider-stdout.log");
             std::fs::write(&stdout, "still working\n").expect("provider output");
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-                record.metadata["provider_executions"] = serde_json::json!([{
-                    "key": "task:1",
-                    "task_id": "task",
-                    "state": "running",
-                    "started_at": "2020-01-01T00:00:00Z",
-                    "runtime_evidence": { "stdout": format!("file://{}", stdout.display()) },
-                }]);
+                record.set_provider_execution_for_test(
+                    agent_task_lifecycle::ProviderExecutionState::Running,
+                );
+                let execution = &mut record.provider_executions_for_test()[0];
+                execution.started_at = "2020-01-01T00:00:00Z".to_string();
+                execution.runtime_evidence = Some(agent_task_lifecycle::ProviderRuntimeEvidence {
+                    stdout: Some(format!("file://{}", stdout.display())),
+                    ..Default::default()
+                });
             })
             .expect("record provider execution");
 
@@ -2269,7 +2248,7 @@ mod tests {
                 retained.state(),
                 homeboy_lifecycle_contract::RunExecutionState::Running
             );
-            assert!(!retained.is_stale_running(), "{:?}", retained.metadata);
+            assert!(!retained.is_stale_running(), "{:?}", retained.metadata());
         });
     }
 

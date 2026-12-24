@@ -17,7 +17,7 @@ fn persist_run(run_id: &str, repo: &str, task_url: &str, minutes_ago: i64, metad
         record.set_state_for_test(RunExecutionState::Running);
         record.lifecycle.execution.state = RunExecutionState::Running.into();
         for (key, value) in metadata.as_object().into_iter().flatten() {
-            record.metadata[key] = value.clone();
+            record.metadata_for_test()[key] = value.clone();
         }
     })
     .expect("seed run");
@@ -55,13 +55,13 @@ fn list_active_folds_attempts_into_one_row_per_cook_across_repos() {
             ));
         })
         .unwrap();
-        persist_run(
-            "cook-beta",
-            "beta",
-            beta_url,
-            10,
-            json!({"cook_progress": {"phase": "workspace_base_capture", "phase_started_at": now}}),
-        );
+        persist_run("cook-beta", "beta", beta_url, 10, json!({}));
+        agent_task_lifecycle::rewrite_record_for_test("cook-beta", |record| {
+            let progress = record.cook_progress_for_test();
+            progress.phase = "workspace_base_capture".into();
+            progress.phase_started_at = Some(now.clone());
+        })
+        .unwrap();
 
         let (value, code) = list(&["list", "--active"]).expect("list succeeds");
         assert_eq!(code, 0);

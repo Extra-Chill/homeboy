@@ -68,8 +68,10 @@ fn is_authoritative_agent_task_aggregate(value: &serde_json::Value) -> bool {
 }
 
 /// Why a terminal runner result yielded no agent-task aggregate, for the
-/// `runner_result_projection` record metadata and `agent-task diagnose`.
-pub(crate) fn runner_result_projection_failure(job_events: &[JobEvent]) -> serde_json::Value {
+/// run's controller record and `agent-task diagnose`.
+pub(crate) fn runner_result_projection_failure(
+    job_events: &[JobEvent],
+) -> super::RunnerResultProjection {
     let stdout = job_events
         .iter()
         .rev()
@@ -86,10 +88,13 @@ pub(crate) fn runner_result_projection_failure(job_events: &[JobEvent]) -> serde
         }
         Some(Ok(_)) => "envelope_without_aggregate",
     };
-    serde_json::json!({
-        "reason": reason,
-        "stdout_bytes": stdout.map_or(0, str::len),
-    })
+    super::RunnerResultProjection {
+        reason: reason.to_string(),
+        stdout_bytes: Some(stdout.map_or(0, |stdout| stdout.len() as u64)),
+        message: None,
+        parse_error: None,
+        source: None,
+    }
 }
 
 pub fn agent_task_run_plan_lifecycle_event_from_job_events(

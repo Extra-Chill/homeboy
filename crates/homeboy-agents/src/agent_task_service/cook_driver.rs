@@ -264,7 +264,7 @@ impl CookService {
             )?;
         }
         if runtime.operator_continue_route {
-            authorize_cook_continue_route(runtime.lifecycle_store, cook_id, run_id)?;
+            agent_task_lifecycle::exact_record_in_store(runtime.lifecycle_store, run_id)?;
         }
         Self::run(request, runtime)
     }
@@ -703,7 +703,7 @@ pub(crate) fn settle_undriven_cook(
                 .execution_step_failure()
                 .and_then(|failure| failure["message"].as_str())
         })
-        .or_else(|| record.metadata["cook_controller_failure"]["message"].as_str())
+        .or_else(|| Some(record.controller_failure()?.message.as_str()))
         .or_else(|| {
             record
                 .detached_handoff()

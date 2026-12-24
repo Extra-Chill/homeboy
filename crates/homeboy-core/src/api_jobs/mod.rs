@@ -6,7 +6,9 @@ pub(crate) mod sql_store;
 #[cfg(test)]
 pub(crate) use sql_store::{ACTIVE_JOBS_QUERY, PENDING_STEP_DELIVERY_COUNT_QUERY};
 mod runner_job_terminal;
-pub use runner_job_terminal::{record_runner_guard_diagnostic, RunnerJobTerminal};
+pub use runner_job_terminal::{
+    record_runner_guard_diagnostic, RunnerJobTerminal, RUNNER_GUARD_METADATA_KEY,
+};
 mod store;
 mod summary;
 mod types;
@@ -38,8 +40,8 @@ pub use summary::{active_runner_job_run_summary, active_runner_job_run_summary_i
 pub use types::{
     ActiveRunnerJobRunSummary, ActiveRunnerJobSummary, DaemonActiveJobRecoveryDisposition,
     DaemonActiveJobRecoveryEvidence, DaemonLeaseJobDiagnostics, DaemonLinkedDurableRunState,
-    DaemonScope, Job, JobClaimMetadata, JobEvent, JobEventKind, JobStatus, RunnerJobLiveOutput,
-    RunnerJobLogSnapshot, RunnerJobProjection, RunnerJobSource,
+    DaemonScope, Job, JobEvent, JobEventKind, JobStatus, RunnerJobLiveOutput, RunnerJobLogSnapshot,
+    RunnerJobProjection, RunnerJobSource,
 };
 
 /// Read-only projection for inspecting one durable daemon job without exposing

@@ -169,10 +169,20 @@ The real-WordPress focused path preserves the machine-readable `HOST_SMOKE_BEGIN
 `HOST_SMOKE_PROGRESS`, `HOST_SMOKE_OK`, `HOST_SMOKE_FAIL`, and
 `HOST_SMOKE_SUMMARY` markers, and fails fast with the selected script name.
 
+A failing standalone smoke is recorded with its exit code, its first
+`PHP Fatal error`, `Fatal error`, or `FAIL:` line (stderr is searched before
+stdout), and the end of both outputs. The runner prints that line as
+`PHP_SMOKE_CAUSE:<file>:<line>` directly before `PHP_SMOKE_FAIL`.
+
 Before starting a smoke recipe, the runner resolves validation dependencies,
 including siblings in the same worktree. If a dependency needs a Composer
 autoloader, the runner prepares or reuses a cached copy and mounts it read-only
 at the original plugin slug; it does not install into the source worktree.
+Standalone smokes use the same prepared copy, but can also address a sibling by
+its checkout path, so its `vendor/` is placed in the dependency's checkout while
+they run and removed afterwards. Do not run two standalone suites at once in one
+checkout whose dependencies are not installed. Dependencies that already have a
+Composer autoloader are left as they are.
 PHPUnit continues to use WP Codebox's recipe-level Composer preparation.
 Dependency hydration failures are reported as gate environment failures.
 

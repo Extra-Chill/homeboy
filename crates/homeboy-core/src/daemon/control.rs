@@ -178,19 +178,34 @@ pub struct ArtifactFetchOutcome {
 /// is absent or its recorded PID is dead. An incompatible live daemon is
 /// restarted in place, re-adopting running work from the same store.
 pub fn ensure_running(addr: &str) -> Result<DaemonStartResult> {
-    let status = read_status()?;
-    match stale_daemon_action(&status) {
+    ensure_running_from(
+        &read_status()?,
+        |lease_id| {
+            restart_service_managed(lease_id, |replacement| {
+                replacement.admits_work() && !controller_build_differs(replacement)
+            })
+        },
+        restart_in_place,
+        || ensure_running_locked(addr),
+    )
+}
+
+pub(super) fn ensure_running_from(
+    status: &super::DaemonStatus,
+    restart_managed: impl FnOnce(&str) -> Result<DaemonStartResult>,
+    stop: impl FnOnce(&str) -> Result<()>,
+    start: impl FnOnce() -> Result<DaemonStartResult>,
+) -> Result<DaemonStartResult> {
+    match stale_daemon_action(status) {
         // A service manager starts the replacement itself; spawning one here
         // would race it for the owner lock (#17387).
         Some(StaleDaemonAction::RestartServiceManaged(lease_id)) => {
-            return restart_service_managed(lease_id, |replacement| {
-                replacement.admits_work() && !controller_build_differs(replacement)
-            });
+            return restart_managed(lease_id);
         }
-        Some(StaleDaemonAction::RestartInPlace(lease_id)) => restart_in_place(lease_id)?,
+        Some(StaleDaemonAction::RestartInPlace(lease_id)) => stop(lease_id)?,
         None => {}
     }
-    ensure_running_locked(addr)
+    start()
 }
 
 /// Return a daemon running this client's exact build, for callers that hand

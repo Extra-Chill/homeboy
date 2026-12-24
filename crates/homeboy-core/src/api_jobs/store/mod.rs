@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -81,6 +81,9 @@ pub struct JobStore {
     /// Health evidence refreshed outside request workers.
     pub(crate) daemon_freshness_snapshot: Arc<Mutex<Option<crate::daemon::DaemonFreshnessReport>>>,
     pub(crate) health_revision: Arc<AtomicU64>,
+    /// How many controller jobs ended through this store, and the wake-up for
+    /// each end; see [`JobStore::wait_for_ended_controller_job`].
+    ended_controller_jobs: Arc<(Mutex<u64>, Condvar)>,
     /// The daemon scope this store acts for; see [`JobStore::owns`].
     pub(super) daemon_scope: Option<DaemonScope>,
     /// Jobs whose capacity-queued local child worker thread is alive in this
@@ -1178,6 +1181,7 @@ impl JobStore {
             durable_write_failures: Arc::new(AtomicU64::new(0)),
             daemon_freshness_snapshot: Arc::default(),
             health_revision: Arc::default(),
+            ended_controller_jobs: Arc::default(),
         };
 
         let mut store = store;
@@ -1284,6 +1288,7 @@ impl JobStore {
             durable_write_failures: Arc::new(AtomicU64::new(0)),
             daemon_freshness_snapshot: Arc::default(),
             health_revision: Arc::default(),
+            ended_controller_jobs: Arc::default(),
         };
         let mut store = store;
         Arc::get_mut(store.persistence.as_mut().expect("persistent store"))
@@ -1897,10 +1902,6 @@ impl JobStore {
             daemon_lease_id: self.daemon_lease_id.clone(),
             target_runner_id: None,
             target_project_id: None,
-            claim_id: None,
-            claimed_by_runner_id: None,
-            claimed_at_ms: None,
-            claim_expires_at_ms: None,
             artifacts: Vec::new(),
             runner_job_projection,
         };
@@ -2512,9 +2513,9 @@ impl JobStore {
         .and_then(|tombstone| tombstone.terminal_job)
     }
 
-    /// Snapshot the requested step jobs once, including terminal event history.
-    /// Missing/compacted records retain their replay status where available.
-    pub(crate) fn controller_job_timings(&self, keys: &[String]) -> HashMap<String, Value> {
+    /// The id, status and timeout error of each requested step job, read once.
+    /// A compacted job keeps its replay status where available.
+    pub(crate) fn step_job_links(&self, keys: &[String]) -> HashMap<String, Value> {
         let inner = self.inner.lock().expect("job store mutex poisoned");
         let submissions = keys
             .iter()
@@ -2534,12 +2535,8 @@ impl JobStore {
         if let Some(persistence) = &self.persistence {
             if let Ok(guard) = persistence.connection() {
                 if let Some(connection) = guard.as_ref() {
-                    for stored in sql_store::read_jobs_with_events_readonly(
-                        connection,
-                        &persistence.path,
-                        &ids,
-                    )
-                    .unwrap_or_default()
+                    for stored in sql_store::read_jobs_readonly(connection, &persistence.path, &ids)
+                        .unwrap_or_default()
                     {
                         records.insert(stored.job.id, stored);
                     }
@@ -2564,32 +2561,6 @@ impl JobStore {
                     .and_then(|controller| controller.workflow_timeout_error(job.status))
                 {
                     value["timeout_error"] = serde_json::json!(error);
-                }
-                let events = stored.map_or(&[][..], |stored| stored.events.as_slice());
-                // Controller admission is not child execution: only the step's
-                // running progress event proves that the command actually started.
-                if let Some(started) = events
-                    .iter()
-                    .find(|event| {
-                        event
-                            .data
-                            .as_ref()
-                            .is_some_and(|data| data["phase"] == "running")
-                    })
-                    .map(|event| event.timestamp_ms)
-                {
-                    let timestamp = |ms: u64| {
-                        chrono::DateTime::from_timestamp_millis(ms as i64)
-                            .map(|time| time.to_rfc3339())
-                    };
-                    value["queued_at"] = serde_json::json!(timestamp(job.created_at_ms));
-                    value["started_at"] = serde_json::json!(timestamp(started));
-                    value["queued_ms"] =
-                        serde_json::json!(started.saturating_sub(job.created_at_ms));
-                    if let Some(finished) = job.finished_at_ms {
-                        value["finished_at"] = serde_json::json!(timestamp(finished));
-                        value["elapsed_ms"] = serde_json::json!(finished.saturating_sub(started));
-                    }
                 }
                 Some((key.clone(), value))
             })
@@ -3020,10 +2991,6 @@ impl JobStore {
                 daemon_lease_id: self.daemon_lease_id.clone(),
                 target_runner_id: None,
                 target_project_id: None,
-                claim_id: None,
-                claimed_by_runner_id: None,
-                claimed_at_ms: None,
-                claim_expires_at_ms: None,
                 artifacts: Vec::new(),
                 runner_job_projection: None,
             };
@@ -3652,8 +3619,8 @@ impl JobStore {
     }
 
     pub(crate) fn gate_capacity(&self) -> Value {
-        let inner = self.inner.lock().expect("job store mutex poisoned");
         let host = crate::lab_capacity::GateHost::observe();
+        let inner = self.inner.lock().expect("job store mutex poisoned");
         serde_json::json!({ "cpu_weight": Self::gate_weight_capacity(&inner, &host) })
     }
 
@@ -3698,6 +3665,7 @@ impl JobStore {
     }
 
     pub(crate) fn pending_admission_report(&self, job_id: Uuid) -> Result<Value> {
+        let gate_host = crate::lab_capacity::GateHost::observe();
         let inner = self.inner.lock().expect("job store mutex poisoned");
         let stored = self.read_stored_job(&inner, job_id, false)?;
         let reason = stored.pending_admission_reason.as_ref().or_else(|| {
@@ -3715,7 +3683,6 @@ impl JobStore {
                     && PendingAdmission::reason_of(data) == reason.map(String::as_str)
             })
         });
-        let gate_host = crate::lab_capacity::GateHost::observe();
         let mut queued = inner
             .jobs
             .values()

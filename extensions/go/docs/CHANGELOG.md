@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.8.7] - 2026-12-23
+
+### Fixed
+- run the full suite when a changed file may affect tests
+
+## [1.8.6] - 2026-12-23
+
+### Fixed
+- run the full suite when a build manifest changes
+
 ## [1.8.5] - 2026-11-01
 
 ### Fixed

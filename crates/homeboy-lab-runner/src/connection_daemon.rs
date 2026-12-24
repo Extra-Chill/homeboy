@@ -150,9 +150,8 @@ fn attach_remote_daemon(
                     tunnel_pid,
                     tunnel_process_start_identity,
                     format!(
-                        "remote daemon health identity changed or is unavailable (expected lease {:?}, PID {:?}; got lease {:?}, PID {:?}); refusing to write session{}",
+                        "remote daemon health identity changed or is unavailable (expected lease {:?}, PID {:?}; got lease {:?}, PID {:?}); refusing to write session",
                         daemon.lease_id, daemon.pid, report.freshness.lease_id, report.pid,
-                        active_job_recovery_guidance(daemon),
                     ),
                     durability_stage,
                     Vec::new(),
@@ -360,18 +359,6 @@ fn tunnel_process_identity_matches(
         (None, None) => true,
         _ => false,
     }
-}
-
-fn active_job_recovery_guidance(daemon: &RemoteDaemon) -> String {
-    daemon
-        .inspected_freshness
-        .as_ref()
-        .filter(|report| report.active_jobs > 0)
-        .map(|report| format!(
-            "; {} active job(s) were not replaced. Inspect `homeboy daemon status` and use explicit active-job recovery guidance before retrying",
-            report.active_jobs
-        ))
-        .unwrap_or_default()
 }
 
 fn health_identity_matches(report: &DaemonHealthReport, daemon: &RemoteDaemon) -> bool {
@@ -875,7 +862,6 @@ mod tests {
             lease_id: Some("lease-live".to_string()),
             version: None,
             build_identity: None,
-            inspected_freshness: None,
             service_managed: true,
         }
     }
@@ -1058,7 +1044,6 @@ mod tests {
             lease_id: Some("lease-live".to_string()),
             version: None,
             build_identity: None,
-            inspected_freshness: None,
             service_managed: true,
         };
         let started = std::time::Instant::now();
@@ -1077,22 +1062,18 @@ mod tests {
 
     #[test]
     fn unreachable_health_probe_is_bounded() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
-        let address = listener.local_addr().expect("address");
-        drop(listener);
+        let endpoint = crate::test_support::RefusedEndpoint::reserve();
         let daemon = RemoteDaemon {
-            address: address.to_string(),
+            address: endpoint.address().to_string(),
             pid: Some(7331),
             lease_id: Some("lease-live".to_string()),
             version: None,
             build_identity: None,
-            inspected_freshness: None,
             service_managed: true,
         };
 
         let started = std::time::Instant::now();
-        let result =
-            probe_daemon_health_until_durable(&format!("http://{address}"), &daemon, None, None);
+        let result = probe_daemon_health_until_durable(&endpoint.url(), &daemon, None, None);
         assert!(matches!(
             result,
             Err(DaemonHealthProbeFailure::Unreachable { attempts, .. }) if attempts.len() == 4
@@ -1136,7 +1117,6 @@ mod tests {
             lease_id: Some("lease-live".to_string()),
             version: None,
             build_identity: None,
-            inspected_freshness: None,
             service_managed: true,
         };
         let started = std::time::Instant::now();
@@ -1194,7 +1174,6 @@ mod tests {
             lease_id: Some("lease-live".to_string()),
             version: None,
             build_identity: None,
-            inspected_freshness: None,
             service_managed: true,
         };
         let url = format!("http://{address}");
@@ -1248,7 +1227,6 @@ mod tests {
             lease_id: Some("lease-live".to_string()),
             version: None,
             build_identity: None,
-            inspected_freshness: None,
             service_managed: true,
         };
 
@@ -1350,7 +1328,6 @@ mod tests {
             lease_id: Some("lease-live".to_string()),
             version: None,
             build_identity: None,
-            inspected_freshness: None,
             service_managed: true,
         };
 

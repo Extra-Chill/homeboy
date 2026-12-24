@@ -40,10 +40,9 @@ fn detached_admission_preserves_live_launcher_past_deadline_until_supervision() 
         Some(identity.clone())
     );
     store
-        .mutate_record(cook_id, |record| {
+        .rewrite_record_for_test(cook_id, |record| {
             record.detached_handoff_for_test().deadline =
                 Some("2020-01-01T00:00:00Z".parse().unwrap());
-            true
         })
         .expect("simulate runtime sealing longer than the initial lease");
 
@@ -76,10 +75,9 @@ fn unclaimed_placeholder_survives_its_lease_while_its_writer_lives() {
     let cook_id = "slow-claim-placeholder";
     record_detached_cook_handoff_parent_in_store(&store, cook_id).expect("write placeholder");
     store
-        .mutate_record(cook_id, |record| {
+        .rewrite_record_for_test(cook_id, |record| {
             record.detached_handoff_for_test().deadline =
                 Some("2020-01-01T00:00:00Z".parse().unwrap());
-            true
         })
         .expect("simulate a claim delayed past the lease");
 
@@ -112,14 +110,13 @@ fn admitted_step_keeps_custody_after_launcher_exit_before_child_binding() {
     owner.kill().unwrap();
     owner.wait().unwrap();
     store
-        .mutate_record(cook_id, |record| {
+        .rewrite_record_for_test(cook_id, |record| {
             let handoff = record.detached_handoff_for_test();
             handoff.launcher = Some(ProcessOwner {
                 pid,
                 start_identity: Some(identity),
                 boot_id: None,
             });
-            true
         })
         .unwrap();
 
@@ -169,7 +166,7 @@ fn detached_admission_expires_dead_launcher_even_before_fallback_deadline() {
     child.kill().expect("terminate owner");
     child.wait().expect("reap owner");
     store
-        .mutate_record(cook_id, |record| {
+        .rewrite_record_for_test(cook_id, |record| {
             let handoff = record.detached_handoff_for_test();
             handoff.launcher = Some(ProcessOwner {
                 pid,
@@ -177,7 +174,6 @@ fn detached_admission_expires_dead_launcher_even_before_fallback_deadline() {
                 boot_id: None,
             });
             handoff.deadline = Some(chrono::Utc::now() + chrono::Duration::hours(1));
-            true
         })
         .expect("persist dead owner with an unexpired fallback lease");
     assert!(
@@ -197,7 +193,7 @@ fn detached_admission_without_observable_launcher_identity_uses_deadline() {
     claim_detached_cook_handoff_parent_in_store(&store, cook_id, "unverifiable-owner")
         .expect("claim launcher custody");
     store
-        .mutate_record(cook_id, |record| {
+        .rewrite_record_for_test(cook_id, |record| {
             record
                 .detached_handoff_for_test()
                 .launcher
@@ -210,15 +206,13 @@ fn detached_admission_without_observable_launcher_identity_uses_deadline() {
                     .parse()
                     .unwrap(),
             );
-            true
         })
         .expect("persist unavailable process identity");
     assert!(!expire_detached_cook_admission_in_store(&store, cook_id).unwrap());
     store
-        .mutate_record(cook_id, |record| {
+        .rewrite_record_for_test(cook_id, |record| {
             record.detached_handoff_for_test().deadline =
                 Some("2020-01-01T00:00:00Z".parse().unwrap());
-            true
         })
         .expect("expire fallback lease");
     assert!(expire_detached_cook_admission_in_store(&store, cook_id).unwrap());
@@ -269,11 +263,10 @@ fn seed_unmaterialized_admission_parent(store: &AgentTaskLifecycleStore, cook_id
         .submit_plan_with_runtime_admission(&test_plan(), cook_id, |_| Ok(json!({})))
         .expect("submit admission parent");
     store
-        .mutate_record(cook_id, |record| {
+        .rewrite_record_for_test(cook_id, |record| {
             record.detached_handoff_for_test().admission = DetachedAdmission::PreSupervisor;
             record.detached_handoff_for_test().deadline =
                 Some(chrono::Utc::now() + chrono::Duration::hours(1));
-            true
         })
         .expect("seed admission parent");
 }
@@ -335,18 +328,22 @@ fn queued_lab_admission_projects_its_verified_existing_checkout() {
         "caller_workspace": {"repository": "repo", "working_directory": workspace},
         "worktree_ref": "repo@existing",
     });
-    let record = record_unmaterialized_cook_admission_with_metadata_in_store(
+    let record = record_unmaterialized_cook_admission_in_store(
         &store,
         "queued-lab",
         binding,
         "blocked_runner_unavailable",
         "no capacity",
-        serde_json::Map::from_iter([(
-            "client_context".into(),
-            json!({"caller_context": "lab-caller", "requester": "opaque-user:42"}),
-        )]),
     )
     .unwrap();
+    store
+        .rewrite_record_for_test("queued-lab", |record| {
+            record.controller_record_for_test().client = Some(ClientContext {
+                caller_context: Some("lab-caller".into()),
+                requester: Some("opaque-user:42".into()),
+            });
+        })
+        .unwrap();
     assert_eq!(record.state(), RunExecutionState::Queued);
     let scope = store
         .open_observation_initialized()
@@ -360,16 +357,24 @@ fn queued_lab_admission_projects_its_verified_existing_checkout() {
     );
     assert_eq!(record.provider_executions_consumed(), 0);
     let mut persisted = store.read_record("queued-lab").unwrap();
-    assert_eq!(
-        persisted.metadata["client_context"]["requester"],
-        "opaque-user:42"
-    );
-    persisted.metadata["client_context"]["requester"] = json!("worker-identity");
+    let requester = |record: &AgentTaskRunRecord| {
+        record
+            .controller_record()
+            .client
+            .as_ref()?
+            .requester
+            .clone()
+    };
+    assert_eq!(requester(&persisted).as_deref(), Some("opaque-user:42"));
+    persisted
+        .controller_record_for_test()
+        .client
+        .as_mut()
+        .unwrap()
+        .requester = Some("worker-identity".into());
     store.write_record(&persisted).unwrap();
-    assert_eq!(
-        store.read_record("queued-lab").unwrap().metadata["client_context"]["requester"],
-        "opaque-user:42"
-    );
+    let kept = store.read_record("queued-lab").unwrap();
+    assert_eq!(requester(&kept).as_deref(), Some("opaque-user:42"));
 }
 
 #[test]
@@ -464,9 +469,8 @@ fn queued_cook_placement_update_preserves_binding_identity_and_refuses_execution
     );
 
     store
-        .mutate_record(cook_id, |record| {
-            record.metadata["provider_executions"] = json!([{ "state": "running" }]);
-            true
+        .rewrite_record_for_test(cook_id, |record| {
+            record.set_provider_execution_for_test(ProviderExecutionState::Running);
         })
         .expect("record execution ownership");
     assert!(
@@ -543,18 +547,11 @@ fn a_claimed_handoff_parent_always_carries_the_owner_pid() {
         .start_identity
         .is_some());
     let stored = store.read_record(cook_id).expect("re-read parent");
-    let phase = stored
-        .metadata
-        .get("cook_progress")
-        .cloned()
-        .map(|value| value["phase"].clone())
-        .unwrap_or(Value::Null);
-    assert_ne!(
-        phase,
-        Value::String("detached_handoff_pending".to_string()),
+    assert_eq!(
+        stored.cook_progress_phase(),
+        Some("detached_handoff_claimed"),
         "an ownership claim replaces the unclaimed parking phase"
     );
-    assert_eq!(phase, Value::String("detached_handoff_claimed".to_string()));
 }
 
 #[test]
@@ -719,7 +716,7 @@ fn replacement_launcher_reclaims_a_dead_pre_supervisor_owner() {
         .expect("inspect launcher owner")
         .expect("launcher owner has stable identity");
     store
-        .mutate_record(cook_id, |record| {
+        .rewrite_record_for_test(cook_id, |record| {
             record
                 .detached_handoff_for_test()
                 .launcher
@@ -732,7 +729,6 @@ fn replacement_launcher_reclaims_a_dead_pre_supervisor_owner() {
                 .as_mut()
                 .unwrap()
                 .start_identity = Some(identity);
-            true
         })
         .unwrap();
     owner.kill().expect("kill launcher owner fixture");
@@ -885,8 +881,8 @@ fn accepted_daemon_context_keeps_a_pidless_runner_submission_live() {
     set_run_state(&mut record, RunExecutionState::Running);
     record.updated_at = Some(now_timestamp());
     record.set_runner_binding_for_test(Some("homeboy-lab"), Some(context.runner_job_id()));
-    project_runner_execution_context(&mut record.metadata, &context)
-        .expect("project accepted authority");
+    let evidence = context.evidence_record().expect("accepted authority");
+    record.provider_execution_for_test().execution_context = Some(evidence);
     lifecycle_store
         .write_record(&record)
         .expect("persist runner-local record");
@@ -900,7 +896,7 @@ fn accepted_daemon_context_keeps_a_pidless_runner_submission_live() {
     .expect("runner-local status")
     .record;
     assert_eq!(status.runner_job_id(), Some(context.runner_job_id()));
-    assert!(status.metadata.get("runner_execution_context").is_some());
+    assert!(status.provider_execution().execution_context.is_some());
     assert!(!status.is_stale_running());
 }
 
@@ -1051,12 +1047,16 @@ fn retry_lineage_does_not_require_force_after_continuation_only_cook_successors(
             |_| Ok(json!({})),
         )
     };
-    let fail = |run_id: &str, provider_executions: usize| {
+    let fail = |run_id: &str, provider_executions: u32| {
         lifecycle_store
             .rewrite_record_for_test(run_id, |record| {
                 record.set_cook_id_for_test("cook-without-recipe");
-                record.metadata["provider_executions"] =
-                    json!(vec![json!({ "state": "succeeded" }); provider_executions]);
+                *record.provider_executions_for_test() = (1..=provider_executions)
+                    .map(|attempt| {
+                        let state = ProviderExecutionState::Succeeded;
+                        ProviderExecutionEntry::for_test(run_id, "task", attempt, state)
+                    })
+                    .collect();
                 set_run_state(record, RunExecutionState::Failed);
                 true
             })
@@ -1249,13 +1249,11 @@ fn cook_progress_is_durable_across_active_and_terminal_lifecycle_states() {
         Some("fixture provider"),
     )
     .expect("record active progress");
-    assert_eq!(active.metadata["cook_progress"]["phase"], "provider_start");
-    assert_eq!(
-        active.metadata["cook_progress"]["wait_owner"],
-        "provider_execution"
-    );
-    assert!(active.metadata["cook_progress"]["elapsed_ms"].is_u64());
-    assert!(active.metadata["cook_progress"]["phase_started_at"].is_string());
+    let active = active.cook_progress().expect("active progress");
+    assert_eq!(active.phase, "provider_start");
+    assert_eq!(active.wait_owner.as_deref(), Some("provider_execution"));
+    assert!(active.elapsed_ms.is_some());
+    assert!(active.phase_started_at.is_some());
 
     for (phase, owner) in [
         ("queue_admission", "cook_queue"),
@@ -1264,9 +1262,10 @@ fn cook_progress_is_durable_across_active_and_terminal_lifecycle_states() {
     ] {
         let progress = record_cook_progress_in_store(&lifecycle_store, run_id, phase, 1, None)
             .expect("record owning phase");
-        assert_eq!(progress.metadata["cook_progress"]["phase"], phase);
-        assert_eq!(progress.metadata["cook_progress"]["wait_owner"], owner);
-        assert!(progress.metadata["cook_progress"]["elapsed_ms"].is_u64());
+        let progress = progress.cook_progress().expect("owning progress");
+        assert_eq!(progress.phase, phase);
+        assert_eq!(progress.wait_owner.as_deref(), Some(owner));
+        assert!(progress.elapsed_ms.is_some());
     }
 
     let cancelled = cancel_run_in_store(&lifecycle_store, run_id, Some("fixture cancellation"))
@@ -1276,7 +1275,7 @@ fn cook_progress_is_durable_across_active_and_terminal_lifecycle_states() {
         record_cook_progress_in_store(&lifecycle_store, run_id, "terminal", 1, Some("cancelled"))
             .expect("retain terminal progress");
     assert_eq!(terminal.state(), RunExecutionState::Cancelled);
-    assert_eq!(terminal.metadata["cook_progress"]["phase"], "terminal");
+    assert_eq!(terminal.cook_progress_phase(), Some("terminal"));
     let terminal = record_cook_terminal_result_in_store(
         &lifecycle_store,
         run_id,
@@ -1289,11 +1288,11 @@ fn cook_progress_is_durable_across_active_and_terminal_lifecycle_states() {
         RunExecutionState::Cancelled,
         "a no-candidate result does not erase the cancellation that caused it"
     );
-    assert!(terminal.metadata["cook_progress"]
-        .get("terminal_success")
-        .is_none());
     assert_eq!(
-        crate::agent_task_service::CookOutcome::from_run_metadata(&terminal.metadata)
+        terminal
+            .cook_delivery()
+            .outcome()
+            .cloned()
             .and_then(|outcome| outcome.exit_code),
         Some(1)
     );
@@ -1306,10 +1305,7 @@ fn cook_progress_is_durable_across_active_and_terminal_lifecycle_states() {
         Some("restarted Cook"),
     )
     .expect("retain exact terminal result after restart");
-    assert_eq!(
-        repeated.metadata["cook_progress"],
-        terminal.metadata["cook_progress"]
-    );
+    assert_eq!(repeated.cook_progress(), terminal.cook_progress());
 }
 
 #[test]
@@ -1400,12 +1396,10 @@ fn cook_progress_carries_provider_activity_and_survives_a_failed_probe() {
         })),
     )
     .expect("record sampled progress");
-    assert_eq!(
-        sampled.metadata["cook_progress"]["activity"]["files_changed"],
-        0
-    );
-    let observed_at = sampled.metadata["cook_progress"]["activity_observed_at"].clone();
-    assert!(observed_at.is_string(), "a fresh sample is dated");
+    let sampled = sampled.cook_progress().expect("sampled progress");
+    assert_eq!(sampled.activity.as_ref().unwrap()["files_changed"], 0);
+    let observed_at = sampled.activity_observed_at.clone();
+    assert!(observed_at.is_some(), "a fresh sample is dated");
 
     // A probe that could not read the worktree or the process table is not
     // evidence the provider stopped. The last real sample is carried
@@ -1419,12 +1413,13 @@ fn cook_progress_carries_provider_activity_and_survives_a_failed_probe() {
         Some("still running"),
     )
     .expect("record unsampled progress");
+    let unsampled = unsampled.cook_progress().expect("unsampled progress");
     assert_eq!(
-        unsampled.metadata["cook_progress"]["activity"]["command"],
+        unsampled.activity.as_ref().unwrap()["command"],
         "cargo test -q -p homeboy-agents"
     );
     assert_eq!(
-        unsampled.metadata["cook_progress"]["activity_observed_at"], observed_at,
+        unsampled.activity_observed_at, observed_at,
         "a retained sample keeps the time it was actually observed"
     );
 }
@@ -1456,17 +1451,14 @@ fn cook_write_siblings_persist_progress_and_delivery_evidence() {
         .expect("persist a controller plan into the injected store");
     let progress = record_cook_progress_in_store(&seeded, run_id, "terminal", 1, Some("rooted"))
         .expect("record Cook progress into the injected store");
-    assert_eq!(progress.metadata["cook_progress"]["phase"], "terminal");
-    let terminal = record_cook_terminal_result_in_store(
+    assert_eq!(progress.cook_progress_phase(), Some("terminal"));
+    record_cook_terminal_result_in_store(
         &seeded,
         run_id,
         homeboy_core::cook_status::CookStatus::IntentionalNoChange,
         0,
     )
     .expect("record the terminal Cook result into the injected store");
-    assert!(terminal.metadata["cook_progress"]
-        .get("terminal_success")
-        .is_none());
     record_cook_controller_failure_in_store(&seeded, run_id, &json!({ "reason": "rooted" }))
         .expect("record a controller failure into the injected store");
     record_cook_observer_event_in_store(&seeded, run_id, "terminal", json!({ "code": "rooted" }))
@@ -1498,32 +1490,40 @@ fn cook_write_siblings_persist_progress_and_delivery_evidence() {
     let persisted = seeded
         .read_record(run_id)
         .expect("read the seeded record back");
-    assert_eq!(persisted.metadata["cook_progress"]["phase"], "terminal");
+    assert_eq!(persisted.cook_progress_phase(), Some("terminal"));
     assert_eq!(
-        crate::agent_task_service::CookOutcome::from_run_metadata(&persisted.metadata)
+        persisted
+            .cook_delivery()
+            .outcome()
+            .cloned()
             .and_then(|outcome| outcome.exit_code),
         Some(0)
     );
     assert_eq!(
-        persisted.metadata["cook_controller_failure"]["reason"],
+        persisted.controller_failure().unwrap().diagnostic["reason"],
         "rooted"
     );
     assert_eq!(
-        persisted.metadata["cook_observer_events"][0]["phase"],
+        persisted.metadata()["cook_observer_events"][0]["phase"],
         "terminal"
     );
     assert_eq!(
-        persisted.metadata["cook_resource_timeline"][0]["sample"]["cpu_seconds"],
+        persisted.metadata()["cook_resource_timeline"][0]["sample"]["cpu_seconds"],
         7
     );
-    let supervision_events = persisted.metadata["cook_supervision_events"]
+    let supervision_events = persisted.metadata()["cook_supervision_events"]
         .as_array()
         .expect("supervision events are an array");
     assert_eq!(supervision_events.len(), 2);
     assert_eq!(supervision_events[0]["kind"], "budget_breached");
     assert_eq!(supervision_events[1]["kind"], "stop_executed");
     assert_eq!(
-        persisted.metadata["cook_delivery"]["artifacts"]["force_with_lease"]["remote_sha"],
+        persisted
+            .cook_delivery()
+            .artifacts()
+            .force_with_lease
+            .as_ref()
+            .unwrap()["remote_sha"],
         "abc123"
     );
     assert_eq!(
@@ -1559,17 +1559,18 @@ fn claim_family_siblings_skip_expire_and_notify() {
             lifecycle_store
                 .mutate_record(run_id, |record| {
                     record
-                        .ensure_metadata_object()
+                        .metadata_for_test()
+                        .as_object_mut()
+                        .unwrap()
                         .remove(homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY)
                         .is_some()
                 })
                 .expect("strip the controller runtime pin");
         }
         lifecycle_store
-            .mutate_record(handoff_cook_id, |record| {
+            .rewrite_record_for_test(handoff_cook_id, |record| {
                 record.detached_handoff_for_test().deadline =
                     Some("2020-01-01T00:00:00Z".parse().unwrap());
-                true
             })
             .expect("seed an expired detached Cook admission");
     }
@@ -1760,10 +1761,9 @@ fn detached_handoff_siblings_attach_supervision_and_enforce_admission_guards() {
                 .submit_plan_with_runtime_admission(&plan, cook_id, |_| Ok(json!({})))
                 .expect("submit a detached handoff parent identity");
             lifecycle_store
-                .mutate_record(cook_id, |record| {
+                .rewrite_record_for_test(cook_id, |record| {
                     record.detached_handoff_for_test().deadline =
                         Some(chrono::Utc::now() + chrono::Duration::hours(1));
-                    true
                 })
                 .expect("seed the pre-supervisor handoff shape");
         };
@@ -1792,7 +1792,7 @@ fn detached_handoff_siblings_attach_supervision_and_enforce_admission_guards() {
         Some(&DetachedAdmission::PreSupervisor)
     );
     assert!(
-        readmitted.metadata.get("cook_progress").is_none(),
+        readmitted.cook_progress().is_none(),
         "the idempotent branch must answer from the durable parent, not submit a new one"
     );
 
@@ -1894,9 +1894,8 @@ fn detached_handoff_siblings_attach_supervision_and_enforce_admission_guards() {
 
     // Once materialized, a cancelled root no longer fences its attempt.
     seeded
-        .mutate_record(handoff_cook_id, |record| {
+        .rewrite_record_for_test(handoff_cook_id, |record| {
             record.detached_handoff_for_test().admission = DetachedAdmission::Materialized;
-            true
         })
         .unwrap();
     require_detached_cook_handoff_fence_open_in_store(&seeded, handoff_cook_id).unwrap();
@@ -2040,17 +2039,9 @@ fn run_outcome_siblings_record_placement_and_acceptance() {
         // prior slice already rooted; what this test needs is the durable shape
         // it leaves behind, so the binding recorder has something to find.
         lifecycle_store
-            .mutate_record(run_id, |record| {
-                record.ensure_metadata_object().insert(
-                    "provider_executions".to_string(),
-                    json!([{
-                        "key": "task-a:1",
-                        "task_id": "task-a",
-                        "attempt": 1,
-                        "state": "running",
-                    }]),
-                );
-                true
+            .rewrite_record_for_test(run_id, |record| {
+                record.set_provider_execution_for_test(ProviderExecutionState::Running);
+                record.provider_executions_for_test()[0].task_id = "task-a".to_string();
             })
             .expect("seed a reserved provider execution");
         record_cook_controller_failure_in_store(
@@ -2075,7 +2066,7 @@ fn run_outcome_siblings_record_placement_and_acceptance() {
             lifecycle_store
                 .read_record(run_id)
                 .expect("read the seeded record back")
-                .acceptance
+                .acceptance()
                 .expect("an applied promotion opens acceptance")
                 .verdict,
             AgentTaskAcceptanceVerdict::Pending,
@@ -2115,16 +2106,9 @@ fn run_outcome_siblings_record_placement_and_acceptance() {
     )
     .expect("record the authority verdict into the injected store");
     assert_eq!(
-        accepted
-            .acceptance
-            .as_ref()
-            .expect("acceptance record")
-            .verdict,
+        accepted.acceptance().expect("acceptance record").verdict,
         AgentTaskAcceptanceVerdict::Accepted
     );
-
-    clear_cook_controller_failure_in_store(&seeded, run_id)
-        .expect("clear the controller failure in the injected store");
 
     // The positive: every outcome is durable in the store that was handed in.
     let persisted = seeded
@@ -2143,14 +2127,10 @@ fn run_outcome_siblings_record_placement_and_acceptance() {
             .and_then(|owner| owner.pid()),
         Some(515_151)
     );
-    let acceptance = persisted
-        .acceptance
-        .as_ref()
-        .expect("durable acceptance record");
+    let acceptance = persisted.acceptance().expect("durable acceptance record");
     assert_eq!(acceptance.verdict, AgentTaskAcceptanceVerdict::Accepted);
     assert_eq!(acceptance.actor.as_deref(), Some("rooted-reviewer"));
     assert_eq!(acceptance.signature.as_deref(), Some("rooted-signature"));
-    assert!(persisted.metadata.get("cook_controller_failure").is_none());
 
     assert!(
         !seeded
@@ -2175,7 +2155,9 @@ fn resume_marks_a_queued_run_running_in_its_store() {
     store
         .mutate_record(run_id, |record| {
             record
-                .ensure_metadata_object()
+                .metadata_for_test()
+                .as_object_mut()
+                .unwrap()
                 .remove(homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY);
             true
         })
@@ -2185,7 +2167,6 @@ fn resume_marks_a_queued_run_running_in_its_store() {
 
     let resumed = store.read_record(run_id).expect("read resumed run");
     assert_eq!(resumed.state(), RunExecutionState::Running);
-    assert!(resumed.metadata["resume_requested_at"].is_string());
 }
 
 #[test]
@@ -2352,7 +2333,7 @@ fn a_supervision_stop_survives_an_hour_of_routine_resource_samples() {
     )
     .expect("record the breach");
     assert_eq!(
-        stopped.metadata["cook_supervision_events"][0]["decision"]["action"],
+        stopped.metadata()["cook_supervision_events"][0]["decision"]["action"],
         "stop"
     );
 
@@ -2364,7 +2345,7 @@ fn a_supervision_stop_survives_an_hour_of_routine_resource_samples() {
     )
     .expect("record the termination outcome");
     assert_eq!(
-        executed.metadata["cook_supervision_events"][1]["kind"],
+        executed.metadata()["cook_supervision_events"][1]["kind"],
         "stop_executed"
     );
 
@@ -2373,7 +2354,9 @@ fn a_supervision_stop_survives_an_hour_of_routine_resource_samples() {
         .mutate_record(run_id, |record| {
             let samples = (0..239).map(|beat| json!({ "sample": { "rss_mib": beat } }));
             record
-                .ensure_metadata_object()
+                .metadata_for_test()
+                .as_object_mut()
+                .unwrap()
                 .insert("cook_resource_timeline".to_string(), samples.collect());
             true
         })
@@ -2390,7 +2373,7 @@ fn a_supervision_stop_survives_an_hour_of_routine_resource_samples() {
         .expect("record a routine sample");
     }
 
-    let timeline = record.metadata["cook_resource_timeline"]
+    let timeline = record.metadata()["cook_resource_timeline"]
         .as_array()
         .expect("timeline is an array");
     assert_eq!(
@@ -2404,7 +2387,7 @@ fn a_supervision_stop_survives_an_hour_of_routine_resource_samples() {
         "the window keeps the most recent samples"
     );
 
-    let events = record.metadata["cook_supervision_events"]
+    let events = record.metadata()["cook_supervision_events"]
         .as_array()
         .expect("events are an array");
     assert_eq!(
@@ -2442,15 +2425,10 @@ fn local_cook_logs_surface_running_provider_execution_before_aggregate() {
             lifecycle_store.roots().data(),
         );
         rewrite_record_for_test(run_id, |record| {
-            record.metadata["provider_executions"] = serde_json::json!([{
-                "key": "task:1",
-                "task_id": "task",
-                "attempt": 1,
-                "backend": "pi",
-                "model": "openai/gpt-5.6-sol",
-                "state": "running",
-                "started_at": "2026-07-24T00:00:00Z"
-            }]);
+            record.set_provider_execution_for_test(ProviderExecutionState::Running);
+            let execution = &mut record.provider_executions_for_test()[0];
+            execution.backend = "pi".to_string();
+            execution.model = Some("openai/gpt-5.6-sol".to_string());
         })
     })
     .expect("running provider execution recorded");
@@ -2469,10 +2447,10 @@ fn local_cook_logs_surface_running_provider_execution_before_aggregate() {
         "logs must surface the running provider execution, got: {messages:?}"
     );
     let record = lifecycle_store.read_record(run_id).expect("record");
-    assert_eq!(record.metadata["provider_executions"][0]["backend"], "pi");
+    assert_eq!(record.provider_executions()[0].backend, "pi");
     assert_eq!(
-        record.metadata["provider_executions"][0]["model"],
-        "openai/gpt-5.6-sol"
+        record.provider_executions()[0].model.as_deref(),
+        Some("openai/gpt-5.6-sol")
     );
 }
 
@@ -2499,9 +2477,10 @@ fn cancelled_local_provider_retains_runtime_evidence_in_terminal_logs() {
             run_id,
             &plan.tasks[0].task_id,
             1,
-            Some(format!("file://{}", stdout.display())),
-            None,
-            None,
+            ProviderRuntimeEvidence {
+                stdout: Some(format!("file://{}", stdout.display())),
+                ..Default::default()
+            },
         )
         .expect("runtime evidence recorded before cancellation");
 
@@ -2525,8 +2504,10 @@ fn cancelled_local_provider_retains_runtime_evidence_in_terminal_logs() {
             "terminal logs carry the cancelled provider execution"
         );
         let record = lifecycle_store.read_record(run_id).expect("record");
-        let stdout_uri = record.metadata["provider_executions"][0]["runtime_evidence"]["stdout"]
-            .as_str()
+        let stdout_uri = record.provider_executions()[0]
+            .runtime_evidence
+            .as_ref()
+            .and_then(|evidence| evidence.stdout.as_deref())
             .expect("durable stdout evidence");
         assert_eq!(stdout_uri, format!("file://{}", stdout.display()));
         assert_eq!(
@@ -2542,7 +2523,7 @@ fn cancelled_local_provider_retains_runtime_evidence_in_terminal_logs() {
 /// execution the reservation and terminalization wrote, so answering it from an
 /// ambient home would report on a boundary this test never opened.
 #[test]
-fn terminal_provider_execution_is_inactive_while_cleanup_timing_remains_durable() {
+fn a_terminal_provider_execution_is_inactive() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let lifecycle_store =
         crate::agent_task_lifecycle::AgentTaskLifecycleStore::new(context.path_roots());
@@ -2565,17 +2546,9 @@ fn terminal_provider_execution_is_inactive_while_cleanup_timing_remains_durable(
         run_id,
         &plan.tasks[0].task_id,
         1,
-        "failed",
+        ProviderExecutionState::Failed,
     )
     .expect("policy-denied provider terminalized");
-    record_provider_execution_cleanup_elapsed_in_store(
-        &lifecycle_store,
-        run_id,
-        &plan.tasks[0].task_id,
-        1,
-        17,
-    )
-    .expect("cleanup timing recorded");
 
     assert!(
         !has_active_provider_execution_in_store(&lifecycle_store, run_id)
@@ -2590,11 +2563,9 @@ fn terminal_provider_execution_is_inactive_while_cleanup_timing_remains_durable(
     )
     .expect("durable record")
     .record;
-    let execution = &record.metadata["provider_executions"][0];
-    assert_eq!(execution["state"], "failed");
-    assert!(execution["finished_at"].is_string());
-    assert_eq!(execution["post_provider_cleanup_elapsed_ms"], 17);
-    assert!(execution["post_provider_cleanup_finished_at"].is_string());
+    let execution = &record.provider_executions()[0];
+    assert_eq!(execution.state, ProviderExecutionState::Failed);
+    assert!(execution.finished_at.is_some());
 }
 
 /// Rooted in an explicit store rather than a mutated process environment
@@ -2652,10 +2623,6 @@ fn cancelled_runner_job() -> homeboy_core::api_jobs::Job {
         daemon_lease_id: None,
         target_runner_id: None,
         target_project_id: None,
-        claim_id: None,
-        claimed_by_runner_id: None,
-        claimed_at_ms: None,
-        claim_expires_at_ms: None,
         artifacts: Vec::new(),
         runner_job_projection: None,
     }
@@ -2952,18 +2919,6 @@ fn slow_materialization_remains_discoverable_with_source_identity_and_is_idempot
     assert_eq!(
         persisted.tasks[0].source_refs[0].uri,
         "https://github.com/example/project/issues/42"
-    );
-
-    let with_child = record_lab_offload_phase_executions_in_store(
-        &lifecycle_store,
-        "slow-materialization",
-        "hydrating",
-        ["runner-job-42".to_string()],
-    )
-    .expect("child staging job recorded");
-    assert_eq!(
-        with_child.metadata["materialization_execution_ids"],
-        json!(["runner-job-42"])
     );
 }
 
@@ -3454,10 +3409,13 @@ fn recovery_preserves_terminal_runner_identity_before_projecting_runner_artifact
         record.runner_job_id(),
         Some("00000000-0000-0000-0000-000000000123")
     );
-    assert_eq!(
-        record.metadata["artifact_projection"]["status"], "complete",
+    assert!(
+        matches!(
+            record.terminal_evidence().artifact_projection,
+            Some(crate::agent_task_lifecycle::ArtifactProjection::Complete)
+        ),
         "{:#}",
-        record.metadata
+        record.metadata()
     );
     let artifacts = lifecycle_store
         .open_observation_maintained()
@@ -3653,7 +3611,10 @@ fn terminal_reconciliation_reuses_verified_directly_imported_artifact() {
         let record = lifecycle_store
             .read_record(&submitted.run_id)
             .expect("terminal record");
-        assert_eq!(record.metadata["artifact_projection"]["status"], "complete");
+        assert!(matches!(
+            record.terminal_evidence().artifact_projection,
+            Some(crate::agent_task_lifecycle::ArtifactProjection::Complete)
+        ));
         let artifact = homeboy_core::observation::runs_service::resolve_artifact_for_run(
             &store,
             &submitted.run_id,
@@ -3799,7 +3760,7 @@ fn pre_dispatch_failure_persists_failed_run_without_provider_handle() {
         assert_eq!(record.state(), RunExecutionState::Failed);
         assert_eq!(loaded.state(), RunExecutionState::Failed);
         assert_eq!(loaded.tasks[0].state(), ControlPlaneState::Failed);
-        assert!(loaded.provider_handles.is_empty());
+        assert!(loaded.provider_handles().is_empty());
         assert!(
             log.events
                 .iter()
@@ -3813,7 +3774,6 @@ fn pre_dispatch_failure_persists_failed_run_without_provider_handle() {
                 .any(|event| event.data["state"] == "failed"),
             "mirrored canonical logs retain the pre-dispatch failure"
         );
-        assert_eq!(loaded.metadata["provider_run_ids"], serde_json::json!([]));
         assert_eq!(
             loaded.artifact_refs[0].kind,
             "lab-offload-pre-dispatch-failure"
@@ -3915,28 +3875,24 @@ fn completed_run_persists_opaque_provider_handles_from_outcome_metadata() {
             aggregate
         );
 
-        assert_eq!(record.provider_handles.len(), 1);
-        assert_eq!(record.provider_handles[0].task_id, "task-a");
-        assert_eq!(record.provider_handles[0].backend, "sample-runtime");
+        assert_eq!(record.provider_handles().len(), 1);
+        assert_eq!(record.provider_handles()[0].task_id, "task-a");
+        assert_eq!(record.provider_handles()[0].backend, "sample-runtime");
         assert_eq!(
-            record.provider_handles[0].provider_run_id,
+            record.provider_handles()[0].provider_run_id,
             "provider-run-123"
         );
         assert_eq!(
-            record.provider_handles[0].stream_uri.as_deref(),
+            record.provider_handles()[0].stream_uri.as_deref(),
             Some("provider://runs/provider-run-123/events")
         );
         assert_eq!(
-            record.provider_handles[0].state,
+            record.provider_handles()[0].state,
             Some(ControlPlaneState::Succeeded)
         );
         assert_eq!(
-            record.provider_handles[0].metadata["opaque"]["provider_owned"],
+            record.provider_handles()[0].metadata["opaque"]["provider_owned"],
             json!(true)
-        );
-        assert_eq!(
-            record.metadata["provider_run_ids"],
-            json!(["provider-run-123"])
         );
         assert_eq!(
             record.provider_runtime()[0].state,

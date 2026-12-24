@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use super::*;
 use crate::api_jobs::JobStore;
-use crate::test_support::with_isolated_home;
+use crate::test_support::{with_isolated_home, EnvVarGuard};
 
 #[path = "workflow_notify_queue_tests.rs"]
 mod notification_queue_tests;
@@ -759,10 +759,12 @@ fn an_output_over_the_limit_fails_its_step() {
 
 /// An output gate on an upstream step decides whether the next step runs:
 /// `evaluate` reports findings, `fix` runs because of it, and a step whose
-/// gate is false is skipped. Every step job runs exactly once.
+/// gate is false is skipped. Every step job runs exactly once. The driver's
+/// next poll is an hour away, so only the end of a step can launch the next.
 #[test]
 fn when_gates_launch_the_next_step_and_skip_the_rest() {
     with_isolated_home(|home| {
+        let _poll = EnvVarGuard::set("HOMEBOY_TEST_WORKFLOW_POLL_MS", "3600000");
         let runs = home.path().join("runs.log");
         let definition = json!({
             "schema": "homeboy/workflow/v1",
@@ -1258,55 +1260,6 @@ fn commit_without_start(
 }
 
 #[test]
-fn approval_waits_for_a_recorded_approval() {
-    with_isolated_home(|home| {
-        let runs = home.path().join("runs.log");
-        let definition = json!({
-            "schema": "homeboy/workflow/v1",
-            "id": "gated",
-            "steps": [
-                {"id": "ship", "approval": {"prompt": "ship {{instance}}?"}},
-                {"id": "after", "needs": ["ship"], "exec": sh(&format!("echo after >> {}", runs.display()))}
-            ]
-        });
-        let store = JobStore::open_without_reconciliation(
-            home.path().join(crate::paths::OBSERVATION_DB_FILENAME),
-        )
-        .unwrap()
-        .with_daemon_lease("workflow-test".to_string());
-        let request = request(definition, home.path());
-        let job_id = admit(&store, &request);
-        assert!(
-            workflow_approve(&store, &request.instance, Some(json!({"step": "ship"}))).is_err()
-        );
-        crate::daemon::start_controller_job(job_id, &store).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let status = workflow_status(&store, &request.instance).unwrap();
-            if status["steps"]["ship"]["status"] == "awaiting_approval" {
-                assert_eq!(
-                    status["steps"]["ship"]["prompt"],
-                    format!("ship {}?", request.instance)
-                );
-                break;
-            }
-            assert!(Instant::now() < deadline, "{status}");
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(!runs.exists());
-        assert!(
-            workflow_approve(&store, &request.instance, Some(json!({"step": "after"}))).is_err()
-        );
-        workflow_approve(&store, &request.instance, Some(json!({"step": "ship"}))).unwrap();
-        assert_eq!(
-            wait_terminal(&store, job_id, 15).status,
-            JobStatus::Succeeded
-        );
-        assert_eq!(std::fs::read_to_string(&runs).unwrap(), "after\n");
-    });
-}
-
-#[test]
 fn approval_decisions_route_branches_and_template_feedback() {
     for decision in ["approved", "rejected"] {
         with_isolated_home(|home| {
@@ -1314,7 +1267,7 @@ fn approval_decisions_route_branches_and_template_feedback() {
             let definition = json!({
                 "schema": "homeboy/workflow/v1", "id": "decision",
                 "steps": [
-                    {"id": "review", "approval": {"prompt": "ship?"}},
+                    {"id": "review", "approval": {"prompt": "ship {{instance}}?"}},
                     {"id": "merge", "needs": ["review"],
                      "when": {"step": "review", "output": "/decision", "equals": "approved"},
                      "exec": sh(&format!("echo merge >> {}", runs.display()))},
@@ -1332,16 +1285,31 @@ fn approval_decisions_route_branches_and_template_feedback() {
             .with_daemon_lease("workflow-test".to_string());
             let request = request(definition, home.path());
             let job_id = admit(&store, &request);
+            assert!(
+                workflow_approve(&store, &request.instance, Some(json!({"step": "review"})))
+                    .is_err(),
+                "a step that is not waiting yet cannot be approved"
+            );
             crate::daemon::start_controller_job(job_id, &store).unwrap();
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 let status = workflow_status(&store, &request.instance).unwrap();
                 if status["steps"]["review"]["status"] == "awaiting_approval" {
+                    assert_eq!(
+                        status["steps"]["review"]["prompt"],
+                        format!("ship {}?", request.instance)
+                    );
                     break;
                 }
                 assert!(Instant::now() < deadline, "{status}");
                 std::thread::sleep(Duration::from_millis(50));
             }
+            assert!(!runs.exists(), "nothing runs before the decision");
+            assert!(
+                workflow_approve(&store, &request.instance, Some(json!({"step": "default"})))
+                    .is_err(),
+                "only the waiting step can be approved"
+            );
             let mut body =
                 json!({"step": "review", "reason": "fix projection", "actor": "reviewer"});
             // The existing approval API defaults to approved for compatibility.
@@ -1372,49 +1340,6 @@ fn approval_decisions_route_branches_and_template_feedback() {
             }
         });
     }
-}
-
-#[test]
-fn cancelling_the_instance_cancels_its_running_step() {
-    with_isolated_home(|home| {
-        let definition = json!({
-            "schema": "homeboy/workflow/v1",
-            "id": "long",
-            "steps": [{"id": "sleep", "exec": sh("sleep 60")}]
-        });
-        let store = JobStore::open_without_reconciliation(
-            home.path().join(crate::paths::OBSERVATION_DB_FILENAME),
-        )
-        .unwrap()
-        .with_daemon_lease("workflow-test".to_string());
-        let request = request(definition, home.path());
-        let job_id = admit(&store, &request);
-        crate::daemon::start_controller_job(job_id, &store).unwrap();
-        let key = format!("{}/sleep/1/1", request.instance);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let child = loop {
-            if let Some(child) = store.controller_job_for_key(&key) {
-                if child.status == JobStatus::Running {
-                    break child;
-                }
-            }
-            assert!(Instant::now() < deadline, "step never started");
-            std::thread::sleep(Duration::from_millis(50));
-        };
-        crate::daemon::cancel_controller_job(job_id, "test cancel", &store).unwrap();
-        assert_eq!(
-            wait_terminal(&store, job_id, 20).status,
-            JobStatus::Cancelled
-        );
-        assert_eq!(
-            wait_terminal(&store, child.id, 20).status,
-            JobStatus::Cancelled
-        );
-        assert_eq!(
-            workflow_status(&store, &request.instance).unwrap()["status"],
-            "cancelled"
-        );
-    });
 }
 
 #[test]
@@ -1575,68 +1500,176 @@ fn fan_out_runs_items_two_at_a_time_and_joins() {
     }
 }
 
-/// A store that retains one terminal job compacts each settled item as soon
-/// as the next one settles, usually before the driver's next poll. The
-/// driver still observes every item from its durable tombstone and finishes.
+/// A store that retains one terminal job compacts each settled step as soon as
+/// the next one settles, usually before the driver's next poll. The driver
+/// still observes every item from its durable tombstone and finishes, and the
+/// instance still reports when each step, item and attempt was queued, started
+/// and finished once none of their jobs is left.
 #[test]
-fn items_compacted_before_the_driver_observes_them_still_settle() {
+fn workflow_job_times_and_settlement_survive_step_compaction() {
     with_isolated_home(|home| {
-        let store = JobStore::open_with_retention(
-            home.path().join(crate::paths::OBSERVATION_DB_FILENAME),
-            100,
-            1,
-        )
-        .unwrap()
-        .with_daemon_lease("workflow-test".to_string());
-        let request = request(fan_out(json!("all"), "true"), home.path());
-        let job_id = admit(&store, &request);
+        let path = home.path().join(crate::paths::OBSERVATION_DB_FILENAME);
+        let store = JobStore::open_with_retention(&path, 100, 1)
+            .unwrap()
+            .with_daemon_lease("workflow-test".to_string());
+        // `prepare` and item 2 both fail their first attempt.
+        let mut definition = fan_out(
+            json!("all"),
+            "sleep 0.2; [ $1 != 2 ] || ! mkdir item 2>/dev/null",
+        );
+        let script = format!(
+            "if mkdir prepared 2>/dev/null; then exit 1; fi; {}",
+            definition["steps"][0]["exec"]["args"][1].as_str().unwrap()
+        );
+        definition["steps"][0]["exec"]["args"][1] = json!(script);
+        definition["steps"][0]["retry"] = json!({"max": 1, "on": ["failed"], "backoff": "1s"});
+        definition["steps"][1]["retry"] = json!({"max": 1, "on": ["failed"]});
+        let original = request(definition, home.path());
+        let job_id = admit(&store, &original);
         crate::daemon::start_controller_job(job_id, &store).unwrap();
         assert_eq!(
             wait_terminal(&store, job_id, 30).status,
             JobStatus::Succeeded
         );
-        let status = workflow_status(&store, &request.instance).unwrap();
-        let items = status["steps"]["work"]["items"].as_array().unwrap();
-        assert!(
-            items.iter().all(|item| item["outcome"] == "succeeded"),
-            "{status}"
+        // Resuming the finished instance reuses every step it ran.
+        let mut resumed = original.clone();
+        resumed.resumed_from = Some(original.instance.clone());
+        resumed.instance = resumed.definition.instance_id_with_resume(
+            &resumed.inputs,
+            None,
+            resumed.resumed_from.as_deref(),
         );
+        let job_id = admit(&store, &resumed);
+        crate::daemon::start_controller_job(job_id, &store).unwrap();
+        assert_eq!(
+            wait_terminal(&store, job_id, 30).status,
+            JobStatus::Succeeded
+        );
+        for _ in 0..2 {
+            let unrelated = store.create("unrelated");
+            store.start(unrelated.id).unwrap();
+            store.complete(unrelated.id, None).unwrap();
+        }
         store.compact_retained_history().unwrap();
-        let compacted = (0..3)
-            .map(|index| format!("{}/work/1/item-{index}/1", request.instance))
-            .filter(|key| {
-                store
-                    .controller_job_for_key(key)
-                    .is_some_and(|child| store.get(child.id).is_err())
-            })
-            .count();
-        assert!(compacted >= 2, "items were not compacted: {status}");
+        drop(store);
+        let store = JobStore::open_without_reconciliation(&path).unwrap();
+        for key in [
+            "prepare/1/1",
+            "prepare/1/2",
+            "work/1/item-0/1",
+            "work/1/item-1/1",
+            "work/1/item-1/2",
+            "work/1/item-2/1",
+            "report/1/1",
+        ] {
+            let child = store
+                .controller_job_for_key(&format!("{}/{key}", original.instance))
+                .unwrap();
+            assert!(store.get(child.id).is_err(), "{key} was not compacted");
+        }
+
+        for instance in [&original.instance, &resumed.instance] {
+            let view = workflow_status(&store, instance).unwrap();
+            let at = |entry: &Value, field: &str| {
+                let text = entry[field]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("no {field}: {entry}"));
+                chrono::DateTime::parse_from_rfc3339(text)
+                    .unwrap()
+                    .timestamp_millis()
+            };
+            let ran = |entry: &Value, attempts: &[&str]| {
+                let rows = entry["attempts"].as_array().unwrap();
+                assert_eq!(rows.len(), attempts.len(), "{entry}");
+                for (index, (row, status)) in rows.iter().zip(attempts).enumerate() {
+                    assert_eq!(row["attempt"], index + 1);
+                    assert_eq!(row["status"], *status);
+                    for timed in [row, entry] {
+                        let (queued, started, finished) = (
+                            at(timed, "queued_at"),
+                            at(timed, "started_at"),
+                            at(timed, "finished_at"),
+                        );
+                        assert_eq!(timed["queued_ms"], started - queued, "{timed}");
+                        assert_eq!(timed["elapsed_ms"], finished - started, "{timed}");
+                        assert!(queued <= started && started <= finished, "{timed}");
+                    }
+                }
+                assert_eq!(entry["finished_at"], rows.last().unwrap()["finished_at"]);
+            };
+            let steps = &view["steps"];
+            ran(&steps["prepare"], &["failed", "succeeded"]);
+            // The backoff before the retry is queue time, not execution time.
+            let retry = &steps["prepare"]["attempts"][1];
+            assert!(retry["queued_ms"].as_u64().unwrap() >= 900, "{retry}");
+            let work = &steps["work"];
+            for (index, attempts) in [&["succeeded"][..], &["failed", "succeeded"], &["succeeded"]]
+                .into_iter()
+                .enumerate()
+            {
+                let item = &work["items"][index];
+                assert_eq!(item["outcome"], "succeeded", "{view}");
+                ran(item, attempts);
+                assert!(at(work, "started_at") <= at(item, "started_at"));
+                assert!(at(item, "finished_at") <= at(work, "finished_at"));
+            }
+            ran(&steps["report"], &["succeeded"]);
+        }
+        // Reused work is timed on the resumed instance but not charged to it.
+        assert!(crate::observation::ObservationStore::open_initialized()
+            .unwrap()
+            .phase_spans(&resumed.instance)
+            .unwrap()
+            .is_empty());
+
+        // A checkpoint written before queue time was kept still separates a
+        // measured child's execution from its wait.
+        let job = store.controller_job_for_key(&original.instance).unwrap();
+        let checkpoint = store.controller_job_state(job.id).unwrap().checkpoint;
+        let mut state: InstanceState = serde_json::from_value(checkpoint.unwrap()).unwrap();
+        for span in &mut state.timing.completed.spans {
+            span.attributes.clear();
+        }
+        let view = projection(&state, None);
+        let retry = &view["steps"]["prepare"]["attempts"][1];
+        assert!(retry["queued_ms"].as_u64().unwrap() >= 900, "{retry}");
+        assert!(retry["finished_at"].is_string(), "{retry}");
     });
 }
 
-/// Cancelling mid-wave stops every running item and admits no further one.
+/// Cancelling mid-wave stops the plain step and every running item, and admits
+/// no further item.
 #[test]
-fn cancelling_mid_wave_stops_every_running_item() {
+fn cancelling_the_instance_stops_its_running_step_and_items() {
     with_isolated_home(|home| {
         let store = JobStore::open_without_reconciliation(
             home.path().join(crate::paths::OBSERVATION_DB_FILENAME),
         )
         .unwrap()
         .with_daemon_lease("workflow-test".to_string());
-        let request = request(fan_out(json!("all"), "sleep 60"), home.path());
+        let mut definition = fan_out(json!("all"), "sleep 60");
+        definition["steps"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": "alone", "exec": sh("sleep 60"), "capacity": "none"}));
+        let request = request(definition, home.path());
         let job_id = admit(&store, &request);
         crate::daemon::start_controller_job(job_id, &store).unwrap();
         let key = |index: usize| format!("{}/work/1/item-{index}/1", request.instance);
         let deadline = Instant::now() + Duration::from_secs(20);
         let running = loop {
-            let running = (0..2)
-                .filter_map(|index| store.controller_job_for_key(&key(index)))
+            let running = [key(0), key(1), format!("{}/alone/1/1", request.instance)]
+                .iter()
+                .filter_map(|key| store.controller_job_for_key(key))
                 .filter(|child| child.status == JobStatus::Running)
                 .collect::<Vec<_>>();
-            if running.len() == 2 {
+            if running.len() == 3 {
                 break running;
             }
-            assert!(Instant::now() < deadline, "the first wave never started");
+            assert!(
+                Instant::now() < deadline,
+                "the step and first wave never started"
+            );
             std::thread::sleep(Duration::from_millis(50));
         };
         crate::daemon::cancel_controller_job(job_id, "operator cancel", &store).unwrap();
@@ -1818,9 +1851,10 @@ fn a_failed_cook_item_error_carries_the_cooks_terminal_reason() {
 /// #20478: a batch whose member Cooks all end recoverable ends `recoverable`,
 /// not `failed`: each member keeps the command that recovers it, members stay
 /// silent while their instance runs, and the instance's end announces one
-/// notification per blocker, naming every affected Cook and its recover command.
+/// notification naming every affected Cook, whatever stopped it, and its
+/// recover command (#20363).
 #[test]
-fn a_recoverable_cook_batch_announces_each_blocker_once() {
+fn a_recoverable_cook_batch_announces_its_members_once() {
     with_isolated_home(|home| {
         let store = JobStore::open_without_reconciliation(crate::paths::observation_db().unwrap())
             .unwrap()
@@ -1901,7 +1935,7 @@ fn a_recoverable_cook_batch_announces_each_blocker_once() {
             .get_run(&instance)
             .unwrap()
             .expect("the instance records its run");
-        // Replaying the terminal checkpoint cannot resend either group, and
+        // Replaying the terminal checkpoint cannot resend the alert, and
         // the generic notifier must not also send a pass-wide alert.
         let messages = std::fs::read_to_string(&delivered).unwrap();
         super::super::workflow_notify::announce_cook_attention(&run);
@@ -1911,29 +1945,22 @@ fn a_recoverable_cook_batch_announces_each_blocker_once() {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(payloads.len(), 2, "{messages}");
-        for (payload, expected) in payloads.iter().zip([&members[3..], &members[..3]]) {
-            assert_eq!(
-                payload.kind,
-                crate::notification_payload::NotifyEventKind::NeedsAttention
-            );
-            let body = payload.render_body();
-            for (index, member) in members.iter().enumerate() {
-                let included = expected.contains(member);
-                assert_eq!(body.contains(member), included, "{body}");
-                assert_eq!(
-                    body.contains(&format!("https://example.test/issues/{}", index + 1)),
-                    included,
-                    "{body}"
-                );
-            }
-            for member in expected {
-                let command = format!("homeboy agent-task recover {member} --regate");
-                assert!(payload
-                    .actions
-                    .iter()
-                    .any(|action| action.command == command));
-            }
+        assert_eq!(payloads.len(), 1, "{messages}");
+        let payload = &payloads[0];
+        assert_eq!(
+            payload.kind,
+            crate::notification_payload::NotifyEventKind::NeedsAttention
+        );
+        let body = payload.render_body();
+        for (index, member) in members.iter().enumerate() {
+            assert!(body.contains(member), "{body}");
+            let task_url = format!("https://example.test/issues/{}", index + 1);
+            assert!(body.contains(&task_url), "{body}");
+            let command = format!("homeboy agent-task recover {member} --regate");
+            assert!(payload
+                .actions
+                .iter()
+                .any(|action| action.command == command));
         }
     });
 }

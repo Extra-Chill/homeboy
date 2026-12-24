@@ -273,7 +273,7 @@ mod tests {
             "plan.json",
             "2026-01-01T00:00:00Z",
         );
-        legacy.metadata = serde_json::json!({
+        *legacy.metadata_for_test() = serde_json::json!({
             "cook_continuation": {"state": "pending", "cook_id": "cook", "run_id": "run"},
             "cook_continuation_scheduler": {"status": "scheduled", "job_id": "7"},
         });

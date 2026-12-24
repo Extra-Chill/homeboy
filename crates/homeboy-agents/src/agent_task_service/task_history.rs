@@ -10,7 +10,7 @@ use super::{
 use crate::agent_task_lifecycle::{
     AgentTaskLifecycleStore, AgentTaskRunRecord, CookTerminalOutcome, TaskCookSlice,
 };
-use crate::agent_task_service::{CookDelivery, CookRecipeStore};
+use crate::agent_task_service::CookRecipeStore;
 use homeboy_core::observation::RunCursor;
 use homeboy_core::{Error, Result};
 use serde_json::Value;
@@ -706,7 +706,9 @@ fn history_task_url(record: &AgentTaskRunRecord, recipes: &CookRecipeStore) -> O
 pub(in crate::agent_task_service) fn published_pr_url(
     record: &AgentTaskRunRecord,
 ) -> Option<String> {
-    CookDelivery::from_run_metadata(&record.metadata)
+    record
+        .cook_delivery()
+        .delivery()
         .and_then(|delivery| delivery.publication)
         .filter(|publication| publication.published)
         .and_then(|publication| publication.pr_url)
@@ -742,22 +744,20 @@ fn history_entry(record: AgentTaskRunRecord, task_url: Option<String>) -> AgentT
         Some(CookTerminalOutcome::AgentDeclined) => Some("agent_declined".to_string()),
         _ => None,
     };
-    let delivery = CookDelivery::from_run_metadata(&record.metadata);
+    let delivery = record.cook_delivery().delivery();
     let failure_message = delivery
         .as_ref()
         .and_then(|delivery| Some(delivery.blocker.as_ref()?.message.clone()))
         .or_else(|| {
             record
-                .metadata
-                .pointer("/cook_controller_failure/message")
-                .or_else(|| record.runner_phase().failure().get("message"))
-                .and_then(Value::as_str)
+                .controller_failure()
+                .map(|failure| failure.message.as_str())
+                .or_else(|| record.runner_phase().failure()["message"].as_str())
                 .map(str::to_string)
         });
     let pr_url = published_pr_url(&record).or_else(|| published_pr_url(&projected));
     let candidate_head_sha = record
-        .candidate
-        .as_ref()
+        .candidate()
         .map(|candidate| candidate.candidate_sha.clone())
         .or_else(|| {
             let delivery = delivery.as_ref()?;
@@ -999,14 +999,13 @@ mod tests {
             let store = AgentTaskLifecycleStore::from_environment().unwrap();
             store.record_cook_attempt(cook, 1, cook).unwrap();
             store
-                .mutate_record(cook, |record| {
+                .rewrite_record_for_test(cook, |record| {
                     record.set_state_for_test(
                         homeboy_lifecycle_contract::RunExecutionState::CandidateRecoverable,
                     );
                     record.set_cook_continuation_for_test(Some(
                         crate::agent_task_lifecycle::CookContinuation::claimed_by_this_process_for_test(cook),
                     ));
-                    true
                 })
                 .unwrap();
             let error = admit(None).expect_err("a live continuation keeps the Cook in flight");
@@ -1040,7 +1039,7 @@ mod tests {
                 AgentTaskRunRecord::new_queued("cook", "plan", "/plan", "now".to_string());
             record.set_detached_handoff_for_test(handoff);
             if let Some(legacy) = legacy_metadata {
-                record.metadata["detached_cook_handoff"] = legacy;
+                record.metadata_for_test()["detached_cook_handoff"] = legacy;
             }
             assert_eq!(is_detached_root(&record), expected);
         }

@@ -442,7 +442,8 @@ fn run_planned_command(
         // `None` would produce an unclassified `skipped` result (without a
         // version or a reason), notably when a primary checkout is behind its
         // already-fetched upstream.
-        let early_plan_result = super::plan(&input.component_id, &options);
+        let early_plan_result =
+            super::planner::plan_with_fetched_tags(&input.component_id, &options);
         let early_plan = early_plan_result.as_ref().ok().cloned();
         let skipped_reason = early_plan.as_ref().and_then(skipped_reason_from_plan);
 
@@ -2689,14 +2690,33 @@ mod tests {
         homeboy_test_support::git::output(dir, &["commit", "-q", "-m", "chore: initial"]);
         homeboy_test_support::git::output(dir, &["tag", &format!("v{version}")]);
 
-        for index in 1..=commit_count {
-            std::fs::write(dir.join("work.txt"), format!("{index}\n")).expect("write work");
-            homeboy_test_support::git::output(dir, &["add", "work.txt"]);
-            homeboy_test_support::git::output(
-                dir,
-                &["commit", "-q", "-m", &format!("fix: change {index}")],
-            );
-        }
+        // One import, not two Git processes per commit.
+        let stream: String = (1..=commit_count)
+            .map(|index| {
+                let (subject, work) = (format!("fix: change {index}"), format!("{index}\n"));
+                let parent = if index == 1 {
+                    "from refs/heads/main^0\n"
+                } else {
+                    ""
+                };
+                format!(
+                    "commit refs/heads/main\ncommitter Test <test@example.com> now\n\
+                     data {}\n{subject}\n{parent}M 100644 inline work.txt\ndata {}\n{work}\n",
+                    subject.len(),
+                    work.len()
+                )
+            })
+            .collect();
+        let stream_path = dir.join(".git/fixture-import");
+        std::fs::write(&stream_path, stream).expect("write import stream");
+        let imported = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(["fast-import", "--quiet", "--date-format=now"])
+            .stdin(std::fs::File::open(&stream_path).expect("open import stream"))
+            .status()
+            .expect("run git fast-import");
+        assert!(imported.success());
+        homeboy_test_support::git::output(dir, &["reset", "-q", "--hard", "main"]);
     }
 
     /// #15896 fixture: a remote with `v1.0.0` plus one unreleased `fix:`

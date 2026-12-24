@@ -15,6 +15,7 @@ use homeboy_core::component::Component;
 use homeboy_core::engine::run_dir::{self, RunDir};
 use homeboy_core::error::{Error, ErrorCode};
 use homeboy_core::finding::HomeboyFinding;
+use homeboy_core::git::ChangeSet;
 use homeboy_core::observation::homeboy_findings_from_test_analysis_input;
 use homeboy_core::validation_progress::{write_command_artifact, ValidationProgressRecorder};
 use homeboy_engine_primitives::baseline::BaselineFlags;
@@ -54,7 +55,7 @@ pub struct TestRunWorkflowArgs {
     pub analyze: bool,
     pub baseline_flags: BaselineFlags,
     pub changed_since: Option<String>,
-    pub precomputed_changed_files: Option<Vec<String>>,
+    pub precomputed_changed_files: Option<ChangeSet>,
     pub json_summary: bool,
     pub restore_checkout: bool,
     pub ci_env: Vec<(String, String)>,
@@ -1402,11 +1403,9 @@ pub fn run_main_test_workflow(
 /// Returns `(changed_scope, receipt)`: `changed_scope` is the scope the run
 /// executes as a changed-scope run (`None` once widened, so the run takes the
 /// same path as `--scope full`), and `receipt` is the scope recorded on the
-/// result. Widen when a harness file changed, whatever tests were selected,
-/// or when source changed but no tests were selected. Inventory mode already
-/// enumerates the full inventory.
+/// result. Widen when scope planning recorded a changed file that no selected
+/// test covers. Inventory mode already enumerates the full inventory.
 fn plan_changed_scope_widening(
-    component: &Component,
     planned: Option<TestScopeOutput>,
     inventory_mode: bool,
 ) -> (Option<TestScopeOutput>, Option<TestScopeOutput>) {
@@ -1416,25 +1415,7 @@ fn plan_changed_scope_widening(
     if inventory_mode || scope.source_changes_without_tests.is_empty() {
         return (Some(scope.clone()), Some(scope));
     }
-    let root = super::component_source_path(component);
-    let harness_files: Vec<String> = scope
-        .source_changes_without_tests
-        .iter()
-        .filter(|file| crate::extension::test::drift::is_test_harness_config_path(&root, file))
-        .cloned()
-        .collect();
-    use homeboy_extension_contract::test_result::{
-        TEST_SCOPE_WIDENING_HARNESS_CHANGED, TEST_SCOPE_WIDENING_UNMAPPED_SOURCE,
-    };
-    let widened = if harness_files.is_empty() {
-        scope.widened_to_full(
-            TEST_SCOPE_WIDENING_UNMAPPED_SOURCE,
-            scope.source_changes_without_tests.clone(),
-        )
-    } else {
-        scope.widened_to_full(TEST_SCOPE_WIDENING_HARNESS_CHANGED, harness_files)
-    };
-    (None, Some(widened))
+    (None, Some(scope.widened_to_full()))
 }
 
 fn run_main_test_workflow_inner(
@@ -1445,10 +1426,8 @@ fn run_main_test_workflow_inner(
 ) -> homeboy_core::Result<TestRunWorkflowResult> {
     let planned_changed_scope = if let Some(ref git_ref) = args.changed_since {
         Some(match args.precomputed_changed_files.as_ref() {
-            Some(changed_files) => crate::extension::test::compute_changed_test_scope_for_files(
-                component,
-                git_ref,
-                changed_files,
+            Some(changes) => crate::extension::test::compute_changed_test_scope_for_files(
+                component, git_ref, changes,
             )?,
             None => compute_changed_test_scope(component, git_ref)?,
         })
@@ -1457,18 +1436,17 @@ fn run_main_test_workflow_inner(
     };
     let inventory_mode = test_inventory_mode(&args.ci_env);
 
-    // Missing test mappings are not evidence, and neither is a partial run of a
-    // changed harness. Run the full suite through the same path as
-    // `--scope full` instead of failing before the runner starts.
+    // A missing test mapping is not evidence. Run the full suite through the
+    // same path as `--scope full` instead of failing before the runner starts.
     let (changed_scope, test_scope_receipt) =
-        plan_changed_scope_widening(component, planned_changed_scope, inventory_mode);
+        plan_changed_scope_widening(planned_changed_scope, inventory_mode);
     if let Some(widened) = test_scope_receipt
         .as_ref()
         .filter(|scope| scope.widened_from.is_some())
     {
         homeboy_core::log_status!(
             "test",
-            "changed scope since {} widened to the full suite ({}): {}",
+            "changed scope since {} widened to the full suite ({}): no selected test is known to cover {}",
             widened.changed_since.as_deref().unwrap_or("unknown"),
             widened.widening_reason.as_deref().unwrap_or("unknown"),
             widened.widening_files.join(", ")
@@ -1502,11 +1480,11 @@ fn run_main_test_workflow_inner(
         if scope.selected_files.is_empty() && !inventory_mode {
             let changed_ref = scope.changed_since.as_deref().unwrap_or("unknown");
 
-            // Unmapped source changes already widened to the full suite, so
+            // A change that may affect tests already widened to the full suite, so
             // this empty scope is a valid, passing no-test decision (#15022).
             let hints = vec![
                 format!(
-                    "No impacted tests found for --changed-since {changed_ref} (no production or test source changed)"
+                    "No impacted tests found for --changed-since {changed_ref} (only documentation or relocated code changed)"
                 ),
                 format!(
                     "Run full suite if needed: homeboy review test {}",
@@ -2063,7 +2041,7 @@ fn run_main_test_workflow_inner(
         .filter(|scope| scope.widened_from.is_some())
     {
         hints.push(format!(
-            "Changed scope since {} widened to the full suite ({}): {}.",
+            "Changed scope since {} widened to the full suite ({}): no selected test is known to cover {}.",
             widened.changed_since.as_deref().unwrap_or("unknown"),
             widened.widening_reason.as_deref().unwrap_or("unknown"),
             widened.widening_files.join(", ")
@@ -4031,18 +4009,12 @@ mod tests {
     }
 
     #[cfg(unix)]
+
+    /// Hydrated counts replace a `skipped` verdict only when tests executed, and
+    /// never replace an inventory verdict.
     #[test]
-    fn inventory_success_is_not_re_finalized_from_execution_counts() {
-        let mut workflow = failed_test_workflow(
-            "fixture".to_string(),
-            false,
-            &Error::internal_unexpected("fixture"),
-        );
-        workflow.status = "passed".to_string();
-        workflow.exit_code = 0;
-        workflow.runner_exit_code = Some(0);
-        workflow.test_counts = Some(TestCounts::new(1, 0, 1, 0));
-        workflow.test_inventory = Some(TestInventoryOutput {
+    fn hydrated_counts_re_finalize_only_skipped_runs_that_executed_tests() {
+        let inventory = TestInventoryOutput {
             schema: TEST_INVENTORY_SCHEMA.to_string(),
             runner: "nextest".to_string(),
             runner_fingerprint: "a".repeat(64),
@@ -4050,52 +4022,38 @@ mod tests {
             test_count: 1,
             inventory_fingerprint: "c".repeat(64),
             fallback_reason: None,
-        });
+        };
+        for (case, status, counts, test_inventory, expected) in [
+            ("nothing ran", "skipped", (0, 0, 0), None, ("skipped", 0)),
+            ("a test failed", "skipped", (2, 1, 1), None, ("failed", 1)),
+            ("all passed", "skipped", (2, 2, 0), None, ("passed", 0)),
+            (
+                "inventory",
+                "passed",
+                (1, 0, 1),
+                Some(inventory),
+                ("passed", 0),
+            ),
+        ] {
+            let mut workflow = failed_test_workflow(
+                "fixture".to_string(),
+                false,
+                &Error::internal_unexpected("fixture"),
+            );
+            workflow.status = status.to_string();
+            workflow.exit_code = 0;
+            workflow.runner_exit_code = Some(0);
+            workflow.test_counts = Some(TestCounts::new(counts.0, counts.1, counts.2, 0));
+            workflow.test_inventory = test_inventory;
 
-        finalize_test_result_after_artifact_hydration(&mut workflow);
+            finalize_test_result_after_artifact_hydration(&mut workflow);
 
-        assert_eq!(workflow.status, "passed");
-        assert_eq!(workflow.exit_code, 0);
-    }
-
-    fn skipped_hydrated_workflow(counts: TestCounts) -> TestRunWorkflowResult {
-        let mut workflow = failed_test_workflow(
-            "fixture".to_string(),
-            false,
-            &Error::internal_unexpected("fixture"),
-        );
-        workflow.status = "skipped".to_string();
-        workflow.exit_code = 0;
-        workflow.runner_exit_code = Some(0);
-        workflow.test_counts = Some(counts);
-        workflow
-    }
-
-    #[test]
-    fn finalize_test_result_keeps_skipped_zero_counts_not_re_finalized() {
-        let mut workflow = skipped_hydrated_workflow(TestCounts::new(0, 0, 0, 0));
-
-        finalize_test_result_after_artifact_hydration(&mut workflow);
-
-        assert_eq!(workflow.status, "skipped");
-        assert_eq!(workflow.exit_code, 0);
-    }
-
-    #[test]
-    fn finalize_test_result_skipped_with_executed_tests_is_re_finalized() {
-        let mut workflow = skipped_hydrated_workflow(TestCounts::new(2, 1, 1, 0));
-
-        finalize_test_result_after_artifact_hydration(&mut workflow);
-
-        assert_eq!(workflow.status, "failed");
-        assert_eq!(workflow.exit_code, 1);
-
-        let mut workflow = skipped_hydrated_workflow(TestCounts::new(2, 2, 0, 0));
-
-        finalize_test_result_after_artifact_hydration(&mut workflow);
-
-        assert_eq!(workflow.status, "passed");
-        assert_eq!(workflow.exit_code, 0);
+            assert_eq!(
+                (workflow.status.as_str(), workflow.exit_code),
+                expected,
+                "{case}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -4233,9 +4191,8 @@ mod tests {
     fn inventory_rejections_are_typed_and_wordpress_shaped_evidence_is_accepted() {
         let temp = tempfile::tempdir().expect("temp dir");
         let mut binding = test_inventory_binding_for_test(temp.path());
-        binding
-            .runner_fingerprints
-            .insert("wordpress".to_string(), "d".repeat(64));
+        // The declared runner is the only one bound: no Rust runner is required.
+        binding.runner_fingerprints = BTreeMap::from([("wordpress".to_string(), "d".repeat(64))]);
         let mut inventory = TestInventoryEvidence {
             schema: TEST_INVENTORY_SCHEMA.to_string(),
             runner: "wordpress".to_string(),
@@ -4411,9 +4368,12 @@ mod tests {
         });
     }
 
+    /// Inventory mode is a producer operation, not a changed-test execution, so
+    /// neither an empty selection nor one over the changed-scope cap may stop it
+    /// (#12365).
     #[cfg(unix)]
     #[test]
-    fn inventory_mode_runs_the_producer_for_an_empty_changed_scope_and_fails_without_evidence() {
+    fn inventory_mode_runs_the_producer_whatever_the_changed_scope_and_fails_without_evidence() {
         homeboy_core::test_support::with_isolated_home(|home| {
             let source = tempfile::tempdir().expect("source workspace");
             std::fs::write(
@@ -4447,37 +4407,52 @@ mod tests {
                 )])),
                 ..Default::default()
             };
-            let run_dir = RunDir::create().expect("run directory");
-            let mut args = fixture_workflow_args(&component);
-            args.changed_since = Some("base".to_string());
-            args.precomputed_changed_files = Some(vec!["README.md".to_string()]);
-            args.ci_env = vec![
-                (TEST_INVENTORY_ONLY_ENV.to_string(), "1".to_string()),
+            let _guard = changed_scope_cap_env_guard();
+            let _cap = ChangedScopeCapEnv::set("1");
+            for (case, changed_files) in [
+                ("empty scope", &["README.md"][..]),
                 (
-                    TEST_INVENTORY_FILE_ENV.to_string(),
-                    TEST_INVENTORY_PUBLIC_FILE.to_string(),
+                    "scope over the cap",
+                    &["tests/alpha.php", "tests/beta.php", "tests/gamma.php"],
                 ),
-            ];
+            ] {
+                let _ = std::fs::remove_file(&marker);
+                let mut args = fixture_workflow_args(&component);
+                args.changed_since = Some("base".to_string());
+                args.precomputed_changed_files = Some(ChangeSet::from_edited_paths(
+                    changed_files.iter().map(|file| file.to_string()),
+                ));
+                args.ci_env = vec![
+                    (TEST_INVENTORY_ONLY_ENV.to_string(), "1".to_string()),
+                    (
+                        TEST_INVENTORY_FILE_ENV.to_string(),
+                        TEST_INVENTORY_PUBLIC_FILE.to_string(),
+                    ),
+                ];
 
-            let result = run_main_test_workflow(&component, source.path(), args, &run_dir)
+                let result = run_main_test_workflow(
+                    &component,
+                    source.path(),
+                    args,
+                    &RunDir::create().expect("run directory"),
+                )
                 .expect("missing producer output is a test result");
 
-            assert!(
-                marker.exists(),
-                "inventory producer must run despite zero selected tests"
-            );
-            assert_eq!(result.status, "failed");
-            assert_eq!(result.exit_code, 1);
-            assert_eq!(result.runner_exit_code, Some(0));
-            assert!(result.test_inventory.is_none());
-            assert_eq!(
-                result.test_inventory_rejection,
-                Some(TestInventoryRejection::ChildFileMissing)
-            );
-            assert!(
-                !source.path().join(TEST_INVENTORY_PUBLIC_FILE).exists(),
-                "a producer that emits no valid inventory must not publish output"
-            );
+                assert!(marker.exists(), "{case}: the inventory producer must run");
+                assert_eq!(result.status, "failed", "{case}");
+                assert_eq!(result.exit_code, 1, "{case}");
+                assert_eq!(result.runner_exit_code, Some(0), "{case}");
+                assert!(result.test_inventory.is_none(), "{case}");
+                assert_eq!(
+                    result.test_inventory_rejection,
+                    Some(TestInventoryRejection::ChildFileMissing),
+                    "{case}"
+                );
+                assert!(
+                    !source.path().join(TEST_INVENTORY_PUBLIC_FILE).exists(),
+                    "{case}: a producer that emits no valid inventory must not publish output"
+                );
+            }
         });
     }
 
@@ -4565,7 +4540,8 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
             let run_dir = RunDir::create().expect("run directory");
             let mut args = fixture_workflow_args(&component);
             args.changed_since = Some("base".to_string());
-            args.precomputed_changed_files = Some(vec!["README.md".to_string()]);
+            args.precomputed_changed_files =
+                Some(ChangeSet::from_edited_paths(["README.md".to_string()]));
             args.ci_env = vec![
                 (TEST_INVENTORY_ONLY_ENV.to_string(), "1".to_string()),
                 (
@@ -4607,7 +4583,7 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
         });
     }
 
-    /// A `--changed-since` scope that touches only documentation/config
+    /// A `--changed-since` scope that touches only documentation
     /// (nothing `source_changes_without_tests` would flag) selects zero
     /// tests, and that is an honest, decided outcome: valid, passing,
     /// empty evidence, and the extension runner is never invoked.
@@ -4618,33 +4594,14 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
         homeboy_core::test_support::with_isolated_home(|home| {
             let source = tempfile::tempdir().expect("source workspace");
             let marker = source.path().join("runner-ran");
-            let extension_dir = home
-                .path()
-                .join(".config/homeboy/extensions/zero-scope-fast-path-fixture");
-            std::fs::create_dir_all(&extension_dir).expect("extension directory");
-            std::fs::write(
-                extension_dir.join("zero-scope-fast-path-fixture.json"),
-                r#"{"name":"Zero scope fast path fixture","version":"1.0.0","test":{"extension_script":"test.sh"}}"#,
-            )
-            .expect("extension manifest");
-            std::fs::write(
-                extension_dir.join("test.sh"),
-                "#!/bin/sh\ntouch \"$HOMEBOY_COMPONENT_PATH/runner-ran\"\n",
-            )
-            .expect("runner script");
-            let component = Component {
-                id: "zero-scope-fast-path".to_string(),
-                local_path: source.path().to_string_lossy().to_string(),
-                extensions: Some(HashMap::from([(
-                    "zero-scope-fast-path-fixture".to_string(),
-                    ScopedExtensionConfig::default(),
-                )])),
-                ..Default::default()
-            };
+            let component =
+                zero_scope_fixture_component(home.path(), source.path(), "zero-scope-fast-path");
             let mut args = fixture_workflow_args(&component);
             args.changed_since = Some("base".to_string());
-            args.precomputed_changed_files =
-                Some(vec!["README.md".to_string(), "Cargo.toml".to_string()]);
+            args.precomputed_changed_files = Some(ChangeSet::from_edited_paths([
+                "README.md".to_string(),
+                "docs/guide.md".to_string(),
+            ]));
 
             let result = run_main_test_workflow(
                 &component,
@@ -4677,13 +4634,23 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
         });
     }
 
+    /// A component whose extension runs a recording `test.sh` and selects tests
+    /// the way the shipped Rust extension does.
     fn zero_scope_fixture_component(home: &Path, source: &Path, id: &str) -> Component {
         let extension_id = format!("{id}-fixture");
         let extension_dir = home.join(".config/homeboy/extensions").join(&extension_id);
         std::fs::create_dir_all(&extension_dir).expect("extension directory");
+        let rust: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../../extensions/rust/rust.json"))
+                .expect("shipped Rust extension manifest");
+        let manifest = serde_json::json!({
+            "name": "Zero scope fixture",
+            "version": "1.0.0",
+            "test": { "extension_script": "test.sh", "drift": rust["test"]["drift"] },
+        });
         std::fs::write(
             extension_dir.join(format!("{extension_id}.json")),
-            r#"{"name":"Zero scope fixture","version":"1.0.0","test":{"extension_script":"test.sh"}}"#,
+            manifest.to_string(),
         )
         .expect("extension manifest");
         let script = extension_dir.join("test.sh");
@@ -4701,26 +4668,22 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
         }
     }
 
-    /// A `--changed-since` scope that touches a test-harness file cannot be
-    /// evidenced by zero tests, nor by only the tests that changed beside it.
+    /// A `--changed-since` scope that touches a file which is neither source nor
+    /// documentation cannot be evidenced by zero tests, nor by only the tests
+    /// that changed beside it.
     /// The run is re-planned as a full-suite run through the same path
     /// `--scope full` uses: the runner executes with no changed-scope env, and
-    /// the receipt records the widening and the harness files that caused it.
-    /// Extra-Chill/homeboy#16237, Extra-Chill/homeboy#21078.
+    /// the receipt records the widening and the files that caused it.
+    /// Extra-Chill/homeboy#16237, Extra-Chill/homeboy#21078,
+    /// Extra-Chill/homeboy#21182, Extra-Chill/homeboy#21195.
     #[cfg(unix)]
     #[test]
-    fn a_harness_change_widens_to_the_full_suite_whatever_else_changed() {
+    fn a_change_of_unknown_effect_widens_to_the_full_suite_whatever_else_changed() {
         homeboy_core::test_support::with_isolated_home(|home| {
             let source = tempfile::tempdir().expect("source workspace");
             let marker = source.path().join("runner-ran");
             let component =
                 zero_scope_fixture_component(home.path(), source.path(), "zero-scope-harness");
-            std::fs::create_dir(source.path().join(".cargo")).expect("cargo config directory");
-            std::fs::write(
-                source.path().join(".cargo/config.toml"),
-                "[target.'cfg(unix)']\nrunner = \"ci/wrap.sh\"\n",
-            )
-            .expect("cargo config");
             // CI exports changed-scope env for the whole job; a widened run
             // must scrub it rather than inherit it.
             let _scope = homeboy_core::test_support::EnvVarGuard::set("SCOPE_MODE", "changed");
@@ -4733,23 +4696,34 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
                 "ambient/test.rs",
             );
 
-            for (changed, harness_file) in [
+            for (changed, widening_file) in [
                 (
                     &[".github/workflows/ci.yml"][..],
                     ".github/workflows/ci.yml",
                 ),
-                (&["ci/wrap.sh"], "ci/wrap.sh"),
-                (&["ci/wrap.sh", "tests/some_test.rs"], "ci/wrap.sh"),
+                (&["scripts/check.sh"], "scripts/check.sh"),
+                (&["README.md", "scripts/check.sh"], "scripts/check.sh"),
+                (
+                    &["scripts/check.sh", "tests/some_test.rs"],
+                    "scripts/check.sh",
+                ),
                 (
                     &[".config/nextest.toml", "tests/some_test.rs"],
                     ".config/nextest.toml",
+                ),
+                (&["Cargo.toml"], "Cargo.toml"),
+                (&["Cargo.lock", "README.md"], "Cargo.lock"),
+                (
+                    &["crates/alpha/Cargo.toml", "tests/some_test.rs"],
+                    "crates/alpha/Cargo.toml",
                 ),
             ] {
                 let _ = std::fs::remove_file(&marker);
                 let mut args = fixture_workflow_args(&component);
                 args.changed_since = Some("base".to_string());
-                args.precomputed_changed_files =
-                    Some(changed.iter().map(|file| file.to_string()).collect());
+                args.precomputed_changed_files = Some(ChangeSet::from_edited_paths(
+                    changed.iter().map(|file| file.to_string()),
+                ));
 
                 let result = run_main_test_workflow(
                     &component,
@@ -4757,7 +4731,7 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
                     args,
                     &RunDir::create().expect("run directory"),
                 )
-                .expect("a harness change widens to a full-suite run");
+                .expect("a change of unknown effect widens to a full-suite run");
 
                 let env = std::fs::read_to_string(&marker)
                     .expect("a widened run must invoke the runner for the full suite");
@@ -4775,8 +4749,8 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
                 let scope = result.test_scope.expect("widened scope receipt");
                 assert_eq!(scope.mode, "full", "{changed:?}");
                 assert_eq!(scope.widened_from.as_deref(), Some("changed"));
-                assert_eq!(scope.widening_reason.as_deref(), Some("harness_changed"));
-                assert_eq!(scope.widening_files, [harness_file]);
+                assert_eq!(scope.widening_reason.as_deref(), Some("unmapped_source"));
+                assert_eq!(scope.widening_files, [widening_file]);
                 assert_eq!(scope.changed_since.as_deref(), Some("base"));
                 assert_eq!(scope.selected_count, 0);
             }
@@ -4790,9 +4764,20 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
             let source = tempfile::tempdir().expect("source workspace");
             let component =
                 zero_scope_fixture_component(home.path(), source.path(), "zero-scope-source");
+            run_git(source.path(), &["init", "-q", "--initial-branch", "main"]);
+            run_git(
+                source.path(),
+                &["config", "user.email", "homeboy@example.com"],
+            );
+            run_git(source.path(), &["config", "user.name", "Homeboy Test"]);
+            run_git(
+                source.path(),
+                &["commit", "-q", "--allow-empty", "-m", "initial"],
+            );
             let mut args = fixture_workflow_args(&component);
-            args.changed_since = Some("base".to_string());
-            args.precomputed_changed_files = Some(vec!["src/lib.rs".to_string()]);
+            args.changed_since = Some("HEAD".to_string());
+            args.precomputed_changed_files =
+                Some(ChangeSet::from_edited_paths(["src/lib.rs".to_string()]));
 
             let result = run_main_test_workflow(
                 &component,
@@ -4903,7 +4888,7 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
     ) -> TestRunWorkflowArgs {
         let mut args = fixture_workflow_args(component);
         args.changed_since = Some("base".to_string());
-        args.precomputed_changed_files = Some(changed_files.to_vec());
+        args.precomputed_changed_files = Some(ChangeSet::from_edited_paths(changed_files.to_vec()));
         args
     }
 
@@ -5015,140 +5000,25 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
     }
 
     /// An unset, malformed or non-positive cap value disables the guard rather
-    /// than failing the run, mirroring HOMEBOY_TEST_TIMEOUT_SECONDS parsing, so
-    /// a large selection still runs the extension (#12365).
-    #[cfg(unix)]
-    #[test]
-    fn unset_malformed_or_non_positive_changed_scope_cap_values_are_ignored() {
-        homeboy_core::test_support::with_isolated_home(|home| {
-            let _guard = changed_scope_cap_env_guard();
-            let source = tempfile::tempdir().expect("source workspace");
-            let component = changed_scope_cap_component(home.path(), source.path());
-            let changed_files = (0..5)
-                .map(|index| format!("tests/component_{index}.php"))
-                .collect::<Vec<_>>();
-            let marker = source.path().join("runner-ran");
-
-            for value in [None, Some("not-a-number"), Some("0"), Some("-5"), Some("")] {
-                std::fs::remove_file(&marker).ok();
-                let _cap = match value {
-                    Some(value) => ChangedScopeCapEnv::set(value),
-                    None => ChangedScopeCapEnv::unset(),
-                };
-                let result = run_main_test_workflow(
-                    &component,
-                    source.path(),
-                    changed_scope_cap_args(&component, &changed_files),
-                    &RunDir::create().expect("run directory"),
-                )
-                .expect("ignored cap value still runs the runner");
-
-                assert_eq!(
-                    result.runner_exit_code,
-                    Some(0),
-                    "cap value {value:?} must be ignored"
-                );
-                assert!(
-                    marker.exists(),
-                    "cap value {value:?} must not block execution"
-                );
-                assert!(
-                    result.findings.as_ref().is_none_or(|findings| {
-                        !findings.iter().any(|finding| {
-                            finding.rule.as_deref() == Some("changed_scope_selection_exceeds_cap")
-                        })
-                    }),
-                    "cap value {value:?} must not emit the cap finding"
-                );
-                let scope = result.test_scope.expect("scope retained");
-                assert_eq!(
-                    scope.selected_files, changed_files,
-                    "cap value {value:?} must leave the selection intact"
-                );
-            }
-        });
-    }
-
-    /// Inventory mode is a producer operation, not a changed-test execution, so
-    /// the changed-scope cap must not fire there even for an oversized selection
+    /// than failing the run, mirroring HOMEBOY_TEST_TIMEOUT_SECONDS parsing
     /// (#12365).
-    #[cfg(unix)]
     #[test]
-    fn inventory_mode_ignores_the_changed_scope_cap() {
-        homeboy_core::test_support::with_isolated_home(|home| {
-            let source = tempfile::tempdir().expect("source workspace");
-            std::fs::write(
-                source.path().join("Cargo.toml"),
-                "[package]\nname = \"inventory-cap-ignored\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-            )
-            .expect("workspace manifest");
-            std::fs::create_dir(source.path().join("src")).expect("source directory");
-            std::fs::write(source.path().join("src/lib.rs"), "pub fn fixture() {}\n")
-                .expect("source file");
-            let marker = source.path().join("inventory-producer-ran");
-            let extension_dir = home
-                .path()
-                .join(".config/homeboy/extensions/inventory-cap-ignored-fixture");
-            std::fs::create_dir_all(&extension_dir).expect("extension directory");
-            std::fs::write(
-                extension_dir.join("inventory-cap-ignored-fixture.json"),
-                r#"{"name":"Inventory cap ignored fixture","version":"1.0.0","test":{"extension_script":"test.sh"}}"#,
-            )
-            .expect("extension manifest");
-            let script = extension_dir.join("test.sh");
-            homeboy_test_support::write_executable(&script, "#!/bin/sh\nset -e\n[ \"$HOMEBOY_TEST_INVENTORY_ONLY\" = 1 ]\n[ -z \"${HOMEBOY_CHANGED_TEST_FILES+x}\" ]\ntouch \"$HOMEBOY_COMPONENT_PATH/inventory-producer-ran\"\n", 0o755)
-            .expect("producer script");
-
-            let component = Component {
-                id: "inventory-cap-ignored".to_string(),
-                local_path: source.path().to_string_lossy().to_string(),
-                extensions: Some(HashMap::from([(
-                    "inventory-cap-ignored-fixture".to_string(),
-                    ScopedExtensionConfig::default(),
-                )])),
-                ..Default::default()
+    fn only_a_positive_changed_scope_cap_value_is_a_cap() {
+        let _guard = changed_scope_cap_env_guard();
+        for (value, cap) in [
+            (None, None),
+            (Some("not-a-number"), None),
+            (Some("0"), None),
+            (Some("-5"), None),
+            (Some(""), None),
+            (Some("3"), Some(3)),
+        ] {
+            let _cap = match value {
+                Some(value) => ChangedScopeCapEnv::set(value),
+                None => ChangedScopeCapEnv::unset(),
             };
-            let mut args = fixture_workflow_args(&component);
-            args.changed_since = Some("base".to_string());
-            args.precomputed_changed_files = Some(vec![
-                "tests/alpha.php".to_string(),
-                "tests/beta.php".to_string(),
-                "tests/gamma.php".to_string(),
-            ]);
-            args.ci_env = vec![
-                (TEST_INVENTORY_ONLY_ENV.to_string(), "1".to_string()),
-                (
-                    TEST_INVENTORY_FILE_ENV.to_string(),
-                    TEST_INVENTORY_PUBLIC_FILE.to_string(),
-                ),
-            ];
-
-            let _guard = changed_scope_cap_env_guard();
-            let _cap = ChangedScopeCapEnv::set("1");
-            let result = run_main_test_workflow(
-                &component,
-                source.path(),
-                args,
-                &RunDir::create().expect("run directory"),
-            )
-            .expect("inventory producer runs");
-
-            assert!(
-                marker.exists(),
-                "the inventory producer must run despite a selection larger than the cap"
-            );
-            assert_eq!(result.status, "failed", "no valid inventory evidence");
-            assert_eq!(result.exit_code, 1);
-            assert_eq!(result.runner_exit_code, Some(0));
-            assert!(
-                result.findings.as_ref().is_none_or(|findings| {
-                    !findings.iter().any(|finding| {
-                        finding.rule.as_deref() == Some("changed_scope_selection_exceeds_cap")
-                    })
-                }),
-                "the cap must not fire in inventory mode"
-            );
-        });
+            assert_eq!(max_changed_test_files(), cap, "cap value {value:?}");
+        }
     }
 
     /// An evidence failure has to name its own defect.
@@ -5291,43 +5161,6 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
         assert!(
             valid_test_inventory(&binding).is_err(),
             "the inventory fingerprint must bind the listed tests"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn cargo_inventory_binds_without_cargo_nextest() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let mut binding = test_inventory_binding_for_test(temp.path());
-        let test = TestInventoryTest {
-            id: "suite::cargo".to_string(),
-            package: "suite".to_string(),
-            target: "suite-tests".to_string(),
-            target_kind: "test".to_string(),
-            name: "cargo".to_string(),
-            expected_outcome: Some("executed".to_string()),
-        };
-        let mut inventory: TestInventoryEvidence =
-            serde_json::from_str(&inventory_document(&binding, vec![test]))
-                .expect("parse inventory");
-        binding.runner_fingerprints.remove("nextest");
-        inventory.runner = "cargo".to_string();
-        inventory.runner_fingerprint = binding
-            .runner_fingerprints
-            .get("cargo")
-            .cloned()
-            .expect("cargo fingerprint");
-        inventory.inventory_fingerprint = homeboy_engine_primitives::content_hash::sha256_hex(
-            &canonical_inventory_json(&inventory),
-        );
-        std::fs::write(
-            &binding.child_path,
-            serde_json::to_vec(&inventory).expect("serialize cargo inventory"),
-        )
-        .expect("write cargo inventory");
-        assert!(
-            valid_test_inventory(&binding).is_ok(),
-            "Cargo inventory must not require cargo-nextest"
         );
     }
 

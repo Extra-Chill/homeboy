@@ -42,17 +42,15 @@ impl Drop for LifecycleLockGuard {
     }
 }
 
-/// Write access to a run record's sealed fields: its Lab handoff, execution
-/// custody, detached handoff, cancellation, run owners, Cook continuation,
-/// placement decision with its evidence, admission wait, Lab preacceptance
-/// and runner phase (#19768). Only this store mints one, and
+/// Write access to a run record's sealed fields, which `sealed_fields` lists
+/// with the transitions that may change each. Only this store mints one, and
 /// only for the closures of typed transitions
 /// ([`AgentTaskLifecycleStore::transition_when`],
 /// [`AgentTaskLifecycleStore::advance_record`],
 /// [`AgentTaskLifecycleStore::advance_cook_continuation`],
 /// [`AgentTaskLifecycleStore::advance_runner_phase`]) and the records
-/// prepared for one ([`AgentTaskLifecycleStore::prepare_transition`]), so a
-/// `mutate_record` caller cannot change those fields.
+/// prepared for one ([`AgentTaskLifecycleStore::prepare_transition`]). An
+/// annotation gets none, and the store refuses one that changed such a field.
 pub(crate) struct SealedWrite(());
 
 #[cfg(any(test, feature = "test-support"))]
@@ -221,21 +219,22 @@ impl AgentTaskLifecycleStore {
         plan: &AgentTaskPlan,
         run_id: &str,
     ) -> Result<AgentTaskRunRecord> {
-        self.submit_plan_with_current_runtime_and_metadata(plan, run_id, None)
+        self.submit_plan_for_control_plane(plan, run_id, None)
     }
 
-    pub(crate) fn submit_plan_with_current_runtime_and_metadata(
+    /// Submit a plan with the control-plane request that binds the run.
+    pub(crate) fn submit_plan_for_control_plane(
         &self,
         plan: &AgentTaskPlan,
         run_id: &str,
-        submission_metadata: Option<serde_json::Map<String, Value>>,
+        control_plane: Option<super::ControlPlaneSubmission>,
     ) -> Result<AgentTaskRunRecord> {
         super::lifecycle_ops::submit_plan_with_runtime_admission_in_store(
             self,
             plan,
             Some(run_id),
             super::lifecycle_ops::execution_runner_id(),
-            submission_metadata,
+            control_plane,
             |_| Ok(homeboy_core::controller_runtime::current()),
         )
     }
@@ -461,7 +460,7 @@ impl AgentTaskLifecycleStore {
         run_id: &str,
         task_id: &str,
         attempt: u32,
-        state: &str,
+        state: super::ProviderExecutionState,
     ) -> Result<AgentTaskRunRecord> {
         super::lifecycle_ops::record_provider_execution_terminal_in_store(
             self, run_id, task_id, attempt, state,
@@ -473,23 +472,11 @@ impl AgentTaskLifecycleStore {
         run_id: &str,
         task_id: &str,
         attempt: u32,
-        state: &str,
+        state: super::ProviderExecutionState,
         model: Option<&str>,
     ) -> Result<AgentTaskRunRecord> {
         super::lifecycle_ops::record_provider_execution_terminal_with_model_in_store(
             self, run_id, task_id, attempt, state, model,
-        )
-    }
-
-    pub(crate) fn record_provider_execution_cleanup_elapsed(
-        &self,
-        run_id: &str,
-        task_id: &str,
-        attempt: u32,
-        elapsed_ms: u64,
-    ) -> Result<AgentTaskRunRecord> {
-        super::lifecycle_ops::record_provider_execution_cleanup_elapsed_in_store(
-            self, run_id, task_id, attempt, elapsed_ms,
         )
     }
 
@@ -814,7 +801,7 @@ impl AgentTaskLifecycleStore {
         }
         Err(Error::validation_invalid_argument(
             "cook_id",
-            "canonical Cook alias projection not found; initialize or repair the lifecycle store before reading it",
+            "canonical Cook alias projection not found; this store records no Cook with that ID; list in-flight Cooks with `homeboy agent-task list --active`",
             Some(cook_id),
             None,
         ))
@@ -999,7 +986,9 @@ impl AgentTaskLifecycleStore {
     /// so a scan that resolved it ambiently would inspect one queue while the
     /// claim it produced mutated another (#7505).
     pub fn read_records(&self) -> Result<Vec<AgentTaskRunRecord>> {
-        Ok(records_with_health(observation_runs_bounded_in_store(self, 1000)?)?.0)
+        let store = self.open_observation_readonly()?;
+        let runs = store.list_runs(bounded_agent_task_filter(1000))?;
+        Ok(records_with_health(&store, runs)?.0)
     }
 
     /// Read every retry successor of `source_run_id` whose run id starts with
@@ -1022,7 +1011,10 @@ impl AgentTaskLifecycleStore {
                  refusing to answer from a truncated lineage"
             )));
         }
-        page.runs.iter().map(snapshot_from_run).collect()
+        page.runs
+            .into_iter()
+            .map(|run| stored_snapshot(&observation, run))
+            .collect()
     }
 
     pub(crate) fn record_run_aggregate(
@@ -1077,8 +1069,9 @@ impl AgentTaskLifecycleStore {
         &self,
         limit: usize,
     ) -> Result<(Vec<AgentTaskRunRecord>, super::AgentTaskRecordHealthSummary)> {
-        let (mut records, health) =
-            records_with_health(observation_runs_bounded_in_store(self, limit)?)?;
+        let store = self.open_observation_readonly()?;
+        let runs = store.list_runs(bounded_agent_task_filter(limit))?;
+        let (mut records, health) = records_with_health(&store, runs)?;
         super::lifecycle_ops::sort_records_newest_first(&mut records);
         Ok((records, health))
     }
@@ -1088,10 +1081,11 @@ impl AgentTaskLifecycleStore {
         &self,
     ) -> Result<(Vec<AgentTaskRunRecord>, super::AgentTaskRecordHealthSummary)> {
         let store = self.open_observation_readonly()?;
-        records_with_health(store.list_runs_all(RunListFilter {
+        let runs = store.list_runs_all(RunListFilter {
             kind: Some("agent-task".to_string()),
             ..Default::default()
-        })?)
+        })?;
+        records_with_health(&store, runs)
     }
 
     /// Non-terminal agent-task records. Queued and running states persist as
@@ -1106,7 +1100,7 @@ impl AgentTaskLifecycleStore {
             .into_iter()
             .filter(|run| run.kind == "agent-task")
             .collect();
-        let (mut records, health) = records_with_health(active)?;
+        let (mut records, health) = records_with_health(&store, active)?;
         records.retain(|record| !record.state().is_terminal());
         Ok((records, health))
     }
@@ -1137,10 +1131,9 @@ impl AgentTaskLifecycleStore {
         &self,
         select: &AgentTaskOrchestrationCandidates<'_>,
     ) -> Result<Vec<AgentTaskRunRecord>> {
-        let runs = self
-            .open_observation_readonly()?
-            .list_agent_task_orchestration_candidates(select, 1000)?;
-        Ok(records_with_health(runs)?.0)
+        let store = self.open_observation_readonly()?;
+        let runs = store.list_agent_task_orchestration_candidates(select, 1000)?;
+        Ok(records_with_health(&store, runs)?.0)
     }
 
     /// Read one immutable-keyset page of typed agent-task records without
@@ -1185,17 +1178,16 @@ impl AgentTaskLifecycleStore {
         bool,
         Option<ObservationRunCursor>,
     )> {
-        let page = self
-            .open_observation_readonly()?
-            .list_runs_page(RunListFilter {
-                kind: Some("agent-task".to_string()),
-                status: active.then(|| "running".to_string()),
-                limit: Some(i64::try_from(limit.clamp(1, 101)).expect("bounded page limit")),
-                after,
-                ..Default::default()
-            })?;
+        let store = self.open_observation_readonly()?;
+        let page = store.list_runs_page(RunListFilter {
+            kind: Some("agent-task".to_string()),
+            status: active.then(|| "running".to_string()),
+            limit: Some(i64::try_from(limit.clamp(1, 101)).expect("bounded page limit")),
+            after,
+            ..Default::default()
+        })?;
         let physical_count = page.runs.len();
-        let records = page_records(page.runs)?;
+        let records = page_records(&store, page.runs)?;
         Ok((records, physical_count, page.truncated, page.next_cursor))
     }
 
@@ -1209,8 +1201,8 @@ impl AgentTaskLifecycleStore {
         let page = observation.list_mission_runs_page(mission_id, after.as_ref(), limit)?;
         let records = page
             .runs
-            .iter()
-            .map(snapshot_from_run)
+            .into_iter()
+            .map(|run| stored_snapshot(&observation, run))
             .collect::<Result<Vec<_>>>()?;
         Ok((records, page.truncated, page.next_cursor))
     }
@@ -1255,23 +1247,6 @@ impl AgentTaskLifecycleStore {
         super::lifecycle_ops::record_cook_progress_with_activity_in_store(
             self, run_id, phase, attempt, detail, activity,
         )
-    }
-
-    pub(crate) fn record_metadata_value(
-        &self,
-        run_id: &str,
-        key: &str,
-        value: Value,
-    ) -> Result<()> {
-        let run_id = sanitize_run_id(run_id);
-        self.mutate_record(&run_id, |record| {
-            record
-                .ensure_metadata_object()
-                .insert(key.to_string(), value.clone());
-            record.updated_at = Some(super::now_timestamp());
-            true
-        })
-        .map(|_| ())
     }
 
     /// Offer `decision` to the run's placement owner,
@@ -1361,6 +1336,21 @@ impl AgentTaskLifecycleStore {
             },
         )
         .map(|_| ())
+    }
+
+    /// Bind a claimed run to the control-plane request that executes it.
+    pub(crate) fn advance_control_plane_submission(
+        &self,
+        run_id: &str,
+        request: &super::ControlPlaneSubmission,
+    ) -> Result<Option<AgentTaskRunRecord>> {
+        self.advance_when(run_id, AgentTaskAdvance::BindSubmission, |record, write| {
+            let mut submission = record.submission().cloned().unwrap_or_default();
+            submission.control_plane = Some(request.clone());
+            record.set_submission(write, Some(submission));
+            record.updated_at = Some(super::now_timestamp());
+            true
+        })
     }
 
     /// Record retry lineage through a revision-fenced lifecycle advance.
@@ -1462,6 +1452,7 @@ impl AgentTaskLifecycleStore {
                             &self.data_root(),
                         ),
                         &mut prepared,
+                        &SealedWrite(()),
                     )?;
                 }
             }
@@ -1504,56 +1495,88 @@ impl AgentTaskLifecycleStore {
         .map(|_| ())
     }
 
-    /// Atomically persist a metadata value only when it is absent or already
-    /// byte-for-byte identical. This prevents concurrent recovery callers from
-    /// publishing against a receipt another caller authored.
-    pub(crate) fn compare_and_set_metadata_value(
+    /// Record the operator's acceptance of an incomplete candidate, unless the
+    /// run already holds a different one or a partial delivery.
+    pub(crate) fn record_operator_acceptance(
         &self,
         run_id: &str,
-        key: &str,
-        value: Value,
+        receipt: &super::OperatorAcceptance,
     ) -> Result<()> {
-        self.compare_and_set_exclusive_metadata_value(run_id, key, value, None)
+        let mut conflict = None;
+        self.advance_when(run_id, AgentTaskAdvance::CookDelivery, |record, write| {
+            conflict = record
+                .cook_delivery()
+                .partial_delivery
+                .as_ref()
+                .map(|_| "the run already records a partial delivery");
+            conflict.is_none()
+                && record_once(
+                    record,
+                    |record| &mut record.candidate_acceptance_mut(write).operator_acceptance,
+                    receipt,
+                    &mut conflict,
+                )
+        })?;
+        refuse_receipt_conflict("operator_acceptance", run_id, conflict)
     }
 
-    pub(crate) fn compare_and_set_exclusive_metadata_value(
+    /// Record the operator's partial publication, unless the run already holds
+    /// a different one or an operator acceptance.
+    pub(crate) fn record_partial_delivery(
         &self,
         run_id: &str,
-        key: &str,
-        value: Value,
-        excludes: Option<&str>,
+        receipt: &crate::agent_task_service::PartialDelivery,
     ) -> Result<()> {
-        let run_id = sanitize_run_id(run_id);
         let mut conflict = None;
-        self.mutate_record(&run_id, |record| {
-            let metadata = record.ensure_metadata_object();
-            if let Some(other) = excludes.filter(|other| metadata.contains_key(*other)) {
-                conflict = Some(format!("durable metadata already contains {other}"));
+        self.advance_when(run_id, AgentTaskAdvance::CookDelivery, |record, write| {
+            conflict = record
+                .candidate_acceptance()
+                .operator_acceptance
+                .as_ref()
+                .map(|_| "the run already records an operator acceptance");
+            conflict.is_none()
+                && record_once(
+                    record,
+                    |record| &mut record.cook_delivery_mut(write).partial_delivery,
+                    receipt,
+                    &mut conflict,
+                )
+        })?;
+        refuse_receipt_conflict("partial_delivery", run_id, conflict)
+    }
+
+    /// Record the review form supplied for the run, unless it already holds a
+    /// different one. This keeps concurrent recoveries from publishing against
+    /// a form another caller authored.
+    pub(crate) fn record_recovery_review_form(
+        &self,
+        run_id: &str,
+        form: &crate::agent_task_service::RecoveryReviewForm,
+    ) -> Result<()> {
+        let mut conflict = None;
+        self.advance_when(run_id, AgentTaskAdvance::CookDelivery, |record, write| {
+            conflict = None;
+            record_once(
+                record,
+                |record| &mut record.cook_delivery_mut(write).recovery_review_form,
+                form,
+                &mut conflict,
+            )
+        })?;
+        refuse_receipt_conflict("recovery_review_form", run_id, conflict)
+    }
+
+    /// Record the GitHub identity the run's publication acts as.
+    pub(crate) fn record_publication_identity(&self, run_id: &str, identity: &str) -> Result<()> {
+        self.advance_when(run_id, AgentTaskAdvance::CookDelivery, |record, write| {
+            if record.cook_delivery().publication_identity.as_deref() == Some(identity) {
                 return false;
             }
-            match metadata.get(key) {
-                Some(existing) if existing == &value => false,
-                Some(_) => {
-                    conflict =
-                        Some("durable metadata already contains a different value".to_string());
-                    false
-                }
-                None => {
-                    metadata.insert(key.to_string(), value.clone());
-                    record.updated_at = Some(super::now_timestamp());
-                    true
-                }
-            }
-        })?;
-        if let Some(message) = conflict {
-            return Err(Error::validation_invalid_argument(
-                key,
-                message,
-                Some(run_id),
-                None,
-            ));
-        }
-        Ok(())
+            record.cook_delivery_mut(write).publication_identity = Some(identity.to_string());
+            record.updated_at = Some(super::now_timestamp());
+            true
+        })
+        .map(|_| ())
     }
 
     pub fn read_record_bounded(&self, run_id: &str) -> Result<AgentTaskRunRecord> {
@@ -1584,7 +1607,13 @@ impl AgentTaskLifecycleStore {
                     None,
                 )
             })?;
-        snapshot_from_run(&run)
+        stored_snapshot(&store, run)
+    }
+
+    /// Decode a row of this store that a caller already holds.
+    pub(crate) fn decode_run(&self, run: &RunRecord) -> Result<AgentTaskRunRecord> {
+        snapshot_from_run(run)
+            .or_else(|_| stored_snapshot(&self.open_observation_readonly()?, run.clone()))
     }
 
     /// Read only a run's execution state.
@@ -1661,6 +1690,7 @@ impl AgentTaskLifecycleStore {
                     &self.data_root(),
                 ),
                 &mut prepared,
+                &SealedWrite(()),
             )?;
         }
         let committed = self.with_store_lock(|| self.commit_advance_locked(&prepared, kind))?;
@@ -1687,6 +1717,14 @@ impl AgentTaskLifecycleStore {
             record.revision = stored.as_ref().map_or(0, |stored| stored.revision);
             // Remote execution identity is not custody on this controller.
             record.keep_sealed_state_from(&SealedWrite(()), stored.as_ref());
+            record.keep_cook_delivery_from(&SealedWrite(()), stored.as_ref());
+            record.keep_candidate_acceptance_from(&SealedWrite(()), stored.as_ref());
+            record.replace_terminal_evidence_of(&SealedWrite(()), stored.as_ref());
+            record.replace_provider_execution_of(&SealedWrite(()), stored.as_ref());
+            record.replace_materialization_of(&SealedWrite(()), stored.as_ref());
+            record.replace_controller_record_of(&SealedWrite(()), stored.as_ref());
+            record.keep_cook_progress_from(&SealedWrite(()), stored.as_ref());
+            record.replace_provider_executions_of(&SealedWrite(()), stored.as_ref());
             let committed = write_record_fenced(
                 self,
                 record,
@@ -1769,7 +1807,6 @@ impl AgentTaskLifecycleStore {
                 || !crate::agent_task_service::cook_pre_execution::retryable_pre_execution_failure(
                     &existing,
                 )
-                || existing.provider_executions_consumed() != 0
             {
                 return Err(Error::validation_invalid_argument(
                     "pre_execution_recovery",
@@ -1792,25 +1829,25 @@ impl AgentTaskLifecycleStore {
 
             let mut rebound = record.clone();
             seal(&mut rebound, &SealedWrite(()))?;
-            // The submission's execution intents replace the terminal record's.
+            // The submission and its execution intents replace the terminal record's.
             let intents = rebound.execution_step().clone();
+            let submission = rebound.submission().cloned();
             rebound.keep_sealed_state_from(&SealedWrite(()), Some(&existing));
             if !intents.is_empty() || !rebound.execution_step().is_empty() {
                 *rebound.execution_step_mut(&SealedWrite(())) = intents;
             }
+            rebound.set_submission(&SealedWrite(()), submission);
             // Explicit recovery starts a new execution; the ledger keeps the old receipt.
             rebound.set_cancellation(&SealedWrite(()), None);
-            rebound.metadata["pre_execution_recovery"] = serde_json::json!({
-                "schema": "homeboy/pre-execution-recovery/v1",
-                "reason": "retryable_pre_execution_failure",
-                "recovered_at": super::now_timestamp(),
+            rebound
+                .terminal_evidence_mut(&SealedWrite(()))
+                .pre_execution_recovery = Some(super::PreExecutionRecovery {
+                schema: "homeboy/pre-execution-recovery/v1".to_string(),
+                reason: "retryable_pre_execution_failure".to_string(),
+                recovered_at: super::now_timestamp(),
             });
-            rebound.metadata["controller_identity"] =
-                serde_json::json!(homeboy_core::build_identity::current().display);
             // The rearmed run is no longer the pre-execution failure it was.
-            crate::agent_task_service::CookOutcome::retire_pre_execution_failure(
-                &mut rebound.metadata,
-            );
+            rebound.retire_pre_execution_outcome(&SealedWrite(()));
             // Rearming replaces the terminal record with the caller's queued
             // copy, so it commits only at the revision that copy was read at.
             // The synthetic pre-execution failure aggregate is dropped with it:
@@ -1876,49 +1913,29 @@ impl AgentTaskLifecycleStore {
         let record = self.with_store_lock(|| {
             let mut record = self.read_record(run_id)?;
             let guard = RecordWriteGuard::annotation(&record);
-            let workspace = record.cook_workspace_binding().cloned();
-            let baseline = record.cook_baseline().cloned();
-            let membership = record.cook_membership().cloned();
-            let retry_lineage = record.retry_lineage().cloned();
-            let cancellation = record.cancellation().cloned();
-            let runner_phase = record.runner_phase().clone();
+            let stored = record.clone();
             let mutation = mutate(&mut record).into();
-            if !matches!(mutation, RecordMutation::Skip)
-                && record.cancellation() != cancellation.as_ref()
-            {
+            if matches!(mutation, RecordMutation::Skip) {
+                return Ok(None);
+            }
+            if let Some(reason) = super::records::annotation_refusal(&stored, &record) {
                 return Err(super::terminal_transition::illegal_state_transition(
                     run_id,
                     guard.from,
                     record.state(),
                     "annotate",
-                    "only a typed transition can change cancellation",
+                    reason,
                 ));
             }
-            if !matches!(mutation, RecordMutation::Skip) && *record.runner_phase() != runner_phase {
-                return Err(super::terminal_transition::illegal_state_transition(
-                    run_id,
-                    guard.from,
-                    record.state(),
-                    "annotate",
-                    "only a typed transition can change the runner phase",
-                ));
+            if matches!(mutation, RecordMutation::RenewWorkspace) {
+                super::workspace_claims::renew_record_workspace_owner_in_store(
+                    &homeboy_core::workspace_claim::WorkspaceClaimStore::in_data_root(
+                        &self.data_root(),
+                    ),
+                    &mut record,
+                    &SealedWrite(()),
+                )?;
             }
-            match mutation {
-                RecordMutation::Skip => return Ok(None),
-                RecordMutation::Write => {}
-                RecordMutation::RenewWorkspace => {
-                    super::workspace_claims::renew_record_workspace_owner_in_store(
-                        &homeboy_core::workspace_claim::WorkspaceClaimStore::in_data_root(
-                            &self.data_root(),
-                        ),
-                        &mut record,
-                    )?;
-                }
-            }
-            record.set_cook_workspace_binding(&SealedWrite(()), workspace);
-            record.set_cook_baseline(&SealedWrite(()), baseline);
-            record.set_cook_membership(&SealedWrite(()), membership);
-            record.set_retry_lineage(&SealedWrite(()), retry_lineage);
             write_record_fenced(
                 self,
                 &record,
@@ -2222,6 +2239,7 @@ impl AgentTaskLifecycleStore {
         super::workspace_claims::renew_record_workspace_owner_in_store(
             &homeboy_core::workspace_claim::WorkspaceClaimStore::in_data_root(&self.data_root()),
             &mut record,
+            &SealedWrite(()),
         )?;
         let committed = self.with_store_lock(|| {
             write_record_with_aggregate_without_workspace_authority(self, &record, aggregate)
@@ -2382,6 +2400,37 @@ fn write_record_with_aggregate_without_workspace_authority(
             record.run_id
         ))),
     }
+}
+
+const RECEIPT_CONFLICT: &str = "the run already records a different value";
+
+/// Fill an empty delivery receipt. Returns whether the record changed; a
+/// different recorded value is a conflict.
+fn record_once<T: Clone + PartialEq>(
+    record: &mut AgentTaskRunRecord,
+    slot: impl FnOnce(&mut AgentTaskRunRecord) -> &mut Option<T>,
+    receipt: &T,
+    conflict: &mut Option<&'static str>,
+) -> bool {
+    let slot = slot(record);
+    if let Some(recorded) = slot {
+        *conflict = (recorded != receipt).then_some(RECEIPT_CONFLICT);
+        return false;
+    }
+    *slot = Some(receipt.clone());
+    record.updated_at = Some(super::now_timestamp());
+    true
+}
+
+fn refuse_receipt_conflict(field: &str, run_id: &str, conflict: Option<&str>) -> Result<()> {
+    conflict.map_or(Ok(()), |conflict| {
+        Err(Error::validation_invalid_argument(
+            field,
+            conflict,
+            Some(run_id.to_string()),
+            None,
+        ))
+    })
 }
 
 /// SQLite JSON path of [`AgentTaskRunRecord::revision`] inside the run row.
@@ -2615,55 +2664,14 @@ fn prepare_record_write(
         &record,
         stored_record.as_ref().filter(|_| guard.is_some()),
     )?;
-    if let Some(owner) =
-        existing_metadata.pointer("/agent_task_run/metadata/client_context/caller_context")
-    {
-        if let Some(incoming) = record.metadata.pointer("/client_context/caller_context") {
-            if incoming != owner {
-                return Err(Error::validation_invalid_argument(
-                    "caller_context",
-                    "A durable task's original caller ownership cannot be reassigned",
-                    Some(record.run_id.clone()),
-                    None,
-                ));
-            }
-        }
-        if record.metadata["client_context"].is_null() {
-            record.metadata["client_context"] = json!({});
-        }
-        record.metadata["client_context"]["caller_context"] = owner.clone();
+    if let Some(stored) = &stored_record {
+        record.keep_client_from(&SealedWrite(()), stored)?;
     }
-    if let Some(requester) =
-        existing_metadata.pointer("/agent_task_run/metadata/client_context/requester")
-    {
-        if record.metadata["client_context"].is_null() {
-            record.metadata["client_context"] = json!({});
-        }
-        record.metadata["client_context"]["requester"] = requester.clone();
-    }
-    let run = homeboy_control_plane_contract::RunId::new(&record.run_id).map_err(|error| {
-        Error::validation_invalid_argument(
-            "run_id",
-            error.to_string(),
-            Some(record.run_id.clone()),
-            None,
-        )
-    })?;
-    let receipts = store
-        .control_plane_event_receipt_digests(&run)?
-        .into_iter()
-        .collect();
-    let ledger = store.control_plane_event_stream(&run)?.unwrap_or_default();
     let mut events = if emit_events {
         super::durable_progress::prepared_progress_events(&record, aggregate.as_ref())?
     } else {
         Vec::new()
     };
-    if emit_events {
-        events.extend(super::durable_progress::prepared_unreceipted_action_events(
-            &record, &store, &receipts, &ledger,
-        )?);
-    }
     let transition = guard.and_then(|guard| guard.transition.map(|name| (guard.from, name)));
     if let Some((from, name)) = transition {
         // The transition is the cause; the progress events it produces follow
@@ -3127,11 +3135,7 @@ pub(crate) fn run_state_from_observations(
         }
     }
     let run = store.get_run(run_id)?.ok_or_else(not_found)?;
-    let record = match snapshot_from_run(&run) {
-        Ok(record) => record,
-        Err(_) => snapshot_from_run(&resolve_run_payloads(store, run)?)?,
-    };
-    Ok((record.state(), row.has_aggregate))
+    Ok((stored_snapshot(store, run)?.state(), row.has_aggregate))
 }
 
 /// Claim within one explicitly rooted store. `cook_dir` as a free
@@ -3278,6 +3282,7 @@ pub(super) fn read_retry_successors(
 }
 
 fn records_with_health(
+    store: &ObservationStore,
     observation_runs: Vec<RunRecord>,
 ) -> Result<(Vec<AgentTaskRunRecord>, super::AgentTaskRecordHealthSummary)> {
     let mut health = super::AgentTaskRecordHealthSummary::healthy();
@@ -3285,7 +3290,15 @@ fn records_with_health(
     #[cfg(test)]
     RECORDS_DECODED.with(|decoded| decoded.set(decoded.get() + observation_runs.len()));
     for run in observation_runs {
-        match super::health::diagnose_run(&run) {
+        let diagnosed = match super::health::diagnose_run(&run) {
+            Err(item) if item.reason == super::AgentTaskRecordHealthReason::MalformedMetadata => {
+                // A payload that cannot be read leaves the row malformed.
+                resolve_run_payloads(store, run)
+                    .map_or(Err(item), |run| super::health::diagnose_run(&run))
+            }
+            diagnosed => diagnosed,
+        };
+        match diagnosed {
             Ok(record) => {
                 health.healthy += 1;
                 records.push(record);
@@ -3297,30 +3310,18 @@ fn records_with_health(
 }
 
 /// Preserve readable rows and their exact observation ordering keys.
-fn page_records(observation_runs: Vec<RunRecord>) -> Result<Vec<AgentTaskRecordPageRecord>> {
+fn page_records(
+    store: &ObservationStore,
+    observation_runs: Vec<RunRecord>,
+) -> Result<Vec<AgentTaskRecordPageRecord>> {
     let mut records = Vec::new();
     for run in observation_runs {
-        if let Ok(record) = snapshot_from_run(&run) {
-            records.push(AgentTaskRecordPageRecord {
-                record,
-                cursor: ObservationRunCursor::from_run(&run),
-            });
+        let cursor = ObservationRunCursor::from_run(&run);
+        if let Ok(record) = stored_snapshot(store, run) {
+            records.push(AgentTaskRecordPageRecord { record, cursor });
         }
     }
     Ok(records)
-}
-
-/// Raw durable rows are read only through a resolved store now. The last
-/// ambient caller was record-health reconciliation, whose scan decides which
-/// rows to migrate or quarantine and must therefore read the same observation
-/// database those writes land in (#7505).
-fn observation_runs_bounded_in_store(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    limit: usize,
-) -> Result<Vec<RunRecord>> {
-    lifecycle_store
-        .open_observation_readonly()?
-        .list_runs(bounded_agent_task_filter(limit))
 }
 
 fn bounded_agent_task_filter(limit: usize) -> RunListFilter {
@@ -3418,9 +3419,9 @@ fn normalize_decoded_record(
             Some(format!("validate agent-task Lab handoff {}; incompatible record shape: re-cook this work with the current binary", run.id)),
         ));
     }
-    if let Some(identity) = record.workspace_identity.as_ref() {
+    if let Some(identity) = record.workspace_identity() {
         identity.verify()?;
-        if record.workspace_owner_lease.as_ref().is_some_and(|lease| {
+        if record.workspace_owner_lease().is_some_and(|lease| {
             lease.workspace != *identity
                 || lease.lifecycle_revision != record.workspace_lifecycle_revision
                 || lease.owner_id != record.run_id
@@ -3456,6 +3457,16 @@ fn resolve_run_payloads(store: &ObservationStore, mut run: RunRecord) -> Result<
             &store.artifact_root()?,
         )?;
     Ok(run)
+}
+
+/// Decode a stored row as is, and follow its payload references only when that
+/// fails: a row over the metadata cap can keep any large value, including one
+/// inside a typed field, as a reference.
+fn stored_snapshot(store: &ObservationStore, run: RunRecord) -> Result<AgentTaskRunRecord> {
+    match snapshot_from_run(&run) {
+        Ok(record) => Ok(record),
+        Err(_) => snapshot_from_run(&resolve_run_payloads(store, run)?),
+    }
 }
 
 /// Aggregate-only readers consume just `agent_task_aggregate`; resolving the
@@ -3530,21 +3541,15 @@ fn plan_id_component(record: &AgentTaskRunRecord) -> Option<String> {
         source.and_then(|source| source.get("repository_identity")),
     )
     .or_else(|| {
-        crate::agent_task_service::admitted_component_id(
-            record.metadata.get("cook_repository_identity"),
-        )
+        record
+            .repository_component()
+            .and_then(|component| component.admitted_id())
+            .map(ToString::to_string)
     })
     .or_else(|| {
         source
             .and_then(|source| source["repository"].as_str())
             .filter(|component| !component.is_empty())
-            .map(ToString::to_string)
-    })
-    .or_else(|| {
-        record
-            .metadata
-            .get("repo")
-            .and_then(Value::as_str)
             .map(ToString::to_string)
     })
     .or_else(|| {

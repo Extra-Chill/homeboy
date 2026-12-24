@@ -15,7 +15,9 @@
 use serde_json::Value;
 
 use crate::agent_task::AgentTaskExecutor;
-use crate::agent_task_lifecycle::{self, AgentTaskLifecycleStore};
+use crate::agent_task_lifecycle::{
+    self, AgentTaskLifecycleStore, ProviderExecutionEntry, ProviderExecutionState,
+};
 use crate::agent_task_scheduler::AgentTaskPlan;
 use homeboy_core::cook_status::CookDisposition;
 use homeboy_core::{Error, Result};
@@ -316,29 +318,20 @@ fn materialize_cook_attempt_with_stores_and_runtime(
     if !lifecycle_store.record_exists(run_id)? {
         // The detached handoff placeholder only owns first-attempt admission.
         // Once indexed, later attempts derive ownership from the Cook index.
-        if !agent_task_lifecycle::cook_index_exists_in_store(lifecycle_store, cook_id)? {
+        let handoff_cook_id =
+            (!agent_task_lifecycle::cook_index_exists_in_store(lifecycle_store, cook_id)?)
+                .then_some(cook_id);
+        if let Some(cook_id) = handoff_cook_id {
             agent_task_lifecycle::reserve_detached_cook_handoff_materialization_in_store(
                 lifecycle_store,
                 cook_id,
                 run_id,
             )?;
         }
-        // The durable identity/progress observation must accompany the first
-        // queued record commit. Publishing it immediately afterward leaves a
-        // window where the daemon watchdog sees an ownerless queued Cook and
-        // cancels it before controller setup can advance to runner dispatch.
-        let mut submission_metadata = serde_json::Map::new();
+        #[cfg(feature = "test-support")]
+        homeboy_core::test_support::wait_at_file_gate("HOMEBOY_TEST_COOK_ATTEMPT_COMMIT_GATE")?;
         let mission_placement =
             recipe_attempt_dispatch_placement(&recipe_store.load_recipe(cook_id)?);
-        if plan.metadata.get("cook_progress").is_none() {
-            submission_metadata.insert(
-                "cook_progress".to_string(),
-                serde_json::json!({
-                    "phase": "durable_identity",
-                    "updated_at": chrono::Utc::now().to_rfc3339(),
-                }),
-            );
-        }
         let observation = lifecycle_store.open_observation_initialized()?;
         let submission = observation
             .phase_timer(run_id)
@@ -347,8 +340,8 @@ fn materialize_cook_attempt_with_stores_and_runtime(
                     lifecycle_store,
                     plan,
                     run_id,
+                    handoff_cook_id,
                     execution_runner_id,
-                    submission_metadata,
                     mission_placement.as_ref(),
                     admit_runtime,
                 )
@@ -758,6 +751,21 @@ pub(crate) fn pre_execution_failure_report(
     error: Error,
     invocation_latest_run_id: Option<&str>,
 ) -> AgentTaskRunResult<AgentTaskCookReport> {
+    // The task's pull request merged or closed: nothing failed (#20363).
+    if let (Some(resolution), Some(run_id)) = (
+        super::cook_external_resolution::ExternalResolution::from_refusal(&error),
+        invocation_latest_run_id,
+    ) {
+        if let Ok(report) = super::cook_external_resolution::supersede(
+            stores,
+            cook_id.clone(),
+            run_id,
+            attempts.clone(),
+            &resolution,
+        ) {
+            return report;
+        }
+    }
     let post_provider = invocation_latest_run_id
         .is_some_and(|run_id| cook_attempt_reached_agent(stores.lifecycle, run_id));
     // A dispatch-boundary error (e.g. a Lab transport reporting only "exit
@@ -765,15 +773,9 @@ pub(crate) fn pre_execution_failure_report(
     // already carry the specific cause — the git command, its exit status,
     // and its stderr, for a `committed_harvest_*` reason code — report that
     // instead of the wrapper alone.
-    let task_pr_terminal = matches!(
-        error.code,
-        homeboy_core::ErrorCode::PrAlreadyMerged | homeboy_core::ErrorCode::PrClosed
-    );
     let admission_exhausted = error.code == homeboy_core::ErrorCode::CookAdmissionExhausted
         || super::cook_admission::lab_admission_wait_exhausted(&error.details);
-    let stop_reason = if task_pr_terminal {
-        error.message.clone()
-    } else {
+    let stop_reason = {
         let cause = if admission_exhausted {
             // The exhausted budget is the stop; the attempt still owns the
             // underlying refusal and its structured evidence.
@@ -828,7 +830,7 @@ pub(crate) fn pre_execution_failure_report(
     };
     report.value.terminal_failure_classification = if repair.is_some() {
         Some("environment".to_string())
-    } else if task_pr_terminal || admission_exhausted {
+    } else if admission_exhausted {
         Some(error.code.as_str().to_string())
     } else if post_provider {
         Some("controller_failure".to_string())
@@ -915,7 +917,7 @@ pub(crate) fn record_pre_execution_failure(
 pub(crate) fn terminal_executor_matches(
     aggregate: &crate::agent_task_scheduler::AgentTaskAggregate,
     plan: &AgentTaskPlan,
-    durable_provider_executions: Option<&Value>,
+    durable_provider_executions: &[ProviderExecutionEntry],
     follow_up: &AgentTaskExecutor,
 ) -> Option<bool> {
     let outcome = aggregate.selected_outcome().or_else(|| {
@@ -952,7 +954,7 @@ pub(crate) struct TerminalExecutorIdentity {
 pub(crate) fn terminal_executor_identity(
     outcome: &crate::agent_task::AgentTaskOutcome,
     plan: &AgentTaskPlan,
-    durable_provider_executions: Option<&Value>,
+    durable_provider_executions: &[ProviderExecutionEntry],
 ) -> Option<TerminalExecutorIdentity> {
     // Rotation evidence is the only persisted source with all three executor
     // fields after a provider swap. A durable execution ledger, when present,
@@ -972,7 +974,7 @@ pub(crate) fn terminal_executor_identity(
                 .or(attempt.attempted_model)
                 .or(attempt.model),
         };
-        if durable_provider_executions.is_some() {
+        if !durable_provider_executions.is_empty() {
             let durable = terminal_provider_execution(outcome, durable_provider_executions)?;
             return (durable.backend == terminal.backend && durable.model == terminal.model)
                 .then_some(terminal);
@@ -994,7 +996,7 @@ pub(crate) fn terminal_executor_identity(
                 .and_then(Value::as_str)
                 .map(str::to_string),
         };
-        if durable_provider_executions.is_some() {
+        if !durable_provider_executions.is_empty() {
             let durable = terminal_provider_execution(outcome, durable_provider_executions)?;
             return (durable.backend == terminal.backend && durable.model == terminal.model)
                 .then_some(terminal);
@@ -1017,69 +1019,22 @@ pub(crate) fn terminal_executor_identity(
         })
 }
 
-struct DurableTerminalExecution {
-    backend: String,
-    model: Option<String>,
-}
-
-fn terminal_provider_execution(
+fn terminal_provider_execution<'a>(
     outcome: &crate::agent_task::AgentTaskOutcome,
-    durable_provider_executions: Option<&Value>,
-) -> Option<DurableTerminalExecution> {
-    let executions = durable_provider_executions?.as_array()?;
-    let terminal_attempt = executions
+    durable_provider_executions: &'a [ProviderExecutionEntry],
+) -> Option<&'a ProviderExecutionEntry> {
+    // The ledger holds one entry per task and attempt, so the latest attempt
+    // that ran to an end names one executor.
+    durable_provider_executions
         .iter()
-        .filter(|execution| {
-            execution["task_id"] == outcome.task_id
-                && matches!(
-                    execution["state"].as_str(),
-                    Some(
-                        "succeeded"
-                            | "failed"
-                            | "cancelled"
-                            | "timed_out"
-                            | "candidate_recoverable"
-                    )
+        .filter(|entry| {
+            entry.task_id == outcome.task_id
+                && !matches!(
+                    entry.state,
+                    ProviderExecutionState::Running | ProviderExecutionState::AdmissionRefused
                 )
         })
-        .filter_map(|execution| {
-            execution["attempt"]
-                .as_u64()
-                .map(|attempt| (attempt, execution))
-        })
-        .max_by_key(|(attempt, _)| *attempt)?
-        .0;
-    let identities: Vec<_> = executions
-        .iter()
-        .filter(|execution| {
-            execution["task_id"] == outcome.task_id
-                && execution["attempt"].as_u64() == Some(terminal_attempt)
-                && matches!(
-                    execution["state"].as_str(),
-                    Some(
-                        "succeeded"
-                            | "failed"
-                            | "cancelled"
-                            | "timed_out"
-                            | "candidate_recoverable"
-                    )
-                )
-        })
-        .map(|execution| {
-            Some(DurableTerminalExecution {
-                backend: execution["backend"].as_str()?.to_string(),
-                model: execution["model"].as_str().map(str::to_string),
-            })
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let terminal = identities.first()?;
-    identities
-        .iter()
-        .all(|identity| identity.backend == terminal.backend && identity.model == terminal.model)
-        .then(|| DurableTerminalExecution {
-            backend: terminal.backend.clone(),
-            model: terminal.model.clone(),
-        })
+        .max_by_key(|entry| entry.attempt)
 }
 
 #[cfg(test)]
@@ -1121,10 +1076,7 @@ mod tests {
             .expect("materialize initial attempt");
 
             let record = lifecycle_store.read_record(run_id).expect("read attempt");
-            assert_eq!(
-                record.metadata["cook_progress"]["phase"],
-                "durable_identity"
-            );
+            assert_eq!(record.cook_progress_phase(), Some("durable_identity"));
             assert!(record.has_fresh_controller_pre_provider_heartbeat());
         });
     }
@@ -1219,9 +1171,12 @@ mod tests {
             lifecycle
                 .mutate_record(run_id, |record| {
                     record.set_state_for_test(RunExecutionState::Failed);
-                    record.metadata["provider_executions"] =
-                        serde_json::json!([{"state": "failed"}]);
                     true
+                })
+                .unwrap();
+            lifecycle
+                .rewrite_record_for_test(run_id, |record| {
+                    record.set_provider_execution_for_test(ProviderExecutionState::Failed)
                 })
                 .unwrap();
             let blocker =
@@ -1602,9 +1557,12 @@ mod tests {
 
         assert_eq!(left_record.run_id, run_id);
         assert_eq!(right_record.run_id, run_id);
-        assert_eq!(left_record.metadata["controller_runtime"]["store"], "left");
         assert_eq!(
-            right_record.metadata["controller_runtime"]["store"],
+            left_record.metadata()["controller_runtime"]["store"],
+            "left"
+        );
+        assert_eq!(
+            right_record.metadata()["controller_runtime"]["store"],
             "right"
         );
         assert_eq!(
@@ -1640,10 +1598,9 @@ mod tests {
                 )
                 .unwrap();
             store
-                .mutate_record(cook_id, |record| {
+                .rewrite_record_for_test(cook_id, |record| {
                     record.detached_handoff_for_test().admission =
                         agent_task_lifecycle::DetachedAdmission::PreSupervisor;
-                    true
                 })
                 .unwrap();
             agent_task_lifecycle::reserve_detached_cook_handoff_materialization_in_store(
@@ -1785,13 +1742,15 @@ mod tests {
             "right-plan"
         );
         assert_eq!(
-            left_lifecycle_store.read_record(run_id).unwrap().metadata["controller_runtime"]
+            left_lifecycle_store.read_record(run_id).unwrap().metadata()["controller_runtime"]
                 ["store"],
             "left"
         );
         assert_eq!(
-            right_lifecycle_store.read_record(run_id).unwrap().metadata["controller_runtime"]
-                ["store"],
+            right_lifecycle_store
+                .read_record(run_id)
+                .unwrap()
+                .metadata()["controller_runtime"]["store"],
             "right"
         );
         assert_eq!(
@@ -2317,7 +2276,7 @@ mod tests {
             );
             assert!(
                 record
-                    .metadata
+                    .metadata()
                     .get("execution_placement_decision")
                     .is_none(),
                 "{name}: the record metadata carries no copy"

@@ -189,7 +189,7 @@ mod tests {
                         expired_at: None,
                     }),
                 );
-                record.metadata = json!({});
+                *record.metadata_for_test() = json!({});
                 record.set_state_for_test(RunExecutionState::Running);
                 record
             };

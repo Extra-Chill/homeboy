@@ -363,7 +363,7 @@ use std::sync::LazyLock;
 
 use crate::component::{resolve_component_scope, Component, ScopeCommand};
 use crate::git::combined_release::{combined_release_covers, is_combined_release_subject};
-use crate::git::primitives::{get_component_path_prefix, get_git_root};
+use crate::git::primitives::{component_path_prefix_in, get_git_root};
 
 /// Matches a subject that is just a version number: "v0.2.3", "0.2.3"
 static BARE_VERSION_RE: LazyLock<Regex> =
@@ -927,7 +927,7 @@ pub fn get_component_changes_since_tag(
 ) -> Result<Vec<CommitInfo>> {
     let git_root =
         get_git_root(&component.local_path).unwrap_or_else(|_| component.local_path.clone());
-    let component_prefix = get_component_path_prefix(&component.local_path);
+    let component_prefix = component_path_prefix_in(&git_root, &component.local_path);
     let scope = resolve_component_scope(component, ScopeCommand::Release);
     let mut prefixes: Vec<String> = scope
         .include

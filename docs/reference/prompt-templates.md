@@ -1,10 +1,16 @@
 # Agent-task prompt templates
 
-Homeboy authors no agent-facing prose. A Cook attempt's model-visible
+A Cook attempt's model-visible
 instructions are the operator's prompt plus, when the operator declared one, the
 template for that attempt's purpose, rendered against structured Cook facts.
-With no template declared for a purpose, the model sees the operator's prompt
-unchanged and the facts stay available as request data.
+With no template declared for a purpose, the operator's prompt stands on its own
+and the facts stay available as request data.
+
+At launch, Homeboy places operator amendments directly after the task, then
+appends its own execution rules once to every attempt: search only
+the workspace, its declared inputs and installed toolchains, wait for background
+work by process id with an upper limit instead of polling `pgrep -f`, and leave
+the declared gates to Homeboy.
 
 Templates live in `agent_task.prompt_templates`, keyed by purpose. A value is
 inline text or a stored prompt reference (`prompt:<id>`, managed with
@@ -85,9 +91,20 @@ The previous attempt finished with no file changes. Gate results on the
 unchanged workspace: {{ inputs.cook_loop.failed_gates }}
 
 Build on what that attempt learned and deliver a committed change that
-completes the task above, with tests. When the task needs no change, declare
-a verified intentional no-change verdict.
+completes the task above, with tests. When the task needs no change, leave the
+checkout unchanged and add this to your `review_form` output:
+
+"no_change": { "verdict": "already_satisfied", "next_action": "what should happen next" }
+
+`verdict` is `already_satisfied`, `blocked` or `investigation_only`.
 ```
+
+Homeboy accepts `no_change` only when the checkout is clean at the revision the
+attempt started from, and records that revision itself. The Cook then ends
+without another attempt and without running gates. On a changed checkout the
+declaration is refused. On an attempt that starts from an earlier candidate it
+is ignored, because that candidate is still unpublished work. An attempt that
+changes nothing and declares nothing is retried.
 
 `review_form`:
 

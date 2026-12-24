@@ -5,6 +5,13 @@ use homeboy_lifecycle_contract::RunExecutionState;
 
 use homeboy_runner_contract::{WorkspaceClaim, WorkspaceIdentity, WorkspaceOwnerLease};
 
+mod acceptance;
+mod cook_index;
+mod sealed_fields;
+pub use acceptance::*;
+pub use cook_index::*;
+pub(crate) use sealed_fields::{advance_refusal, annotation_refusal};
+
 pub(crate) mod schemas {
     pub(crate) const RUN: &str = "homeboy/agent-task-run/v1";
     pub(crate) const RUN_ARTIFACTS: &str = "homeboy/agent-task-run-artifacts/v1";
@@ -52,24 +59,26 @@ pub struct ProviderActivitySnapshot {
     pub last_activity: String,
     pub last_activity_at: Option<chrono::DateTime<chrono::Utc>>,
     pub last_tool_call: Option<String>,
+    /// The longest-running tool call that has not finished.
+    pub tool_in_flight: Option<ToolCallInFlight>,
     pub tool_call_count: u64,
     pub turn_count: u64,
     pub files_changed: Option<usize>,
     pub phase_elapsed_ms: std::collections::BTreeMap<String, u64>,
 }
 
+/// Records when the call started, not its age: status works the age out when
+/// it is read, so it keeps growing while the provider is silent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallInFlight {
+    pub call: String,
+    pub started_at: chrono::DateTime<chrono::Utc>,
+}
+
 pub const AGENT_TASK_RECORD_HEALTH_SCHEMA: &str = "homeboy/agent-task-record-health/v1";
 pub const AGENT_TASK_LAB_RUNTIME_RECOVERY_SCHEMA: &str =
     "homeboy/agent-task-lab-runtime-recovery/v1";
 
-// Untyped run-record metadata keys for the controller's staleness projection.
-// Centralized so every read and write goes through one
-// name — a typo in any scattered string literal would otherwise silently break
-// staleness detection. (Step toward migrating these flags onto the typed
-// lifecycle state; for now this removes the string-drift hazard without
-// changing the on-disk format.)
-pub(crate) const METADATA_KEY_RECLAIMED_STALE_RUNNING: &str = "reclaimed_stale_running";
-pub(crate) const METADATA_KEY_CANCELLED_STALE_RUNNING: &str = "cancelled_stale_running";
 #[cfg(test)]
 pub(crate) fn record_execution_step_fixture(record: &mut AgentTaskRunRecord, cook_id: &str) {
     record.set_cook_id_for_test(cook_id);
@@ -312,12 +321,12 @@ pub struct AgentTaskRunRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifact_refs: Vec<AgentTaskArtifactRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub provider_handles: Vec<AgentTaskRunProviderHandle>,
+    provider_handles: Vec<AgentTaskRunProviderHandle>,
     /// Latest bounded observation of the active provider, independent of liveness.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_activity: Option<Box<ProviderActivitySnapshot>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub latest_executor_evidence: Option<AgentTaskLatestExecutorEvidence>,
+    latest_executor_evidence: Option<AgentTaskLatestExecutorEvidence>,
     #[serde(default)]
     pub lifecycle: RunLifecycleRecord,
     /// The controller's Lab handoff. It, the execution custody, detached
@@ -358,7 +367,17 @@ pub struct AgentTaskRunRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cook_continuation_deadline_seconds: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    submission: Option<Box<super::RunSubmission>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     cook_membership: Option<Box<super::CookMembership>>,
+    /// Delivery facts, artifacts and outcome of the attempt, and what its
+    /// publication recorded.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::agent_task_service::inline_only"
+    )]
+    cook_delivery: Option<Box<crate::agent_task_service::CookDeliveryRecord>>,
     /// The attempt index of the Cook whose alias resolved to this run. A view
     /// on returned records, never stored; exact run status leaves it unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -418,15 +437,15 @@ pub struct AgentTaskRunRecord {
     gate_replacement: Option<super::GateReplacement>,
     /// Accepted Lab gate jobs that can outlive their controller worker.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub(crate) owned_gate_jobs: std::collections::BTreeMap<String, OwnedGateJob>,
+    owned_gate_jobs: std::collections::BTreeMap<String, OwnedGateJob>,
     /// Controller-owned progress for an externally prepared candidate being
     /// verified against this durable cook run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub candidate_adoption: Option<AgentTaskCandidateAdoptionAttempt>,
+    candidate_adoption: Option<AgentTaskCandidateAdoptionAttempt>,
     /// `agent-task ship` decisions for this run's publication, appended before
     /// each side effect so a later landing run resumes from them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub landing_events: Vec<AgentTaskLandingEvent>,
+    landing_events: Vec<AgentTaskLandingEvent>,
     /// Owning run for `candidate_adoption` when status was resolved through a
     /// Cook alias. Exact run status leaves this unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -434,23 +453,59 @@ pub struct AgentTaskRunRecord {
     /// Independent acceptance is deliberately separate from provider, review,
     /// promotion, and gate state. It is the only acceptance authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub acceptance: Option<AgentTaskAcceptanceRecord>,
+    acceptance: Option<AgentTaskAcceptanceRecord>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::agent_task_service::inline_only"
+    )]
+    candidate_acceptance: Option<Box<super::CandidateAcceptance>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::agent_task_service::inline_only"
+    )]
+    terminal_evidence: Option<Box<super::TerminalEvidence>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::agent_task_service::inline_only"
+    )]
+    materialization: Option<Box<super::Materialization>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::agent_task_service::inline_only"
+    )]
+    controller_record: Option<Box<super::ControllerRecord>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::agent_task_service::inline_only"
+    )]
+    cook_progress: Option<Box<super::cook_progress::RecordedCookProgress>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::agent_task_service::inline_only"
+    )]
+    pub(super) provider_executions: Option<Box<super::provider_ledger::ProviderExecutionLedger>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_identity: Option<WorkspaceIdentity>,
+    workspace_identity: Option<WorkspaceIdentity>,
     #[serde(default)]
     pub workspace_lifecycle_revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_owner_lease: Option<WorkspaceOwnerLease>,
+    workspace_owner_lease: Option<WorkspaceOwnerLease>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_claim: Option<WorkspaceClaim>,
-    #[serde(default, skip_serializing_if = "Value::is_null")]
-    pub metadata: Value,
+    workspace_claim: Option<WorkspaceClaim>,
+    #[serde(default, skip_serializing_if = "super::RunAnnotations::is_null")]
+    pub(super) metadata: super::RunAnnotations,
     /// Opt-in self-review evidence for this run's candidate (#19588).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub self_review: Option<crate::agent_task_self_review::AgentTaskSelfReview>,
+    self_review: Option<crate::agent_task_self_review::AgentTaskSelfReview>,
     /// The latest Homeboy-harvested candidate commit of this run (#16303).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub candidate: Option<crate::agent_task::AgentTaskCandidate>,
+    candidate: Option<crate::agent_task::AgentTaskCandidate>,
     /// The bounded terminal projection of this run's runner job (#20498);
     /// read through [`Self::runner_job_terminal`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -505,122 +560,6 @@ pub struct AgentTaskAcceptanceRequirement {
     pub policy: String,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentTaskAcceptanceVerdict {
-    Pending,
-    Accepted,
-    Rejected,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AgentTaskAcceptanceRecord {
-    pub requirement: AgentTaskAcceptanceRequirement,
-    pub verdict: AgentTaskAcceptanceVerdict,
-    /// Exact promoted content accepted by the authority. A commit SHA alone is
-    /// insufficient because a dirty worktree can change without moving HEAD.
-    pub candidate: crate::agent_task_promotion::AgentTaskCandidateFingerprint,
-    pub base_sha: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub actor: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recorded_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider_ref: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub verifier: Option<super::acceptance_verifier::AgentTaskAcceptanceVerifierProvenance>,
-    /// The complete signed authority response. This is the canonical durable
-    /// attestation used to revalidate acceptance after a controller restart.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attestation: Option<super::acceptance_verifier::AgentTaskAcceptanceAttestation>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signature: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub evidence_refs: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub history: Vec<AgentTaskAcceptanceHistory>,
-    /// A rejection permits exactly one explicit repair continuation for this
-    /// candidate. A changed candidate invalidates the verdict and resets it.
-    #[serde(default)]
-    pub repair_attempts: u8,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AgentTaskAcceptanceHistory {
-    pub verdict: AgentTaskAcceptanceVerdict,
-    pub candidate: crate::agent_task_promotion::AgentTaskCandidateFingerprint,
-    pub base_sha: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub actor: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recorded_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider_ref: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub verifier: Option<super::acceptance_verifier::AgentTaskAcceptanceVerifierProvenance>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attestation: Option<super::acceptance_verifier::AgentTaskAcceptanceAttestation>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signature: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub evidence_refs: Vec<String>,
-}
-
-impl AgentTaskAcceptanceRecord {
-    pub(crate) fn pending(
-        requirement: AgentTaskAcceptanceRequirement,
-        candidate: crate::agent_task_promotion::AgentTaskCandidateFingerprint,
-        base_sha: String,
-    ) -> Self {
-        Self {
-            requirement,
-            verdict: AgentTaskAcceptanceVerdict::Pending,
-            candidate,
-            base_sha,
-            actor: None,
-            recorded_at: None,
-            provider_ref: None,
-            verifier: None,
-            attestation: None,
-            signature: None,
-            key_id: None,
-            evidence_refs: Vec::new(),
-            history: Vec::new(),
-            repair_attempts: 0,
-        }
-    }
-
-    pub(crate) fn matches_candidate(
-        &self,
-        candidate: &crate::agent_task_promotion::AgentTaskCandidateFingerprint,
-        base_sha: &str,
-    ) -> bool {
-        &self.candidate == candidate && self.base_sha == base_sha
-    }
-
-    pub(crate) fn archive(&mut self) {
-        if self.verdict != AgentTaskAcceptanceVerdict::Pending {
-            self.history.push(AgentTaskAcceptanceHistory {
-                verdict: self.verdict,
-                candidate: self.candidate.clone(),
-                base_sha: self.base_sha.clone(),
-                actor: self.actor.clone(),
-                recorded_at: self.recorded_at.clone(),
-                provider_ref: self.provider_ref.clone(),
-                verifier: self.verifier.clone(),
-                attestation: self.attestation.clone(),
-                signature: self.signature.clone(),
-                key_id: self.key_id.clone(),
-                evidence_refs: self.evidence_refs.clone(),
-            });
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentTaskCandidateAdoptionAttempt {
     pub candidate_sha: String,
@@ -649,6 +588,8 @@ pub struct AgentTaskCandidateAdoptionAttempt {
     pub terminal_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_requested_at: Option<String>,
     /// Durable controller outcome for idempotent adoption replay. A completed
     /// adoption can legitimately be non-green when remediation was blocked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -708,6 +649,9 @@ pub(crate) struct RunnerObservation {
     pub(crate) disconnected: bool,
     pub(crate) execution: Option<homeboy_core::runner_execution_envelope::RunnerExecutionRecord>,
     pub(crate) synchronization: Option<RunnerSynchronization>,
+    /// Sealed, unlike the fields above: see [`super::ProviderExecution`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider_execution: Option<Box<super::ProviderExecution>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -770,46 +714,6 @@ pub(crate) enum AgentTaskLabHandoffState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AgentTaskCookIndex {
-    #[serde(default = "cook_index_schema")]
-    pub schema: String,
-    pub cook_id: String,
-    pub latest_run_id: String,
-    /// The latest completed attempt with controller-validated canonical patch
-    /// bytes. Unlike `latest_run_id`, empty retries never replace this.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub latest_substantive_candidate: Option<AgentTaskCookLatestSubstantiveCandidate>,
-    /// Mission-level cancellation is durable authority over later Cook attempt
-    /// admission and completion projection.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cancellation_fence: Option<Value>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub attempts: Vec<AgentTaskCookIndexAttempt>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AgentTaskCookLatestSubstantiveCandidate {
-    pub schema: String,
-    pub run_id: String,
-    pub attempt: u32,
-    pub task_id: String,
-    pub candidate: crate::agent_task::AgentTaskCandidate,
-    pub integrity: Value,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub promotion_provenance: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub destination_provenance: Option<Value>,
-    pub recorded_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AgentTaskCookIndexAttempt {
-    pub attempt: u32,
-    pub run_id: String,
-    pub recorded_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct OwnedGateJob {
     pub runner_id: String,
     pub child_run_id: String,
@@ -817,10 +721,6 @@ pub(crate) struct OwnedGateJob {
 
 fn is_zero_revision(revision: &u64) -> bool {
     *revision == 0
-}
-
-fn cook_index_schema() -> String {
-    schemas::COOK_INDEX.to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -884,17 +784,85 @@ pub(crate) const CONTROLLER_PRE_PROVIDER_PHASES: &[&str] = &[
     "in_flight",
 ];
 
+/// A reader, a mutator only a typed transition can call, and a test setter for
+/// each sealed field stored as it is read.
+macro_rules! sealed_accessors {
+    ($($(#[$doc:meta])* $field:ident.$read:ident() -> $out:ty,
+        $field_mut:ident, $for_test:ident: $stored:ty;)*) => {
+        impl AgentTaskRunRecord {
+            $(
+                $(#[$doc])*
+                pub fn $field(&self) -> $out {
+                    self.$field.$read()
+                }
+
+                pub(crate) fn $field_mut(&mut self, _: &SealedWrite) -> &mut $stored {
+                    &mut self.$field
+                }
+
+                #[cfg(any(test, feature = "test-support"))]
+                pub fn $for_test(&mut self) -> &mut $stored {
+                    &mut self.$field
+                }
+            )*
+        }
+    };
+}
+
+sealed_accessors! {
+    provider_handles.as_slice() -> &[AgentTaskRunProviderHandle],
+        provider_handles_mut, provider_handles_for_test: Vec<AgentTaskRunProviderHandle>;
+    latest_executor_evidence.as_ref() -> Option<&AgentTaskLatestExecutorEvidence>,
+        latest_executor_evidence_mut, latest_executor_evidence_for_test:
+        Option<AgentTaskLatestExecutorEvidence>;
+    candidate_adoption.as_ref() -> Option<&AgentTaskCandidateAdoptionAttempt>,
+        candidate_adoption_mut, candidate_adoption_for_test:
+        Option<AgentTaskCandidateAdoptionAttempt>;
+    landing_events.as_slice() -> &[AgentTaskLandingEvent],
+        landing_events_mut, landing_events_for_test: Vec<AgentTaskLandingEvent>;
+    acceptance.as_ref() -> Option<&AgentTaskAcceptanceRecord>,
+        acceptance_mut, acceptance_for_test: Option<AgentTaskAcceptanceRecord>;
+    workspace_identity.as_ref() -> Option<&WorkspaceIdentity>,
+        workspace_identity_mut, workspace_identity_for_test: Option<WorkspaceIdentity>;
+    workspace_owner_lease.as_ref() -> Option<&WorkspaceOwnerLease>,
+        workspace_owner_lease_mut, workspace_owner_lease_for_test: Option<WorkspaceOwnerLease>;
+    self_review.as_ref() -> Option<&crate::agent_task_self_review::AgentTaskSelfReview>,
+        self_review_mut, self_review_for_test:
+        Option<crate::agent_task_self_review::AgentTaskSelfReview>;
+    candidate.as_ref() -> Option<&crate::agent_task::AgentTaskCandidate>,
+        candidate_mut, candidate_for_test: Option<crate::agent_task::AgentTaskCandidate>;
+}
+
 impl AgentTaskRunRecord {
-    /// Provider executions this run consumed. Keep refused reservations in the
-    /// ledger for exactly-once dispatch, but do not charge them as executions.
-    pub fn provider_executions_consumed(&self) -> u64 {
-        self.metadata
-            .get("provider_executions")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|execution| execution["state"] != "admission_refused")
-            .count() as u64
+    /// The claim held on the run's workspace. No build writes one; older
+    /// records can carry it.
+    pub fn workspace_claim(&self) -> Option<&WorkspaceClaim> {
+        self.workspace_claim.as_ref()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn workspace_claim_for_test(&mut self) -> &mut Option<WorkspaceClaim> {
+        &mut self.workspace_claim
+    }
+
+    pub(crate) fn owned_gate_jobs(&self) -> &std::collections::BTreeMap<String, OwnedGateJob> {
+        &self.owned_gate_jobs
+    }
+
+    pub(crate) fn owned_gate_jobs_mut(
+        &mut self,
+        _: &SealedWrite,
+    ) -> &mut std::collections::BTreeMap<String, OwnedGateJob> {
+        &mut self.owned_gate_jobs
+    }
+
+    /// Show `adoption` on a copy that is read, not committed: the store refuses
+    /// this change outside a transition that owns the adoption.
+    pub(crate) fn project_candidate_adoption(
+        &mut self,
+        adoption: Option<AgentTaskCandidateAdoptionAttempt>,
+    ) {
+        self.candidate_adoption = adoption;
     }
 
     /// A freshly submitted run: `Queued`, never committed (revision `0`), with
@@ -942,7 +910,9 @@ impl AgentTaskRunRecord {
             cook_baseline: None,
             retry_lineage: None,
             cook_continuation_deadline_seconds: None,
+            submission: None,
             cook_membership: None,
+            cook_delivery: None,
             cook_index: None,
             cook_declaration: None,
             execution_placement_decision: None,
@@ -958,11 +928,17 @@ impl AgentTaskRunRecord {
             landing_events: Vec::new(),
             adoption_run_id: None,
             acceptance: None,
+            candidate_acceptance: None,
+            terminal_evidence: None,
+            materialization: None,
+            controller_record: None,
+            cook_progress: None,
+            provider_executions: None,
             workspace_identity: None,
             workspace_lifecycle_revision: 0,
             workspace_owner_lease: None,
             workspace_claim: None,
-            metadata: Value::Null,
+            metadata: Default::default(),
             self_review: None,
             candidate: None,
             read_base: RecordReadBase::default(),
@@ -971,16 +947,18 @@ impl AgentTaskRunRecord {
         }
     }
 
-    /// A run submitted with its detached Cook admission, the only way a new
-    /// record starts out holding one.
+    /// A run with what its submission bound and its detached Cook admission,
+    /// the only way a new record starts out holding either.
     pub(crate) fn new_submission(
         run_id: impl Into<String>,
         plan_id: impl Into<String>,
         plan_path: impl Into<String>,
         submitted_at: impl Into<String>,
+        submission: super::RunSubmission,
         detached_handoff: Option<DetachedHandoff>,
     ) -> Self {
         Self {
+            submission: Some(Box::new(submission)),
             detached_handoff,
             ..Self::new_queued(run_id, plan_id, plan_path, submitted_at)
         }
@@ -988,11 +966,11 @@ impl AgentTaskRunRecord {
 
     /// Derive the terminal outcome from the current execution and delivery facts.
     pub fn terminal_outcome(&self) -> Option<CookTerminalOutcome> {
-        use crate::agent_task_service::{CookDelivery, CookDeliveryBlockerCode};
+        use crate::agent_task_service::CookDeliveryBlockerCode;
         if !self.lifecycle.execution.state.is_terminal() {
             return None;
         }
-        let delivery = CookDelivery::from_run_metadata(&self.metadata);
+        let delivery = self.cook_delivery().delivery();
         let refused_gate = delivery.as_ref().and_then(|delivery| {
             delivery
                 .gates
@@ -1150,7 +1128,6 @@ impl AgentTaskRunRecord {
     /// ownership once the runner's live-job view is authoritatively idle.
     pub(crate) fn is_ownerless_zero_artifact_queued_runner_record(&self) -> bool {
         self.lifecycle.execution.state == RunExecutionState::Queued
-            && self.runner_id().is_some()
             && self.runner_job_id().is_some()
             && self.lab_handoff.is_none()
             && self.run_owner(RunOwnerRole::Runner).is_none()
@@ -1161,10 +1138,7 @@ impl AgentTaskRunRecord {
             && self.provider_handles.is_empty()
             && self.latest_executor_evidence.is_none()
             && self.candidate_adoption.is_none()
-            && self
-                .metadata
-                .get("provider_executions")
-                .is_none_or(|value| value.as_array().is_some_and(Vec::is_empty))
+            && self.provider_executions().is_empty()
     }
 
     /// Ownerless queued runner residue whose runner has already proved zero live
@@ -1177,14 +1151,6 @@ impl AgentTaskRunRecord {
     }
 
     pub(crate) fn lab_handoff_validation_error(&self) -> Option<&'static str> {
-        if self.lab_handoff.is_none()
-            && self
-                .metadata
-                .get("handoff_acceptance")
-                .is_some_and(|value| !value.is_null())
-        {
-            return Some("Lab acceptance metadata has no typed handoff authority");
-        }
         self.lab_handoff
             .as_ref()
             .and_then(AgentTaskLabHandoff::validation_error)
@@ -1204,15 +1170,7 @@ impl AgentTaskRunRecord {
 
     pub(crate) fn record_runner_metadata(&mut self, write: &SealedWrite, reclaimed_stale: bool) {
         self.hand_run_owner_to_current_process(write, super::RunOwnerRole::Runner);
-        let metadata = self.ensure_metadata_object();
-        if reclaimed_stale {
-            metadata.insert(
-                METADATA_KEY_RECLAIMED_STALE_RUNNING.to_string(),
-                json!(true),
-            );
-        } else {
-            metadata.remove(METADATA_KEY_RECLAIMED_STALE_RUNNING);
-        }
+        self.runner_phase_mut(write).reclaimed_stale_running = reclaimed_stale;
     }
 
     /// A controller cannot infer progress from a runner connection that is no
@@ -1245,7 +1203,13 @@ impl AgentTaskRunRecord {
     pub(crate) fn resource_guard_stop(&self) -> Option<homeboy_runner_contract::ResourceGuardStop> {
         self.runner_phase()
             .resource_guard_stop()
-            .or_else(|| homeboy_runner_contract::find_resource_guard_stop(&self.metadata))
+            .or_else(|| {
+                self.terminal_evidence()
+                    .recovered_controller_disconnect
+                    .as_ref()
+                    .and_then(homeboy_runner_contract::find_resource_guard_stop)
+            })
+            .or_else(|| homeboy_runner_contract::find_resource_guard_stop(self.metadata()))
     }
 
     pub(crate) fn runner_phase_mut(&mut self, _: &SealedWrite) -> &mut super::RunnerPhase {
@@ -1260,8 +1224,253 @@ impl AgentTaskRunRecord {
     /// Drop the recorded pre-execution failure once later evidence replaces it.
     pub(crate) fn retire_pre_execution_failure(&mut self, write: &SealedWrite) -> Option<Value> {
         let failure = self.runner_phase_mut(write).pre_execution_failure.take();
-        crate::agent_task_service::CookOutcome::retire_pre_execution_failure(&mut self.metadata);
+        self.retire_pre_execution_outcome(write);
         failure
+    }
+
+    /// Retire the Cook outcome a pre-execution failure recorded once that
+    /// failure no longer describes the run.
+    pub(crate) fn retire_pre_execution_outcome(&mut self, write: &SealedWrite) {
+        if self.cook_delivery().reports_pre_execution_failure() {
+            self.cook_delivery_mut(write).write_outcome(None);
+        }
+    }
+
+    /// The run's delivery; empty when none is recorded.
+    pub fn cook_delivery(&self) -> &crate::agent_task_service::CookDeliveryRecord {
+        static EMPTY: std::sync::OnceLock<crate::agent_task_service::CookDeliveryRecord> =
+            std::sync::OnceLock::new();
+        self.cook_delivery
+            .as_deref()
+            .unwrap_or_else(|| EMPTY.get_or_init(Default::default))
+    }
+
+    /// Keep the delivery this store recorded when a record imported from another
+    /// store carries none of its own.
+    pub(crate) fn keep_cook_delivery_from(&mut self, _: &SealedWrite, stored: Option<&Self>) {
+        if self.cook_delivery.is_none() {
+            self.cook_delivery = stored.and_then(|stored| stored.cook_delivery.clone());
+        }
+    }
+
+    /// What accepting the run's candidate depends on; empty when nothing is
+    /// recorded.
+    pub fn candidate_acceptance(&self) -> &super::CandidateAcceptance {
+        static EMPTY: std::sync::OnceLock<super::CandidateAcceptance> = std::sync::OnceLock::new();
+        self.candidate_acceptance
+            .as_deref()
+            .unwrap_or_else(|| EMPTY.get_or_init(Default::default))
+    }
+
+    pub(crate) fn candidate_acceptance_mut(
+        &mut self,
+        _: &SealedWrite,
+    ) -> &mut super::CandidateAcceptance {
+        self.candidate_acceptance.get_or_insert_with(Box::default)
+    }
+
+    /// Keep what this store recorded when a record imported from another store
+    /// replaces it.
+    pub(crate) fn keep_candidate_acceptance_from(
+        &mut self,
+        _: &SealedWrite,
+        stored: Option<&Self>,
+    ) {
+        if let Some(stored) = stored.and_then(|stored| stored.candidate_acceptance.clone()) {
+            self.candidate_acceptance = Some(stored);
+        }
+    }
+
+    pub(crate) fn has_candidate_acceptance(&self) -> bool {
+        self.candidate_acceptance.is_some()
+    }
+
+    /// What ending or recovering the run left behind; empty when nothing is
+    /// recorded.
+    pub fn terminal_evidence(&self) -> &super::TerminalEvidence {
+        static EMPTY: std::sync::OnceLock<super::TerminalEvidence> = std::sync::OnceLock::new();
+        self.terminal_evidence
+            .as_deref()
+            .unwrap_or_else(|| EMPTY.get_or_init(Default::default))
+    }
+
+    pub(crate) fn terminal_evidence_mut(
+        &mut self,
+        _: &SealedWrite,
+    ) -> &mut super::TerminalEvidence {
+        self.terminal_evidence.get_or_insert_with(Box::default)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn terminal_evidence_for_test(&mut self) -> &mut super::TerminalEvidence {
+        self.terminal_evidence_mut(&SealedWrite::for_test())
+    }
+
+    /// Replace `stored`'s evidence with this record's own, recording an empty
+    /// one when it has none.
+    pub(crate) fn replace_terminal_evidence_of(&mut self, _: &SealedWrite, stored: Option<&Self>) {
+        if stored.is_some_and(Self::has_terminal_evidence) {
+            self.terminal_evidence.get_or_insert_with(Box::default);
+        }
+    }
+
+    pub(crate) fn has_terminal_evidence(&self) -> bool {
+        self.terminal_evidence.is_some()
+    }
+
+    /// Where the run's source and services were placed; empty when nothing is
+    /// recorded.
+    pub fn materialization(&self) -> &super::Materialization {
+        static EMPTY: std::sync::OnceLock<super::Materialization> = std::sync::OnceLock::new();
+        self.materialization
+            .as_deref()
+            .unwrap_or_else(|| EMPTY.get_or_init(Default::default))
+    }
+
+    pub(crate) fn materialization_mut(&mut self, _: &SealedWrite) -> &mut super::Materialization {
+        self.materialization.get_or_insert_with(Box::default)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn materialization_for_test(&mut self) -> &mut super::Materialization {
+        self.materialization_mut(&SealedWrite::for_test())
+    }
+
+    /// Replace `stored`'s materialization with this record's own, recording an
+    /// empty one when it has none.
+    pub(crate) fn replace_materialization_of(&mut self, _: &SealedWrite, stored: Option<&Self>) {
+        if stored.is_some_and(Self::has_materialization) {
+            self.materialization.get_or_insert_with(Box::default);
+        }
+    }
+
+    pub(crate) fn has_materialization(&self) -> bool {
+        self.materialization.is_some()
+    }
+
+    /// What the controller recorded about the run; empty when nothing is.
+    pub fn controller_record(&self) -> &super::ControllerRecord {
+        static EMPTY: std::sync::OnceLock<super::ControllerRecord> = std::sync::OnceLock::new();
+        self.controller_record
+            .as_deref()
+            .unwrap_or_else(|| EMPTY.get_or_init(Default::default))
+    }
+
+    /// The controller failure that keeps this run from succeeding.
+    pub fn controller_failure(&self) -> Option<&super::CookControllerFailure> {
+        self.controller_record().failure.as_ref()
+    }
+
+    pub(crate) fn controller_record_mut(
+        &mut self,
+        _: &SealedWrite,
+    ) -> &mut super::ControllerRecord {
+        self.controller_record.get_or_insert_with(Box::default)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn controller_record_for_test(&mut self) -> &mut super::ControllerRecord {
+        self.controller_record_mut(&SealedWrite::for_test())
+    }
+
+    /// Replace `stored`'s controller record with this record's own, recording
+    /// an empty one when it has none.
+    pub(crate) fn replace_controller_record_of(&mut self, _: &SealedWrite, stored: Option<&Self>) {
+        if stored.is_some_and(Self::has_controller_record) {
+            self.controller_record.get_or_insert_with(Box::default);
+        }
+    }
+
+    pub(crate) fn has_controller_record(&self) -> bool {
+        self.controller_record.is_some()
+    }
+
+    /// Keep who asked for `stored`, refusing another caller.
+    pub(crate) fn keep_client_from(&mut self, write: &SealedWrite, stored: &Self) -> Result<()> {
+        let Some(client) = &stored.controller_record().client else {
+            return Ok(());
+        };
+        let run_id = self.run_id.clone();
+        self.controller_record_mut(write)
+            .client
+            .get_or_insert_with(Default::default)
+            .keep(client, &run_id)
+    }
+
+    /// What the Cook's controller last reported, if it still applies.
+    pub fn cook_progress(&self) -> Option<&super::CookProgress> {
+        self.cook_progress.as_deref()?.current.as_ref()
+    }
+
+    pub fn cook_progress_phase(&self) -> Option<&str> {
+        self.cook_progress().map(|progress| progress.phase.as_str())
+    }
+
+    pub(crate) fn set_cook_progress(
+        &mut self,
+        _: &SealedWrite,
+        progress: Option<super::CookProgress>,
+    ) {
+        self.cook_progress.get_or_insert_with(Box::default).current = progress;
+    }
+
+    /// The recorded progress, starting an empty one that was just updated.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn cook_progress_for_test(&mut self) -> &mut super::CookProgress {
+        self.cook_progress
+            .get_or_insert_with(Box::default)
+            .current
+            .get_or_insert_with(|| super::CookProgress::at_phase(""))
+    }
+
+    /// Keep `stored`'s Cook progress where this record reports none.
+    pub(crate) fn keep_cook_progress_from(&mut self, _: &SealedWrite, stored: Option<&Self>) {
+        if self.cook_progress().is_none() {
+            self.cook_progress = stored.and_then(|stored| stored.cook_progress.clone());
+        }
+    }
+
+    pub(crate) fn has_cook_progress(&self) -> bool {
+        self.cook_progress.is_some()
+    }
+
+    pub(crate) fn has_cook_delivery(&self) -> bool {
+        self.cook_delivery.is_some()
+    }
+
+    /// Load the promotion report this copy of the record holds only by
+    /// reference, from the artifact root of the store it was read from.
+    pub(crate) fn resolve_promotion_payload(&mut self, root: &std::path::Path) -> Result<()> {
+        if let Some(promotion) = self
+            .cook_delivery
+            .as_deref_mut()
+            .and_then(|delivery| delivery.artifacts_mut().promotion.as_mut())
+        {
+            *promotion =
+                homeboy_core::observation::store::metadata_payloads::resolve_metadata_payload(
+                    promotion, root,
+                )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn cook_delivery_mut(
+        &mut self,
+        _: &SealedWrite,
+    ) -> &mut crate::agent_task_service::CookDeliveryRecord {
+        self.cook_delivery.get_or_insert_with(Box::default)
+    }
+
+    /// Replace the run's delivery with its stored JSON form.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_cook_delivery_for_test(&mut self, delivery: Value) {
+        *self.cook_delivery_for_test() =
+            serde_json::from_value(delivery).expect("Cook delivery record");
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn cook_delivery_for_test(&mut self) -> &mut crate::agent_task_service::CookDeliveryRecord {
+        self.cook_delivery_mut(&SealedWrite::for_test())
     }
 
     /// Whether the controller is materializing the run's source checkout.
@@ -1272,6 +1481,12 @@ impl AgentTaskRunRecord {
     pub(crate) fn owner_process_is_running(&self) -> bool {
         self.run_owner(RunOwnerRole::Runner)
             .is_some_and(|owner| owner.liveness() == OwnerLiveness::Live)
+    }
+
+    /// Whether this `Running` record's owner process still lives; `None` when
+    /// the record is not running. A dead owner makes the run reclaimable.
+    pub(crate) fn running_owner_is_live(&self) -> Option<bool> {
+        (self.state() == RunExecutionState::Running).then(|| self.owner_process_is_running())
     }
 
     /// Durable step custody replaces the caller's expiring retry lease.
@@ -1362,7 +1577,7 @@ impl AgentTaskRunRecord {
         self.cook_declaration
     }
 
-    pub(crate) fn set_cook_continuation_deadline_seconds(&mut self, seconds: u64) {
+    pub(crate) fn set_cook_continuation_deadline_seconds(&mut self, _: &SealedWrite, seconds: u64) {
         self.cook_continuation_deadline_seconds = Some(seconds);
     }
 
@@ -1372,7 +1587,11 @@ impl AgentTaskRunRecord {
             .unwrap_or(super::DEFAULT_COOK_CONTINUATION_DEADLINE_SECONDS)
     }
 
-    pub(crate) fn set_cook_declaration(&mut self, declaration: Option<CookDeclaration>) {
+    pub(crate) fn set_cook_declaration(
+        &mut self,
+        _: &SealedWrite,
+        declaration: Option<CookDeclaration>,
+    ) {
         self.cook_declaration = declaration;
     }
 
@@ -1697,10 +1916,6 @@ impl AgentTaskRunRecord {
         &mut self.replacement_gate_execution
     }
 
-    pub(crate) fn execution_custody(&self) -> Option<&ExecutionCustody> {
-        self.execution_custody.as_ref()
-    }
-
     /// The execution step's scheduling intents and receipts.
     pub fn execution_step(&self) -> &super::ExecutionStepState {
         static EMPTY: std::sync::OnceLock<super::ExecutionStepState> = std::sync::OnceLock::new();
@@ -1761,9 +1976,10 @@ impl AgentTaskRunRecord {
     /// continuation on a record about to replace it. Only a typed transition
     /// changes those, so a replacement that is not one carries them forward.
     pub(crate) fn keep_sealed_state_from(&mut self, write: &SealedWrite, stored: Option<&Self>) {
-        // Membership names the run rather than its custody, so an import that
-        // creates the record keeps the membership it arrived with.
+        // Submission and membership name the run rather than its custody, so
+        // an import that creates the record keeps those it arrived with.
         if let Some(stored) = stored {
+            self.submission = stored.submission.clone();
             self.cook_membership = stored.cook_membership.clone();
         }
         self.runner_binding = stored.and_then(|stored| stored.runner_binding.clone());
@@ -1826,12 +2042,26 @@ impl AgentTaskRunRecord {
         if existing.cook_membership.is_some() {
             self.cook_membership = existing.cook_membership.clone();
         }
+        self.cook_declaration = existing.cook_declaration;
         if existing.retry_lineage.is_some() {
             self.retry_lineage = existing.retry_lineage.clone();
         }
         if keep_lab_handoff {
             self.lab_handoff = existing.lab_handoff.clone();
         }
+        // The new execution has delivered nothing yet.
+        if existing.cook_delivery.is_some() {
+            self.cook_delivery = Some(Box::default());
+        }
+        // Nor has its candidate been accepted, preserved or dispatched.
+        if existing.candidate_acceptance.is_some() {
+            self.candidate_acceptance = Some(Box::default());
+        }
+        self.replace_terminal_evidence_of(write, Some(existing));
+        self.replace_materialization_of(write, Some(existing));
+        self.replace_controller_record_of(write, Some(existing));
+        self.replace_provider_execution_of(write, Some(existing));
+        self.replace_provider_executions_of(write, Some(existing));
     }
 
     pub fn cook_workspace_binding(&self) -> Option<&super::CookWorkspaceBinding> {
@@ -1853,6 +2083,29 @@ impl AgentTaskRunRecord {
     #[cfg(test)]
     pub(crate) fn set_cook_baseline_for_test(&mut self, baseline: Option<super::CookBaseline>) {
         self.cook_baseline = baseline.map(Box::new);
+    }
+
+    /// What the run's submission bound to it.
+    pub fn submission(&self) -> Option<&super::RunSubmission> {
+        self.submission.as_deref()
+    }
+
+    /// The component the run's Cook admission resolved its repository to.
+    pub fn repository_component(&self) -> Option<&super::CookRepositoryComponent> {
+        self.submission()?.repository.as_ref()
+    }
+
+    pub(crate) fn set_submission(
+        &mut self,
+        _: &SealedWrite,
+        submission: Option<super::RunSubmission>,
+    ) {
+        self.submission = submission.map(Box::new);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn submission_for_test(&mut self) -> &mut super::RunSubmission {
+        self.submission.get_or_insert_with(Default::default)
     }
 
     pub fn cook_membership(&self) -> Option<&super::CookMembership> {
@@ -1930,14 +2183,6 @@ impl AgentTaskRunRecord {
         self.cook_workspace_binding()?
             .superseded_by_active_cook
             .as_ref()
-    }
-
-    pub(crate) fn set_cook_workspace_binding(
-        &mut self,
-        _: &SealedWrite,
-        binding: Option<super::CookWorkspaceBinding>,
-    ) {
-        self.cook_workspace_binding = binding.map(Box::new);
     }
 
     pub(crate) fn cook_workspace_binding_mut(
@@ -2049,10 +2294,8 @@ impl AgentTaskRunRecord {
 
     /// The controller job that owns this attempt's Lab staging, if any.
     pub fn lab_staging_controller_job_id(&self) -> Option<&str> {
-        self.metadata
-            .get("lab_staging_controller_job_id")
-            .and_then(Value::as_str)
-            .filter(|value| !value.trim().is_empty())
+        let staging = self.controller_record().staging_job.as_ref()?;
+        Some(&staging.job_id)
     }
 
     /// Whether a runner job or a controller staging job owns execution. Such
@@ -2093,13 +2336,30 @@ impl AgentTaskRunRecord {
         if !super::cook_run_state::reads_stale(self) {
             return None;
         }
-        Some(if self.runner_job_id().is_some() {
-            RunnerJobObservation::HeartbeatStale.reason()
+        Some(self.missing_owner_reason())
+    }
+
+    /// Why a record no live owner is proven for reads as stale, whatever its
+    /// execution state.
+    pub(crate) fn stale_reason(&self) -> &'static str {
+        self.stale_running_reason()
+            .unwrap_or_else(|| self.missing_owner_reason())
+    }
+
+    /// A read does not consult the runner's job state, so for a runner job it
+    /// names only an aged heartbeat or that nothing was verified.
+    fn missing_owner_reason(&self) -> &'static str {
+        if self.runner_job_id().is_some() {
+            if self.has_fresh_update() {
+                RunnerJobObservation::Unverifiable.reason()
+            } else {
+                RunnerJobObservation::HeartbeatStale.reason()
+            }
         } else if self.owner_pid().is_some() {
             "owner_process_not_running"
         } else {
             "missing_runner_pid"
-        })
+        }
     }
 
     /// Whether the last runner probe recorded the runner as disconnected.
@@ -2141,16 +2401,75 @@ impl AgentTaskRunRecord {
         self.remote_run_id.as_deref()
     }
 
-    pub(crate) fn clear_runner_transport(&mut self) {
+    pub(crate) fn clear_runner_transport(&mut self, _: &SealedWrite) {
         self.remote_workspace = None;
-        self.runner_observation = None;
+        // What was recorded about the provider outlives the transport.
+        self.runner_observation = self
+            .runner_observation
+            .take()
+            .and_then(|observation| observation.provider_execution)
+            .map(|execution| {
+                Box::new(RunnerObservation {
+                    provider_execution: Some(execution),
+                    ..Default::default()
+                })
+            });
     }
 
-    pub(crate) fn set_remote_workspace(&mut self, workspace: &str) {
+    /// What is recorded about the provider execution; empty when nothing is.
+    pub fn provider_execution(&self) -> &super::ProviderExecution {
+        static EMPTY: std::sync::OnceLock<super::ProviderExecution> = std::sync::OnceLock::new();
+        self.runner_observation
+            .as_ref()
+            .and_then(|observation| observation.provider_execution.as_deref())
+            .unwrap_or_else(|| EMPTY.get_or_init(Default::default))
+    }
+
+    pub(crate) fn provider_execution_mut(
+        &mut self,
+        _: &SealedWrite,
+    ) -> &mut super::ProviderExecution {
+        self.runner_observation_mut()
+            .provider_execution
+            .get_or_insert_with(Box::default)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn provider_execution_for_test(&mut self) -> &mut super::ProviderExecution {
+        self.provider_execution_mut(&SealedWrite::for_test())
+    }
+
+    /// Replace `stored`'s provider execution with this record's own, recording
+    /// an empty one when it has none.
+    pub(crate) fn replace_provider_execution_of(
+        &mut self,
+        write: &SealedWrite,
+        stored: Option<&Self>,
+    ) {
+        if stored.is_some_and(Self::has_provider_execution) {
+            self.provider_execution_mut(write);
+        }
+    }
+
+    pub(crate) fn has_provider_execution(&self) -> bool {
+        self.runner_observation
+            .as_ref()
+            .is_some_and(|observation| observation.provider_execution.is_some())
+    }
+
+    /// Whether the runner holds the job in its queue until it has capacity.
+    pub fn waiting_for_runner_capacity(&self) -> bool {
+        self.provider_execution()
+            .runner_queue
+            .as_ref()
+            .is_some_and(|queue| queue.state == super::RunnerQueueState::WaitingForCapacity)
+    }
+
+    pub(crate) fn set_remote_workspace(&mut self, _: &SealedWrite, workspace: &str) {
         self.remote_workspace = Some(workspace.to_owned());
     }
 
-    pub(crate) fn set_remote_run_id(&mut self, run_id: &str) {
+    pub(crate) fn set_remote_run_id(&mut self, _: &SealedWrite, run_id: &str) {
         self.remote_run_id = Some(run_id.to_owned());
     }
 
@@ -2201,42 +2520,24 @@ impl AgentTaskRunRecord {
         if self.lifecycle.execution.state != RunExecutionState::Running {
             return None;
         }
-        let execution = self.metadata["provider_executions"]
-            .as_array()?
-            .iter()
-            .rev()
-            .find(|execution| execution["state"].as_str() == Some("running"))?;
+        let execution = self.running_provider_execution()?;
         let mut observations = Vec::new();
-        for (source, fields) in [
-            ("structured_progress", ["structured_progress"].as_slice()),
-            ("runtime_output", ["stdout", "stderr"].as_slice()),
-        ] {
-            for field in fields {
-                if let Some(observed_at) = execution
-                    .pointer(&format!("/runtime_evidence/{field}"))
-                    .and_then(Value::as_str)
-                    .and_then(observed_file_timestamp)
-                {
+        if let Some(evidence) = &execution.runtime_evidence {
+            for (source, uri) in [
+                ("structured_progress", &evidence.structured_progress),
+                ("runtime_output", &evidence.stdout),
+                ("runtime_output", &evidence.stderr),
+            ] {
+                if let Some(observed_at) = uri.as_deref().and_then(observed_file_timestamp) {
                     observations.push((source.to_string(), observed_at));
                 }
             }
         }
-        if let Some(observed_at) = execution
-            .get("workspace_activity_observed_at")
-            .and_then(Value::as_str)
-            .and_then(parse_rfc3339)
-        {
-            observations.push(("workspace_activity".to_string(), observed_at));
-        }
-        if let Some(observed_at) = execution
-            .get("heartbeat_at")
-            .and_then(Value::as_str)
-            .and_then(parse_rfc3339)
-        {
-            let source = execution["heartbeat_source"]
-                .as_str()
-                .unwrap_or("runtime_output");
-            observations.push((source.to_string(), observed_at));
+        if let Some(observed_at) = execution.heartbeat_at.as_deref().and_then(parse_rfc3339) {
+            let source = execution
+                .heartbeat_source
+                .unwrap_or(super::ProviderHeartbeatSource::RuntimeOutput);
+            observations.push((source.as_str().to_string(), observed_at));
         }
         observations
             .into_iter()
@@ -2256,9 +2557,7 @@ impl AgentTaskRunRecord {
             && self.provider_handles.is_empty()
             && (self.is_materializing_source()
                 || self
-                    .metadata
-                    .pointer("/cook_progress/phase")
-                    .and_then(Value::as_str)
+                    .cook_progress_phase()
                     .is_some_and(|phase| CONTROLLER_PRE_PROVIDER_PHASES.contains(&phase)))
     }
 
@@ -2275,14 +2574,10 @@ impl AgentTaskRunRecord {
         // Once a Lab target is selected, progress heartbeats may advance
         // without bumping the run-level timestamp. The controller still owns
         // this phase until the runner job identity is durably bound.
-        let Some(progress_updated_at) = self
-            .metadata
-            .pointer("/cook_progress/updated_at")
-            .and_then(Value::as_str)
-        else {
+        let Some(progress) = self.cook_progress() else {
             return self.has_fresh_update();
         };
-        chrono::DateTime::parse_from_rfc3339(progress_updated_at)
+        chrono::DateTime::parse_from_rfc3339(&progress.updated_at)
             .ok()
             .is_some_and(|updated_at| {
                 chrono::Utc::now()
@@ -2298,13 +2593,6 @@ impl AgentTaskRunRecord {
     /// provider process tree.
     pub(crate) fn is_runner_backed(&self) -> bool {
         self.runner_id().is_some() || self.runner_job_id().is_some()
-    }
-
-    pub(crate) fn ensure_metadata_object(&mut self) -> &mut serde_json::Map<String, Value> {
-        if !self.metadata.is_object() {
-            self.metadata = json!({});
-        }
-        self.metadata.as_object_mut().expect("metadata object")
     }
 }
 
@@ -2711,42 +2999,6 @@ mod tests {
         .expect("record parses")
     }
 
-    #[test]
-    fn metadata_acceptance_cannot_manufacture_handoff_authority() {
-        let record = record_with_metadata(json!({
-            "lifecycle_store_owner": "controller",
-            "runner_id": "homeboy-lab",
-            "handoff_acceptance": {
-                "state": "pending",
-                "started_at": "2026-01-01T00:00:00+00:00",
-                "deadline_at": "2026-01-01T00:02:00+00:00"
-            }
-        }));
-        assert!(record.lab_handoff.is_none());
-        assert!(record.lab_handoff_validation_error().is_some());
-        assert!(!super::has_expired_pending_runner_submission_intent(
-            &record,
-            chrono::DateTime::parse_from_rfc3339("2026-01-01T00:02:00+00:00")
-                .expect("timestamp")
-                .with_timezone(&chrono::Utc)
-        ));
-    }
-
-    #[test]
-    fn untyped_acceptance_is_not_runner_ownership() {
-        let accepted = record_with_metadata(json!({
-            "runner_id": "homeboy-lab",
-            "handoff_acceptance": {
-                "state": "accepted",
-                "accepted_at": "2026-01-01T00:01:00+00:00",
-                "runner_job_id": "job-1"
-            }
-        }));
-        assert!(!CookRunState::accepted_lab_handoff(&accepted));
-        assert!(accepted.lab_handoff_validation_error().is_some());
-        assert_eq!(accepted.runner_job_id(), None);
-    }
-
     /// The handoff state is the authority: an accepted handoff owns the run's
     /// runner and job identity; a typed local binding answers only when no
     /// handoff owns that identity.
@@ -3031,7 +3283,14 @@ pub struct AgentTaskRunProviderHandle {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<ControlPlaneState>,
     #[serde(default, skip_serializing_if = "Value::is_null")]
-    pub metadata: Value,
+    pub(super) metadata: Value,
+}
+
+impl AgentTaskRunProviderHandle {
+    /// The model the provider reported for this run.
+    pub(crate) fn model(&self) -> Option<&str> {
+        self.metadata.get("model").and_then(Value::as_str)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

@@ -13,22 +13,16 @@ fn latest_marker_publication_and_repair_arguments_match() {
     use super::super::repair::publish_release_args;
 
     for tag in ["data-machine-events-v0.79.0", "v0.79.0"] {
-        for (setting, expected) in [
-            (Some(true), Some("--latest")),
-            (Some(false), Some("--latest=false")),
-            (None, None),
-        ] {
-            let config = GithubConfig {
-                release_latest: setting,
-                ..GithubConfig::default()
-            };
+        for expected in [Some("--latest"), Some("--latest=false"), None] {
+            let config = GithubConfig::default();
             let github = test_repo();
             let repo = format!("{}/{}", github.owner, github.repo);
             let mut expected_args = vec!["release", "edit", tag, "--draft=false"];
             expected_args.extend(expected);
             expected_args.extend(["-R", &repo]);
-            assert_eq!(publish_release_args(tag, &repo, &config), expected_args);
-            let repair = github_release_repair_commands(tag, &github, &config, &[], None, None);
+            assert_eq!(publish_release_args(tag, &repo, expected), expected_args);
+            let repair =
+                github_release_repair_commands(tag, &github, &config, &[], None, None, expected);
             assert_eq!(
                 repair.publish_command,
                 format!("gh {}", expected_args.join(" "))
@@ -56,6 +50,7 @@ fn repair_commands_reuse_persisted_exact_body_or_regenerate_notes() {
         &["build/studio-web.zip".to_string()],
         None,
         Some("build/v0.10.6-release-notes.md"),
+        None,
     );
 
     assert!(repair.exact_body_available);
@@ -74,6 +69,7 @@ fn repair_commands_reuse_persisted_exact_body_or_regenerate_notes() {
         &test_repo(),
         &GithubConfig::default(),
         &["build/studio-web.zip".to_string()],
+        None,
         None,
         None,
     );
@@ -156,6 +152,7 @@ fn repair_commands_include_configured_enterprise_proxy_and_env() {
         &[],
         None,
         Some("build/v1.2.3-release-notes.md"),
+        None,
     );
 
     assert!(repair.create_command.starts_with(
@@ -184,6 +181,7 @@ fn repair_commands_include_configured_enterprise_proxy_and_env() {
         &[],
         None,
         Some("build/v1.2.3-release-notes.md"),
+        None,
     );
 
     for fragment in [
@@ -203,7 +201,7 @@ fn repair_commands_include_configured_enterprise_proxy_and_env() {
 fn enterprise_auth_failure_mentions_proxy_keyring_context() {
     let github = enterprise_repo();
     let config = enterprise_config(Some("https://proxy.example.test:8443"), &[]);
-    let repair = github_release_repair_commands("v1.2.3", &github, &config, &[], None, None);
+    let repair = github_release_repair_commands("v1.2.3", &github, &config, &[], None, None, None);
 
     let message = gh_auth_failure_message(&github, &repair);
 

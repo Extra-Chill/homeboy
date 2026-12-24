@@ -579,8 +579,12 @@ fn storage_accounting_handles_sparse_hardlink_and_symlink_entries() {
         assert!(measure.logical_bytes < 16 * 1024 * 1024);
         assert!(measure.allocated_bytes < measure.logical_bytes);
 
-        let output =
-            cleanup_runtime_tmp(true, 0, Some("homeboy-storage-accounting"), 10).expect("cleanup");
+        let output = cleanup_runtime_tmp_bounded(RuntimeTempCleanupOptions {
+            older_than_days: 0,
+            limit: 10,
+            ..bounded_options(true, Some("homeboy-storage-accounting"))
+        })
+        .expect("cleanup");
         assert_eq!(output.removed_count, 1);
         assert_eq!(output.rows[0].allocated_bytes, measure.allocated_bytes);
         assert!(output.rows[0].verified_reclaimed_bytes <= measure.allocated_bytes);
@@ -717,8 +721,12 @@ fn external_hardlink_is_not_reported_as_reclaimable_allocation() {
                 .allocated_bytes,
             0
         );
-        let output =
-            cleanup_runtime_tmp(true, 0, Some("homeboy-external-hardlink"), 10).expect("cleanup");
+        let output = cleanup_runtime_tmp_bounded(RuntimeTempCleanupOptions {
+            older_than_days: 0,
+            limit: 10,
+            ..bounded_options(true, Some("homeboy-external-hardlink"))
+        })
+        .expect("cleanup");
         assert_eq!(output.removed_count, 1);
         assert!(external.exists());
         assert!(output.verified_reclaimed_bytes <= output.removed_allocated_bytes);

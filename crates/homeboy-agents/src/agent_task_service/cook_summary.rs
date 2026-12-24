@@ -14,7 +14,7 @@ use super::cook_delivery::gate_name;
 use super::CookDelivery;
 use crate::agent_task_gate::AgentTaskGateStatus;
 use crate::agent_task_lifecycle::{
-    legal_actions, AgentTaskLifecycleStore, AgentTaskRunRecord, CookRunState,
+    legal_actions, AgentTaskLifecycleStore, AgentTaskRunRecord, CookRunState, RunAnnotation,
 };
 
 /// Project `record` into the stable Cook summary, with one accounting line
@@ -114,10 +114,6 @@ fn cook_attempt_records(
         .collect()
 }
 
-/// Run-record metadata key holding the agent's own reason for an attempt that
-/// produced no candidate (#18916).
-pub(crate) const NO_CHANGE_REASON_KEY: &str = "agent_no_change_reason";
-
 /// Longest no-change reason, in characters, an attempt line carries.
 const ATTEMPT_REASON_LIMIT: usize = 160;
 
@@ -143,7 +139,7 @@ pub(crate) fn bounded_attempt_reason(reason: &str) -> Option<String> {
 /// agent's bounded reason appended (`<disposition>: <reason>`) when the
 /// attempt produced no candidate.
 fn attempt_line(attempt: u32, record: &AgentTaskRunRecord, latest: bool) -> String {
-    let delivery = CookDelivery::from_run_metadata(&record.metadata);
+    let delivery = record.cook_delivery().delivery();
     let candidate_sha = delivery
         .as_ref()
         .and_then(|delivery| delivery.candidate.as_ref())
@@ -151,8 +147,7 @@ fn attempt_line(attempt: u32, record: &AgentTaskRunRecord, latest: bool) -> Stri
         .map(|candidate| candidate.candidate_sha.clone())
         .or_else(|| {
             record
-                .candidate
-                .as_ref()
+                .candidate()
                 .map(|candidate| candidate.candidate_sha.clone())
         })
         .filter(|sha| !sha.trim().is_empty());
@@ -183,8 +178,7 @@ fn attempt_line(attempt: u32, record: &AgentTaskRunRecord, latest: bool) -> Stri
     let reason = (sha == "none")
         .then(|| {
             record
-                .metadata
-                .get(NO_CHANGE_REASON_KEY)
+                .annotation(RunAnnotation::AgentNoChangeReason)
                 .and_then(Value::as_str)
                 .and_then(bounded_attempt_reason)
         })
@@ -208,7 +202,7 @@ pub struct CookStatusSummary {
 pub fn cook_status_summary(id: &str) -> homeboy_core::Result<CookStatusSummary> {
     let record = AgentTaskLifecycleStore::from_environment()?.read_cook_status_record(id)?;
     let state = CookRunState::of(&record);
-    let delivery = CookDelivery::from_run_metadata(&record.metadata);
+    let delivery = record.cook_delivery().delivery();
     let publication = delivery
         .as_ref()
         .and_then(|delivery| delivery.publication.as_ref())
@@ -240,7 +234,7 @@ pub fn cook_status_summary(id: &str) -> homeboy_core::Result<CookStatusSummary> 
 
 fn project_summary(record: &AgentTaskRunRecord) -> CookSummary {
     let state = CookRunState::of(record);
-    let delivery = CookDelivery::from_run_metadata(&record.metadata);
+    let delivery = record.cook_delivery().delivery();
     let candidate = delivery
         .as_ref()
         .and_then(|delivery| delivery.candidate.as_ref());
@@ -256,8 +250,7 @@ fn project_summary(record: &AgentTaskRunRecord) -> CookSummary {
         })
         .or_else(|| {
             record
-                .candidate
-                .as_ref()
+                .candidate()
                 .map(|candidate| candidate.candidate_sha.clone())
         });
     let base_sha = candidate
@@ -271,8 +264,7 @@ fn project_summary(record: &AgentTaskRunRecord) -> CookSummary {
         })
         .or_else(|| {
             record
-                .candidate
-                .as_ref()
+                .candidate()
                 .map(|candidate| candidate.base_sha.clone())
         });
     let pr_url = delivery
@@ -405,7 +397,7 @@ fn summary_gates(
     };
     // Resolve an externalized report: the raw artifact is then only a
     // payload reference with no gates in it.
-    let promotion = super::recorded_promotion_report(&record.metadata)
+    let promotion = super::recorded_promotion_report(record.cook_delivery())
         .ok()
         .flatten();
     let raw_gates: Vec<&Value> = promotion

@@ -21,8 +21,7 @@ struct CandidateRepoProbe {
 /// the promotion report's candidate.
 fn candidate_sha(record: &AgentTaskRunRecord) -> Option<String> {
     record
-        .candidate
-        .as_ref()
+        .candidate()
         .map(|candidate| candidate.candidate_sha.clone())
         .or_else(|| {
             promotion(record)
@@ -34,9 +33,7 @@ fn candidate_sha(record: &AgentTaskRunRecord) -> Option<String> {
 }
 
 fn promotion(record: &AgentTaskRunRecord) -> Option<&Value> {
-    record
-        .metadata
-        .pointer("/cook_delivery/artifacts/promotion")
+    record.cook_delivery().artifacts().promotion.as_ref()
 }
 
 /// Ordered by authority: where the ref was pinned, the destination worktree,
@@ -75,16 +72,15 @@ fn probes(
     push(
         "source_checkout",
         record
-            .metadata
-            .pointer("/source_checkout/local_path")
-            .and_then(Value::as_str),
+            .materialization()
+            .source_checkout
+            .as_ref()
+            .and_then(|checkout| checkout.local_path()),
     );
-    let component_id = record
-        .metadata
-        .pointer("/cook_repository_identity/component_id")
-        .and_then(Value::as_str)
-        .or_else(|| record.metadata["repo"].as_str());
-    if let Some(component) = component_id.and_then(|id| homeboy::core::component::load(id).ok()) {
+    if let Some(component) = record
+        .repository_component()
+        .and_then(|bound| homeboy::core::component::load(&bound.component_id).ok())
+    {
         probes.push(CandidateRepoProbe {
             source: "registered_component",
             path: PathBuf::from(component.local_path),
@@ -226,14 +222,11 @@ pub(crate) fn attach_candidate_branch_status(
         value["candidate"]["state"] = json!("placement_unverified");
     }
     let Some(record) = record else { return };
-    if let Some(receipt) = record
-        .metadata
-        .pointer("/cook_delivery/artifacts/local_delivery")
-    {
+    if let Some(receipt) = &record.cook_delivery().artifacts().local_delivery {
         value["local_delivery"] = receipt.clone();
     }
     let Ok(Some(report)) =
-        homeboy::agents::agent_task_service::recorded_promotion_report(&record.metadata)
+        homeboy::agents::agent_task_service::recorded_promotion_report(record.cook_delivery())
     else {
         return;
     };
@@ -349,12 +342,20 @@ mod tests {
 
     /// A real durable lifecycle record, so the projection reads exactly what
     /// status reads.
-    fn record_with(metadata: Value) -> AgentTaskRunRecord {
+    fn record_with(mut metadata: Value) -> AgentTaskRunRecord {
+        let checkout = metadata["source_checkout"].take();
+        let delivery = metadata["cook_delivery"].take();
         let run_id = "cook-attempt-1-a";
         let plan = crate::commands::agent_task::tests::support::test_plan();
         homeboy::agents::agent_task_lifecycle::submit_plan(&plan, Some(run_id)).unwrap();
         homeboy::agents::agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.metadata = metadata.clone();
+            *record.metadata_for_test() = metadata.clone();
+            record.materialization_for_test().source_checkout = checkout.as_str().map(|path| {
+                homeboy::agents::agent_task_lifecycle::SourceCheckout::at_path_for_test(path)
+            });
+            if !delivery.is_null() {
+                record.set_cook_delivery_for_test(delivery.clone());
+            }
             record.set_cook_id_for_test("cook");
         })
         .unwrap()
@@ -384,7 +385,7 @@ mod tests {
                 .is_some_and(|code| code != 0));
 
             let record = record_with(json!({
-                "source_checkout": {"local_path": source},
+                "source_checkout": source,
                 "cook_delivery": {"artifacts": {"promotion": {
                     "target": {"path": unrelated},
                     "candidate_ref": "refs/homeboy/candidates/cook",
@@ -483,7 +484,7 @@ mod tests {
                 harvest_context: Default::default(),
             })
             .unwrap();
-            record.candidate = Some(
+            *record.candidate_for_test() = Some(
                 serde_json::from_value(json!({
                     "base_sha": sha, "candidate_sha": sha, "tree_sha": sha,
                 }))

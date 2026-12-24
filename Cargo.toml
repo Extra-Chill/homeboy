@@ -23,7 +23,7 @@ exclude = ["extensions"]
 
 [package]
 name = "homeboy"
-version = "0.565.10"
+version = "0.566.4"
 edition = "2021"
 default-run = "homeboy"
 license = "MIT"
@@ -159,6 +159,18 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.crypto-common]
+opt-level = 3
+
+# SQLite, argument parsing and JSON are the other dependencies every spawned
+# Homeboy process leans on. Optimizing them cuts the CPU time of a short command
+# that opens the store by about a fifth (#20987).
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3
+
+[profile.dev.package.clap_builder]
+opt-level = 3
+
+[profile.dev.package.serde_json]
 opt-level = 3
 
 [profile.dist]

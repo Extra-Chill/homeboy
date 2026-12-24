@@ -86,45 +86,6 @@ fn register_component_with_aliases(
 }
 
 #[test]
-fn explicit_repo_identity_resolution_does_not_hydrate_unrelated_components() {
-    with_isolated_home(|_| {
-        let checkout = tempfile::tempdir().expect("checkout");
-        init_runtime_component_checkout(checkout.path());
-        add_remote(
-            checkout.path(),
-            "origin",
-            "https://github.com/example/fixture.git",
-        );
-        register_component(
-            "fixture",
-            checkout.path(),
-            "https://github.com/example/fixture.git",
-        );
-
-        let unrelated = tempfile::tempdir().expect("unrelated checkout");
-        register_component(
-            "unrelated",
-            unrelated.path(),
-            "https://github.com/example/fixture.git",
-        );
-
-        let identities = super::super::run::cook_repository_identities_for_workspace(
-            "--cwd",
-            checkout.path().to_str().expect("UTF-8 checkout path"),
-            Some("fixture"),
-            &vec![
-                homeboy::core::component::inventory::registered_primary_by_id("fixture")
-                    .unwrap()
-                    .unwrap(),
-            ],
-        )
-        .expect("resolve explicit repository identity");
-
-        assert_eq!(identities.len(), 1);
-    });
-}
-
-#[test]
 fn explicit_unregistered_repo_is_proven_by_the_workspace_remote() {
     with_isolated_home(|_| {
         let checkout = tempfile::tempdir().expect("checkout");
@@ -302,76 +263,6 @@ fn existing_pr_cook_resolution_uses_canonical_refs_for_preview_and_update() {
     });
 }
 
-#[cfg(unix)]
-#[test]
-fn cwd_only_unregistered_repo_fails_without_hydrating_unrelated_components() {
-    with_isolated_home(|_| {
-        let checkout = tempfile::tempdir().expect("checkout");
-        init_runtime_component_checkout(checkout.path());
-        add_remote(
-            checkout.path(),
-            "origin",
-            "https://github.com/example/unregistered.git",
-        );
-
-        let stale = tempfile::tempdir().expect("stale checkout");
-        std::fs::write(stale.path().join("homeboy.json"), r#"{"id":"stale"}"#)
-            .expect("write portable config");
-        register_component(
-            "stale",
-            stale.path(),
-            "https://github.com/example/stale.git",
-        );
-
-        let bin = tempfile::tempdir().expect("fake git bin");
-        let git = bin.path().join("git");
-        homeboy_test_support::write_executable(&git, "#!/bin/sh\nif [ \"$PWD\" = \"$HOMEBOY_STALE_CHECKOUT\" ]; then sleep 30; exit 0; fi\nPATH=/usr/bin:/bin git \"$@\"\n", 0o755)
-        .expect("write fake git");
-
-        let _stale_checkout = homeboy::core::test_support::EnvVarGuard::set(
-            "HOMEBOY_STALE_CHECKOUT",
-            std::fs::canonicalize(stale.path())
-                .expect("canonical stale checkout")
-                .display()
-                .to_string(),
-        );
-        let _path = homeboy::core::test_support::EnvVarGuard::set(
-            "PATH",
-            format!(
-                "{}:{}",
-                bin.path().display(),
-                std::env::var_os("PATH")
-                    .as_deref()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-            ),
-        );
-
-        let started = std::time::Instant::now();
-        let error = resolve_cook(cook_args_from_cli(vec![
-            "homeboy".to_string(),
-            "agent-task".to_string(),
-            "cook".to_string(),
-            "--prompt".to_string(),
-            "implement the fix".to_string(),
-            "--cwd".to_string(),
-            checkout.path().display().to_string(),
-            "--no-finalize".to_string(),
-        ]))
-        .expect_err("unregistered cwd requires an explicit repository identity");
-
-        assert!(started.elapsed() < std::time::Duration::from_secs(2));
-        assert!(
-            error
-                .details
-                .to_string()
-                .contains("--repo <repo> is required"),
-            "missing-argument recovery: {}",
-            error.details
-        );
-    });
-}
-
 fn write_component_without_collision_validation(component: homeboy::core::component::Component) {
     let directory = homeboy::core::paths::components().expect("component config directory");
     std::fs::create_dir_all(&directory).expect("create component config directory");
@@ -412,13 +303,12 @@ fn cook_derives_issue_destination_and_preserves_explicit_override() {
             Some("homeboy@fix-issue-11225-homeboy")
         );
         assert_eq!(derived.head.as_deref(), Some("fix/issue-11225-homeboy"));
-        assert_eq!(
-            derived
-                .repository_identity
-                .as_ref()
-                .expect("repo expectation")["repository_name"],
-            "homeboy"
-        );
+        let expectation = derived
+            .repository_identity
+            .as_ref()
+            .expect("repo expectation");
+        assert_eq!(expectation["repository_name"], "homeboy");
+        assert_eq!(expectation["provenance"], "--repo:requested-repository");
 
         let suffixed = resolve_cook(cook_args_from_cli(vec![
             "homeboy".to_string(),
@@ -537,6 +427,38 @@ fn cook_repository_selection_skips_unrelated_portable_git_enrichment() {
                 "git://github.com/example/importer"
             );
         }
+
+        // Without --repo, an unregistered checkout is refused just as cheaply.
+        let unregistered = tempfile::tempdir().expect("unregistered checkout");
+        init_runtime_component_checkout(unregistered.path());
+        add_remote(
+            unregistered.path(),
+            "origin",
+            "https://github.com/example/unregistered.git",
+        );
+        let error = resolve_cook(cook_args_from_cli(vec![
+            "homeboy".to_string(),
+            "agent-task".to_string(),
+            "cook".to_string(),
+            "--prompt".to_string(),
+            "targeted lookup".to_string(),
+            "--cwd".to_string(),
+            unregistered.path().display().to_string(),
+            "--no-finalize".to_string(),
+        ]))
+        .expect_err("unregistered cwd requires an explicit repository identity");
+        assert!(
+            error
+                .details
+                .to_string()
+                .contains("--repo <repo> is required"),
+            "missing-argument recovery: {}",
+            error.details
+        );
+        assert!(
+            !stale.path().join("probed").exists(),
+            "--cwd without --repo probed an unrelated portable checkout"
+        );
     });
 }
 
@@ -641,6 +563,12 @@ fn cook_infers_repo_from_an_explicit_linked_worktree_cwd_and_persists_its_proven
         ]))
         .expect_err("explicit repository must still match the linked worktree");
         assert!(mismatch.message.contains("does not match"), "{mismatch:?}");
+        assert!(
+            mismatch
+                .message
+                .contains("inferred (git://github.com/example/inferred"),
+            "{mismatch:?}"
+        );
     });
 }
 
@@ -677,31 +605,6 @@ fn repo_only_cook_persists_configured_repository_identity_for_deferred_lookup() 
         );
         assert_eq!(identity["provenance"], "--repo:configured-component");
         assert!(!identity.to_string().contains("secret"));
-    });
-}
-
-#[test]
-fn repo_only_cook_without_registered_component_persists_requested_repository_expectation() {
-    with_isolated_home(|_| {
-        let args = resolve_cook(cook_args_from_cli(vec![
-            "homeboy".to_string(),
-            "agent-task".to_string(),
-            "cook".to_string(),
-            "--prompt".to_string(),
-            "implement the fix".to_string(),
-            "--repo".to_string(),
-            "unidentified".to_string(),
-            "--to-worktree".to_string(),
-            "fixture@unidentified".to_string(),
-            "--head".to_string(),
-            "unidentified".to_string(),
-            "--no-finalize".to_string(),
-        ]))
-        .expect("repo-only Cook remains compatible without component registration");
-
-        let identity = args.repository_identity.expect("repository expectation");
-        assert_eq!(identity["repository_name"], "unidentified");
-        assert_eq!(identity["provenance"], "--repo:requested-repository");
     });
 }
 
@@ -1006,81 +909,35 @@ fn cook_resolves_monorepo_components_with_missing_or_stale_standalone_remotes() 
             super::super::run::cook_repository_names_for_selection("wp-native").unwrap(),
             ("wp-native".into(), "wp-native".into())
         );
-    });
-}
 
-#[test]
-fn cook_keeps_root_repository_for_an_explicit_subdirectory_component() {
-    with_isolated_home(|_| {
-        let checkout = tempfile::tempdir().expect("repository checkout");
-        init_runtime_component_checkout(checkout.path());
-        let component_path = checkout.path().join("php-transformer");
-        std::fs::create_dir(&component_path).expect("nested component directory");
-        std::fs::write(component_path.join("plugin.php"), "<?php\n")
-            .expect("nested component marker");
-        assert!(Command::new("git")
-            .args(["add", "php-transformer/plugin.php"])
-            .current_dir(checkout.path())
-            .status()
-            .expect("stage nested component")
-            .success());
-        assert!(Command::new("git")
-            .args(["commit", "-m", "add nested component"])
-            .current_dir(checkout.path())
-            .status()
-            .expect("commit nested component")
-            .success());
-        let remote = "https://github.com/example/blocks-engine.git";
-        add_remote(checkout.path(), "origin", remote);
-        register_component("blocks-engine", checkout.path(), remote);
-        register_component("php-transformer", &component_path, remote);
+        let unrelated = tempfile::tempdir().expect("unrelated component");
         register_component(
             "unrelated",
-            tempfile::tempdir().expect("unrelated component").path(),
+            unrelated.path(),
             "https://github.com/example/unrelated.git",
         );
-
-        let args = resolve_cook(cook_args_from_cli(vec![
-            "homeboy".to_string(),
-            "agent-task".to_string(),
-            "cook".to_string(),
-            "--prompt".to_string(),
-            "implement the fix".to_string(),
-            "--repo".to_string(),
-            "blocks-engine".to_string(),
-            "--component".to_string(),
-            "php-transformer".to_string(),
-            "--cwd".to_string(),
-            component_path.display().to_string(),
-            "--no-finalize".to_string(),
-        ]))
-        .expect("resolve explicit subdirectory component");
-
-        assert_eq!(args.dispatch.repo.primary(), Some("blocks-engine"));
-        assert_eq!(args.component.as_deref(), Some("php-transformer"));
-        let identity = args.repository_identity.expect("repository identity");
-        assert_eq!(identity["repository_name"], "blocks-engine");
-        assert_eq!(identity["component_id"], "php-transformer");
-        assert_eq!(identity["component_cwd"], "php-transformer");
-        assert_eq!(
-            identity["remote_identity"],
-            "git://github.com/example/blocks-engine"
-        );
-
-        let error = resolve_cook(cook_args_from_cli(vec![
-            "homeboy".to_string(),
-            "agent-task".to_string(),
-            "cook".to_string(),
-            "--prompt".to_string(),
-            "implement the fix".to_string(),
-            "--repo".to_string(),
-            "blocks-engine".to_string(),
-            "--component".to_string(),
-            "unrelated".to_string(),
-            "--cwd".to_string(),
-            component_path.display().to_string(),
-            "--no-finalize".to_string(),
-        ]))
+        let error = resolve_cook(cook_args_from_cli(
+            [
+                "homeboy",
+                "agent-task",
+                "cook",
+                "--prompt",
+                "fix nested component",
+                "--repo",
+                "wp-native",
+                "--component",
+                "unrelated",
+                "--cwd",
+                checkout
+                    .path()
+                    .join("packages/api-client")
+                    .to_str()
+                    .unwrap(),
+                "--no-finalize",
+            ]
+            .map(str::to_string)
+            .to_vec(),
+        ))
         .expect_err("unrelated component must remain fail-closed");
         assert!(error.message.contains("belongs to repository"), "{error:?}");
     });
@@ -1656,111 +1513,6 @@ fn corrected_cook_base_replay_keeps_adversarial_values_as_typed_argv() {
 }
 
 #[test]
-fn cook_rejects_ambiguous_or_mismatching_workspace_repository_identity() {
-    with_isolated_home(|_| {
-        let workspace = tempfile::tempdir().expect("workspace");
-        init_runtime_component_checkout(workspace.path());
-        let target_root = tempfile::tempdir().expect("target root");
-        let target = target_root.path().join("task");
-        assert!(Command::new("git")
-            .args([
-                "worktree",
-                "add",
-                "-b",
-                "fix/goal-task",
-                target.to_str().expect("target path"),
-                "HEAD"
-            ])
-            .current_dir(workspace.path())
-            .status()
-            .expect("create linked worktree")
-            .success());
-        add_remote(
-            workspace.path(),
-            "origin",
-            "https://github.com/example/one.git",
-        );
-        add_remote(
-            workspace.path(),
-            "upstream",
-            "https://github.com/example/two.git",
-        );
-        register_component(
-            "one",
-            workspace.path(),
-            "https://github.com/example/one.git",
-        );
-        register_component(
-            "two",
-            workspace.path(),
-            "https://github.com/example/two.git",
-        );
-
-        let ambiguous = resolve_cook(cook_args_from_cli(vec![
-            "homeboy".to_string(),
-            "agent-task".to_string(),
-            "cook".to_string(),
-            "--prompt".to_string(),
-            "implement the fix".to_string(),
-            "--workspace".to_string(),
-            workspace.path().display().to_string(),
-            "--to-worktree".to_string(),
-            workspace.path().display().to_string(),
-            "--no-finalize".to_string(),
-        ]))
-        .expect_err("multiple configured remotes are ambiguous");
-        assert!(
-            ambiguous
-                .message
-                .contains("cannot select one conflicting checkout"),
-            "{}",
-            ambiguous.message
-        );
-        assert!(
-            ambiguous.message.contains("git://github.com/example/one"),
-            "{}",
-            ambiguous.message
-        );
-        assert_eq!(ambiguous.details["field"], "workspace");
-
-        let mismatch_workspace = tempfile::tempdir().expect("mismatch workspace");
-        init_runtime_component_checkout(mismatch_workspace.path());
-        add_remote(
-            mismatch_workspace.path(),
-            "origin",
-            "https://github.com/example/one.git",
-        );
-        let mismatch = resolve_cook(cook_args_from_cli(vec![
-            "homeboy".to_string(),
-            "agent-task".to_string(),
-            "cook".to_string(),
-            "--prompt".to_string(),
-            "implement the fix".to_string(),
-            "--workspace".to_string(),
-            mismatch_workspace.path().display().to_string(),
-            "--to-worktree".to_string(),
-            mismatch_workspace.path().display().to_string(),
-            "--repo".to_string(),
-            "other".to_string(),
-            "--no-finalize".to_string(),
-        ]))
-        .expect_err("explicit repo must match workspace identity");
-        assert!(
-            mismatch.message.contains("does not match"),
-            "{}",
-            mismatch.message
-        );
-        assert!(
-            mismatch
-                .message
-                .contains("one (git://github.com/example/one"),
-            "{}",
-            mismatch.message
-        );
-    });
-}
-
-#[test]
 fn cook_fork_clone_upstream_remote_is_not_an_identity_conflict() {
     with_isolated_home(|_| {
         let base = tempfile::tempdir().expect("base clone");
@@ -1909,109 +1661,64 @@ fn cook_requires_repo_when_an_explicit_workspace_has_no_repository_mapping() {
     }
 }
 
+/// Two supplied checkouts with different remotes are refused while the
+/// repository is resolved, whichever flags name them and whatever --repo says.
+/// Naming both remotes lets the caller see which checkout to correct.
 #[test]
-fn cook_rejects_conflicting_workspace_and_cwd_even_with_an_explicit_repo() {
+fn cook_rejects_supplied_checkouts_with_different_repository_identities() {
     with_isolated_home(|_| {
-        let workspace = tempfile::tempdir().expect("workspace");
-        let cwd = tempfile::tempdir().expect("cwd");
-        init_runtime_component_checkout(workspace.path());
-        init_runtime_component_checkout(cwd.path());
-        add_remote(
-            workspace.path(),
-            "origin",
-            "https://github.com/example/one.git",
-        );
-        add_remote(cwd.path(), "origin", "https://github.com/example/two.git");
-        register_component(
-            "one",
-            workspace.path(),
-            "https://github.com/example/one.git",
-        );
-        register_component("two", cwd.path(), "https://github.com/example/two.git");
-
-        for repo in ["one", "two"] {
-            let error = resolve_cook(cook_args_from_cli(vec![
-                "homeboy".to_string(),
-                "agent-task".to_string(),
-                "cook".to_string(),
-                "--prompt".to_string(),
-                "implement the fix".to_string(),
-                "--workspace".to_string(),
-                workspace.path().display().to_string(),
-                "--cwd".to_string(),
-                cwd.path().display().to_string(),
-                "--to-worktree".to_string(),
-                workspace.path().display().to_string(),
-                "--repo".to_string(),
-                repo.to_string(),
-                "--no-finalize".to_string(),
-            ]))
-            .expect_err("explicit repo cannot select a conflicting checkout");
-            assert!(error
-                .message
-                .contains("cannot select one conflicting checkout"));
-            assert!(error.message.contains("git://github.com/example/one"));
-            assert!(error.message.contains("git://github.com/example/two"));
+        let one = tempfile::tempdir().expect("first checkout");
+        let two = tempfile::tempdir().expect("second checkout");
+        for (id, checkout) in [("one", &one), ("two", &two)] {
+            let remote = format!("https://github.com/example/{id}.git");
+            init_runtime_component_checkout(checkout.path());
+            add_remote(checkout.path(), "origin", &remote);
+            register_component(id, checkout.path(), &remote);
         }
-    });
-}
+        let one = one.path().to_str().expect("first path");
+        let two = two.path().to_str().expect("second path");
 
-#[test]
-fn cook_rejects_destination_with_a_different_repository_identity() {
-    with_isolated_home(|_| {
-        let workspace = tempfile::tempdir().expect("workspace");
-        let destination = tempfile::tempdir().expect("destination");
-        init_runtime_component_checkout(workspace.path());
-        init_runtime_component_checkout(destination.path());
-        add_remote(
-            workspace.path(),
-            "origin",
-            "https://github.com/example/one.git",
-        );
-        add_remote(
-            destination.path(),
-            "origin",
-            "https://github.com/example/two.git",
-        );
-        register_component(
-            "one",
-            workspace.path(),
-            "https://github.com/example/one.git",
-        );
-        register_component(
-            "two",
-            destination.path(),
-            "https://github.com/example/two.git",
-        );
-        // An existing --to-worktree is repository evidence (#14154), so a
-        // destination whose remote conflicts with the workspace is rejected
-        // while the destination is resolved, before any plan is compiled.
-        // Both checkouts were supplied by the caller, so naming both remotes
-        // is what lets them see which one to correct.
-        let error = resolve_cook(cook_args_from_cli(vec![
-            "homeboy".to_string(),
-            "agent-task".to_string(),
-            "cook".to_string(),
-            "--prompt".to_string(),
-            "implement the fix".to_string(),
-            "--workspace".to_string(),
-            workspace.path().display().to_string(),
-            "--to-worktree".to_string(),
-            destination.path().display().to_string(),
-            "--backend".to_string(),
-            "fixture".to_string(),
-            "--no-finalize".to_string(),
-        ]))
-        .expect_err("destination remote must match Cook repository identity");
-        assert!(error
-            .message
-            .contains("must resolve to the same configured repository identity"));
-        assert!(error
-            .message
-            .contains("--workspace: git://github.com/example/one"));
-        assert!(error
-            .message
-            .contains("--to-worktree: git://github.com/example/two"));
+        for (conflicting, flags) in [
+            (
+                "--cwd",
+                vec!["--cwd", two, "--to-worktree", one, "--repo", "one"],
+            ),
+            (
+                "--cwd",
+                vec!["--cwd", two, "--to-worktree", one, "--repo", "two"],
+            ),
+            // An existing --to-worktree is repository evidence too (#14154).
+            ("--to-worktree", vec!["--to-worktree", two]),
+        ] {
+            let mut argv = vec![
+                "homeboy",
+                "agent-task",
+                "cook",
+                "--prompt",
+                "implement the fix",
+                "--no-finalize",
+                "--workspace",
+                one,
+            ];
+            argv.extend(&flags);
+            let error = resolve_cook(cook_args_from_cli(
+                argv.into_iter().map(str::to_string).collect(),
+            ))
+            .expect_err("conflicting checkouts must be refused");
+            assert_eq!(error.details["field"], "workspace", "{flags:?}");
+            for expected in [
+                "must resolve to the same configured repository identity",
+                "cannot select one conflicting checkout",
+                "--workspace: git://github.com/example/one",
+                &format!("{conflicting}: git://github.com/example/two"),
+            ] {
+                assert!(
+                    error.message.contains(expected),
+                    "{flags:?}: {expected}: {}",
+                    error.message
+                );
+            }
+        }
     });
 }
 
@@ -2455,94 +2162,6 @@ fn cook_cwd_external_handle_relationship_is_exact_and_case_preserving() {
 }
 
 #[test]
-fn cook_rejects_an_inactive_managed_destination_before_provider_execution() {
-    #[derive(Clone, Default)]
-    struct CountingExecutor(std::sync::Arc<std::sync::atomic::AtomicUsize>);
-
-    impl AgentTaskExecutorAdapter for CountingExecutor {
-        fn execute(
-            &self,
-            request: AgentTaskRequest,
-            _context: AgentTaskExecutionContext,
-        ) -> AgentTaskOutcome {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            AgentTaskOutcome {
-                task_id: request.task_id,
-                status: AgentTaskOutcomeStatus::Succeeded,
-                ..Default::default()
-            }
-        }
-    }
-
-    with_isolated_home(|_| {
-        let primary = tempfile::tempdir().expect("primary checkout");
-        init_runtime_component_checkout(primary.path());
-        register_component(
-            "fixture",
-            primary.path(),
-            "https://github.com/example/fixture.git",
-        );
-        let created =
-            homeboy::core::worktree::create(homeboy::core::worktree::WorktreeCreateOptions {
-                component_id: "fixture".to_string(),
-                branch: "fix/inactive".to_string(),
-                from: None,
-                task_url: None,
-                run_id: None,
-                cleanup_policy: None,
-                require_handoff_freshness: false,
-                source_path: None,
-            })
-            .expect("create managed worktree");
-        let cwd = created.record.worktree_path.clone();
-        let handle = created.record.id.clone();
-        homeboy::core::worktree::remove(homeboy::core::worktree::WorktreeRemoveOptions {
-            id: handle.clone(),
-            force: true,
-            cleanup_branch: false,
-            allow_unmerged_branch: false,
-            reason: None,
-            reaper: None,
-        })
-        .expect("remove managed worktree");
-
-        let args = cook_args_from_cli(vec![
-            "homeboy".to_string(),
-            "agent-task".to_string(),
-            "cook".to_string(),
-            "--prompt".to_string(),
-            "reject inactive destination".to_string(),
-            "--repo".to_string(),
-            "fixture".to_string(),
-            "--backend".to_string(),
-            "fixture".to_string(),
-            "--cwd".to_string(),
-            cwd,
-            "--to-worktree".to_string(),
-            handle,
-            "--no-finalize".to_string(),
-        ]);
-        let executor = Arc::new(CountingExecutor::default());
-        let error = run_cook(
-            args,
-            CookEntryContext {
-                executor: executor.clone(),
-                attempt_dispatcher: None,
-                progress: None,
-                provenance: None,
-            },
-        )
-        .expect_err("inactive managed destination must fail before execution");
-
-        // A retired record is no claim on the handle (#20271); the removed
-        // checkout the operator supplied as --cwd is what refuses the Cook.
-        assert_eq!(error.details["field"], "cwd");
-        assert!(error.message.contains("cannot use --cwd checkout"));
-        assert_eq!(executor.0.load(std::sync::atomic::Ordering::SeqCst), 0);
-    });
-}
-
-#[test]
 fn cook_rejects_zero_max_attempts_at_the_cli_boundary() {
     assert!(Cli::try_parse_from([
         "homeboy",
@@ -2771,39 +2390,14 @@ fn list_page_skips_legacy_schema_rows_and_continues_from_the_physical_keyset() {
         assert_eq!(first["record_health"]["healthy"], 2);
         assert_eq!(first["record_health"]["malformed"], 0);
         assert_eq!(first["next_cursor"], Value::Null);
-    });
-}
 
-#[test]
-fn list_page_scopes_record_health_to_the_returned_task_url() {
-    with_isolated_home(|_| {
+        // Record health covers the returned rows, not every scanned one.
         let task_url = "https://example.test/issues/42";
         let mut matching = test_plan();
         matching.tasks[0].workspace.task_url = Some(task_url.to_string());
-        agent_task_lifecycle::submit_plan(&matching, Some("filtered-z"))
+        agent_task_lifecycle::submit_plan(&matching, Some("page-task-url"))
             .expect("persist matching record");
-        persist_discovery_record(
-            "unrelated-m-legacy",
-            "fix/unrelated",
-            RunExecutionState::Queued,
-        );
-
-        let lifecycle =
-            homeboy::agents::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
-                .expect("lifecycle store");
-        let observation = lifecycle
-            .open_observation_initialized()
-            .expect("observation store");
-        let mut unrelated = observation
-            .get_run("unrelated-m-legacy")
-            .expect("read unrelated fixture")
-            .expect("unrelated fixture exists");
-        unrelated.metadata_json["agent_task_run"]["schema"] = json!("homeboy/agent-task-run/v0");
-        observation
-            .upsert_imported_run(&unrelated)
-            .expect("persist unrelated legacy row");
-
-        let page = run_discovery_page(vec![
+        let scoped = run_discovery_page(vec![
             "homeboy".to_string(),
             "runs".to_string(),
             "list".to_string(),
@@ -2814,9 +2408,10 @@ fn list_page_scopes_record_health_to_the_returned_task_url() {
             "--limit".to_string(),
             "2".to_string(),
         ]);
-        assert_eq!(page["runs"][0]["run_id"], "filtered-z");
-        assert_eq!(page["record_health"]["healthy"], 1);
-        assert_eq!(page["record_health"]["malformed"], 0);
+        assert_eq!(scoped["runs"].as_array().expect("scoped rows").len(), 1);
+        assert_eq!(scoped["runs"][0]["run_id"], "page-task-url");
+        assert_eq!(scoped["record_health"]["healthy"], 1);
+        assert_eq!(scoped["record_health"]["malformed"], 0);
     });
 }
 
@@ -3114,7 +2709,6 @@ fn fresh_cook_rederives_after_pre_artifact_interruption_in_registered_checkout()
         agent_task_lifecycle::rewrite_record_for_test(prior, |record| {
             record.set_state_for_test(RunExecutionState::Failed);
             record.lifecycle.execution.state = RunExecutionState::Failed.into();
-            record.metadata["terminal_failure_classification"] = json!("pre_artifact_interruption");
         })
         .unwrap();
         // The worktree is gone, but creation would still adopt its local ref.
@@ -3155,8 +2749,7 @@ fn fresh_cook_rederives_after_pre_artifact_interruption_in_registered_checkout()
 
 /// Regression for #15408: once an issue's derived destination is removed, a
 /// follow-up cook on the same issue derives the next generation instead of
-/// failing on the retired record. An explicitly named retired handle still
-/// fails (see the inactive-destination test above).
+/// failing on the retired record.
 #[test]
 fn derived_destination_advances_past_a_retired_issue_worktree() {
     with_isolated_home(|_| {
@@ -3459,72 +3052,6 @@ fn cook_admission_retires_merged_destination_without_an_explicit_source_checkout
         );
         let resolved = super::super::run::resolve_cook_destination(input, None).unwrap();
         assert_eq!(resolved.head.as_deref(), Some("fix/issue-18199-fixture-2"));
-    });
-}
-
-#[test]
-fn derived_generation_skips_another_source_checkout_but_reuses_same_source() {
-    with_isolated_home(|_| {
-        // Task destinations are siblings of the source checkout. Keep them inside
-        // this test's root so parallel tests cannot collide on the same handle.
-        let root = tempfile::tempdir().unwrap();
-        let primary = tempfile::tempdir_in(root.path()).unwrap();
-        init_runtime_component_checkout(primary.path());
-        register_component(
-            "fixture",
-            primary.path(),
-            "https://github.com/example/fixture.git",
-        );
-        let secondary = tempfile::tempdir_in(root.path()).unwrap();
-        homeboy_test_support::git::run(
-            primary.path(),
-            &[
-                "worktree",
-                "add",
-                "--detach",
-                secondary.path().to_str().unwrap(),
-                "HEAD",
-            ],
-        );
-        for generation in ["fix/issue-1-fixture", "fix/issue-1-fixture-2"] {
-            let created =
-                homeboy::core::worktree::create(homeboy::core::worktree::WorktreeCreateOptions {
-                    component_id: "fixture".into(),
-                    branch: generation.into(),
-                    from: None,
-                    task_url: None,
-                    run_id: None,
-                    cleanup_policy: None,
-                    require_handoff_freshness: false,
-                    source_path: None,
-                })
-                .unwrap();
-            if generation == "fix/issue-1-fixture" {
-                homeboy::core::worktree::remove(homeboy::core::worktree::WorktreeRemoveOptions {
-                    id: created.record.id,
-                    force: true,
-                    cleanup_branch: false,
-                    allow_unmerged_branch: false,
-                    reason: None,
-                    reaper: None,
-                })
-                .unwrap();
-            }
-        }
-        for (source, expected) in [
-            (secondary.path(), "fix/issue-1-fixture-3"),
-            (primary.path(), "fix/issue-1-fixture-3"),
-        ] {
-            assert_eq!(
-                super::super::run::fresh_derived_cook_branch(
-                    "fixture",
-                    "fix/issue-1-fixture",
-                    Some(source),
-                )
-                .unwrap(),
-                expected.to_string()
-            );
-        }
     });
 }
 

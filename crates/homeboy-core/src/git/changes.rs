@@ -163,34 +163,123 @@ fn build_untracked_hint(path: &str, untracked_count: usize) -> Option<String> {
     ))
 }
 
-/// Get file paths changed between a ref and HEAD, including working-tree edits.
+/// How a change set leaves one path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ChangedFileState {
+    /// Gone: deleted, or the old side of a rename.
+    Removed,
+    /// Present without edited content: the new side of a pure rename, or an
+    /// entry whose type changed, such as a file that became a symlink.
+    Unedited,
+    /// Present with new content: added, modified, copied, or renamed with edits.
+    Edited,
+}
+
+/// One path, relative to the repository root, that a change set touches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangedFile {
+    pub path: String,
+    pub state: ChangedFileState,
+}
+
+/// Every path a change touches, including deleted paths and both sides of a
+/// rename.
+///
+/// Test scope reads all of it, because a missing or moved file can break tests.
+/// Lint reads [`Self::lintable_paths`], because it can only open files that are
+/// there.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChangeSet {
+    files: Vec<ChangedFile>,
+}
+
+impl ChangeSet {
+    /// A change set for a caller that knows only which paths to operate on.
+    pub fn from_edited_paths(paths: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            files: paths
+                .into_iter()
+                .map(|path| ChangedFile {
+                    path,
+                    state: ChangedFileState::Edited,
+                })
+                .collect(),
+        }
+    }
+
+    /// Every changed path with its state, in path order when read from Git.
+    pub fn files(&self) -> &[ChangedFile] {
+        &self.files
+    }
+
+    /// Every changed path, whether or not it still exists.
+    pub fn all_paths(&self) -> Vec<String> {
+        self.files.iter().map(|file| file.path.clone()).collect()
+    }
+
+    /// The paths whose current content is new. A deleted file cannot be opened
+    /// (#16242), and a pure rename brings no content to check.
+    pub fn lintable_paths(&self) -> Vec<String> {
+        self.files
+            .iter()
+            .filter(|file| file.state == ChangedFileState::Edited)
+            .map(|file| file.path.clone())
+            .collect()
+    }
+
+    /// Fold entries, ordered from the base to the working tree, into one state
+    /// per path. With a `worktree` root, the paths on disk there decide which
+    /// files are gone.
+    fn from_entries(entries: Vec<NameStatusEntry>, worktree: Option<&Path>) -> Self {
+        // path -> (absent at the base, state)
+        let mut paths = std::collections::BTreeMap::<String, (bool, ChangedFileState)>::new();
+        for entry in entries {
+            // The first entry for a path is the one that compares with the base.
+            let (_, state) = paths
+                .entry(entry.path)
+                .or_insert((entry.introduced, entry.state));
+            *state = entry.state.max(*state);
+        }
+        let files = paths
+            .into_iter()
+            .filter_map(|(path, (introduced, mut state))| {
+                // Symlinks count by their own entry, not their target.
+                if worktree.is_some_and(|root| root.join(&path).symlink_metadata().is_err()) {
+                    if introduced {
+                        // Added by the branch and deleted again: no change.
+                        return None;
+                    }
+                    state = ChangedFileState::Removed;
+                }
+                Some(ChangedFile { path, state })
+            })
+            .collect();
+        Self { files }
+    }
+}
+
+/// Get everything changed between a ref and the working tree: committed,
+/// staged, unstaged, and untracked.
 ///
 /// This core-owned entrypoint serializes shallow-clone deepening for linked
 /// worktrees. Engine primitives retain their standalone implementation for
 /// isolated callers that cannot depend on core.
-pub fn get_files_changed_since(path: &str, git_ref: &str) -> Result<Vec<String>> {
-    let mut files: std::collections::BTreeSet<String> =
-        get_committed_files_changed_between(path, git_ref, "HEAD")?
-            .into_iter()
-            .collect();
-    files.extend(get_working_tree_files_for_changed_since(path)?);
-    // A file the branch added but the working tree deleted is no longer part
-    // of the change set: scoping a gate to it selects a path that cannot run
-    // (#16242). Symlinks count by their own entry, not their target.
+pub fn get_changes_since(path: &str, git_ref: &str) -> Result<ChangeSet> {
+    let mut entries = committed_entries_between(path, git_ref, "HEAD")?;
+    entries.extend(working_tree_entries(path)?);
     // Git reports paths from the repository root, which a nested component
     // path is not.
     let root = super::get_git_root(path)?;
-    let root = Path::new(&root);
-    files.retain(|file| root.join(file).symlink_metadata().is_ok());
-    Ok(files.into_iter().collect())
+    Ok(ChangeSet::from_entries(entries, Some(Path::new(&root))))
 }
 
-/// Get the committed, lintable paths in `base...head`, without consulting the worktree.
-pub fn get_committed_files_changed_between(
-    path: &str,
-    base: &str,
-    head: &str,
-) -> Result<Vec<String>> {
+/// Get everything changed in `base...head`, without consulting the worktree.
+pub fn get_committed_changes_between(path: &str, base: &str, head: &str) -> Result<ChangeSet> {
+    committed_entries_between(path, base, head)
+        .map(|entries| ChangeSet::from_entries(entries, None))
+}
+
+fn committed_entries_between(path: &str, base: &str, head: &str) -> Result<Vec<NameStatusEntry>> {
     ensure_ancestry_for_ref(path, base, head)?;
     let range = format!("{base}...{head}");
     let output = run_git_output(
@@ -200,7 +289,6 @@ pub fn get_committed_files_changed_between(
             "--name-status",
             "-z",
             "-M",
-            "--diff-filter=ACMR",
             "--end-of-options",
             &range,
             "--",
@@ -214,37 +302,55 @@ pub fn get_committed_files_changed_between(
         )));
     }
 
-    Ok(parse_changed_name_status(&output.stdout))
+    Ok(parse_name_status(&output.stdout))
 }
 
-/// Parse `git diff --name-status -z` output into the changed paths in scope.
-///
-/// A pure rename (`R100`) moves a file without touching its content, so it
-/// is not a change to that file and stays out of scope. Renames with edits,
-/// copies, additions, and modifications report their destination path.
-fn parse_changed_name_status(stdout: &[u8]) -> Vec<String> {
+/// What one diff says about one path.
+struct NameStatusEntry {
+    path: String,
+    state: ChangedFileState,
+    /// The path did not exist on the old side of the diff.
+    introduced: bool,
+}
+
+/// Parse `git diff --name-status -z` output. A rename reports both its paths.
+fn parse_name_status(stdout: &[u8]) -> Vec<NameStatusEntry> {
+    use ChangedFileState::{Edited, Removed, Unedited};
+
     let output = String::from_utf8_lossy(stdout);
     let mut fields = output.split_terminator('\0');
-    let mut files = Vec::new();
+    let mut entries = Vec::new();
     while let Some(status) = fields.next() {
-        let path = if status.starts_with('R') || status.starts_with('C') {
-            fields.next();
-            fields.next()
-        } else {
-            fields.next()
-        };
-        let Some(path) = path else { break };
-        if status != "R100" {
-            files.push(path.to_owned());
+        let kind = status.chars().next().unwrap_or_default();
+        if matches!(kind, 'R' | 'C') {
+            let Some(source) = fields.next() else { break };
+            if kind == 'R' {
+                entries.push(NameStatusEntry {
+                    path: source.to_owned(),
+                    state: Removed,
+                    introduced: false,
+                });
+            }
         }
+        let Some(path) = fields.next() else { break };
+        entries.push(NameStatusEntry {
+            path: path.to_owned(),
+            state: match kind {
+                'D' => Removed,
+                'R' if status == "R100" => Unedited,
+                'A' | 'C' | 'M' | 'R' => Edited,
+                _ => Unedited,
+            },
+            introduced: matches!(kind, 'A' | 'C' | 'R'),
+        });
     }
-    files
+    entries
 }
 
 /// Ensure a ref's merge base with HEAD is reachable, then return it.
 ///
 /// Handles shallow CI clones by progressively deepening the repository
-/// (the same strategy as [`get_files_changed_since`]). Returns the resolved
+/// (the same strategy as [`get_changes_since`]). Returns the resolved
 /// merge-base SHA on success, or an error if the ancestry cannot be made
 /// reachable. Callers that want a deterministic "fall back to full scope"
 /// behavior should treat the error as a signal to skip changed-since scoping
@@ -405,25 +511,26 @@ fn has_merge_base(path: &str, git_ref: &str, head: &str) -> bool {
     .is_some_and(|output| output.status.success())
 }
 
-fn get_working_tree_files_for_changed_since(path: &str) -> Result<Vec<String>> {
+/// Staged, then unstaged, then untracked entries, so that the entries for a
+/// path run from `HEAD` to the working tree.
+fn working_tree_entries(path: &str) -> Result<Vec<NameStatusEntry>> {
     let _ = run_git_output(
         std::path::Path::new(path),
         &["update-index", "--refresh"],
         "git operation",
     );
-    let mut files = std::collections::BTreeSet::new();
+    let mut entries = Vec::new();
     for args in [
-        vec!["diff", "--name-status", "-z", "-M", "--diff-filter=ACMR"],
-        vec![
-            "diff",
-            "--cached",
-            "--name-status",
-            "-z",
-            "-M",
-            "--diff-filter=ACMR",
-        ],
+        vec!["diff", "--cached", "--name-status", "-z", "-M"],
+        vec!["diff", "--name-status", "-z", "-M"],
         // Match the repository-relative paths emitted by git diff.
-        vec!["ls-files", "--others", "--exclude-standard", "--full-name"],
+        vec![
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "--full-name",
+            "-z",
+        ],
     ] {
         let output = run_git_output(std::path::Path::new(path), &args, "git operation")?;
         if !output.status.success() {
@@ -434,20 +541,20 @@ fn get_working_tree_files_for_changed_since(path: &str) -> Result<Vec<String>> {
             )));
         }
         if args[0] == "diff" {
-            files.extend(parse_changed_name_status(&output.stdout));
+            entries.extend(parse_name_status(&output.stdout));
         } else {
-            files.extend(parse_changed_since_output(&output.stdout));
+            entries.extend(
+                String::from_utf8_lossy(&output.stdout)
+                    .split_terminator('\0')
+                    .map(|path| NameStatusEntry {
+                        path: path.to_owned(),
+                        state: ChangedFileState::Edited,
+                        introduced: true,
+                    }),
+            );
         }
     }
-    Ok(files.into_iter().collect())
-}
-
-fn parse_changed_since_output(stdout: &[u8]) -> Vec<String> {
-    String::from_utf8_lossy(stdout)
-        .lines()
-        .filter(|line| !line.is_empty())
-        .map(str::to_string)
-        .collect()
+    Ok(entries)
 }
 
 /// Get all dirty files in the working tree (modified, new, deleted).
@@ -775,10 +882,15 @@ mod tests {
     }
 
     #[test]
-    fn get_files_changed_since_excludes_files_deleted_in_the_working_tree() {
+    fn working_tree_deletions_are_changes_but_not_lintable() {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let path = dir.path().to_str().unwrap();
         init_repo_with_initial_commit(path);
+        for name in ["readded.txt", "typed.txt"] {
+            fs::write(dir.path().join(name), format!("{name}\n")).unwrap();
+        }
+        git(path, &["add", "."]);
+        git(path, &["commit", "-qm", "base files"]);
         git(path, &["checkout", "-qb", "candidate"]);
         fs::create_dir(dir.path().join("tests")).unwrap();
         fs::write(dir.path().join("tests/smoke.php"), "<?php\n").unwrap();
@@ -787,14 +899,42 @@ mod tests {
         git(path, &["commit", "-qm", "branch tests"]);
         fs::remove_file(dir.path().join("tests/smoke.php")).unwrap();
         fs::write(dir.path().join("tests/NewTest.php"), "<?php\n").unwrap();
+        fs::remove_file(dir.path().join("shared.txt")).unwrap();
+        // Deleted by the branch, staged again, then deleted from disk: the base
+        // had it, so it is still a deletion.
+        git(path, &["rm", "-q", "readded.txt"]);
+        git(path, &["commit", "-qm", "delete"]);
+        fs::write(dir.path().join("readded.txt"), "again\n").unwrap();
+        git(path, &["add", "readded.txt"]);
+        fs::remove_file(dir.path().join("readded.txt")).unwrap();
+        #[cfg(unix)]
+        {
+            fs::remove_file(dir.path().join("typed.txt")).unwrap();
+            std::os::unix::fs::symlink("missing", dir.path().join("typed.txt")).unwrap();
+        }
 
-        let files = get_files_changed_since(path, "main").expect("changed files");
+        let changes = get_changes_since(path, "main").expect("changes");
 
-        assert_eq!(files, vec!["tests/NewTest.php", "tests/kept.php"]);
+        assert_eq!(
+            changes.lintable_paths(),
+            ["tests/NewTest.php", "tests/kept.php"]
+        );
+        // The branch's own `tests/smoke.php` never reached the base, so deleting
+        // it changes nothing.
+        let mut expected = vec![
+            ("readded.txt", ChangedFileState::Removed),
+            ("shared.txt", ChangedFileState::Removed),
+            ("tests/NewTest.php", ChangedFileState::Edited),
+            ("tests/kept.php", ChangedFileState::Edited),
+        ];
+        if cfg!(unix) {
+            expected.push(("typed.txt", ChangedFileState::Unedited));
+        }
+        assert_eq!(states(&changes), expected);
     }
 
     #[test]
-    fn get_files_changed_since_excludes_pure_renames() {
+    fn renames_change_both_paths_but_only_edited_ones_are_lintable() {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let path = dir.path().to_str().unwrap();
         init_repo_with_initial_commit(path);
@@ -817,16 +957,41 @@ mod tests {
         fs::write(dir.path().join("lib/new.php"), "<?php\n").unwrap();
         git(path, &["add", "-A"]);
         git(path, &["commit", "-qm", "move files"]);
-        // A pure rename that is only staged is out of scope too.
+        git(path, &["rm", "-q", "shared.txt"]);
+        git(path, &["commit", "-qm", "delete"]);
+        let committed = [
+            ("edited.php", ChangedFileState::Removed),
+            ("lib/edited.php", ChangedFileState::Edited),
+            ("lib/moved.php", ChangedFileState::Unedited),
+            ("lib/new.php", ChangedFileState::Edited),
+            ("moved.php", ChangedFileState::Removed),
+            ("shared.txt", ChangedFileState::Removed),
+        ];
+        // A rename that is only staged is a change too.
         git(path, &["mv", "staged.php", "lib/staged.php"]);
 
-        let files = get_files_changed_since(path, "main").expect("changed files");
+        let changes = get_committed_changes_between(path, "main", "HEAD").expect("changes");
+        assert_eq!(states(&changes), committed);
+        assert_eq!(changes.lintable_paths(), ["lib/edited.php", "lib/new.php"]);
 
-        assert_eq!(files, vec!["lib/edited.php", "lib/new.php"]);
+        let changes = get_changes_since(path, "main").expect("changes");
+        let mut expected = committed.to_vec();
+        expected.insert(4, ("lib/staged.php", ChangedFileState::Unedited));
+        expected.push(("staged.php", ChangedFileState::Removed));
+        assert_eq!(states(&changes), expected);
+        assert_eq!(changes.lintable_paths(), ["lib/edited.php", "lib/new.php"]);
+    }
+
+    fn states(changes: &ChangeSet) -> Vec<(&str, ChangedFileState)> {
+        changes
+            .files()
+            .iter()
+            .map(|file| (file.path.as_str(), file.state))
+            .collect()
     }
 
     #[test]
-    fn get_files_changed_since_includes_nested_untracked_and_modified_files() {
+    fn get_changes_since_includes_nested_untracked_and_modified_files() {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let path = dir.path().to_str().unwrap();
         init_repo_with_initial_commit(path);
@@ -839,10 +1004,9 @@ mod tests {
         fs::write(component.join("tracked.php"), "<?php\n// modified\n").unwrap();
         fs::write(component.join("new.php"), "<?php\n").unwrap();
 
-        let files =
-            get_files_changed_since(component.to_str().unwrap(), "HEAD").expect("changed files");
+        let changes = get_changes_since(component.to_str().unwrap(), "HEAD").expect("changes");
 
-        assert_eq!(files, vec!["sub/new.php", "sub/tracked.php"]);
+        assert_eq!(changes.lintable_paths(), ["sub/new.php", "sub/tracked.php"]);
     }
 
     #[test]

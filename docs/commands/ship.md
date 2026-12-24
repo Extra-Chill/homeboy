@@ -35,7 +35,9 @@ command once every child has a published PR.
 
 By default, whichever child goes green first can merge. With `--ordered`, only
 the first unmerged child in input order can merge. Later children still get
-repair feedback while waiting their turn.
+repair feedback while waiting their turn. Once Ship reads back a merge, or
+skips a blocked child, the next child's turn starts at once, with fresh reads,
+not after another `--poll-seconds`.
 
 In both modes Ship compares each PR head to the current base tip. Updating a
 head restarts its CI, so what happens to a head that is behind and has no
@@ -43,10 +45,10 @@ conflict depends on its checks:
 
 | Checks on the current head | Action |
 |---|---|
-| pending, or a required check not reported yet | Wait, without spending the update budget. |
+| pending (including an unfinished workflow run), or a required check not reported yet | Wait, without spending the update budget. |
 | green, not its turn to merge | Wait. |
 | green, its turn | Merge as is when the base does not require up-to-date branches, the merge is clean and the base changed none of the head's files. Otherwise update and wait for checks on the new head. |
-| failed, none pending | Update, since the base may hold the fix. |
+| failed, none pending | Update, since the base may hold the fix. A check that fails again after that update goes to repair instead, even if the base moved again. |
 
 A head that needs an update with no update budget left is blocked with a reason
 starting `stale_base:`. A required check from a workflow the base gained after
@@ -66,7 +68,16 @@ publication. `--admin` explicitly permits administrator merges; it is off by
 default. Every check must finish successfully (including neutral or skipped
 conclusions). A check, identified by workflow and name or by status context, is
 judged by its latest run on the head: a cancelled run that a newer run replaced
-is ignored, and a newer failing or pending run overrides an older pass. Named required checks must exist. Empty rollups never
+is ignored, and a newer failing or pending run overrides an older pass.
+
+GitHub lists a job with `needs:` only once the jobs before it finish, so a head
+can show nothing but finished checks while its workflow has jobs to come. Before
+Ship acts on finished checks, green or failed, it reads the workflow runs for
+that exact head SHA. Each run that is not completed counts as a pending check
+named `workflow <name>`, so Ship waits without spending a budget. Only workflow
+runs count: a check suite from an app that never reports does not hold Ship.
+
+Named required checks must exist. Empty rollups never
 merge. Merges are pinned to the checked head SHA. Landing deletes only the remote
 head branch, so a local worktree holding the branch cannot fail a merge. Landing uses the selected
 Cook's verified remote publication SHA, not its pre-publication candidate.
@@ -86,6 +97,13 @@ A wait records a durable `waiting` event with its reason, including pending
 checks, missing required checks and previously queued repairs. While Ship waits
 on GitHub it also prints the reason, naming the outstanding checks, to stderr.
 Both happen once per change, not on every poll.
+
+Losing GitHub (a network outage or a GitHub server fault) is a wait, not a
+block: Ship keeps polling at the normal interval until its own deadline. When
+the connection drops during an update, rerun, ready or merge, the write may or
+may not have landed. Ship records it as `unconfirmed`, which spends no budget,
+and the next poll reads the PR again before acting.
+
 New publication proofs record `publication_sha` from the post-push remote read-back;
 older receipts use their verified remote tracking or binding SHA.
 
@@ -102,7 +120,7 @@ configured lifetime budgets retained in the original child Cook's
 Conflicts and non-flaky failures submit idempotent candidate feedback and admit
 `agent-task recover` on the same Cook. No independent replacement Cook is created.
 The command observes the PR while recovery runs. Unsupported repair admission,
-remote command failures and exhausted budgets block the child with an explicit
+remote commands GitHub rejects and exhausted budgets block the child with an explicit
 `operator_reason`. Any unmerged child, including one still waiting at the
 deadline, makes the exit nonzero.
 
@@ -114,7 +132,7 @@ reports `state` and an `operator_reason` naming why it is not merged:
 | `merged` | The PR merged. |
 | `waiting` | Waiting on GitHub (checks, a rerun, a base update or a merge) or on an earlier child in the ordered queue. |
 | `repair_requested` | Repair feedback is queued on the child's Cook, or Ship is waiting for the in-flight attempt's publication to match the PR head. |
-| `blocked` | A real block: exhausted budget, head mismatch, missing Cook publication, closed PR or a failed remote command. |
+| `blocked` | A real block: exhausted budget, head mismatch, missing Cook publication, closed PR or a remote command GitHub rejected. |
 
 When the observation deadline expires, unfinished children keep their last
 observed `waiting` or `repair_requested` state and report `timed_out: true`;

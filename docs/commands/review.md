@@ -343,15 +343,22 @@ local component.
 ## Scope flags
 
 - `--changed-since <REF>`: Scope lint and test to changes since this git ref
-  (branch, tag, or SHA). Triple-dot diff against `HEAD`, excludes deletes, and
-  handles shallow CI clones automatically. Mutually exclusive with `--changed-only`.
+  (branch, tag, or SHA). Triple-dot diff against `HEAD` that handles shallow
+  CI clones automatically. Mutually exclusive with `--changed-only`. Lint skips
+  deleted files and files renamed without edits. Test scope counts a deleted file
+  and both paths of a rename as changed, so a deleted script runs the full suite,
+  and deleted source that no selected test covers does too. A deleted test is
+  never selected to run.
   Rust test-support files such as `src/test_support.rs` select the owning crate's
   tests. When changed source maps to no tests, `review test` runs the full suite
-  instead. A changed test-harness file always runs the full suite, whatever else
-  changed: CI workflows, `homeboy.json`, PHPUnit/Jest/Vitest/Playwright configs,
-  `.config/nextest.toml`, `.cargo/config.toml`, and the `target.*.runner` program
-  that Cargo config declares. Changes that don't affect source, tests, or the
-  test harness can still skip test execution.
+  instead. Only documentation can skip test execution: Markdown and similar
+  documents, license and readme files, and images or text files under `docs/`.
+  Any other file, such as a script, a build manifest, or CI configuration, runs
+  the full suite, even beside selected tests, because nothing says which tests
+  depend on it. The receipt lists these files in `widening_files`. A component
+  whose extension declares no `test.drift` patterns cannot tell a script from its
+  source, so there a script beside selected tests keeps the changed scope;
+  configuration files such as JSON, YAML, and TOML still run the full suite.
 - `--changed-only`: Run against files modified in the working tree (staged,
   unstaged, untracked). **Only the lint stage scopes natively** — test
   does not currently accept working-tree-only scoping, so they run against the

@@ -273,7 +273,10 @@ For a connected SSH runner, `homeboy.store_schema` compares the schema recorded
 in the daemon's observation store with the running daemon executable and the
 configured `homeboy_path` (or `homeboy` on PATH). The probe reads the database
 without migrating it, using `sqlite3` or Python 3 on the runner. A confirmed
-mismatch fails the check and points to `homeboy runner refresh-homeboy`.
+mismatch fails the check and points to `homeboy runner refresh-homeboy`. The
+check also warns with the name of each trigger on Homeboy's tables that this
+Homeboy version does not declare; a current release drops those when a new
+process first opens the store for writing.
 
 Use `doctor` before `connect` when you need to know whether Homeboy, Git, SSH,
 and the configured workspace root are usable on the target machine.
@@ -327,20 +330,6 @@ reconnects a failing direct Lab runner daemon and reruns the daemon exec probe.
 It does not upgrade binaries, rewrite runner paths, or refresh Sample Runtime caches;
 those remain explicit operator actions because they can be expensive or depend
 on environment-specific paths.
-
-`runner status` includes generic `selected_lab_runner.executable_requirements`
-from declared agent runtime manifests. Each entry names the runtime, requirement
-id, non-secret env vars, candidate executable names/paths, optional version
-arguments, and install hint. Homeboy owns the generic semantics: runtimes declare
-the executable they need; runner diagnostics expose the declaration without
-embedding product-specific checks in core.
-
-`runner status` also includes `selected_lab_runner.selected_runtime_runtime` for the
-legacy runner job environment projection. That block shows the configured WP
-Sandbox CLI, managed cache source/binary, expected
-`@automattic/sample-runtime-playground` and `@automattic/sample-runtime-core` paths, a
-runner-side probe command that prints the exact effective runtime and git SHA,
-and warnings when configured paths mix a stale checkout with the managed cache.
 
 ### `refresh-homeboy`
 
@@ -684,8 +673,8 @@ JSON consumers should prefer these contracts:
 
 - `RunnerSession`: persisted connection/session ownership, including mode, role,
   controller/broker references, process IDs, version identity, and heartbeat.
-- `RunnerJob`: active or inspected job state with lifecycle owner, claim lease,
-  command, status, durable run linkage, and artifact refs.
+- `RunnerJob`: active or inspected job state with lifecycle owner, command,
+  status, durable run linkage, and artifact refs.
 - `RunnerWorkspaceLease`: controller-owned local-to-runner workspace materialization
   with source ref/commit/dirty metadata.
 - `RunnerWorkspaceLeaseSet`: named workspace leases for jobs that materialize more
@@ -914,11 +903,11 @@ homeboy runner exec <runner-id> -- homeboy extension refresh <source> --id <exte
 
 Status output is also the operator handoff for active runner jobs. When the
 connected daemon can report active work, each active job
-includes lifecycle timing fields such as `updated_at_ms`, `heartbeat_age_ms`,
-`claim_id`, `claimed_by_runner_id`, `claimed_at_ms`, `claim_expires_at_ms`, and
-`claim_expires_in_ms`. The top-level `operator_commands` array gives copyable
-next actions for the current session, including job log following, cancellation,
-and artifact lookup/fetch commands when the status payload has enough context.
+includes `runner_id` and lifecycle timing fields such as `started_at_ms`,
+`updated_at_ms`, `elapsed_ms`, and `heartbeat_age_ms`. The top-level
+`operator_commands` array gives copyable next actions for the current session,
+including job log following, cancellation, and artifact lookup/fetch
+commands when the status payload has enough context.
 
 ### `peer-sessions`
 
@@ -1184,7 +1173,7 @@ at execution time.
 
 ### Long-running detached workloads
 
-On Linux runners with cgroup v2 CPU delegation, daemon-backed jobs without `--cpus` have equal `cpu.weight` (100), no `cpu.max` hard cap, and no CPU reservation. They share CPU under contention and can use idle capacity. `runner exec --cpus <N>` requests a whole-CPU grant: `cpu.max` caps the job at N CPUs, and the job queues on `cpu_capacity` if its grant would exceed the remaining capacity. Job status reports `cpu_grant.mode` (`weight` or `max`), the CPU count for a grant, and the `cpu.stat` throttling counters. Without CPU delegation, execution keeps the existing limits and CPU control is reported as unenforced.
+On Linux runners with cgroup v2 CPU delegation, daemon-backed jobs without `--cpus` have equal `cpu.weight` (100), no `cpu.max` hard cap, and no CPU reservation. They share CPU under contention and can use idle capacity. Agents and Lab gates started in a job are pinned to a [CPU share](../lab-capacity.md#cpu-demand-and-cpu-shares), which `--cpus` sets. `runner exec --cpus <N>` requests a whole-CPU grant: `cpu.max` caps the job at N CPUs, and the job queues on `cpu_capacity` if its grant would exceed the remaining capacity. Job status reports `cpu_grant.mode` (`weight` or `max`), the CPU count for a grant, and the `cpu.stat` throttling counters. Without CPU delegation, execution keeps the existing limits and CPU control is reported as unenforced.
 
 Daemon `runner exec` is attached by default: SIGINT/SIGTERM requests cancellation, and a client that dies without cleanup has its job cancelled once the client heartbeat lease expires (16 minutes plus the daemon maintenance interval). The lease outlasts the 15-minute daemon transport outage the controller rides out, so a quiet long command whose controller is alive survives a stalled tunnel. When the runner does cancel an attached job, `runner exec` exits non-zero and its stderr names the cancellation reason. Identical live executions (runner, cwd, argv) are refused with the existing job ID; `--allow-concurrent` explicitly permits them. `runner doctor` reports expired attached owners with a cancel command. Older daemons do not enforce these new ownership and duplicate policies.
 

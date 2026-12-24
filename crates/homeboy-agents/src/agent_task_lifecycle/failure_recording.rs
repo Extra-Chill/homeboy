@@ -97,7 +97,7 @@ pub fn record_interrupted_local_owner_in_store(
 ) -> Result<AgentTaskRunRecord> {
     let run_id = sanitize_run_id(run_id);
     let (mut record, aggregate) = lifecycle_store.with_store_lock(|| {
-        let mut record = lifecycle_store.read_record(&run_id)?;
+        let record = lifecycle_store.read_record(&run_id)?;
         // A remote owner settles its own attempt; losing a local observer
         // (a detached launcher or execution step) never interrupts it.
         if record.state().is_terminal()
@@ -106,10 +106,10 @@ pub fn record_interrupted_local_owner_in_store(
         {
             return Ok((record, None));
         }
-        let decision = annotate_local_provider_ownership(&mut record);
+        let decision = local_provider_owner_decision(&record);
         // The observer is not the owner. When a provider process it supervised
         // is still verifiably alive (exact PID plus start identity), the run
-        // keeps executing; only the refreshed owner annotation is persisted.
+        // keeps executing; only its workspace lease is renewed.
         // Terminalizing here cancelled live providers whenever a client timeout
         // or detach ended the observing Cook job (#15210). An owner that is
         // merely unverifiable is still interrupted: nothing else would ever
@@ -118,11 +118,8 @@ pub fn record_interrupted_local_owner_in_store(
             && record.owner_process_is_running()
         {
             let committed = lifecycle_store
-                .mutate_record(&record.run_id, |stored| {
-                    annotate_local_provider_ownership(stored);
-                    RecordMutation::RenewWorkspace
-                })?
-                .expect("live owner annotation");
+                .mutate_record(&record.run_id, |_| RecordMutation::RenewWorkspace)?
+                .expect("live owner renewal");
             return Ok((committed, None));
         }
         record_interrupted_local_owner_locked(lifecycle_store, record, decision)
@@ -153,7 +150,7 @@ fn is_queued_behind_runtime_admission(record: &AgentTaskRunRecord) -> bool {
 
 /// The stop reason an interrupted local owner records. An observer lost
 /// before any provider started produced no work, and says so.
-pub fn interrupted_owner_stop_reason(provider_executions_consumed: u64) -> &'static str {
+fn interrupted_owner_stop_reason(provider_executions_consumed: u64) -> &'static str {
     if provider_executions_consumed == 0 {
         "local Cook observer was interrupted before the provider started; no work was produced"
     } else {
@@ -162,7 +159,7 @@ pub fn interrupted_owner_stop_reason(provider_executions_consumed: u64) -> &'sta
 }
 
 /// The machine cause matching [`interrupted_owner_stop_reason`].
-pub fn interrupted_owner_cause(provider_executions_consumed: u64) -> &'static str {
+fn interrupted_owner_cause(provider_executions_consumed: u64) -> &'static str {
     if provider_executions_consumed == 0 {
         "observer_interrupted_before_provider_execution"
     } else {
@@ -186,43 +183,17 @@ fn record_interrupted_local_owner_locked(
         } => (has_succeeded, has_failed, has_cancelled, recovery_identity),
         LocalProviderOwnerDecision::StayRunning | LocalProviderOwnerDecision::NotApplicable => {
             let identity = record
-                .metadata
-                .get("provider_executions")
-                .and_then(Value::as_array)
-                .map(|executions| {
-                    executions
-                        .iter()
-                        .map(|execution| execution["owner_identity"].clone())
-                        .collect()
-                })
-                .unwrap_or_default();
+                .provider_executions()
+                .iter()
+                .map(|entry| Some(entry.owner_identity.clone()))
+                .collect();
             (false, false, false, identity)
         }
     };
     let consumed = record.provider_executions_consumed() as usize;
-    let in_flight = record
-        .metadata
-        .get("provider_executions")
-        .and_then(Value::as_array)
-        .is_some_and(|executions| {
-            executions
-                .iter()
-                .any(|execution| execution["state"] == json!("running"))
-        });
-    if in_flight {
-        if let Some(executions) = record
-            .ensure_metadata_object()
-            .get_mut("provider_executions")
-            .and_then(Value::as_array_mut)
-        {
-            for execution in executions {
-                if execution["state"] == json!("running") {
-                    execution["state"] = json!("failed");
-                    execution["finished_at"] = json!(now.clone());
-                }
-            }
-        }
-    }
+    let in_flight = lifecycle_store.prepare_transition(&mut record, |record, write| {
+        record.finish_running_provider_executions(write, ProviderExecutionState::Failed, &now)
+    });
     let stop_reason = interrupted_owner_stop_reason(consumed as u64).to_string();
     let outcomes = plan
         .tasks
@@ -243,11 +214,11 @@ fn record_interrupted_local_owner_locked(
         .iter()
         .any(|outcome| outcome.outcome_candidate().is_some());
     let ownership_state = if has_failed && !harvested {
-        "provider_failed"
+        LocalProviderOwnershipState::ProviderFailed
     } else if has_cancelled && !harvested {
-        "provider_cancelled"
+        LocalProviderOwnershipState::ProviderCancelled
     } else {
-        "owner_dead"
+        LocalProviderOwnershipState::OwnerDead
     };
     let run_cancelled = crate::agent_task_lifecycle::run_state_from_outcomes(&outcomes)
         == RunExecutionState::Cancelled;
@@ -281,53 +252,42 @@ fn record_interrupted_local_owner_locked(
             ..AgentTaskQueueStatus::default()
         },
     };
-    apply_aggregate_to_record(&mut record, &plan, &aggregate);
-    let metadata = record.ensure_metadata_object();
-    metadata.insert(
-        "local_provider_ownership".to_string(),
-        json!({
-            "state": ownership_state,
-            "recovery_identity": recovery_identity,
-            "reconciled_at": now,
-        }),
-    );
-    metadata.insert("stop_reason".to_string(), json!(stop_reason));
-    metadata.insert(
-        "terminal_failure_classification".to_string(),
-        json!("interrupted_owner"),
-    );
-    metadata.insert("terminal_phase".to_string(), json!("interrupted_owner"));
-    metadata.insert(
-        "interrupted_owner".to_string(),
-        json!({
-            "schema": "homeboy/agent-task-interrupted-owner/v1",
-            "cause": interrupted_owner_cause(consumed as u64),
-            "stop_reason": stop_reason,
-            "provider_executions_consumed": consumed,
-            "provider_budget_consumed": consumed > 0,
-            "in_flight_work_may_be_duplicated": in_flight || consumed > 0,
-            "candidate_status": if harvested { "harvested" } else { "unavailable" },
-        }),
-    );
-    metadata.insert(
-        "cook_progress".to_string(),
-        json!({
-            "phase": "terminal",
-            "attempt": 1,
-            "detail": "interrupted_owner",
-            "updated_at": now,
-        }),
-    );
-    crate::agent_task_service::CookOutcome::write(
-        &mut record.metadata,
-        Some(crate::agent_task_service::CookOutcome {
-            status: None,
-            exit_code: Some(i32::from(!harvested)),
-            stop_reason: None,
-        }),
-    );
     lifecycle_store.prepare_transition(&mut record, |record, write| {
+        apply_aggregate_to_record(record, write, &plan, &aggregate);
+        record.set_cook_progress(
+            write,
+            Some(super::CookProgress {
+                attempt: Some(1),
+                detail: Some("interrupted_owner".to_string()),
+                ..super::CookProgress::at_phase("terminal")
+            }),
+        );
+        record.cook_delivery_mut(write).write_outcome(Some(
+            crate::agent_task_service::CookOutcome {
+                status: None,
+                exit_code: Some(i32::from(!harvested)),
+                stop_reason: None,
+            },
+        ));
         record.runner_phase_mut(write).retryable = Some(true);
+        record.provider_execution_mut(write).local_ownership = Some(LocalProviderOwnership {
+            state: ownership_state,
+            recovery_identity,
+            reconciled_at: now,
+        });
+        record.terminal_evidence_mut(write).interrupted_owner = Some(InterruptedOwner {
+            schema: "homeboy/agent-task-interrupted-owner/v1".to_string(),
+            cause: interrupted_owner_cause(consumed as u64).to_string(),
+            stop_reason,
+            provider_executions_consumed: consumed as u64,
+            provider_budget_consumed: consumed > 0,
+            in_flight_work_may_be_duplicated: in_flight || consumed > 0,
+            candidate_status: if harvested {
+                InterruptedCandidate::Harvested
+            } else {
+                InterruptedCandidate::Unavailable
+            },
+        });
     });
     // Decided under the lifecycle lock from the record read at `record.revision`;
     // the compare-and-swap refuses it if a writer outside the lock moved the
@@ -648,7 +608,9 @@ fn record_pre_execution_failure_locked(
             ..AgentTaskQueueStatus::default()
         },
     };
-    apply_aggregate_to_record(&mut record, plan, &aggregate);
+    lifecycle_store.prepare_transition(&mut record, |record, write| {
+        apply_aggregate_to_record(record, write, plan, &aggregate)
+    });
     let mut failed_record = record;
     // Admission failed even if no tasks materialized to contribute a failed
     // outcome to the aggregate.
@@ -676,23 +638,20 @@ fn record_pre_execution_failure_locked(
             "source_refs": task.source_refs,
         })).collect::<Vec<_>>(),
     });
-    if let Some(circuit) = circuit {
-        failed_record
-            .ensure_metadata_object()
-            .insert("lab_pre_execution_circuit".to_string(), circuit);
-    }
-    if !failed_record.has_cook_agent_progress() {
-        crate::agent_task_service::CookOutcome::record_pre_execution_failure(
-            &mut failed_record.metadata,
-            &failure,
-        );
-    }
     lifecycle_store.prepare_transition(&mut failed_record, |record, write| {
+        if !record.has_cook_agent_progress() {
+            record
+                .cook_delivery_mut(write)
+                .record_pre_execution_failure(&failure);
+        }
         let phase = record.runner_phase_mut(write);
         if retryable {
             phase.retryable = Some(true);
         }
         phase.pre_execution_failure = Some(failure);
+        if circuit.is_some() {
+            phase.lab_pre_execution_circuit = circuit;
+        }
     });
     // Compare-and-swap at the revision this locked decision was read at (#15718).
     let failed_record = lifecycle_store.transition(
@@ -713,15 +672,13 @@ pub fn admit_lab_pre_execution_replay(
     record: &AgentTaskRunRecord,
     plan: &AgentTaskPlan,
 ) -> Result<()> {
-    let Some(previous) = record.metadata.get("lab_pre_execution_circuit") else {
+    let Some(previous) = record.runner_phase().lab_pre_execution_circuit.as_ref() else {
         return Ok(());
     };
     let Some(current) = lab_pre_execution_circuit_from_failure(record, plan) else {
         return Ok(());
     };
-    if previous["fingerprint"] != current["fingerprint"]
-        || previous["identity"] != current["identity"]
-    {
+    if *previous != current {
         return Ok(());
     }
     let mut error = Error::validation_invalid_argument(
@@ -737,7 +694,7 @@ pub fn admit_lab_pre_execution_replay(
         "field": "lab_pre_execution_circuit_breaker",
         "schema": LAB_PRE_EXECUTION_CIRCUIT_SCHEMA,
         "action": LAB_PRE_EXECUTION_REPAIR_ACTION,
-        "fingerprint": previous["fingerprint"],
+        "fingerprint": previous.fingerprint,
         "provider_executions_consumed": 0,
     });
     Err(error)
@@ -748,7 +705,7 @@ fn lab_pre_execution_circuit(
     plan: &AgentTaskPlan,
     phase: &str,
     error: &Error,
-) -> Option<Value> {
+) -> Option<LabPreExecutionCircuit> {
     if !is_circuit_breaking_lab_failure(phase, &error.message, &error.details)
         || error.retryable != Some(true)
         || record.provider_executions_consumed() != 0
@@ -770,20 +727,16 @@ fn lab_pre_execution_circuit(
             .expect("circuit fingerprint is serializable")
             .as_slice(),
     );
-    Some(json!({
-        "schema": LAB_PRE_EXECUTION_CIRCUIT_SCHEMA,
-        "state": "open",
-        "action": LAB_PRE_EXECUTION_REPAIR_ACTION,
-        "fingerprint": fingerprint,
-        "identity": identity,
-        "provider_executions_consumed": 0,
-    }))
+    Some(LabPreExecutionCircuit {
+        fingerprint,
+        identity,
+    })
 }
 
 fn lab_pre_execution_circuit_from_failure(
     record: &AgentTaskRunRecord,
     plan: &AgentTaskPlan,
-) -> Option<Value> {
+) -> Option<LabPreExecutionCircuit> {
     let failure = record.runner_phase().pre_execution_failure.as_ref()?;
     let phase = failure.get("phase")?.as_str()?;
     if !is_circuit_breaking_lab_failure(
@@ -809,25 +762,33 @@ fn lab_pre_execution_circuit_from_failure(
             .expect("circuit fingerprint is serializable")
             .as_slice(),
     );
-    Some(json!({ "fingerprint": fingerprint, "identity": identity }))
+    Some(LabPreExecutionCircuit {
+        fingerprint,
+        identity,
+    })
 }
 
-fn lab_pre_execution_identity(record: &AgentTaskRunRecord, plan: &AgentTaskPlan) -> Value {
+fn lab_pre_execution_identity(
+    record: &AgentTaskRunRecord,
+    plan: &AgentTaskPlan,
+) -> LabExecutionIdentity {
     let source = json!({
-        "source_checkout": record.metadata["source_checkout"],
+        "source_checkout": record.materialization().source_checkout,
         "tasks": plan.tasks.iter().map(|task| json!({
             "workspace": task.workspace,
             "source_refs": task.source_refs,
         })).collect::<Vec<_>>(),
     });
     let current_generation = homeboy_core::build_identity::current().display;
-    json!({
-        "runner_id": record.runner_id().map(|value| bounded(value, 256)),
-        "runner_generation": bounded(&current_generation, 256),
-        "source_identity": content_hash::sha256_hex(
-            serde_json::to_vec(&source).expect("source identity is serializable").as_slice(),
+    LabExecutionIdentity {
+        runner_id: record.runner_id().map(|value| bounded(value, 256)),
+        runner_generation: bounded(&current_generation, 256),
+        source_identity: content_hash::sha256_hex(
+            serde_json::to_vec(&source)
+                .expect("source identity is serializable")
+                .as_slice(),
         ),
-    })
+    }
 }
 
 fn bounded(value: &str, limit: usize) -> String {
@@ -871,9 +832,7 @@ fn record_transport_follow_up_failure_in_store(
         runner_phase.retryable = Some(true);
         // Preserve the candidate/workspace: a run with recorded provider progress
         // must not be reaped as a clean success when its follow-up failed.
-        record
-            .ensure_metadata_object()
-            .insert("candidate_preserved".to_string(), json!(true));
+        record.candidate_acceptance_mut(write).candidate_preserved = true;
         true
     };
     if record.state() == RunExecutionState::Failed && record.has_harvested_candidate() {
@@ -1290,17 +1249,28 @@ pub fn record_remote_dispatch_failure(
         aggregate.events = events_for_outcomes(&aggregate.outcomes);
     }
 
-    let (mut record, remote_run_id, remote_plan_path, needs_atomic_terminal_commit) =
+    let (mut record, remote_run_id, needs_atomic_terminal_commit) =
         if let Some(record_value) = envelope.get("record") {
-            let mut record: AgentTaskRunRecord = serde_json::from_value(record_value.clone())
-                .map_err(|error| {
+            let mut record_value = record_value.clone();
+            let readable = lifecycle_store
+                .open_observation_initialized()?
+                .accept_served_run(&mut record_value)?;
+            if !readable {
+                return Err(Error::validation_invalid_argument(
+                    "record",
+                    "the runner's record holds a value that cannot be read",
+                    Some(run_id),
+                    None,
+                ));
+            }
+            let mut record: AgentTaskRunRecord =
+                serde_json::from_value(record_value).map_err(|error| {
                     Error::internal_json(
                         error.to_string(),
                         Some("parse offloaded agent-task dispatch record".to_string()),
                     )
                 })?;
             let remote_run_id = record.run_id.clone();
-            let remote_plan_path = record.plan_path.clone();
             let plan = if std::path::Path::new(&record.plan_path).is_file() {
                 read_plan_path(&record.plan_path)?
             } else {
@@ -1311,53 +1281,40 @@ pub fn record_remote_dispatch_failure(
                 .write_controller_plan(&run_id, &plan)?
                 .display()
                 .to_string();
-            apply_aggregate_to_record(&mut record, &plan, &aggregate);
-            (record, remote_run_id, remote_plan_path, true)
+            lifecycle_store.prepare_transition(&mut record, |record, write| {
+                apply_aggregate_to_record(record, write, &plan, &aggregate)
+            });
+            (record, remote_run_id, true)
         } else {
             let remote_run_id = envelope
                 .get("run_id")
                 .and_then(Value::as_str)
                 .unwrap_or(failure.identity.run_id)
                 .to_string();
-            let remote_plan_path = envelope
-                .get("plan_path")
-                .and_then(Value::as_str)
-                .map(ToString::to_string)
-                .unwrap_or_else(|| {
-                    envelope
-                        .get("plan_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&aggregate.plan_id)
-                        .to_string()
-                });
             let plan = synthetic_remote_dispatch_plan(&run_id, &failure, envelope, &aggregate);
             // One store for both: the record this submits and the aggregate written
             // against it are one durable outcome (#7505).
             let mut record = submit_plan_in_store(lifecycle_store, &plan, Some(&run_id))?;
             record_aggregate_in_store(lifecycle_store, &mut record, &plan, &aggregate)?;
-            (record, remote_run_id, remote_plan_path, false)
+            (record, remote_run_id, false)
         };
 
     let annotate = |record: &mut AgentTaskRunRecord, write: &SealedWrite| {
-        let provider_run_ids: Vec<String> = record
-            .provider_handles
-            .iter()
-            .map(|handle| handle.provider_run_id.clone())
-            .collect();
-        record.runner_phase_mut(write).kind = Some(LabRecordKind::LabOffloadRemoteDispatchFailure);
-        let metadata = record.ensure_metadata_object();
-        metadata.insert("local_command".to_string(), json!(failure.local_command));
-        metadata.insert("remote_command".to_string(), json!(failure.remote_command));
-        metadata.insert("exit_code".to_string(), json!(failure.exit_code));
-        metadata.insert("stdout".to_string(), json!(failure.stdout));
-        metadata.insert("stderr".to_string(), json!(failure.stderr));
-        metadata.insert("remote_plan_path".to_string(), json!(remote_plan_path));
-        metadata.insert("provider_run_ids".to_string(), json!(provider_run_ids));
+        let phase = record.runner_phase_mut(write);
+        phase.kind = Some(LabRecordKind::LabOffloadRemoteDispatchFailure);
+        phase.remote_dispatch = Some(RemoteDispatchCommand {
+            local_command: failure.local_command.clone(),
+            exit_code: failure.exit_code,
+        });
+        record
+            .controller_record_mut(write)
+            .remote_command
+            .clone_from(&failure.remote_command);
+        record.set_remote_workspace(write, failure.remote_workspace);
+        record.set_remote_run_id(write, &remote_run_id);
         true
     };
     lifecycle_store.prepare_transition(&mut record, annotate);
-    record.set_remote_workspace(failure.remote_workspace);
-    record.set_remote_run_id(&remote_run_id);
 
     if aggregate
         .outcomes
@@ -1401,8 +1358,6 @@ pub fn record_remote_dispatch_failure(
                         Some(failure.identity.runner_id),
                         job_id.as_deref(),
                     );
-                    stored.set_remote_workspace(failure.remote_workspace);
-                    stored.set_remote_run_id(&remote_run_id);
                     annotate(stored, write);
                     true
                 },
@@ -1612,20 +1567,26 @@ pub(crate) fn record_terminal_artifact_projection_in_store(
         Err(error) => Err(error.clone()),
     };
     let status = match projection {
-        Ok(()) => json!({"status": "complete"}),
-        Err(error) => json!({
-            "status": if error.retryable == Some(true) { "pending" } else { "failed" },
-            "error": error.message,
-            "recovery_action": {
-                "kind": "fetch_and_reconcile",
-                "command": format!("homeboy agent-task status {}", record.run_id),
-            },
-        }),
+        Ok(()) => ArtifactProjection::Complete,
+        Err(error) => {
+            let retryable = error.retryable == Some(true);
+            let failure = ArtifactProjectionFailure {
+                error: error.message,
+                recovery_action: ArtifactRecoveryAction {
+                    kind: "fetch_and_reconcile".to_string(),
+                    command: format!("homeboy agent-task status {}", record.run_id),
+                },
+            };
+            if retryable {
+                ArtifactProjection::Pending(failure)
+            } else {
+                ArtifactProjection::Failed(failure)
+            }
+        }
     };
     *record = lifecycle_store
-        .mutate_record(&record.run_id, |stored| {
-            let metadata = stored.ensure_metadata_object();
-            metadata.insert("artifact_projection".into(), status);
+        .advance_runner_phase(&record.run_id, |stored, write| {
+            stored.terminal_evidence_mut(write).artifact_projection = Some(status);
             RecordMutation::RenewWorkspace
         })?
         .expect("artifact projection annotation");
@@ -1920,10 +1881,11 @@ fn terminal_artifact_projection_readiness_for_record_with(
     }
     Ok(Some(
         record
-            .metadata
-            .get("artifact_projection")
-            .and_then(|projection| projection.get("error"))
-            .and_then(Value::as_str)
+            .terminal_evidence()
+            .artifact_projection
+            .as_ref()
+            .and_then(ArtifactProjection::failure)
+            .map(|failure| failure.error.as_str())
             .unwrap_or(
                 "an actionable patch is missing a readable controller projection or required path, size, and SHA-256 integrity metadata",
             )
@@ -2746,6 +2708,7 @@ fn validate_unique_terminal_artifact_ids(aggregate: &AgentTaskAggregate) -> Resu
 
 pub(crate) fn apply_aggregate_to_record(
     record: &mut AgentTaskRunRecord,
+    write: &SealedWrite,
     plan: &AgentTaskPlan,
     aggregate: &AgentTaskAggregate,
 ) {
@@ -2755,7 +2718,7 @@ pub(crate) fn apply_aggregate_to_record(
         // A controller failure is durable terminal evidence. Never project an
         // aggregate as successful while that evidence remains attached.
         let state = if terminal_state == RunExecutionState::Succeeded
-            && record.metadata.get("cook_controller_failure").is_some()
+            && record.controller_failure().is_some()
         {
             RunExecutionState::Failed
         } else {
@@ -2767,9 +2730,10 @@ pub(crate) fn apply_aggregate_to_record(
     record.totals = Some(aggregate.totals.clone());
     record.tasks = tasks_for_aggregate(plan, aggregate);
     record.artifact_refs = artifact_refs_for_outcomes(&aggregate.outcomes);
-    record.provider_handles = provider_handles_for_outcomes(&aggregate.outcomes);
-    record.latest_executor_evidence = latest_executor_evidence(&record.run_id, plan, aggregate);
-    record.candidate = aggregate
+    *record.provider_handles_mut(write) = provider_handles_for_outcomes(&aggregate.outcomes);
+    *record.latest_executor_evidence_mut(write) =
+        latest_executor_evidence(&record.run_id, plan, aggregate);
+    *record.candidate_mut(write) = aggregate
         .outcomes
         .iter()
         .rev()
@@ -2777,21 +2741,7 @@ pub(crate) fn apply_aggregate_to_record(
     update_lifecycle_from_record(record, plan);
     // The model each provider actually ran is aggregate evidence; it is
     // projected with the aggregate it came from, not repaired on a later read.
-    project_outcome_models(record, aggregate);
-    let provider_run_ids: Vec<String> = record
-        .provider_handles
-        .iter()
-        .map(|handle| handle.provider_run_id.clone())
-        .collect();
-    let latest_executor_evidence_value = record
-        .latest_executor_evidence
-        .as_ref()
-        .map(|evidence| serde_json::to_value(evidence).unwrap_or(Value::Null));
-    let metadata = record.ensure_metadata_object();
-    metadata.insert("provider_run_ids".to_string(), json!(provider_run_ids));
-    if let Some(evidence) = latest_executor_evidence_value {
-        metadata.insert("latest_executor_evidence".to_string(), evidence);
-    }
+    project_outcome_models(record, write, aggregate);
 }
 
 #[cfg(test)]

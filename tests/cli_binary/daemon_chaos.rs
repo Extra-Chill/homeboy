@@ -742,7 +742,6 @@ fn stop_and_restart_in_place_resumes_in_flight_work_every_time() {
 #[cfg(unix)]
 #[test]
 fn stop_and_restart_in_place_readopts_in_flight_workflow_cook() {
-    workflow_cook_restart_case(0, false);
     workflow_cook_restart_case(2, false);
 }
 

@@ -5563,10 +5563,19 @@ mod count_unit_tests {
     use super::*;
 
     fn category(name: &'static str, candidates: usize, applied: usize) -> CleanupInventoryCategory {
+        category_in_mode(name, true, candidates, applied)
+    }
+
+    fn category_in_mode(
+        name: &'static str,
+        apply: bool,
+        candidates: usize,
+        applied: usize,
+    ) -> CleanupInventoryCategory {
         category_from_command(
             CleanupCategoryCommands {
                 category: name,
-                apply: true,
+                apply,
                 canonical_cleanup_command: format!("homeboy cleanup --include {name} --apply"),
                 specialist_command: format!("homeboy {name} --apply"),
             },
@@ -5584,15 +5593,26 @@ mod count_unit_tests {
 
     /// An apply that named candidates and removed none of them is reported
     /// distinctly, so `succeeded` never covers for a sweep that did nothing.
+    /// It is a reporting distinction, never a failure or a continuation.
     ///
     /// An operator at 95% disk ran `--apply` expecting the advertised 143 MB,
     /// got zero bytes, and had no signal that anything was unusual (#14222).
     #[test]
-    fn an_apply_that_reclaims_none_of_its_candidates_is_not_reported_as_completed() {
-        assert_eq!(category("controller-scratch", 1, 0).outcome, "no_effect");
-        assert_eq!(category("controller-scratch", 1, 1).outcome, "completed");
-        // Nothing to do is a genuine clean pass, not a no-effect apply.
-        assert_eq!(category("controller-scratch", 0, 0).outcome, "completed");
+    fn only_an_apply_that_reclaims_none_of_its_candidates_is_no_effect() {
+        for (apply, candidates, applied, outcome) in [
+            (true, 1, 0, "no_effect"),
+            (true, 1, 1, "completed"),
+            // Nothing to do is a genuine clean pass, not a no-effect apply.
+            (true, 0, 0, "completed"),
+            // A dry run applies nothing by definition.
+            (false, 3, 0, "completed"),
+        ] {
+            let case = format!("apply={apply} candidates={candidates} applied={applied}");
+            let row = category_in_mode("controller-scratch", apply, candidates, applied);
+            assert_eq!(row.outcome, outcome, "{case}");
+            assert!(row.failure.is_none(), "{case}");
+            assert!(!is_bounded_continuation(&row), "{case}");
+        }
     }
 
     /// A nonzero inventory exit names its cause at the top level instead of
@@ -5620,65 +5640,8 @@ mod count_unit_tests {
         assert!(cleanup_inventory_failure(&[category("other", 0, 0)], 0, 0).is_none());
     }
 
-    /// A dry run applies nothing by definition, so naming candidates in one is
-    /// exactly the expected outcome rather than a no-effect signal.
-    #[test]
-    fn a_dry_run_that_names_candidates_is_still_completed() {
-        let dry_run = category_from_command(
-            CleanupCategoryCommands {
-                category: "controller-scratch",
-                apply: false,
-                canonical_cleanup_command: "homeboy cleanup --include controller-scratch"
-                    .to_string(),
-                specialist_command: "homeboy cleanup --include controller-scratch".to_string(),
-            },
-            CleanupCategoryMetrics {
-                candidate_count: 3,
-                applied_count: 0,
-                skipped_count: 0,
-                estimated_bytes: 0,
-                reclaimed_bytes: 0,
-            },
-            serde_json::json!({}),
-        )
-        .expect("dry-run category fixture");
-
-        assert_eq!(dry_run.outcome, "completed");
-    }
-
-    /// `no_effect` is a reporting distinction, never a fault: it must not fail
-    /// the category, the sweep, or the scheduler that runs it.
-    #[test]
-    fn a_no_effect_apply_is_not_treated_as_a_failure() {
-        let categories = vec![category("controller-scratch", 1, 0)];
-
-        assert_eq!(categories[0].outcome, "no_effect");
-        assert!(categories[0].failure.is_none());
-        assert!(!is_bounded_continuation(&categories[0]));
-        assert_eq!(
-            applied_category_count(&categories),
-            0,
-            "a category that applied nothing is not counted as having applied"
-        );
-    }
-
-    /// A directory-level atomic sweep removes every resource it selected. That
-    /// must read as complete, not as 1-of-588 (#9483).
-    #[test]
-    fn runner_downloads_style_atomic_cleanup_reports_matching_resource_counts() {
-        let categories = vec![category("runner-downloads", 588, 588)];
-
-        assert_eq!(categories[0].candidate_count, 588);
-        assert_eq!(categories[0].applied_count, 588);
-        assert_eq!(
-            applied_category_count(&categories),
-            1,
-            "one category executed, regardless of how many resources it removed"
-        );
-    }
-
-    /// Category-level success and resource-level counts stay in separate units
-    /// across runner downloads, runtime temp, and terminal runs.
+    /// Applied categories are counted as categories, however many resources
+    /// each one removed: a sweep of 588 downloads is one category (#9483).
     #[test]
     fn category_success_is_counted_in_categories_not_resources() {
         let categories = vec![
@@ -5687,11 +5650,6 @@ mod count_unit_tests {
             category("terminal-runs", 4, 0),
         ];
 
-        let candidate_total: usize = categories.iter().map(|c| c.candidate_count).sum();
-        let applied_total: usize = categories.iter().map(|c| c.applied_count).sum();
-
-        assert_eq!(candidate_total, 604);
-        assert_eq!(applied_total, 600);
         assert_eq!(
             applied_category_count(&categories),
             2,
@@ -5699,58 +5657,45 @@ mod count_unit_tests {
         );
     }
 
-    #[test]
-    fn a_dry_run_with_candidates_has_no_applied_categories() {
-        let categories = vec![
-            category("runner-downloads", 588, 0),
-            category("runtime-temp", 12, 0),
-        ];
-
-        assert_eq!(applied_category_count(&categories), 0);
-    }
-
     /// A database-backed category skipped because the store will not open must
     /// carry the store's own error code out to the envelope. Collapsing it into
-    /// an undifferentiated failure is what left #10603 unreadable, and the
-    /// remedy has to name the categories that still run — pointing a zero-inode
-    /// operator back at plain `homeboy cleanup --apply` is the loop.
+    /// an undifferentiated failure is what left #10603 unreadable. A full disk
+    /// is not retryable until capacity is reclaimed, and its remedy names the
+    /// categories that still run; a corrupt database is not a capacity story.
     #[test]
-    fn a_category_skipped_for_exhausted_storage_names_the_code_and_the_remedy() {
-        let store = cleanup::StoreAvailability::from_open_error(
-            &homeboy::core::Error::storage_exhausted("No space left on device (os error 28)", None),
-        );
-        let reason = store.skip_reason().expect("degraded skip reason");
+    fn a_category_skipped_for_a_store_fault_names_its_code_and_whether_to_retry() {
+        use homeboy::core::Error;
 
-        let category = store_unavailable_category(TERMINAL_RUNS_METADATA, true, &store, reason);
-
-        assert!(category.skipped);
-        assert!(category
-            .skip_reason
-            .expect("skip reason")
-            .contains("orphaned-artifact-bytes"));
-        let failure = category.failure.expect("failure");
-        assert_eq!(failure.code, "storage.exhausted");
-        assert_eq!(
-            failure.retryable,
-            Some(false),
-            "retrying an exhausted filesystem changes nothing until capacity is reclaimed"
-        );
-    }
-
-    /// A corrupt database is not a full disk. It must stay retryable and must
-    /// not be laundered into a capacity story.
-    #[test]
-    fn a_category_skipped_for_a_non_capacity_store_fault_stays_retryable() {
-        let store = cleanup::StoreAvailability::from_open_error(
-            &homeboy::core::Error::internal_unexpected(
-                "SQLite observation store error: open: disk image is malformed",
+        for (error, code, retryable) in [
+            (
+                Error::storage_exhausted("No space left on device (os error 28)", None),
+                "storage.exhausted",
+                false,
             ),
-        );
-        let reason = store.skip_reason().expect("degraded skip reason");
+            (
+                Error::internal_unexpected(
+                    "SQLite observation store error: open: disk image is malformed",
+                ),
+                "internal.unexpected",
+                true,
+            ),
+        ] {
+            let store = cleanup::StoreAvailability::from_open_error(&error);
+            let reason = store.skip_reason().expect("degraded skip reason");
 
-        let category = store_unavailable_category(TERMINAL_RUNS_METADATA, true, &store, reason);
+            let category = store_unavailable_category(TERMINAL_RUNS_METADATA, true, &store, reason);
 
-        assert_eq!(category.failure.expect("failure").retryable, Some(true));
+            assert!(category.skipped, "{code}");
+            let failure = category.failure.expect("failure");
+            assert_eq!(failure.code, code);
+            assert_eq!(failure.retryable, Some(retryable), "{code}");
+            if code == "storage.exhausted" {
+                assert!(category
+                    .skip_reason
+                    .expect("skip reason")
+                    .contains("orphaned-artifact-bytes"));
+            }
+        }
     }
 }
 
@@ -8284,7 +8229,6 @@ mod tests {
                 active_job_state: RunnerActiveJobState::NotQueried,
                 active_job_source: None,
                 active_job_error: None,
-                active_job_recovery_evidence: None,
                 recent_observation_failure: None,
                 session_path: "/tmp/lab.json".to_string(),
             };

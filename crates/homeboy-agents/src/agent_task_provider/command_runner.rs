@@ -11,6 +11,7 @@ use crate::agent_task::WorkspaceEvidence;
 use crate::agent_task_executor_evidence::{
     classify_structured_runtime_failure, link_latest_executor_evidence,
 };
+use crate::agent_task_lifecycle::{ProviderHeartbeatSource, ProviderRuntimeEvidence};
 use crate::agent_task_process_containment::{
     contained_group_recovery_commands, AgentTaskProcessContainment, AgentTaskProcessSupervisor,
 };
@@ -44,6 +45,8 @@ const REDACTED_VALUE: &str = "[redacted]";
 /// tick of the poll loop.
 const WORKSPACE_PROGRESS_CHECK_INTERVAL_FLOOR_MS: u64 = 200;
 const WORKSPACE_PROGRESS_CHECK_INTERVAL_CEIL_MS: u64 = 5_000;
+/// Longest wait between two looks at a running provider.
+const PROVIDER_POLL_INTERVAL: Duration = Duration::from_millis(250);
 pub const PROVIDER_READINESS_RESULT_SCHEMA: &str =
     "homeboy/agent-task-provider-readiness-result/v1";
 /// Optional `mode` value a readiness request can carry (#15024). `capacity`
@@ -137,6 +140,8 @@ pub(super) fn run_materialized_provider_command(
     // Instructions are the provider-neutral discovery surface. Runtime adapters
     // forwarding them must not hide approved evidence in opaque config alone.
     let mut delivered = request.clone();
+    // Everything Homeboy adds from here on follows the task and its amendments.
+    let task_len = request.request.instructions.len();
     if let Err(message) = describe_provider_evidence(&mut delivered) {
         return AgentTaskOutcome {
             task_id: request.task_id.clone(),
@@ -160,8 +165,13 @@ pub(super) fn run_materialized_provider_command(
     let mut retry_attempt = 1;
     let mut served_models = Vec::new();
     loop {
-        let mut outcome =
-            run_materialized_provider_command_once(request, provider, execution, credential_env);
+        let mut outcome = run_materialized_provider_command_once(
+            request,
+            task_len,
+            provider,
+            execution,
+            credential_env,
+        );
         if let Some(models) = outcome.metadata["served_models"].as_array() {
             for model in models.iter().filter_map(Value::as_str) {
                 if !served_models.iter().any(|known| known == model) {
@@ -853,6 +863,7 @@ impl ProviderContainmentReport {
 
 pub(super) fn run_materialized_provider_command_once(
     request: &AgentTaskExecutorRequest,
+    task_len: usize,
     provider: &AgentTaskExecutorProvider,
     execution: &AgentTaskExecutionContext,
     credential_env: Option<&[(String, String)]>,
@@ -1212,7 +1223,7 @@ pub(super) fn run_materialized_provider_command_once(
     // process itself — reaps the descendants instead of only the direct child
     // (#11477). Fail closed: an uncontainable provider is one whose orphans
     // nothing can reap.
-    let mut containment = match AgentTaskProcessContainment::prepare(&mut command_builder) {
+    let mut containment = match AgentTaskProcessContainment::prepare_agent(&mut command_builder) {
         Ok(containment) => containment,
         Err(error) => {
             return failure_outcome(
@@ -1241,7 +1252,7 @@ pub(super) fn run_materialized_provider_command_once(
     let mailbox = crate::agent_task_service::execution_mailbox(execution);
     if let Some((root, id)) = &mailbox {
         if let Err(error) = homeboy_core::provider_input::transaction(root, id, |mailbox| {
-            mailbox.start(true, &mut prompt);
+            mailbox.start(true, &mut prompt, task_len);
             Ok(())
         }) {
             return failure_outcome(request, AgentTaskOutcomeStatus::ProviderError,
@@ -1347,19 +1358,21 @@ pub(super) fn run_materialized_provider_command_once(
             run_id,
             &request.request.task_id,
             attempt,
-            stdout_runtime_capture
-                .as_ref()
-                .map(|capture| capture.uri.clone()),
-            stderr_runtime_capture
-                .as_ref()
-                .map(|capture| capture.uri.clone()),
-            Some(format!(
-                "file://{}",
-                request
-                    .artifacts_path
-                    .join("provider-progress.jsonl")
-                    .display()
-            )),
+            ProviderRuntimeEvidence {
+                stdout: stdout_runtime_capture
+                    .as_ref()
+                    .map(|capture| capture.uri.clone()),
+                stderr: stderr_runtime_capture
+                    .as_ref()
+                    .map(|capture| capture.uri.clone()),
+                structured_progress: Some(format!(
+                    "file://{}",
+                    request
+                        .artifacts_path
+                        .join("provider-progress.jsonl")
+                        .display()
+                )),
+            },
         );
     }
     let stdout_reader = child.take_stdout().map(|stdout| {
@@ -1433,13 +1446,22 @@ pub(super) fn run_materialized_provider_command_once(
             timeout_with_grace(deadline_ms)
         }
     };
+    // Back off from a short first poll, so a provider that finishes quickly does
+    // not wait out a whole interval to be noticed.
+    let mut poll_interval = Duration::from_millis(1);
     let (status, killed_for_liveness, timed_out, cancelled) = loop {
         match child.try_wait() {
             Ok(Some(status)) => break (Some(status), false, false, false),
             Ok(None) => {
-                if execution.cancellation.is_cancelled() {
+                if execution.cancellation.is_stopped() {
                     break (None, false, false, true);
                 }
+                // The scheduler watches the same deadline and usually sees it
+                // first; that is a timeout, not a cancellation (#21118).
+                if execution.cancellation.is_cancelled() {
+                    break (None, false, true, false);
+                }
+                poll_interval = (poll_interval * 2).min(PROVIDER_POLL_INTERVAL);
                 let output_progress_ms = last_progress_ms.load(Ordering::SeqCst);
                 let elapsed = started.elapsed();
                 #[cfg(test)]
@@ -1454,7 +1476,7 @@ pub(super) fn run_materialized_provider_command_once(
                 }
                 let mut progressed = output_progress_ms > observed_output_progress_ms;
                 observed_output_progress_ms = output_progress_ms;
-                let mut progress_source = "runtime_output";
+                let mut progress_source = ProviderHeartbeatSource::RuntimeOutput;
                 // Liveness is judged at this pass's observation instant, never
                 // after the samples below: on macOS each one forks `ps` and the
                 // workspace sample forks `git` twice, and charging that monitor
@@ -1491,7 +1513,7 @@ pub(super) fn run_materialized_provider_command_once(
                         )
                     {
                         progressed = true;
-                        progress_source = "descendant_activity";
+                        progress_source = ProviderHeartbeatSource::DescendantActivity;
                         descendant_activity_events = descendant_activity_events.saturating_add(1);
                     }
                     descendant_activity = current_activity;
@@ -1505,7 +1527,7 @@ pub(super) fn run_materialized_provider_command_once(
                         live_activity.observe_workspace(current_workspace_progress.files_changed, advanced);
                         if advanced {
                             progressed = true;
-                            progress_source = "workspace_activity";
+                            progress_source = ProviderHeartbeatSource::WorkspaceActivity;
                             workspace_progress_events = workspace_progress_events.saturating_add(1);
                         }
                         workspace_progress = current_workspace_progress;
@@ -1576,14 +1598,14 @@ pub(super) fn run_materialized_provider_command_once(
                     let remaining_liveness = liveness_timeout.saturating_sub(progress_age);
                     let sleep_for = remaining_liveness
                         .min(kill_at(current_deadline_ms).saturating_sub(elapsed))
-                        .min(Duration::from_millis(250));
+                        .min(poll_interval);
                     if sleep_for > Duration::ZERO {
                         std::thread::sleep(sleep_for);
                     }
                     continue;
                 }
                 std::thread::sleep(
-                    Duration::from_millis(250)
+                    poll_interval
                         .min(kill_at(current_deadline_ms).saturating_sub(elapsed)),
                 );
             }
@@ -1751,14 +1773,15 @@ pub(super) fn run_materialized_provider_command_once(
                 data
             },
         );
-        // The killed process settled its in-flight tool call; ask the same
-        // session once for the outputs its final answer never gave (#20438).
-        super::pi::resume_for_outputs_after_timeout(
+        // The killed process settled its in-flight tool call; the same session
+        // confirms its diff and gives the outputs it never got to (#21118).
+        super::pi::confirm_candidate_after_timeout(
             &mut timeout,
             &serde_json::to_value(&provider_request.request).expect("serializable request"),
             &args,
             &request.artifacts_path,
             resume(),
+            &|| execution.cancellation.is_stopped(),
         );
         return timeout;
     }
@@ -1814,6 +1837,7 @@ pub(super) fn run_materialized_provider_command_once(
         &args,
         &request.artifacts_path,
         &resume,
+        &|| execution.cancellation.is_stopped(),
         &|outputs| {
             declarations
                 .iter()
@@ -1867,7 +1891,10 @@ pub(super) fn run_materialized_provider_command_once(
                 &mut outcome,
                 &request.artifacts_path,
                 &request.artifacts_path_provenance,
-                workspace_root,
+            );
+            super::outcome_normalization::classify_empty_change_outcome(
+                &mut outcome,
+                &request.request,
             );
             super::outcome_normalization::accept_verified_unchanged_empty_attempt(
                 &mut outcome,
@@ -2415,7 +2442,8 @@ pub(super) fn run_provider_command_once(
 ) -> AgentTaskOutcome {
     let materialized = test_executor_request(request);
     let context = test_execution_context(None);
-    run_materialized_provider_command_once(&materialized, provider, &context, None)
+    let task_len = request.instructions.len();
+    run_materialized_provider_command_once(&materialized, task_len, provider, &context, None)
 }
 
 #[cfg(test)]
@@ -3562,7 +3590,7 @@ pub(super) fn provider_command_env_with_credentials(
     // even when the provider receives a per-attempt HOME/data root.
     if let Ok(root) = homeboy_core::paths::homeboy_data() {
         env.push((
-            "HOMEBOY_GATE_VERDICT_DATA_ROOT".into(),
+            homeboy_core::paths::COOK_OPERATOR_DATA_ROOT_ENV.into(),
             root.display().to_string(),
         ));
     }

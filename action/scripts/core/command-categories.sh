@@ -19,6 +19,18 @@ command_category() {
   esac
 }
 
+# Does this comma-separated command list contain a release command?
+# Returns exit 0 (true) or 1 (false).
+commands_include_release() {
+  local cmd
+  local -a commands
+  IFS=',' read -ra commands <<< "$1"
+  for cmd in "${commands[@]}"; do
+    [ "$(command_category "${cmd}")" != release ] || return 0
+  done
+  return 1
+}
+
 # Is this comma-separated command list operations-only: at least one operations
 # command and no quality or release command? Operations-only invocations never
 # read extension runtime setup or changed-file scope.

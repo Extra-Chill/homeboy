@@ -132,7 +132,6 @@ fn admission_status(session: &RunnerSession, connected: bool) -> RunnerStatusRep
         active_job_state: RunnerActiveJobState::NotQueried,
         active_job_source: None,
         active_job_error: None,
-        active_job_recovery_evidence: None,
         recent_observation_failure: None,
         session_path: "test".to_string(),
     }
@@ -1227,7 +1226,6 @@ fn pre_describe_upgrade_requires_stable_owned_idle_http_evidence() {
                 code: PRE_DESCRIBE_CAPABILITY_MISSING.to_string(),
                 message: "describe not supported".to_string(),
             }),
-            active_job_recovery_evidence: None,
             recent_observation_failure: None,
             session_path: "fixture".to_string(),
         };

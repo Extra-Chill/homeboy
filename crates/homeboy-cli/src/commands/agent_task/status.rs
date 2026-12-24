@@ -73,7 +73,7 @@ use crate::commands::utils::watch::{
 const COMPACT_REF_LIMIT: usize = 12;
 
 fn attach_gate_cleanup_warnings(value: &mut Value, record: &AgentTaskRunRecord) {
-    let Ok(Some(promotion)) = agent_task_service::recorded_promotion_report(&record.metadata)
+    let Ok(Some(promotion)) = agent_task_service::recorded_promotion_report(record.cook_delivery())
     else {
         return;
     };
@@ -325,7 +325,7 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
     }
     // Status follows continuation authority, not promotion's candidate selection.
     // Exact attempts and non-Cook runs retain their existing read behavior.
-    let target = if args.exact {
+    let target = if args.exact && agent_task_lifecycle::run_record_exists_readonly(&args.run_id)? {
         resolve_cook_reader_target(&args.run_id, true)?
     } else {
         AgentTaskCookReaderTarget {
@@ -388,24 +388,19 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
         } else {
             value["terminal_outcome"] = json!(outcome.terminal_outcome());
             if let Some(revision) =
-                agent_task_service::recorded_finalization_receipt(&outcome.metadata)
+                agent_task_service::recorded_finalization_receipt(outcome.cook_delivery())
                     .and_then(|receipt| agent_task_service::publication_receipt(receipt).revision)
             {
                 value["published_revision"] = json!(revision);
             }
         }
         value["recoverable"] = json!(recoverable);
-        if let Some(promotion) = outcome
-            .metadata
-            .pointer("/cook_delivery/artifacts/promotion")
-        {
+        if let Some(promotion) = &outcome.cook_delivery().artifacts().promotion {
             value["candidate_ref"] = promotion
                 .get("candidate_ref")
                 .cloned()
                 .unwrap_or(Value::Null);
-            if let Some(delivery) =
-                agent_task_service::CookDelivery::from_run_metadata(&outcome.metadata)
-            {
+            if let Some(delivery) = outcome.cook_delivery().delivery() {
                 if let Some(sha) = delivery.gated_candidate_sha() {
                     value["gated_sha"] = json!(sha);
                 }
@@ -420,7 +415,7 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
                 .unwrap_or(Value::Null);
         }
         // The typed immutable candidate commit harvest recorded (#16303).
-        if let Some(candidate) = &outcome.candidate {
+        if let Some(candidate) = outcome.candidate() {
             value["candidate_commit"] = json!(candidate);
             value["candidate_sha"] = json!(candidate.candidate_sha);
             value["tree"] = json!(candidate.tree_sha);
@@ -434,9 +429,9 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
         attach_gate_cleanup_warnings(&mut value, outcome);
         let telemetry_key = homeboy_lab_contract::LAB_HOST_TELEMETRY_KEY;
         if let Some(telemetry) = outcome
-            .metadata
+            .metadata()
             .get(telemetry_key)
-            .or_else(|| record.metadata.get(telemetry_key))
+            .or_else(|| record.metadata().get(telemetry_key))
         {
             value[telemetry_key] = telemetry.clone();
         }
@@ -610,16 +605,18 @@ fn attach_provider_activity(value: &mut Value, record: &AgentTaskRunRecord) {
         *ms = ms.saturating_add(elapsed_since_sample);
     }
     value["provider_activity"] = json!(activity);
+    if let Some(call) = &activity.tool_in_flight {
+        value["provider_activity"]["tool_in_flight"]["running_ms"] = json!(age_ms(call.started_at));
+    }
     value["provider_activity"]["last_activity_age_ms"] = json!(last_activity_age_ms);
 }
 
 /// The phase the run's timeline shows running when the projected phase is
 /// still its last recorded lifecycle phase (#20632): a Lab-dispatched Cook
-/// keeps `cook_progress.phase = provider_start` while its runner gates.
+/// keeps the `provider_start` phase while its runner gates.
 fn attach_timeline_phase(value: &mut Value, record: &AgentTaskRunRecord) {
-    if value["phase"].as_str().is_none()
-        || value["phase"] != record.metadata["cook_progress"]["phase"]
-    {
+    let phase = value["phase"].as_str();
+    if phase.is_none() || phase != record.cook_progress_phase() {
         return;
     }
     let Ok(store) = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment() else {
@@ -679,7 +676,7 @@ fn attach_promotion_replay(value: &mut Value, run_id: &str, requested_id: &str) 
         return;
     };
     let recoverable = homeboy::agents::agent_task_lifecycle::CookRunState::of(&record).recoverable
-        || CookDelivery::from_run_metadata(&record.metadata).is_some_and(|delivery| {
+        || record.cook_delivery().delivery().is_some_and(|delivery| {
             delivery.blocker_code() == Some(CookDeliveryBlockerCode::Gate(GateVerdict::GateFailed))
         });
     if !recoverable || record.cook_id().is_none() {
@@ -830,7 +827,11 @@ fn recipe_only_status(run_or_cook_id: &str, exact: bool) -> homeboy::core::Resul
         };
         attempt
     };
-    if agent_task_lifecycle::run_record_exists_readonly(&attempt.run_id)? {
+    // Another subject answers when the Cook was cancelled before this attempt
+    // was recorded: nothing is left to recover.
+    if agent_task_lifecycle::run_record_exists_readonly(&attempt.run_id)?
+        || agent_task_service::cook_subject_run_id(run_or_cook_id)? != attempt.run_id
+    {
         return Ok(None);
     }
     // `recover` continues the exact attempt for this state (#15925).

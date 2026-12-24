@@ -177,14 +177,10 @@ fn controller_terminal_run(
             "durable controller run is active",
         ));
     }
-    if controller
-        .workspace_owner_lease
-        .as_ref()
-        .is_some_and(|lease| {
-            validate_local_workspace_owner_in_store(&lifecycle_store.workspace_claim_store(), lease)
-                .unwrap_or(true)
-        })
-    {
+    if controller.workspace_owner_lease().is_some_and(|lease| {
+        validate_local_workspace_owner_in_store(&lifecycle_store.workspace_claim_store(), lease)
+            .unwrap_or(true)
+    }) {
         return Err(refuse(
             MissingActiveWorktreeReason::LiveRun,
             "controller still has a live local workspace owner lease",
@@ -1239,12 +1235,12 @@ pub fn workspace_claim_binding(run_id: &str) -> Result<Option<WorkspaceClaimBind
     let record = store::read_record(run_id)?;
     require_record_workspace_owner(&record)?;
     Ok(record
-        .workspace_identity
-        .zip(record.workspace_claim)
+        .workspace_identity()
+        .zip(record.workspace_claim())
         .map(|(workspace, claim)| WorkspaceClaimBinding {
-            workspace,
+            workspace: workspace.clone(),
             lifecycle_revision: record.workspace_lifecycle_revision,
-            claim: Some(claim),
+            claim: Some(claim.clone()),
         }))
 }
 
@@ -1257,8 +1253,8 @@ pub fn workspace_owner_registration_if_present(
         Ok(record) => {
             require_record_workspace_owner(&record)?;
             Ok(record
-                .workspace_identity
-                .map(|workspace| (workspace, record.run_id)))
+                .workspace_identity()
+                .map(|workspace| (workspace.clone(), record.run_id.clone())))
         }
         Err(_) => Ok(None),
     }
@@ -1321,16 +1317,17 @@ pub(crate) fn release_local_workspace_owner_in_store(
 pub(crate) fn renew_record_workspace_owner_in_store(
     store: &WorkspaceClaimStore,
     record: &mut AgentTaskRunRecord,
+    write: &SealedWrite,
 ) -> Result<()> {
     if record.state().is_terminal() {
         return Ok(());
     }
-    let Some(lease) = record.workspace_owner_lease.as_ref() else {
+    let Some(lease) = record.workspace_owner_lease() else {
         return Ok(());
     };
     let renewed = store.renew_owner(lease, LOCAL_WORKSPACE_OWNER_LEASE_TTL_MS, now_ms())?;
     record.workspace_lifecycle_revision = renewed.lifecycle_revision;
-    record.workspace_owner_lease = Some(renewed);
+    *record.workspace_owner_lease_mut(write) = Some(renewed);
     Ok(())
 }
 
@@ -1342,11 +1339,11 @@ pub(crate) fn require_record_workspace_owner_in_store(
     store: &WorkspaceClaimStore,
     record: &AgentTaskRunRecord,
 ) -> Result<()> {
-    let Some(identity) = record.workspace_identity.as_ref() else {
+    let Some(identity) = record.workspace_identity() else {
         return Ok(());
     };
     identity.verify()?;
-    let lease = record.workspace_owner_lease.as_ref().ok_or_else(|| {
+    let lease = record.workspace_owner_lease().ok_or_else(|| {
         Error::validation_invalid_argument(
             "workspace_owner_lease",
             "workspace-owning agent-task record has no durable owner lease",
@@ -1374,7 +1371,7 @@ pub(crate) fn release_terminal_record_workspace_owner_in_store(
     record: &AgentTaskRunRecord,
 ) -> Result<()> {
     if record.state().is_terminal() {
-        if let Some(lease) = record.workspace_owner_lease.as_ref() {
+        if let Some(lease) = record.workspace_owner_lease() {
             store.release_owner(lease, now_ms())?;
         }
     }
@@ -1613,7 +1610,7 @@ mod tests {
                 "2026-08-13T00:00:00Z".to_string(),
             );
             record.lifecycle = RunLifecycleRecord::with_execution_state(state.into());
-            record.metadata = metadata;
+            *record.metadata_for_test() = metadata;
             record.set_state_for_test(state);
             record
         };

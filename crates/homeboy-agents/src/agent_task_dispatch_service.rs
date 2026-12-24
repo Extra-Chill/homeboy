@@ -165,6 +165,17 @@ pub struct AgentTaskInitialProviderRoute {
     pub rotation_selected_initial: bool,
 }
 
+/// A runner sends its controller this report, and the controller may be older
+/// than a typed field it holds.
+fn serve_record<S: serde::Serializer>(
+    record: &AgentTaskRunRecord,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    let mut record = serde_json::to_value(record).map_err(serde::ser::Error::custom)?;
+    homeboy_core::observation::store::run_exchange::serve_run_to_older_controllers(&mut record);
+    record.serialize(serializer)
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentTaskDispatchReport {
     pub schema: &'static str,
@@ -178,6 +189,7 @@ pub struct AgentTaskDispatchReport {
     /// status metadata record the override decision (#5685).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend_selection: Option<BackendSelection>,
+    #[serde(serialize_with = "serve_record")]
     pub record: AgentTaskRunRecord,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aggregate: Option<AgentTaskAggregate>,
@@ -1295,11 +1307,7 @@ mod tests {
                 "admit_plan_provider_dispatchability"
             );
             assert_eq!(record.runner_phase().failure()["retryable"], true);
-            assert!(record
-                .metadata
-                .get("provider_executions")
-                .and_then(Value::as_array)
-                .is_none_or(Vec::is_empty));
+            assert!(record.provider_executions().is_empty());
             assert_eq!(
                 persisted.tasks[0].executor.selector.as_deref(),
                 Some("pi.agent-task-executor")

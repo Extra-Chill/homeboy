@@ -1,10 +1,10 @@
-//! The single writer of the persisted `cook_delivery` record (#16049).
+//! The single writer of the delivery steps in the `cook_delivery` record (#16049).
 //!
 //! Every Cook delivery step (promotion, finalization, delivery blockers and
 //! force-with-lease receipts) commits through
 //! [`record_cook_delivery`]. The step records its artifact in the record it
 //! read; the writer projects the delivery facts from the result, stores both
-//! as the versioned `cook_delivery` record with the Cook status the delivery
+//! in that sealed field with the Cook status the delivery
 //! reports, and moves the run state the delivery asks for, all in one
 //! compare-and-swap commit (#15718). A step that
 //! changes nothing commits nothing. A concurrent writer makes the commit
@@ -41,20 +41,25 @@ pub(crate) fn record_cook_delivery(
     mut record_step: impl FnMut(
         &mut AgentTaskRunRecord,
         &mut CookDeliveryDraft,
+        &SealedWrite,
     ) -> Option<CookDeliveryCommit>,
 ) -> Result<AgentTaskRunRecord> {
     let run_id = sanitize_run_id(run_id);
-    let committed = lifecycle_store.transition_when(&run_id, |current, _| {
+    let committed = lifecycle_store.transition_when(&run_id, |current, write| {
         let mut prepared = current.clone();
-        let previous = CookDelivery::from_run_metadata(&current.metadata);
+        let previous = current.cook_delivery().delivery();
         let mut draft = CookDeliveryDraft {
-            artifacts: CookDeliveryArtifacts::from_run_metadata(&current.metadata),
+            artifacts: current.cook_delivery().artifacts().clone(),
             recorded: previous.clone(),
         };
-        let commit = record_step(&mut prepared, &mut draft)?;
+        let commit = record_step(&mut prepared, &mut draft, write)?;
         let delivery = CookDelivery::project(&draft.artifacts, draft.recorded.as_ref());
-        prepared.ensure_metadata_object();
-        CookDelivery::store(&mut prepared.metadata, delivery.as_ref(), &draft.artifacts);
+        let recorded = current.cook_delivery();
+        let mut next = recorded.clone();
+        next.store(delivery.as_ref(), &draft.artifacts);
+        if next != *recorded {
+            *prepared.cook_delivery_mut(write) = next;
+        }
         let next_state = match commit {
             CookDeliveryCommit::FollowDelivery => {
                 delivery_run_state(previous.as_ref(), delivery.as_ref(), current)
@@ -107,7 +112,7 @@ fn delivery_run_state(
         || next.published()
         || (run.state() == RunExecutionState::CandidateRecoverable
             && previous.is_some_and(CookDelivery::is_unverified)
-            && run.candidate_adoption.is_none()
+            && run.candidate_adoption().is_none()
             && crate::agent_task_service::live_cook_continuation(run).is_none()))
     .then_some(state)
 }

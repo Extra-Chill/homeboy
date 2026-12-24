@@ -963,7 +963,6 @@ where
                 phase: "materializing",
                 remote_workspace: None,
                 source_checkout: None,
-                provider_rotation: None,
                 durable_plan: Some(durable_plan),
             },
         )?;
@@ -1357,7 +1356,6 @@ fn deferred_source_control(
                             phase: "source_materialization",
                             remote_workspace: None,
                             source_checkout: None,
-                            provider_rotation: None,
                             durable_plan: None,
                         },
                     )
@@ -2529,7 +2527,6 @@ fn record_checkpointed_lifecycle_phase(
         &checkpoint.runner_id,
         phase,
         checkpoint.workspace_id.as_deref(),
-        None,
         None,
         Some(&request.durable_agent_task_plan),
     )?;
@@ -5608,10 +5605,6 @@ mod tests {
             daemon_lease_id: None,
             target_runner_id: None,
             target_project_id: None,
-            claim_id: None,
-            claimed_by_runner_id: None,
-            claimed_at_ms: None,
-            claim_expires_at_ms: None,
             artifacts: Vec::new(),
             runner_job_projection: None,
         }
@@ -5670,55 +5663,39 @@ mod tests {
         );
     }
 
-    /// #13619: a staging dispatch whose linked attempt cancelled before any
-    /// child identity was recorded must not admit staging work — the job
-    /// terminalizes with its attempt instead of orphaning `running`.
+    /// #13619: once the linked attempt is terminal, neither admission nor an
+    /// already claimed job may begin pre-dispatch work, so nothing is left
+    /// `running` or materialized after its attempt closed.
     #[test]
-    fn staging_prepare_fails_fast_when_linked_attempt_already_terminal() {
+    fn staging_refuses_pre_dispatch_work_for_a_terminal_attempt() {
         crate::test_support::with_isolated_home(|_| {
-            let run_id = format!("run-13619-prepare-{}", uuid::Uuid::new_v4());
+            let run_id = format!("run-13619-terminal-{}", uuid::Uuid::new_v4());
             submit_recipe_run(&run_id);
+            let envelope = envelope_for_run(&run_id);
+            let request = serde_json::to_value(&envelope).expect("serialize envelope");
+            let harness =
+                ControllerJobHarness::new(Arc::new(LabStagingDispatchDriver), request.clone())
+                    .expect("admit and claim");
             terminalize_attempt_record(&run_id);
-            let request =
-                serde_json::to_value(envelope_for_run(&run_id)).expect("serialize envelope");
 
-            let error = LabStagingDispatchDriver
-                .prepare(request)
-                .expect_err("a terminal attempt closes the staging lifecycle");
-
-            assert!(
-                error.message.contains("already terminalized"),
-                "{}",
-                error.message
-            );
-        });
-    }
-
-    /// The same fence guards claimed execution: pre-dispatch phases refuse to
-    /// begin work for a terminal attempt even when the job already reached
-    /// `running`, so no workspace or runner admission escapes the controller
-    /// lifecycle after its attempt terminalized.
-    #[test]
-    fn staging_execute_refuses_pre_dispatch_work_for_terminal_attempt() {
-        crate::test_support::with_isolated_home(|_| {
-            let run_id = format!("run-13619-execute-{}", uuid::Uuid::new_v4());
-            submit_recipe_run(&run_id);
-            let request =
-                serde_json::to_value(envelope_for_run(&run_id)).expect("serialize envelope");
-            let harness = ControllerJobHarness::new(Arc::new(LabStagingDispatchDriver), request)
-                .expect("admit and claim");
-            terminalize_attempt_record(&run_id);
-            let checkpoint = LabStagingCheckpoint::initial(&envelope_for_run(&run_id));
-
-            let error = LabStagingDispatchDriver
-                .execute_checkpoint(checkpoint, harness.handle(), false)
-                .expect_err("pre-dispatch work refuses a terminal attempt");
-
-            assert!(
-                error.message.contains("already terminalized"),
-                "{}",
-                error.message
-            );
+            for (entry, result) in [
+                ("prepare", LabStagingDispatchDriver.prepare(request)),
+                (
+                    "execute",
+                    LabStagingDispatchDriver.execute_checkpoint(
+                        LabStagingCheckpoint::initial(&envelope),
+                        harness.handle(),
+                        false,
+                    ),
+                ),
+            ] {
+                let error = result.expect_err(entry);
+                assert!(
+                    error.message.contains("already terminalized"),
+                    "{entry}: {}",
+                    error.message
+                );
+            }
         });
     }
 
@@ -5924,7 +5901,6 @@ mod tests {
         recovered_runner_job_id: Mutex<Option<String>>,
         active_staging_jobs: AtomicUsize,
         fail_absence_proof: AtomicBool,
-        fail_observation: Mutex<bool>,
         /// Retryable observation failures still to emit before succeeding.
         /// `usize::MAX` never decrements, modelling a permanent failure.
         retryable_observation_failures: AtomicUsize,
@@ -5983,10 +5959,6 @@ mod tests {
 
         fn set_active_staging_jobs(&self, count: usize) {
             self.active_staging_jobs.store(count, Ordering::SeqCst);
-        }
-
-        fn fail_observation_once(&self) {
-            *self.fail_observation.lock().expect("observation lock") = true;
         }
 
         fn fail_observation_retryably_forever(&self) {
@@ -6164,11 +6136,6 @@ mod tests {
             let cancel_at = self.cancel_after_observations.load(Ordering::SeqCst);
             if cancel_at != 0 && observation >= cancel_at {
                 cancellation.cancel();
-            }
-            if std::mem::take(&mut *self.fail_observation.lock().expect("observation lock")) {
-                let mut error = Error::internal_unexpected("simulated daemon observation outage");
-                error.retryable = Some(true);
-                return Err(error);
             }
             let remaining = self.retryable_observation_failures.load(Ordering::SeqCst);
             if remaining > 0 {
@@ -6489,17 +6456,6 @@ mod tests {
     }
 
     #[test]
-    fn automatic_convergence_requires_its_own_explicit_policy() {
-        let mut runner: crate::Runner =
-            serde_json::from_value(json!({ "kind": "local" })).expect("runner");
-        runner.policy.allow_raw_exec = Some(true);
-        assert!(!automatic_handoff_convergence_allowed(&runner));
-
-        runner.policy.allow_homeboy_convergence = Some(true);
-        assert!(automatic_handoff_convergence_allowed(&runner));
-    }
-
-    #[test]
     fn automatic_handoff_refresh_never_allows_a_downgrade() {
         let options = handoff_refresh_options(
             "lab-identity".to_string(),
@@ -6514,7 +6470,8 @@ mod tests {
     fn convergence_runner(allowed: bool) -> crate::Runner {
         serde_json::from_value(json!({
             "kind": "ssh",
-            "policy": { "allow_homeboy_convergence": allowed },
+            // Raw exec permission never implies convergence permission.
+            "policy": { "allow_raw_exec": true, "allow_homeboy_convergence": allowed },
         }))
         .expect("runner")
     }
@@ -6592,7 +6549,6 @@ mod tests {
             active_job_state: crate::RunnerActiveJobState::Available,
             active_job_source: None,
             active_job_error: None,
-            active_job_recovery_evidence: None,
             recent_observation_failure: None,
             session_path: "/tmp/lab-identity.json".to_string(),
         }
@@ -7352,114 +7308,96 @@ mod tests {
         });
     }
 
+    /// Cancellation reaches the runner job through the checkpoint or through
+    /// recovery, and otherwise needs stopped staging jobs or proven absence.
     #[test]
-    fn adapter_cancellation_proves_no_admission_before_dispatch_and_reconciles_after_acceptance() {
-        let operations = Arc::new(RecordedStageOperations::default());
-        let adapter = StageExecutionAdapter::new(operations.clone());
-        let request = execution_request();
+    fn adapter_cancellation_finds_the_child_or_proves_there_is_none() {
         let initial = LabStagingCheckpoint::initial(&envelope());
-        adapter
-            .cancel(&request, &initial)
-            .expect("pre-dispatch cancellation");
-
-        let mut accepted = initial;
-        accepted.phase = LabStagingPhase::ObserveRunner;
-        accepted.source_snapshot_id = Some("snapshot-1".to_string());
-        accepted.workspace_id = Some("workspace-1".to_string());
-        accepted.runtime_id = Some("runtime-1".to_string());
-        accepted.hydration_id = Some("hydration-1".to_string());
-        accepted.final_runner_job_id = Some("runner-job-1".to_string());
-        adapter
-            .cancel(&request, &accepted)
-            .expect("post-acceptance cancellation");
-
-        assert_eq!(
-            operations.calls(),
-            [
-                "validate",
-                "recover-runner-job",
-                "cancel-active-staging-jobs",
-                "prove-no-admission",
-                "validate",
-                "cancel-runner-job"
-            ]
-        );
-    }
-
-    #[test]
-    fn adapter_cancellation_recovers_child_accepted_before_checkpoint_binding() {
-        let operations = Arc::new(RecordedStageOperations::default());
-        operations.recover_runner_job("runner-job-1");
-        let adapter = StageExecutionAdapter::new(operations.clone());
-        let request = execution_request();
-        let mut dispatching = LabStagingCheckpoint::initial(&envelope());
+        let accepted = observe_checkpoint();
+        let mut dispatching = observe_checkpoint();
         dispatching.phase = LabStagingPhase::DispatchRunner;
-        dispatching.source_snapshot_id = Some("snapshot-1".to_string());
-        dispatching.workspace_id = Some("workspace-1".to_string());
-        dispatching.runtime_id = Some("runtime-1".to_string());
-        dispatching.hydration_id = Some("hydration-1".to_string());
+        dispatching.final_runner_job_id = None;
+        let mut intended = dispatching.clone();
+        intended.stage_intent = Some(intended.intent_for_current_action());
+        let idle = |_: &RecordedStageOperations| {};
+        let recorded_child =
+            |operations: &RecordedStageOperations| operations.recover_runner_job("runner-job-1");
+        let hydrating =
+            |operations: &RecordedStageOperations| operations.set_active_staging_jobs(1);
+        let unprovable = |operations: &RecordedStageOperations| {
+            operations.fail_absence_proof.store(true, Ordering::SeqCst)
+        };
+        let cases: [(
+            &str,
+            LabStagingCheckpoint,
+            &dyn Fn(&RecordedStageOperations),
+            &[&str],
+            bool,
+        ); 5] = [
+            (
+                "nothing admitted before dispatch",
+                initial.clone(),
+                &idle,
+                &[
+                    "recover-runner-job",
+                    "cancel-active-staging-jobs",
+                    "prove-no-admission",
+                ],
+                true,
+            ),
+            (
+                "active hydration child",
+                initial,
+                &hydrating,
+                &["recover-runner-job", "cancel-active-staging-jobs"],
+                true,
+            ),
+            (
+                "child accepted before checkpoint binding",
+                dispatching,
+                &recorded_child,
+                &["recover-runner-job", "cancel-runner-job"],
+                true,
+            ),
+            (
+                "dispatch intent without a provable outcome",
+                intended,
+                &unprovable,
+                &[
+                    "recover-runner-job",
+                    "cancel-active-staging-jobs",
+                    "prove-no-admission",
+                ],
+                false,
+            ),
+            (
+                "accepted child",
+                accepted,
+                &idle,
+                &["cancel-runner-job"],
+                true,
+            ),
+        ];
+        for (case, checkpoint, arrange, expected, confirmed) in cases {
+            let operations = Arc::new(RecordedStageOperations::default());
+            arrange(&operations);
 
-        adapter
-            .cancel(&request, &dispatching)
-            .expect("cancel accepted child before checkpoint binding");
+            let result = StageExecutionAdapter::new(operations.clone())
+                .cancel(&execution_request(), &checkpoint);
 
-        assert_eq!(
-            operations.calls(),
-            ["validate", "recover-runner-job", "cancel-runner-job"]
-        );
-    }
-
-    #[test]
-    fn adapter_cancellation_fails_uncertain_for_unreconciled_dispatch_intent() {
-        let operations = Arc::new(RecordedStageOperations::default());
-        operations.fail_absence_proof.store(true, Ordering::SeqCst);
-        let adapter = StageExecutionAdapter::new(operations.clone());
-        let request = execution_request();
-        let mut dispatching = LabStagingCheckpoint::initial(&envelope());
-        dispatching.phase = LabStagingPhase::DispatchRunner;
-        dispatching.source_snapshot_id = Some("snapshot-1".to_string());
-        dispatching.workspace_id = Some("workspace-1".to_string());
-        dispatching.runtime_id = Some("runtime-1".to_string());
-        dispatching.hydration_id = Some("hydration-1".to_string());
-        dispatching.stage_intent = Some(dispatching.intent_for_current_action());
-
-        let error = adapter
-            .cancel(&request, &dispatching)
-            .expect_err("an in-flight dispatch without a child identity is uncertain");
-
-        assert!(error.message.contains("cannot prove"));
-        assert_eq!(
-            operations.calls(),
-            [
-                "validate",
-                "recover-runner-job",
-                "cancel-active-staging-jobs",
-                "prove-no-admission"
-            ]
-        );
-    }
-
-    #[test]
-    fn adapter_cancellation_stops_active_hydration_children() {
-        let operations = Arc::new(RecordedStageOperations::default());
-        operations.set_active_staging_jobs(1);
-        let adapter = StageExecutionAdapter::new(operations.clone());
-
-        adapter
-            .cancel(
-                &execution_request(),
-                &LabStagingCheckpoint::initial(&envelope()),
-            )
-            .expect("cancel active hydration child");
-
-        assert_eq!(
-            operations.calls(),
-            [
-                "validate",
-                "recover-runner-job",
-                "cancel-active-staging-jobs"
-            ]
-        );
+            match result {
+                Ok(()) => assert!(confirmed, "{case}: uncertain cancellation was confirmed"),
+                Err(error) => assert!(
+                    !confirmed && error.message.contains("cannot prove"),
+                    "{case}: {error:?}"
+                ),
+            }
+            assert_eq!(
+                operations.calls(),
+                [&["validate"], expected].concat(),
+                "{case}"
+            );
+        }
     }
 
     #[test]
@@ -7659,27 +7597,23 @@ mod tests {
     fn retryable_observation_outage_keeps_the_original_child_recoverable() {
         crate::test_support::with_isolated_home(|_| {
             let operations = Arc::new(RecordedStageOperations::default());
-            operations.fail_observation_once();
+            operations.fail_observation_retryably(2);
             let adapter = StageExecutionAdapter::new(operations.clone());
-            let mut checkpoint = LabStagingCheckpoint::initial(&envelope());
-            checkpoint.phase = LabStagingPhase::ObserveRunner;
-            checkpoint.source_snapshot_id = Some("snapshot-1".to_string());
-            checkpoint.workspace_id = Some("workspace-1".to_string());
-            checkpoint.runtime_id = Some("runtime-1".to_string());
-            checkpoint.hydration_id = Some("hydration-1".to_string());
-            checkpoint.final_runner_job_id = Some("runner-job-1".to_string());
 
             let completed = adapter
                 .execute_with_checkpoint(
                     &execution_request(),
-                    checkpoint,
+                    observe_checkpoint(),
                     &LabStagingCancellationToken::default(),
                     |_| Ok(()),
                 )
                 .expect("retry observation");
 
             assert_eq!(completed.phase, LabStagingPhase::Completed);
-            assert_eq!(operations.calls(), ["validate", "observe", "observe"]);
+            assert_eq!(
+                operations.calls(),
+                ["validate", "observe", "observe", "observe"]
+            );
         });
     }
 
@@ -7783,25 +7717,6 @@ mod tests {
             "expected a cancellation error, got: {}",
             error.message
         );
-    }
-
-    #[test]
-    fn a_slow_but_eventually_successful_observation_still_completes() {
-        let operations = Arc::new(RecordedStageOperations::default());
-        operations.fail_observation_retryably(3);
-        let adapter = StageExecutionAdapter::new(operations.clone());
-
-        adapter
-            .observe_runner_within_budget(
-                &execution_request(),
-                &observe_checkpoint(),
-                "runner-job-1",
-                &LabStagingCancellationToken::default(),
-                Duration::from_secs(60),
-            )
-            .expect("a transient outage must not be made fatal");
-
-        assert_eq!(operations.observation_calls(), 4);
     }
 
     /// Bounding the loop must not start retrying failures that were always
@@ -8304,6 +8219,10 @@ mod tests {
                 .expect("execute Lab staging through harness");
             assert_eq!(result["phase"], "completed");
             assert_eq!(executes.load(Ordering::SeqCst), 1);
+            assert!(
+                !cancellations().lock().expect("lock").contains_key(run_id),
+                "a finished execution leaves no cancellation token behind"
+            );
             let checkpoint = harness
                 .checkpoint()
                 .expect("read checkpoint")
@@ -8603,73 +8522,6 @@ mod tests {
     #[test]
     fn durable_hydration_receipt_binds_results_and_dispatch_inputs() {
         let request = execution_request();
-        let mut checkpoint = LabStagingCheckpoint::initial(&envelope());
-        checkpoint.phase = LabStagingPhase::DispatchRunner;
-        checkpoint.source_snapshot_id = Some("snapshot-1".to_string());
-        checkpoint.workspace_id = Some("/runner/workspaces/attempt-1".to_string());
-        checkpoint.runtime_id = Some("runtime-1".to_string());
-        let workspace = durable_workspace_state(&request);
-        let plan = serde_json::to_value(homeboy_core::plan::HomeboyPlan::for_description(
-            homeboy_core::plan::PlanKind::LabOffload,
-            "hydration",
-        ))
-        .expect("plan");
-        let runtime = DurableLabRuntimeStage {
-            schema: "homeboy/durable-lab-runtime-stage/v1".to_string(),
-            run_id: request.recipe.run_id.clone(),
-            runner_id: request.recipe.runner_id.clone(),
-            recipe_digest: canonical_digest(&request.recipe).expect("recipe digest"),
-            plan_digest: canonical_digest(&request.durable_agent_task_plan).expect("plan digest"),
-            workspace_id: workspace.workspace_id.clone(),
-            runtime_id: "runtime-1".to_string(),
-            output: json!({ "remote_cwd": workspace.workspace_id, "plan": plan }),
-        };
-        let hydration_record = json!({ "Applied": {
-            "schema": crate::lab::offload::HYDRATION_SCHEMA,
-            "status": "hydrated",
-            "workspace": workspace.workspace_id,
-            "steps": [{ "job_id": "hydration-job-1" }]
-        }});
-        let hydration_id = canonical_digest(&hydration_record).expect("hydration digest");
-        checkpoint.hydration_id = Some(hydration_id.clone());
-        let receipt = DurableLabHydrationStage {
-            schema: "homeboy/durable-lab-hydration-stage/v1".to_string(),
-            run_id: request.recipe.run_id.clone(),
-            runner_id: request.recipe.runner_id.clone(),
-            recipe_digest: canonical_digest(&request.recipe).expect("recipe digest"),
-            plan_digest: canonical_digest(&request.durable_agent_task_plan).expect("plan digest"),
-            workspace_id: workspace.workspace_id.clone(),
-            runtime_id: runtime.runtime_id.clone(),
-            hydration_id,
-            plan: runtime.output["plan"].clone(),
-            hydration_record: hydration_record.clone(),
-            hydration_metadata: hydration_metadata_from_record(&hydration_record),
-            execution_ids: vec!["hydration-job-1".to_string()],
-            dispatch_inputs: json!({
-                "workspace_stage": workspace.stage,
-                "runtime_output": runtime.output,
-                "plan": runtime.output["plan"],
-            }),
-        };
-        receipt
-            .validate(&request, &checkpoint, &workspace, &runtime)
-            .expect("bound receipt");
-
-        let mut tampered = receipt.clone();
-        tampered.execution_ids.clear();
-        assert!(tampered
-            .validate(&request, &checkpoint, &workspace, &runtime)
-            .is_err());
-        let mut different_runner = request.clone();
-        different_runner.recipe.runner_id = "other-runner".to_string();
-        assert!(receipt
-            .validate(&different_runner, &checkpoint, &workspace, &runtime)
-            .is_err());
-    }
-
-    #[test]
-    fn durable_hydration_receipt_accepts_every_recorded_cache_outcome() {
-        let request = execution_request();
         let workspace = durable_workspace_state(&request);
         let plan = serde_json::to_value(homeboy_core::plan::HomeboyPlan::for_description(
             homeboy_core::plan::PlanKind::LabOffload,
@@ -8687,23 +8539,32 @@ mod tests {
             output: json!({ "remote_cwd": workspace.workspace_id, "plan": plan }),
         };
         // A warm runner reports its prepared cache instead of installing.
-        for (status, cache_source) in [
+        for (status, cache_source, execution_ids) in [
+            ("hydrated", None, vec!["hydration-job-1".to_string()]),
             (
                 crate::lab::offload::REUSED_PREPARED_CACHE,
-                "runner_prepared_source",
+                Some("runner_prepared_source"),
+                Vec::new(),
             ),
             (
                 crate::lab::offload::RESTORED_CONTROLLER_CACHE,
-                "controller_package",
+                Some("controller_package"),
+                Vec::new(),
             ),
         ] {
-            let hydration_record = json!({ "Applied": {
+            let mut applied = json!({
                 "schema": crate::lab::offload::HYDRATION_SCHEMA,
                 "status": status,
                 "workspace": workspace.workspace_id,
-                "steps": [],
-                "cache_source": cache_source,
-            }});
+                "steps": execution_ids
+                    .iter()
+                    .map(|job_id| json!({ "job_id": job_id }))
+                    .collect::<Vec<_>>(),
+            });
+            if let Some(cache_source) = cache_source {
+                applied["cache_source"] = json!(cache_source);
+            }
+            let hydration_record = json!({ "Applied": applied });
             let hydration_id = canonical_digest(&hydration_record).expect("hydration digest");
             let mut checkpoint = LabStagingCheckpoint::initial(&envelope());
             checkpoint.phase = LabStagingPhase::DispatchRunner;
@@ -8715,16 +8576,15 @@ mod tests {
                 schema: "homeboy/durable-lab-hydration-stage/v1".to_string(),
                 run_id: request.recipe.run_id.clone(),
                 runner_id: request.recipe.runner_id.clone(),
-                recipe_digest: canonical_digest(&request.recipe).expect("recipe digest"),
-                plan_digest: canonical_digest(&request.durable_agent_task_plan)
-                    .expect("plan digest"),
+                recipe_digest: runtime.recipe_digest.clone(),
+                plan_digest: runtime.plan_digest.clone(),
                 workspace_id: workspace.workspace_id.clone(),
                 runtime_id: runtime.runtime_id.clone(),
                 hydration_id,
                 plan: runtime.output["plan"].clone(),
-                hydration_record: hydration_record.clone(),
                 hydration_metadata: hydration_metadata_from_record(&hydration_record),
-                execution_ids: Vec::new(),
+                hydration_record,
+                execution_ids,
                 dispatch_inputs: json!({
                     "workspace_stage": workspace.stage,
                     "runtime_output": runtime.output,
@@ -8734,6 +8594,23 @@ mod tests {
             receipt
                 .validate(&request, &checkpoint, &workspace, &runtime)
                 .unwrap_or_else(|error| panic!("{status} receipt must bind: {error}"));
+
+            let mut tampered = receipt.clone();
+            tampered.execution_ids.push("unrecorded-job".to_string());
+            assert!(
+                tampered
+                    .validate(&request, &checkpoint, &workspace, &runtime)
+                    .is_err(),
+                "{status}: execution IDs must match the record"
+            );
+            let mut different_runner = request.clone();
+            different_runner.recipe.runner_id = "other-runner".to_string();
+            assert!(
+                receipt
+                    .validate(&different_runner, &checkpoint, &workspace, &runtime)
+                    .is_err(),
+                "{status}: the receipt is bound to its runner"
+            );
         }
     }
 
@@ -8779,7 +8656,6 @@ mod tests {
                 &request.recipe.runner_id,
                 "dispatching",
                 Some("/runner/workspaces/attempt-1"),
-                None,
                 None,
                 Some(&request.durable_agent_task_plan),
             )
@@ -8912,29 +8788,30 @@ mod tests {
     }
 
     #[test]
-    fn cancellation_guard_removes_token_after_adapter_error() {
-        crate::test_support::with_isolated_home(|_| {
-            let run_id = "adapter-error".to_string();
-            let token = LabStagingCancellationToken::default();
-            cancellations()
-                .lock()
-                .expect("lock")
-                .insert(run_id.clone(), token);
-            let result: Result<()> = {
-                let _cleanup = CancellationGuard(run_id.clone());
-                Err(Error::internal_unexpected("adapter failed"))
-            };
-            assert!(result.is_err());
-            assert!(!cancellations().lock().expect("lock").contains_key(&run_id));
-        });
-    }
-
-    #[test]
     fn recipe_round_trips_secret_names_without_values_and_reconstructs_borrowed_request() {
         crate::test_support::with_isolated_home(|_| {
             let run_id = "recipe-round-trip";
             submit_recipe_run(run_id);
-            let args = vec!["agent-task".to_string(), "run-plan".to_string()];
+            // The private recipe keeps the controller's materialization sources.
+            let plan = json!({
+                "schema": "homeboy/agent-task-plan/v1",
+                "plan_id": "recipe-round-trip-plan",
+                "tasks": [{
+                    "task_id": "task-1",
+                    "executor": { "config": {
+                        "provider_plugin_paths": ["/controller/provider/plugin"],
+                        "runtime_overlays": [{
+                            "kind": "bundled-library",
+                            "library": "runtime-library",
+                            "source": "/controller/runtime-library",
+                            "strategy": "scoped-bundle"
+                        }]
+                    }}
+                }]
+            });
+            let args = ["agent-task", "run-plan", "--plan", &plan.to_string()]
+                .map(str::to_string)
+                .to_vec();
             let request = recipe_request(
                 Some(recipe_command()),
                 &args,
@@ -8987,7 +8864,7 @@ mod tests {
 
             let status = homeboy_agents::agent_task_lifecycle::status_in_store(&store, run_id)
                 .expect("status after cancellation");
-            let diagnostic = &status.metadata["lab_staging_diagnostic"];
+            let diagnostic = &status.metadata()["lab_staging_diagnostic"];
             assert_eq!(diagnostic["cause"], "json_parse");
             assert_eq!(diagnostic["field_status"], "unknown");
             assert!(diagnostic["field"].is_null());
@@ -9003,55 +8880,6 @@ mod tests {
             let status_json = serde_json::to_string(&status).expect("serialize status");
             assert!(!status_json.contains("secret-marker"));
             assert!(!status_json.contains("private/lab-staging-recipe"));
-        });
-    }
-
-    #[test]
-    fn private_recipe_preserves_runtime_materialization_sources() {
-        crate::test_support::with_isolated_home(|_| {
-            let run_id = "private-runtime-sources";
-            submit_recipe_run(run_id);
-            let plan = json!({
-                "schema": "homeboy/agent-task-plan/v1",
-                "plan_id": "private-runtime-sources-plan",
-                "tasks": [{
-                    "task_id": "task-1",
-                    "executor": { "config": {
-                        "provider_plugin_paths": ["/controller/provider/plugin"],
-                        "runtime_overlays": [{
-                            "kind": "bundled-library",
-                            "library": "runtime-library",
-                            "source": "/controller/runtime-library",
-                            "strategy": "scoped-bundle"
-                        }]
-                    }}
-                }]
-            });
-            let args = vec![
-                "agent-task".to_string(),
-                "run-plan".to_string(),
-                "--plan".to_string(),
-                plan.to_string(),
-            ];
-            let recipe = persist_lab_staging_recipe(
-                run_id,
-                "lab-1",
-                &recipe_request(Some(recipe_command()), &args, HashMap::new()),
-            )
-            .expect("persist private recipe");
-            let loaded = load_lab_staging_recipe(run_id).expect("load private recipe");
-
-            assert_eq!(loaded.recipe, recipe);
-            let stored: Value =
-                serde_json::from_str(&loaded.recipe.normalized_args[3]).expect("stored plan JSON");
-            assert_eq!(
-                stored["tasks"][0]["executor"]["config"]["provider_plugin_paths"][0],
-                "/controller/provider/plugin"
-            );
-            assert_eq!(
-                stored["tasks"][0]["executor"]["config"]["runtime_overlays"][0]["source"],
-                "/controller/runtime-library"
-            );
         });
     }
 

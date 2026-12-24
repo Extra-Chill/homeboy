@@ -127,7 +127,9 @@ pub(super) fn normal_cook_promotion_fixture(cancel_gate: bool) {
         )
         .unwrap();
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.metadata["source_checkout"] = serde_json::to_value(&snapshot).unwrap();
+            record.materialization_for_test().source_checkout = Some(
+                agent_task_lifecycle::SourceCheckout::Synced(Box::new(snapshot.clone())),
+            );
         })
         .unwrap();
 
@@ -475,7 +477,9 @@ pub(super) fn exercise_real_git_base_advance(conflicting: bool, rewritten: bool)
         agent_task_lifecycle::record_promotion(run_id, serde_json::to_value(&applied).unwrap())
             .unwrap();
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.metadata["provider_executions"] = serde_json::json!([{ "state": "succeeded" }]);
+            record.set_provider_execution_for_test(
+                crate::agent_task_lifecycle::ProviderExecutionState::Succeeded,
+            );
         })
         .unwrap();
         let terminal_continuation = agent_task_lifecycle::reconcile_status(run_id)
@@ -598,17 +602,12 @@ pub(super) fn run_intentional_no_change_cook(
     )
     .expect("record Cook attempt");
     let mut aggregate = review_form_aggregate(&options.identity.initial_plan);
-    aggregate.outcomes[0].outputs["provider_run_result"] = serde_json::json!({
-        "status": "succeeded",
-        "intentional_no_change": {
-            "schema": "homeboy/intentional-no-change/v1",
-            "verdict": verdict,
-            "inspected_revision": "0123456789abcdef",
-            "next_action": "Retain the review evidence.",
-            "source_evidence": ["provider://review/transcript"]
-        }
+    aggregate.outcomes[0].metadata["intentional_no_change"] = serde_json::json!({
+        "schema": "homeboy/intentional-no-change/v1",
+        "verdict": verdict,
+        "inspected_revision": "0123456789abcdef",
+        "next_action": "Retain the review evidence."
     });
-    aggregate.outcomes[0].metadata["intentional_no_change_verified"] = Value::Bool(true);
     let _candidate_patch = if with_candidate {
         let patch = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n";
         let file = tempfile::NamedTempFile::new().expect("candidate patch file");
@@ -696,13 +695,12 @@ pub(super) fn resume_cook_behind_foreign_promotion_claim(
         &temp.path().join("candidate-repo"),
     );
     lifecycle_store
-        .mutate_record(&run_id, |record| {
+        .rewrite_record_for_test(&run_id, |record| {
             crate::agent_task_service::set_cook_delivery_artifact_for_test(
-                &mut record.metadata,
+                record.cook_delivery_for_test(),
                 "/promotion",
                 serde_json::json!({ "status": "verification_pending" }),
             );
-            true
         })
         .expect("seed verification-pending continuation");
 

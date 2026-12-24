@@ -599,15 +599,16 @@ pub(crate) fn evidence(args: EvidenceArgs) -> CmdResult<Value> {
     let failed_tasks = failed_task_statuses(aggregate.as_ref());
     let plan = agent_task_lifecycle::load_plan(run_id).ok();
 
-    let gate_outputs = agent_task_service::recorded_promotion_report(&durable_read.record.metadata)
-        .ok()
-        .flatten()
-        .and_then(|report| report.get("deterministic_gates").cloned())
-        .and_then(|gates| gates.as_array().cloned())
-        .unwrap_or_default()
-        .iter()
-        .filter_map(homeboy::agents::agent_task_service::gate_failure_excerpt_from_value)
-        .collect::<Vec<_>>();
+    let gate_outputs =
+        agent_task_service::recorded_promotion_report(durable_read.record.cook_delivery())
+            .ok()
+            .flatten()
+            .and_then(|report| report.get("deterministic_gates").cloned())
+            .and_then(|gates| gates.as_array().cloned())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(homeboy::agents::agent_task_service::gate_failure_excerpt_from_value)
+            .collect::<Vec<_>>();
     let mut hydrated = Vec::new();
     let mut total = 0;
     for (evidence_ref, task_id) in

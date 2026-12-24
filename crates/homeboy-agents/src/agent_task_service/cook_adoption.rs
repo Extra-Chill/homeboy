@@ -95,8 +95,8 @@ fn adoption_budget_failure_awaiting_review(
 fn adopted_source_never_executed(record: &agent_task_lifecycle::AgentTaskRunRecord) -> bool {
     record.totals.is_none()
         && record.artifact_refs.is_empty()
-        && record.provider_handles.is_empty()
-        && record.latest_executor_evidence.is_none()
+        && record.provider_handles().is_empty()
+        && record.latest_executor_evidence().is_none()
         && record.provider_executions_consumed() == 0
 }
 
@@ -275,11 +275,10 @@ pub fn adopt_cook_candidate(
     let candidate_sha = resolve_candidate_revision(&source_worktree, candidate_ref)?;
     let gate_identity = adoption_gate_identity(&options.gates)?;
     let persisted_adoption_result = record
-        .candidate_adoption
-        .as_ref()
+        .candidate_adoption()
         .and_then(|adoption| adoption.result.as_ref());
     if !options.gates.rerun_completed_gates
-        && record.candidate_adoption.as_ref().is_some_and(|adoption| {
+        && record.candidate_adoption().is_some_and(|adoption| {
             adoption.candidate_sha == candidate_sha
                 && adoption.ai_model == adoption_ai_model
                 && (adoption.state == "completed" || adoption.result.is_some())
@@ -291,8 +290,7 @@ pub fn adopt_cook_candidate(
         let persisted_promotion =
             persisted_promotion_for_attempt_in_store(lifecycle_store, &record.run_id)?;
         if let Some(result) = record
-            .candidate_adoption
-            .as_ref()
+            .candidate_adoption()
             .and_then(|adoption| adoption.result.clone())
         {
             let result: CandidateAdoptionTerminalResult = serde_json::from_value(result)
@@ -351,7 +349,7 @@ pub fn adopt_cook_candidate(
             metadata: serde_json::json!({"adopted_candidate_ref": candidate_ref}),
             previous_failure_set: None,
         });
-        let finalization = super::recorded_finalization_receipt(&record.metadata).cloned();
+        let finalization = super::recorded_finalization_receipt(record.cook_delivery()).cloned();
         let status = finalization
             .as_ref()
             .map(|value| super::cook_delivery::publication_status(value).0)
@@ -1520,7 +1518,7 @@ mod reuse_tests {
             .submit_plan_with_runtime_admission(&fixture_plan(), run_id, |_| Ok(json!({})))
             .expect("submit");
         lifecycle_store
-            .mutate_record(run_id, |record| {
+            .rewrite_record_for_test(run_id, |record| {
                 record.set_current_execution_intent_for_test("regate-1");
                 record.execution_step_for_test().recovery_terminal =
                     Some(agent_task_lifecycle::RecoveryStepTerminal {
@@ -1537,7 +1535,6 @@ mod reuse_tests {
                         ..agent_task_lifecycle::DaemonJobOwner::new("regate-job")
                     },
                 ));
-                true
             })
             .expect("record failed regate step");
         let projection = |record: &agent_task_lifecycle::AgentTaskRunRecord| {
@@ -1592,12 +1589,11 @@ mod reuse_tests {
             )
             .expect("persist applied promotion for the original candidate");
         lifecycle_store
-            .mutate_record(run_id, |record| {
+            .rewrite_record_for_test(run_id, |record| {
                 record.release_run_owner(
                     &agent_task_lifecycle::SealedWrite::for_test(),
                     agent_task_lifecycle::RunOwnerRole::CandidateAdoption,
                 );
-                true
             })
             .expect("stale original owner");
         crate::agent_task_lifecycle::reconcile_status_in_store(
@@ -1619,8 +1615,7 @@ mod reuse_tests {
             .expect("replace interrupted adoption");
         assert_eq!(
             replaced
-                .candidate_adoption
-                .as_ref()
+                .candidate_adoption()
                 .expect("replacement claim")
                 .candidate_sha,
             replacement

@@ -9,8 +9,6 @@
 
 use std::collections::BTreeSet;
 
-use serde_json::Value;
-
 use crate::agent_task_lifecycle::AgentTaskRunRecord;
 use crate::agent_task_scheduler::{AgentTaskPlan, ProviderRouteEvidence};
 
@@ -85,19 +83,16 @@ fn readiness_route_skips(plan: &AgentTaskPlan) -> Vec<ProviderRouteEvidence> {
 /// executor evidence, or the last durable provider execution.
 fn executed_route_model(record: &AgentTaskRunRecord) -> Option<String> {
     if let Some(model) = record
-        .latest_executor_evidence
-        .as_ref()
+        .latest_executor_evidence()
         .and_then(|evidence| evidence.model.as_deref())
         .filter(|model| !model.trim().is_empty())
     {
         return Some(model.trim().to_string());
     }
     record
-        .metadata
-        .get("provider_executions")
-        .and_then(Value::as_array)?
+        .provider_executions()
         .last()
-        .and_then(|execution| execution.get("model").and_then(Value::as_str))
+        .and_then(|entry| entry.model.as_deref())
         .filter(|model| !model.trim().is_empty())
         .map(str::to_string)
 }
@@ -162,7 +157,7 @@ mod tests {
     #[test]
     fn renders_one_line_per_deduped_skipped_route_with_the_executed_model() {
         let mut record = base_record();
-        record.latest_executor_evidence = Some(AgentTaskLatestExecutorEvidence {
+        *record.latest_executor_evidence_for_test() = Some(AgentTaskLatestExecutorEvidence {
             task_id: "task-1".to_string(),
             backend: "pi".to_string(),
             selector: None,

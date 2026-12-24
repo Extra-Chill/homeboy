@@ -16,6 +16,8 @@ use serde_json::Value;
 
 use crate::agent_task::AgentTaskProviderReadinessRouting;
 
+use crate::agent_task_lifecycle::ProviderExecutionState;
+
 use super::outcome::{
     artifact_matches_required_artifact, event, evidence_matches_required_artifact,
     invalid_required_typed_artifacts, missing_required_typed_artifacts,
@@ -408,7 +410,7 @@ impl AgentTaskScheduleSupport {
             if !expired || task.timeout_cancel_requested {
                 continue;
             }
-            task.cancellation.cancel();
+            task.cancellation.expire();
             task.timeout_cancel_requested = true;
             events.push(event(
                 &task.task_id,
@@ -452,7 +454,7 @@ impl AgentTaskScheduleSupport {
                     run_id,
                     &task.task_id,
                     task.attempt,
-                    "cancelled",
+                    ProviderExecutionState::Cancelled,
                 );
             }
             let _ = super::engine::release_scratch(&task.scratch, "cancelled", &outcome);
@@ -785,17 +787,14 @@ impl AgentTaskScheduleSupport {
     ///   verified unchanged attempt (#15294), so promotion reports a no-change
     ///   attempt without gates and the cook's no-change feedback/retry acts on
     ///   it;
-    /// - anything Homeboy cannot verify keeps the shared empty-change
-    ///   classification (`classify_empty_change_outcome`): evidence-bearing
-    ///   empties park as `CandidateRecoverable` for patch-capture review
-    ///   (#7719), bare empties collapse to `NoOp`.
+    /// - anything Homeboy cannot verify keeps its failed status.
     pub(super) fn defer_missing_review_form_to_cook_loop(
         outcome: &mut AgentTaskOutcome,
         request: &AgentTaskRequest,
     ) {
         use crate::agent_task_provider::{
-            classify_empty_change_outcome, has_known_empty_change_set,
-            record_verified_unchanged_empty_attempt, verify_unchanged_empty_checkout,
+            has_known_empty_change_set, record_verified_unchanged_empty_attempt,
+            verify_unchanged_empty_checkout,
         };
         let Some(missing) = Self::review_form_only_deferral_gap(outcome, request) else {
             return;
@@ -812,13 +811,6 @@ impl AgentTaskScheduleSupport {
                 // record: this is exactly the no-change record an empty attempt
                 // receives on a clean checkout (#15294/#15850).
                 record_verified_unchanged_empty_attempt(outcome);
-            } else {
-                classify_empty_change_outcome(outcome, workspace_root);
-                if outcome.status == AgentTaskOutcomeStatus::NoOp {
-                    // Mirror the owning classification: a collapsed empty
-                    // attempt is no longer a provider failure.
-                    outcome.failure_classification = None;
-                }
             }
             outcome.diagnostics.push(AgentTaskDiagnostic {
                 class: "agent_task.review_form_deferral_refused_empty_change".to_string(),

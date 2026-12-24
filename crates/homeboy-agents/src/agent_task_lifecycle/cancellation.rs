@@ -668,7 +668,7 @@ pub(super) fn ensure_rooted_exact_cancellation_supported(
     }
     // Candidate adoption and runner-owned managed services still have no
     // lifecycle-rooted owner transport for the action-eligibility projection.
-    if record.candidate_adoption.as_ref().is_some_and(|attempt| {
+    if record.candidate_adoption().is_some_and(|attempt| {
         attempt.is_active()
             || attempt.state == "cancel_requested"
             || attempt.phase == "gate_orphaned"
@@ -680,13 +680,7 @@ pub(super) fn ensure_rooted_exact_cancellation_supported(
             None,
         ));
     }
-    if record
-        .metadata
-        .get("managed_service_supervisor")
-        .and_then(Value::as_object)
-        .and_then(|owner| owner.get("runner_id"))
-        .is_some()
-    {
+    if record.materialization().service_supervisor.is_some() {
         return Err(Error::validation_invalid_argument(
             "run_id",
             "rooted exact cancellation cannot reconcile runner-owned managed services without an explicit lifecycle-store transport",
@@ -695,6 +689,33 @@ pub(super) fn ensure_rooted_exact_cancellation_supported(
         ));
     }
     Ok(())
+}
+
+/// Settle a live handoff parent whose cancellation was requested before its
+/// child was stopped, or `None` when no cancellation is pending.
+pub(super) fn settle_requested_handoff_cancellation(
+    record: &AgentTaskRunRecord,
+) -> Option<AgentTaskTransition> {
+    let mut settled = record.cancellation()?.clone();
+    let request = settled.request.clone()?;
+    let cancelled_at = now_timestamp();
+    let mut prepared = Box::new(record.clone());
+    prepared.updated_at = Some(cancelled_at.clone());
+    settle_run(
+        &mut prepared,
+        RunExecutionState::Cancelled,
+        ControlPlaneState::Cancelled,
+    );
+    settled.requested_at = Some(request.requested_at);
+    settled.cancelled_at = Some(cancelled_at);
+    settled.reason = Some(request.reason);
+    settled.provenance = request.provenance;
+    Some(AgentTaskTransition::SettleCancellation {
+        prepared,
+        cancellation: Box::new(settled),
+        aggregate: None,
+        record_transition: false,
+    })
 }
 
 fn deferred_cancellation(reason: Option<&str>) -> CancellationRequest {
@@ -708,13 +729,7 @@ fn deferred_cancellation(reason: Option<&str>) -> CancellationRequest {
 fn successful_provider_execution_is_pending_import(record: &AgentTaskRunRecord) -> bool {
     record.state() == RunExecutionState::Running
         && !record.is_runner_backed()
-        && record.metadata["provider_executions"]
-            .as_array()
-            .is_some_and(|executions| {
-                executions
-                    .iter()
-                    .any(|execution| execution["state"] == json!("succeeded"))
-            })
+        && record.has_provider_execution_in(ProviderExecutionState::Succeeded)
 }
 
 /// The one agent-task cancellation pipeline: cancel one already-resolved
@@ -799,22 +814,47 @@ fn cancel_resolved_run_in_store(
         }
         match child.observation() {
             homeboy_core::process::ProcessIdentityState::Live => {
+                // The daemon may deliver the stopped step's exit before the
+                // commit below. The request makes that exit settle the handoff
+                // as cancelled instead of failed (#21148).
+                lifecycle_store.advance_when(
+                    &record.run_id,
+                    AgentTaskAdvance::RequestCancellation,
+                    |stored, write| {
+                        if stored.state().is_terminal() {
+                            return false;
+                        }
+                        stored.cancellation_mut(write).request = Some(SupersededCancellation {
+                            requested_at: now_timestamp(),
+                            reason: reason.unwrap_or("cancel requested").to_string(),
+                            provenance: provenance.clone(),
+                        });
+                        true
+                    },
+                )?;
                 let termination = homeboy_core::process::terminate_process_tree(
                     pid,
                     homeboy_core::process::PROCESS_TREE_SIGTERM_GRACE,
                 )?;
-                let evidence = json!({
-                    "child_pid": pid,
-                    "signal": termination.signal,
-                    "signalled_pids": termination.signalled_pids,
-                    "killed_pids": termination.killed_pids,
-                    "surviving_pids": termination.surviving_pids,
-                });
-                record = annotate_stored_record(lifecycle_store, &record.run_id, |stored| {
-                    stored
-                        .ensure_metadata_object()
-                        .insert("detached_cook_handoff_cancellation".to_string(), evidence);
-                })?;
+                let evidence = super::DetachedHandoffCancellation {
+                    child_pid: pid,
+                    signal: termination.signal.to_string(),
+                    signalled_pids: termination.signalled_pids,
+                    killed_pids: termination.killed_pids,
+                    surviving_pids: termination.surviving_pids,
+                };
+                record = lifecycle_store
+                    .advance_when(
+                        &record.run_id,
+                        AgentTaskAdvance::RequestCancellation,
+                        |stored, write| {
+                            stored
+                                .terminal_evidence_mut(write)
+                                .detached_handoff_cancellation = Some(evidence.clone());
+                            true
+                        },
+                    )?
+                    .expect("detached child termination always prepares a transition");
             }
             homeboy_core::process::ProcessIdentityState::Dead => {}
             homeboy_core::process::ProcessIdentityState::IdentityMismatch
@@ -835,20 +875,17 @@ fn cancel_resolved_run_in_store(
         crate::agent_task_scheduler::managed_services::reconcile_run_services_on_owner_at(
             &lifecycle_store.data_root(),
             &record.run_id,
-            record.metadata.get("managed_service_supervisor"),
+            record.materialization().service_supervisor.as_ref(),
             reason.unwrap_or("cancelled"),
         )
         .map_err(Error::internal_unexpected)?;
     if service_cleanup != serde_json::json!({ "transport": "local", "services": [] }) {
         record = annotate_stored_record(lifecycle_store, &record.run_id, |stored| {
-            stored
-                .ensure_metadata_object()
-                .insert("managed_service_cleanup".to_string(), service_cleanup);
+            stored.annotate(RunAnnotation::ManagedServiceCleanup, service_cleanup);
         })?;
     }
     if record
-        .candidate_adoption
-        .as_ref()
+        .candidate_adoption()
         .filter(|attempt| {
             attempt.is_active()
                 || attempt.state == "cancel_requested"
@@ -857,25 +894,24 @@ fn cancel_resolved_run_in_store(
         .is_some()
     {
         let process_group = record
-            .candidate_adoption
-            .as_ref()
+            .candidate_adoption()
             .and_then(|attempt| attempt.gate_process_group);
         let reason = reason.unwrap_or("cancel requested").to_string();
         let now = now_timestamp();
-        record = annotate_stored_record(lifecycle_store, &record.run_id, |stored| {
-            if let Some(attempt) = stored.candidate_adoption.as_mut() {
+        let kind = AgentTaskAdvance::CandidateAdoption;
+        let request = lifecycle_store.advance_when(&record.run_id, kind, |stored, write| {
+            if let Some(attempt) = stored.candidate_adoption_mut(write).as_mut() {
                 attempt.state = "cancel_requested".to_string();
                 attempt.phase = "cancelling_gate".to_string();
                 attempt.terminal_error = Some(reason.clone());
                 attempt.updated_at = now.clone();
                 attempt.heartbeat_at = now.clone();
+                attempt.cancel_requested_at = Some(now.clone());
             }
-            stored.ensure_metadata_object().insert(
-                "candidate_adoption_cancel_requested_at".to_string(),
-                json!(now),
-            );
-            stored.updated_at = Some(now);
+            stored.updated_at = Some(now.clone());
+            true
         })?;
+        record = request.expect("an adoption cancellation request always prepares a transition");
 
         if let Some(process_group) = process_group {
             if homeboy_engine_primitives::command::process_group_is_running(process_group).map_err(
@@ -898,10 +934,9 @@ fn cancel_resolved_run_in_store(
             }
         }
         let now = now_timestamp();
-        let kind = super::AgentTaskAdvance::CandidateAdoption;
         record = lifecycle_store
             .advance_when(&record.run_id, kind, |stored, write| {
-                if let Some(attempt) = stored.candidate_adoption.as_mut() {
+                if let Some(attempt) = stored.candidate_adoption_mut(write).as_mut() {
                     attempt.state = "cancelled".to_string();
                     attempt.phase = "terminal".to_string();
                     attempt.terminal_error = Some(reason.clone());
@@ -922,9 +957,18 @@ fn cancel_resolved_run_in_store(
             .and_then(|c| c.cancelled_at.as_deref())
             .unwrap_or_else(|| record.updated_at.as_deref().unwrap_or("unknown"))
             .to_string();
-        record = annotate_stored_record(lifecycle_store, &record.run_id, |stored| {
-            terminalize_running_provider_executions(stored.ensure_metadata_object(), &cancelled_at);
-        })?;
+        let kind = AgentTaskAdvance::ProviderExecution;
+        if let Some(settled) =
+            lifecycle_store.advance_when(&record.run_id, kind, |stored, write| {
+                stored.finish_running_provider_executions(
+                    write,
+                    ProviderExecutionState::Cancelled,
+                    &cancelled_at,
+                )
+            })?
+        {
+            record = settled;
+        }
         crate::controller_scratch::finalize_run_at_explicit_roots(
             &lifecycle_store.data_root(),
             &lifecycle_store.artifact_root(),
@@ -968,12 +1012,8 @@ fn cancel_resolved_run_in_store(
     // Staging is controller-local work, not a runner child. Persist the request
     // and its owner before asking the daemon to stop it; provider shutdown can
     // take arbitrarily long after the observing CLI has gone away.
-    let controller_cancelled = if let Some(controller_job_id) = record
-        .metadata
-        .get("lab_staging_controller_job_id")
-        .and_then(serde_json::Value::as_str)
-        .filter(|id| !id.trim().is_empty())
-        .map(str::to_string)
+    let controller_cancelled = if let Some(controller_job_id) =
+        record.lab_staging_controller_job_id().map(str::to_string)
     {
         // The durable fence prevents any later runner submission. Release this
         // per-run lock before the controller can synchronously ask its worker to
@@ -1131,6 +1171,8 @@ fn cancel_resolved_run_in_store(
     let runner_id = record.runner_id().map(str::to_string);
     let runner_job_id = record.runner_job_id().map(str::to_string);
 
+    #[cfg(feature = "test-support")]
+    homeboy_core::test_support::wait_at_file_gate("HOMEBOY_TEST_CANCEL_COMMIT_GATE")?;
     // The provider can publish its terminal reservation after the initial read
     // above. Make the final decision under the record mutation lock so a late
     // success is either observed here or cancellation wins before it can be
@@ -1158,11 +1200,8 @@ fn cancel_resolved_run_in_store(
                 .as_ref()
                 .is_some_and(|value| value["cause"] == "reconcile")
                 && record.state() == RunExecutionState::Queued
-                && record.provider_handles.is_empty()
-                && record.metadata["provider_state"] == "pending"
-                && record.metadata["provider_run_ids"]
-                    .as_array()
-                    .is_some_and(Vec::is_empty);
+                && record.provider_handles().is_empty()
+                && record.provider_execution().state == Some(ProviderState::Pending);
             let reason = if provider_launch_lost {
                 Some("provider_launch_lost")
             } else {
@@ -1183,8 +1222,14 @@ fn cancel_resolved_run_in_store(
                 phase.reconciliation.get_or_insert_with(|| json!({}))["reason"] =
                     json!("provider_launch_lost");
             }
-            let metadata = record.ensure_metadata_object();
-            terminalize_running_provider_executions(metadata, &cancelled_at);
+            if was_stale_running {
+                record.terminal_evidence_mut(write).cancelled_stale_running = true;
+            }
+            record.finish_running_provider_executions(
+                write,
+                ProviderExecutionState::Cancelled,
+                &cancelled_at,
+            );
             let mut settled = current.cancellation().cloned().unwrap_or_default();
             settled.cancelled_at = Some(cancelled_at.clone());
             settled.reason = Some(reason.unwrap_or("cancel requested").to_string());
@@ -1228,12 +1273,6 @@ fn cancel_resolved_run_in_store(
                     settled.live = Some(evidence.clone());
                 }
                 LiveCancellationOutcome::NotRunning => {}
-            }
-            if was_stale_running {
-                metadata.insert(
-                    METADATA_KEY_CANCELLED_STALE_RUNNING.to_string(),
-                    json!(true),
-                );
             }
             Some(AgentTaskTransition::SettleCancellation {
                 prepared,
@@ -1380,7 +1419,7 @@ pub(super) fn reconcile_controller_job_cancellation_in_store(
             Ok(job) if job.status == JobStatus::Cancelled => {
                 let now = now_timestamp();
                 settle_run(&mut prepared, RunExecutionState::Cancelled, ControlPlaneState::Cancelled);
-                terminalize_running_provider_executions(prepared.ensure_metadata_object(), &now);
+                prepared.finish_running_provider_executions(write, ProviderExecutionState::Cancelled, &now);
                 prepared.updated_at = Some(now.clone());
                 let mut cancellation = stored.cancellation().cloned().unwrap_or_default();
                 cancellation.cancelled_at = Some(now.clone());
@@ -1587,7 +1626,7 @@ pub(crate) fn stop_owned_gate_jobs(
     record: &AgentTaskRunRecord,
 ) -> Vec<String> {
     let mut pending = Vec::new();
-    for (job, owner) in &record.owned_gate_jobs {
+    for (job, owner) in record.owned_gate_jobs() {
         let runner = owner.runner_id.as_str();
         let child = owner.child_run_id.as_str();
         if store
@@ -1677,12 +1716,12 @@ pub fn cancel(run_id: &str) -> Result<AgentTaskRunRecord> {
     };
     // Decide from the stored record and commit at its revision, so a terminal
     // result committed after an earlier read is never overwritten (#15718).
-    let committed = lifecycle_store.transition_when(&run_id, |current, _| {
+    let committed = lifecycle_store.transition_when(&run_id, |current, write| {
         if refuses_cancellation(current) {
             return None;
         }
         let mut record = current.clone();
-        let cancellation = cancel_record_with_opaque_provider_handles(&mut record);
+        let cancellation = cancel_record_with_opaque_provider_handles(&mut record, write);
         Some(AgentTaskTransition::SettleCancellation {
             prepared: Box::new(record),
             cancellation: Box::new(cancellation),
@@ -1697,7 +1736,10 @@ pub fn cancel(run_id: &str) -> Result<AgentTaskRunRecord> {
     Ok(record)
 }
 
-fn cancel_record_with_opaque_provider_handles(record: &mut AgentTaskRunRecord) -> RunCancellation {
+fn cancel_record_with_opaque_provider_handles(
+    record: &mut AgentTaskRunRecord,
+    write: &SealedWrite,
+) -> RunCancellation {
     let cancelled_at = now_timestamp();
     record.updated_at = Some(cancelled_at.clone());
     settle_run(
@@ -1705,7 +1747,7 @@ fn cancel_record_with_opaque_provider_handles(record: &mut AgentTaskRunRecord) -
         RunExecutionState::Cancelled,
         ControlPlaneState::Cancelled,
     );
-    for handle in &mut record.provider_handles {
+    for handle in record.provider_handles_mut(write) {
         if !matches!(
             handle.state,
             Some(
@@ -1717,8 +1759,11 @@ fn cancel_record_with_opaque_provider_handles(record: &mut AgentTaskRunRecord) -
             handle.state = Some(ControlPlaneState::Cancelled);
         }
     }
-    let metadata = record.ensure_metadata_object();
-    terminalize_running_provider_executions(metadata, &cancelled_at);
+    record.finish_running_provider_executions(
+        write,
+        ProviderExecutionState::Cancelled,
+        &cancelled_at,
+    );
     RunCancellation {
         requested_at: Some(cancelled_at.clone()),
         provenance: Some(json!({
@@ -1732,24 +1777,6 @@ fn cancel_record_with_opaque_provider_handles(record: &mut AgentTaskRunRecord) -
             "provider-specific cancellation is delegated through opaque provider handles".into(),
         ),
         ..record.cancellation().cloned().unwrap_or_default()
-    }
-}
-
-fn terminalize_running_provider_executions(
-    metadata: &mut serde_json::Map<String, serde_json::Value>,
-    finished_at: &str,
-) {
-    let Some(executions) = metadata
-        .get_mut("provider_executions")
-        .and_then(serde_json::Value::as_array_mut)
-    else {
-        return;
-    };
-    for execution in executions {
-        if execution["state"] == "running" {
-            execution["state"] = json!("cancelled");
-            execution["finished_at"] = json!(finished_at);
-        }
     }
 }
 
@@ -1882,7 +1909,7 @@ mod tests {
                 let record = queued_step_owner(&store, &id, std::process::id());
                 if runner {
                     store
-                        .mutate_record(&id, |stored| {
+                        .rewrite_record_for_test(&id, |stored| {
                             stored.set_run_owner_for_test(super::super::StoredRunOwner::for_test(
                                 super::super::RunOwnerRole::Runner,
                                 std::process::id(),
@@ -1892,7 +1919,6 @@ mod tests {
                                     .process_start_identity
                                     .clone(),
                             ));
-                            true
                         })
                         .unwrap();
                 }
@@ -1951,7 +1977,7 @@ mod tests {
                     .rewrite_record_for_test(id, |record| {
                         set_run_state(record, state);
                         record.set_cook_id_for_test(cook);
-                        record.metadata["candidate_evidence"] = json!("preserved");
+                        record.metadata_for_test()["candidate_evidence"] = json!("preserved");
                         true
                     })
                     .unwrap();
@@ -1960,7 +1986,7 @@ mod tests {
 
             let candidate = store.read_record("preserve-candidate-attempt-1").unwrap();
             assert_eq!(candidate.state(), RunExecutionState::CandidateRecoverable);
-            assert_eq!(candidate.metadata["candidate_evidence"], "preserved");
+            assert_eq!(candidate.metadata()["candidate_evidence"], "preserved");
             let fence = cook_cancellation_fence(&store, &candidate).expect("index fence");
             assert_eq!(fence["reason"], "workflow Cook step cancelled");
             let state = CookRunState::of(&candidate).with_cook_index_fence(true);
@@ -2297,7 +2323,7 @@ mod tests {
             )
             .expect("persist child identity");
             test_lifecycle_store()
-                .mutate_record(cook_id, |record| {
+                .rewrite_record_for_test(cook_id, |record| {
                     record
                         .detached_handoff_for_test()
                         .child
@@ -2307,7 +2333,6 @@ mod tests {
                         Some(homeboy_core::process::ProcessStartIdentity::Linux {
                             starttime_ticks: 0,
                         });
-                    true
                 })
                 .expect("replace identity with a mismatched fixture");
 
@@ -2397,8 +2422,12 @@ mod tests {
         store
             .mutate_record(run_id, |record| {
                 set_run_state(record, RunExecutionState::Running);
-                record.metadata["provider_executions"] = json!([{ "state": "succeeded" }]);
                 true
+            })
+            .unwrap();
+        store
+            .rewrite_record_for_test(run_id, |record| {
+                record.set_provider_execution_for_test(ProviderExecutionState::Succeeded)
             })
             .unwrap();
 

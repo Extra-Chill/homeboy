@@ -316,7 +316,11 @@ pub fn run(args: LintArgs) -> CmdResult<LintCommandOutput> {
             glob: args.glob.clone(),
             changed_only: args.changed.changed_only,
             changed_since: args.changed.changed_since().map(str::to_string),
-            precomputed_changed_files: args.changed.lab.resolve_for_source(&ctx.source_path)?,
+            precomputed_changed_files: args
+                .changed
+                .lab
+                .resolve_for_source(&ctx.source_path)?
+                .map(|changes| changes.lintable_paths()),
             sniff_filters: args.sniff_filters.to_lint_sniff_filters(),
             category: args.category.clone(),
             ci_env: ci_profile::ci_job_env(ci_job.as_ref()),
@@ -535,7 +539,7 @@ fn run_fix(
 ) -> CmdResult<LintCommandOutput> {
     let selected_files = match args.changed.resolve()? {
         None if args.changed.changed_only => Some(git::get_dirty_files(&ctx.component.local_path)?),
-        resolved => resolved,
+        resolved => resolved.map(|changes| changes.lintable_paths()),
     };
 
     let run = run_lint_fix(LintFixRequest {

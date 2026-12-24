@@ -75,6 +75,16 @@ The daemon also logs its own cost there:
 the stop it requested. An unexpected exit is a dead PID behind a stale lease;
 no exit status or output is recorded, so look in `daemon.log`.
 
+## After a macOS logout
+
+A daemon that outlives the login session it started in cannot look up its own
+user, so its `ssh` connections fail. `daemon status` reports it as
+`login_session_lost`. The next `homeboy` command that needs the daemon, such as
+`daemon ensure-running`, replaces it and running work is re-adopted. Until then,
+steps waiting for a runner report `controller_login_session_lost` and keep their
+eligibility budget. Processes the old daemon already started stay in the ended
+session.
+
 ## Service-managed daemons
 
 A `serve` whose parent is systemd with `INVOCATION_ID` set, or launchd with

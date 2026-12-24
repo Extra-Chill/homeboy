@@ -174,57 +174,7 @@ fn prune_materialization_stages_reclaims_dead_owners_and_old_legacy_scratch() {
 }
 
 #[test]
-fn prune_workspaces_previews_orphans_without_deleting_by_default() {
-    crate::test_support::with_isolated_home(|_| {
-        let roots = homeboy_core::paths::PathRoots::from_environment().expect("roots");
-        let source_parent = tempfile::tempdir().expect("source parent");
-        let source = source_parent.path().join("orphan-source");
-        let runner_root = tempfile::tempdir().expect("runner root tempdir");
-        fs::create_dir_all(&source).expect("source dir");
-        fs::write(source.join("file.txt"), "hello\n").expect("source file");
-        rooted_local_runner(&roots, "lab-local-prune-preview", runner_root.path());
-        let (synced, _) = crate::workspace::sync::sync_workspace(
-            "lab-local-prune-preview",
-            sync_options(source.display().to_string()),
-            &crate::WorkspaceControl::default(),
-        )
-        .expect("sync workspace");
-        fs::remove_dir_all(&source).expect("remove source");
-
-        let (output, exit_code) = crate::workspace::sync::prune_workspaces(
-            "lab-local-prune-preview",
-            RunnerWorkspacePruneOptions {
-                apply: false,
-                min_age_hours: 0,
-                limit: 10,
-                passes: 1,
-                cursor: None,
-                ..RunnerWorkspacePruneOptions::default()
-            },
-        )
-        .expect("prune preview");
-
-        assert_eq!(exit_code, 0);
-        assert!(output.dry_run);
-        assert_eq!(output.candidates.len(), 1, "{}", prune_diagnosis(&output));
-        assert_eq!(output.total_candidate_count, 1);
-        assert!(output.total_candidate_bytes > 0);
-        assert_eq!(output.remaining_candidate_count, 0);
-        assert_eq!(output.remaining_candidate_bytes, 0);
-        assert!(!output.has_more);
-        assert!(output.next_command.is_none());
-        assert!(output.drain_command.contains("--apply --min-age-hours 0"));
-        assert_eq!(output.candidates[0].remote_path, synced.remote_path);
-        assert_eq!(
-            output.candidates[0].reason,
-            "stale_materialized_workspace_lifecycle"
-        );
-        assert!(Path::new(&synced.remote_path).exists());
-    });
-}
-
-#[test]
-fn prune_workspaces_apply_removes_only_metadata_backed_orphans() {
+fn prune_previews_then_apply_removes_only_metadata_backed_orphans() {
     crate::test_support::with_isolated_home(|_| {
         {
             let roots = homeboy_core::paths::PathRoots::from_environment().expect("roots");
@@ -256,6 +206,42 @@ fn prune_workspaces_apply_removes_only_metadata_backed_orphans() {
             fs::create_dir_all(&unmanaged).expect("unmanaged workspace");
             fs::write(unmanaged.join("file.txt"), "do not delete\n").expect("unmanaged file");
             fs::remove_dir_all(&orphan_source).expect("remove orphan source");
+
+            let (preview, exit_code) = crate::workspace::sync::prune_workspaces(
+                "lab-local-prune-apply",
+                RunnerWorkspacePruneOptions {
+                    apply: false,
+                    min_age_hours: 0,
+                    limit: 10,
+                    passes: 1,
+                    cursor: None,
+                    ..RunnerWorkspacePruneOptions::default()
+                },
+            )
+            .expect("prune preview");
+            assert_eq!(exit_code, 0);
+            assert!(preview.dry_run);
+            assert_eq!(preview.candidates.len(), 2, "{}", prune_diagnosis(&preview));
+            assert_eq!(preview.total_candidate_count, 2);
+            assert!(preview.total_candidate_bytes > 0);
+            assert_eq!(preview.remaining_candidate_count, 0);
+            assert_eq!(preview.remaining_candidate_bytes, 0);
+            assert!(!preview.has_more);
+            assert!(preview.next_command.is_none());
+            assert!(preview.drain_command.contains("--apply --min-age-hours 0"));
+            assert!(preview.removed.is_empty());
+            for workspace in [&orphan, &live] {
+                let candidate = preview
+                    .candidates
+                    .iter()
+                    .find(|entry| entry.remote_path == workspace.remote_path)
+                    .expect("previewed candidate");
+                assert_eq!(candidate.reason, "stale_materialized_workspace_lifecycle");
+                assert!(
+                    Path::new(&workspace.remote_path).exists(),
+                    "a preview deletes nothing"
+                );
+            }
 
             let (output, exit_code) = crate::workspace::sync::prune_workspaces(
                 "lab-local-prune-apply",
@@ -1074,61 +1060,6 @@ fn prune_workspaces_reports_remaining_bytes_and_drain_command_when_limited() {
     });
 }
 
-#[test]
-fn prune_workspaces_apply_passes_drain_until_empty() {
-    crate::test_support::with_isolated_home(|_| {
-        let roots = homeboy_core::paths::PathRoots::from_environment().expect("roots");
-        let source_parent = tempfile::tempdir().expect("source parent");
-        let runner_root = tempfile::tempdir().expect("runner root tempdir");
-        let source_a = source_parent.path().join("drain-source-a");
-        let source_b = source_parent.path().join("drain-source-b");
-        fs::create_dir_all(&source_a).expect("source a dir");
-        fs::create_dir_all(&source_b).expect("source b dir");
-        fs::write(source_a.join("file.txt"), "a\n").expect("source a file");
-        fs::write(source_b.join("file.txt"), "b\n").expect("source b file");
-        rooted_local_runner(&roots, "lab-local-prune-drain", runner_root.path());
-        let (workspace_a, _) = crate::workspace::sync::sync_workspace(
-            "lab-local-prune-drain",
-            sync_options(source_a.display().to_string()),
-            &crate::WorkspaceControl::default(),
-        )
-        .expect("sync source a");
-        let (workspace_b, _) = crate::workspace::sync::sync_workspace(
-            "lab-local-prune-drain",
-            sync_options(source_b.display().to_string()),
-            &crate::WorkspaceControl::default(),
-        )
-        .expect("sync source b");
-        fs::remove_dir_all(&source_a).expect("remove source a");
-        fs::remove_dir_all(&source_b).expect("remove source b");
-
-        let (output, exit_code) = crate::workspace::sync::prune_workspaces(
-            "lab-local-prune-drain",
-            RunnerWorkspacePruneOptions {
-                apply: true,
-                min_age_hours: 0,
-                limit: 1,
-                passes: 10,
-                cursor: None,
-                ..RunnerWorkspacePruneOptions::default()
-            },
-        )
-        .expect("prune drain");
-
-        assert_eq!(exit_code, 0);
-        assert!(!output.dry_run);
-        assert_eq!(output.scanned_workspace_count, 2);
-        assert_eq!(output.total_candidate_count, 1);
-        assert_eq!(output.removed.len(), 2, "{}", prune_diagnosis(&output));
-        assert_eq!(output.remaining_candidate_count, 0);
-        assert_eq!(output.remaining_candidate_bytes, 0);
-        assert!(!output.has_more);
-        assert!(output.next_command.is_none());
-        assert!(!Path::new(&workspace_a.remote_path).exists());
-        assert!(!Path::new(&workspace_b.remote_path).exists());
-    });
-}
-
 /// A spent caller deadline stops the drain after one unit of progress, and the
 /// returned cursor resumes exactly where it stopped.
 #[test]
@@ -1194,20 +1125,30 @@ fn prune_apply_stops_at_the_caller_deadline_and_resumes_from_its_cursor() {
             removed.push(output.removed[0].remote_path.clone());
         }
 
-        // Without a deadline the same backlog drains in one invocation.
+        // Without a deadline one invocation keeps passing, one candidate per
+        // pass, until the backlog is drained.
         let (drained, _) = prune_workspaces(
             "lab-local-prune-deadline",
             RunnerWorkspacePruneOptions {
                 apply: true,
                 min_age_hours: 0,
-                limit: BACKLOG,
+                limit: 1,
                 passes: 10,
                 ..RunnerWorkspacePruneOptions::default()
             },
         )
         .expect("unbounded prune");
-        assert_eq!(drained.removed.len(), BACKLOG - 3);
+        assert_eq!(
+            drained.removed.len(),
+            BACKLOG - 3,
+            "{}",
+            prune_diagnosis(&drained)
+        );
         assert!(drained.scan_complete);
+        assert_eq!(drained.remaining_candidate_count, 0);
+        assert_eq!(drained.remaining_candidate_bytes, 0);
+        assert!(!drained.has_more);
+        assert!(drained.next_command.is_none());
         assert_eq!(remaining(), 0);
     });
 }

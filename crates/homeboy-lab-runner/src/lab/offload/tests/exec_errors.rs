@@ -30,7 +30,6 @@ fn lost_exec_response_reconciles_the_single_accepted_durable_job() {
             None,
             None,
             None,
-            None,
         )
         .expect("record controller proxy before daemon acceptance");
         let mut status = connected_status("homeboy-lab");
@@ -53,8 +52,6 @@ fn lost_exec_response_reconciles_the_single_accepted_durable_job() {
             updated_at_ms: Some(1),
             elapsed_ms: Some(1),
             heartbeat_age_ms: Some(1),
-            claim: Default::default(),
-            claim_expires_in_ms: None,
             durable_run_id: Some(run_id.to_string()),
             stale_reason: None,
             artifact_refs: Vec::new(),
@@ -155,11 +152,8 @@ fn failed_exec_output(argv: &[&str], exit_code: i32, stderr: &str) -> RunnerExec
 
 #[test]
 fn lab_offload_failure_summary_projects_runner_structured_error() {
-    let contract_field = failed_exec_output(
-        &["homeboy", "test"],
-        2,
-        r#"{"success":false,"error":{"code":"validation.invalid_argument","message":"Missing required field: cwd","details":{"field":"cwd"}}}"#,
-    );
+    let mut contract_field = failed_exec_output(&["homeboy", "test"], 2, "");
+    contract_field.stdout = r#"{"success":false,"error":{"code":"validation.invalid_argument","message":"Missing required field: cwd","details":{"field":"cwd"}}}"#.to_string();
     let mut stderr = String::new();
     append_runner_failure_context_summary(&mut stderr, &contract_field);
     for expected in [
@@ -188,6 +182,65 @@ fn lab_offload_failure_summary_projects_runner_structured_error() {
         assert!(stderr.contains(expected), "missing {expected}: {stderr}");
     }
     assert!(!stderr.contains("contract field"));
+}
+
+#[test]
+fn lab_offload_failure_summary_renders_copyable_redacted_shell_command() {
+    let output = failed_exec_output(
+        &[
+            "homeboy",
+            "agent-task",
+            "run",
+            "#8949",
+            "path with spaces",
+            "O'Brien",
+            "$HOME/work",
+            "--provider-auth-token",
+            "secret-value",
+        ],
+        2,
+        "runner failed",
+    );
+    let mut stderr = String::new();
+    append_runner_failure_context_summary(&mut stderr, &output);
+
+    assert!(stderr.contains("'#8949' 'path with spaces' 'O'\\''Brien' '$HOME/work'"));
+    assert!(stderr.contains("--provider-auth-token '[REDACTED]'"));
+    assert!(!stderr.contains("secret-value"));
+}
+
+#[test]
+fn lab_offload_failure_summary_never_reports_the_unknown_contract_field_sentinel() {
+    let cases = [
+        (
+            "file does not exist: /srv/static-site-importer/static-site-importer.php",
+            None,
+        ),
+        (
+            "unknown field `failure_context`, expected `schema` or `status`",
+            Some("contract field: `failure_context`"),
+        ),
+    ];
+    for (problem, contract_field) in cases {
+        let error = serde_json::json!({
+            "success": false,
+            "error": {
+                "code": "validation.invalid_argument",
+                "message": format!("Invalid argument 'unknown contract field': {problem}"),
+                "details": { "field": "unknown contract field", "problem": problem }
+            }
+        });
+        let output = failed_exec_output(&["homeboy", "test"], 2, &error.to_string());
+        let mut stderr = String::new();
+        append_runner_failure_context_summary(&mut stderr, &output);
+
+        assert!(stderr.contains(problem), "{stderr}");
+        assert!(!stderr.contains("unknown contract field"), "{stderr}");
+        match contract_field {
+            Some(field) => assert!(stderr.contains(field), "{stderr}"),
+            None => assert!(!stderr.contains("contract field"), "{stderr}"),
+        }
+    }
 }
 
 #[test]

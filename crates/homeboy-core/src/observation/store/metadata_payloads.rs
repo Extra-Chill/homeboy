@@ -168,22 +168,6 @@ fn prepare(value: &mut Value, root: PayloadRoot) -> Result<()> {
                     }
                 }
             }
-            if let Some(claims) = object
-                .get_mut("cook_operation_claims")
-                .and_then(Value::as_array_mut)
-            {
-                for claim in claims {
-                    if claim
-                        .get("operation_key")
-                        .and_then(Value::as_str)
-                        .is_some_and(|key| key.starts_with("promote:"))
-                    {
-                        if let Some(report) = claim.get_mut("result") {
-                            externalize(report, root)?;
-                        }
-                    }
-                }
-            }
             if let Some(diff) = object
                 .get_mut("gate_feedback_baseline")
                 .and_then(|v| v.get_mut("current_diff"))
@@ -475,9 +459,10 @@ impl ObservationStore {
     }
 
     /// Keep one proof on a persisted finalization report. Other receipt kinds
-    /// (such as preflight blockers) do not use this proof contract.
-    pub(super) fn rewrite_finalization_receipt(&self, metadata: &mut Value) -> Result<bool> {
-        let mut receipt = metadata;
+    /// (such as preflight blockers) do not use this proof contract. `owner` is
+    /// the object that holds `cook_delivery`.
+    pub(super) fn rewrite_finalization_receipt(&self, owner: &mut Value) -> Result<bool> {
+        let mut receipt = owner;
         for key in ["cook_delivery", "artifacts", "finalization"] {
             let Some(child) = receipt.get_mut(key) else {
                 return Ok(false);
@@ -519,8 +504,8 @@ impl ObservationStore {
         // Both scheduler results and imported Lab results meet at this commit
         // boundary. The payload lock covers the blob write and row commit.
         self.rewrite_run_runner_evidence(&mut value)?;
-        if let Some(metadata) = value.pointer_mut("/agent_task_run/metadata") {
-            self.rewrite_finalization_receipt(metadata)?;
+        if let Some(record) = value.get_mut("agent_task_run") {
+            self.rewrite_finalization_receipt(record)?;
         }
         prepare(&mut value, &root)?;
         let mut size = serialized_size(&value);

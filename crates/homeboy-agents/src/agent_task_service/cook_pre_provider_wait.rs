@@ -27,23 +27,25 @@ pub fn cook_pre_provider_wait(record: &AgentTaskRunRecord) -> Option<Value> {
 pub fn cook_pre_provider_wait_at(record: &AgentTaskRunRecord, now: DateTime<Utc>) -> Option<Value> {
     if record.state().is_terminal()
         || record.runner_job_id().is_some()
-        || !record.provider_handles.is_empty()
+        || !record.provider_handles().is_empty()
     {
         return None;
     }
-    let metadata = &record.metadata;
-    let progress = metadata.get("cook_progress").unwrap_or(&Value::Null);
+    let progress = record.cook_progress();
     if let Some(phase @ ("source_materialization" | "materializing")) =
         record.runner_phase().phase.as_deref()
     {
-        let runner = metadata["lab_staging_controller_runner_id"]
-            .as_str()
+        let runner = record
+            .controller_record()
+            .staging_job
+            .as_ref()
+            .map(|staging| staging.runner_id.as_str())
             .or_else(|| record.runner_id());
         let since = record
             .runner_phase()
             .phase_started_at
             .as_deref()
-            .or_else(|| progress["updated_at"].as_str());
+            .or_else(|| progress.map(|progress| progress.updated_at.as_str()));
         let detail = match runner {
             Some(runner) => format!("Lab source materialization on {runner}"),
             None => "Lab source materialization".to_string(),
@@ -52,14 +54,16 @@ pub fn cook_pre_provider_wait_at(record: &AgentTaskRunRecord, now: DateTime<Utc>
         wait["runner_id"] = json!(runner);
         return Some(wait);
     }
-    let phase = progress["phase"].as_str()?;
+    let progress = progress?;
+    let phase = progress.phase.as_str();
     if !CONTROLLER_PRE_PROVIDER_PHASES.contains(&phase) {
         return None;
     }
-    let since = progress["phase_started_at"]
-        .as_str()
-        .or_else(|| progress["updated_at"].as_str());
-    let recorded_detail = progress["detail"].as_str().filter(|detail| {
+    let since = progress
+        .phase_started_at
+        .as_deref()
+        .or(Some(progress.updated_at.as_str()));
+    let recorded_detail = progress.detail.as_deref().filter(|detail| {
         // The startup heartbeat's own ticker carries no reason.
         !detail.starts_with("starting; elapsed=") && !detail.starts_with("still running; elapsed=")
     });
@@ -206,14 +210,16 @@ mod tests {
     use super::*;
     use homeboy_lifecycle_contract::RunExecutionState;
 
-    fn record(metadata: Value) -> AgentTaskRunRecord {
+    fn record(phase: &str, started_at: &str) -> AgentTaskRunRecord {
         let mut record = AgentTaskRunRecord::new_queued(
             "wf-cook-n0-attempt-1".to_string(),
             "plan".to_string(),
             "/plan".to_string(),
             "2026-11-29T18:50:16Z".to_string(),
         );
-        record.metadata = metadata;
+        let progress = record.cook_progress_for_test();
+        progress.phase = phase.to_string();
+        progress.phase_started_at = Some(started_at.to_string());
         record.set_state_for_test(RunExecutionState::Running);
         record
     }
@@ -228,11 +234,8 @@ mod tests {
             ("gate_toolchain_preflight", "gate toolchains"),
             ("dependency_tool_preflight", "dependency tools"),
         ] {
-            let record = record(json!({"cook_progress": {
-                "phase": phase,
-                "phase_started_at": "2026-11-29T19:08:18Z",
-                "detail": "still running; elapsed=60s",
-            }}));
+            let mut record = record(phase, "2026-11-29T19:08:18Z");
+            record.cook_progress_for_test().detail = Some("still running; elapsed=60s".into());
             let wait = cook_pre_provider_wait_at(&record, now()).expect("wait");
             assert_eq!(wait["waiting_for"], "gate_readiness_probe");
             assert_eq!(wait["phase"], phase);
@@ -243,9 +246,7 @@ mod tests {
 
     #[test]
     fn lab_source_materialization_names_the_runner() {
-        let mut record = record(json!({
-            "cook_progress": {"phase": "provider_start", "phase_started_at": "2026-11-29T19:40:00Z"},
-        }));
+        let mut record = record("provider_start", "2026-11-29T19:40:00Z");
         let phase = record.runner_phase_for_test();
         phase.phase = Some("materializing".into());
         phase.phase_started_at = Some("2026-11-29T19:40:25Z".into());
@@ -259,24 +260,20 @@ mod tests {
     #[test]
     fn every_controller_startup_phase_has_a_wait_and_bound_or_terminal_runs_have_none() {
         for phase in CONTROLLER_PRE_PROVIDER_PHASES {
-            let record = record(json!({"cook_progress": {
-                "phase": phase, "phase_started_at": "2026-11-29T19:00:00Z",
-            }}));
+            let record = record(phase, "2026-11-29T19:00:00Z");
             let wait = cook_pre_provider_wait_at(&record, now()).expect(phase);
             assert!(wait["waiting_for"]
                 .as_str()
                 .is_some_and(|token| !token.is_empty()));
         }
-        let mut bound = record(json!({
-            "cook_progress": {"phase": "provider_start"},
-        }));
+        let mut bound = record("provider_start", "2026-11-29T19:00:00Z");
         bound.set_runner_binding_for_test(Some("homeboy-lab"), Some("job-1"));
         assert!(cook_pre_provider_wait_at(&bound, now()).is_none());
         bound.set_runner_binding_for_test(None, None);
-        bound.metadata = json!({"cook_progress": {"phase": "gate_toolchain_preflight"}});
+        bound.cook_progress_for_test().phase = "gate_toolchain_preflight".into();
         bound.set_state_for_test(RunExecutionState::Failed);
         assert!(cook_pre_provider_wait_at(&bound, now()).is_none());
-        let provider = record(json!({"cook_progress": {"phase": "provider_running"}}));
+        let provider = record("provider_running", "2026-11-29T19:00:00Z");
         assert!(cook_pre_provider_wait_at(&provider, now()).is_none());
     }
 

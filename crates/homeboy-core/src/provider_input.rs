@@ -84,12 +84,16 @@ impl Mailbox {
         }
     }
 
-    pub fn start(&mut self, live: bool, prompt: &mut String) {
+    /// Take the initial prompt. Amendments go directly after the task, which is
+    /// the first `task_len` bytes; Homeboy's own rules may follow it.
+    pub fn start(&mut self, live: bool, prompt: &mut String, task_len: usize) {
         self.live = Some(live);
-        for message in &self.amendments {
-            prompt.push_str("\n\nOperator amendment:\n");
-            prompt.push_str(&message.text);
-        }
+        let amendments: String = self
+            .amendments
+            .iter()
+            .map(|message| format!("\n\nOperator amendment:\n{}", message.text))
+            .collect();
+        prompt.insert_str(task_len, &amendments);
     }
 
     pub fn close(&mut self) -> Vec<Message> {

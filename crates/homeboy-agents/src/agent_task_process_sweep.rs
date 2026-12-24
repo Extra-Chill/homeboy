@@ -82,14 +82,24 @@ impl DescendantSweep {
 
     /// Record every current descendant of `roots`. Called while the tree runs
     /// and once before teardown, because a descendant orphaned by the
-    /// teardown is reparented and loses its ancestry.
+    /// teardown is reparented and loses its ancestry. For the same reason a
+    /// root that was already reaped has no descendants left to find, so the
+    /// process table is not read for it.
     pub(crate) fn observe(&mut self, roots: &[u32]) {
+        let roots: Vec<u32> = roots
+            .iter()
+            .copied()
+            .filter(|root| *root > 1 && !is_reaped(*root))
+            .collect();
+        if roots.is_empty() {
+            return;
+        }
         let table = snapshot(false);
         let parents = table
             .iter()
             .map(|process| (process.pid, process.parent_pid));
         let parents: Vec<_> = parents.collect();
-        for &root in roots.iter().filter(|root| **root > 1) {
+        for root in roots {
             for (pid, _) in
                 homeboy_engine_primitives::process_table::descendants(root, parents.iter().copied())
             {
@@ -100,8 +110,13 @@ impl DescendantSweep {
         }
     }
 
-    /// Terminate every remaining candidate and report each one.
+    /// Terminate every remaining candidate and report each one. Candidates
+    /// come only from recorded ancestry or a workspace cwd, so without either
+    /// the process table is not read.
     pub(crate) fn sweep(&mut self) -> Vec<SweptProcess> {
+        if self.observed.is_empty() && self.workspace.is_none() {
+            return Vec::new();
+        }
         let table = snapshot(self.workspace.is_some());
         let candidates = self.candidates(&table);
         if candidates.is_empty() {
@@ -287,6 +302,22 @@ fn signal(pid: u32, signal: Signal) {
 
 #[cfg(not(unix))]
 fn signal(_pid: u32, _signal: Signal) {}
+
+/// Whether no process, not even a zombie, holds `pid`.
+#[cfg(unix)]
+fn is_reaped(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return true;
+    };
+    // SAFETY: signal 0 only checks that the pid exists.
+    let missing = unsafe { libc::kill(pid, 0) } == -1;
+    missing && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(not(unix))]
+fn is_reaped(_pid: u32) -> bool {
+    false
+}
 
 #[cfg(unix)]
 fn current_uid() -> Option<u32> {

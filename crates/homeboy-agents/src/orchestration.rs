@@ -55,8 +55,9 @@ use std::time::{Duration, Instant};
 use crate::agent_task_gate::AgentTaskGateStatus;
 use crate::agent_task_lifecycle::{
     canonical_control_plane_identities, cook_cancellation_fence,
-    lifecycle_action_eligibility_fenced, now_timestamp, AgentTaskLifecycleStore,
+    lifecycle_action_eligibility_fenced, now_timestamp, AgentTaskAdvance, AgentTaskLifecycleStore,
     AgentTaskRunRecord, CanonicalControlPlaneIdentities, ControllerCancellationPhase,
+    ProviderExecutionEntry, ProviderExecutionState, RegisteredReference,
 };
 use crate::agent_task_promotion::AgentTaskPromotionStatus;
 use crate::agent_task_schedule::AgentTaskPlan;
@@ -737,36 +738,11 @@ fn references_for_record(
             })
         })
         .collect::<Result<Vec<_>, ControlPlaneError>>()?;
-    let registered = match record.metadata.get("control_plane_references") {
-        None => &[][..],
-        Some(Value::Array(references)) => references.as_slice(),
-        Some(_) => {
-            return Err(ControlPlaneError::invalid_argument(
-                "durable control-plane reference registry is not an array",
-            ))
-        }
-    };
-    if registered.len() > REGISTERED_REFERENCE_BOUND * 3 {
-        return Err(ControlPlaneError::invalid_argument(
-            "durable control-plane reference registry exceeds its bound",
-        ));
-    }
-    let mut registered_counts = [0usize; 3];
-    for value in registered {
-        let stored_type = stored_reference_type(value)?;
-        let count = &mut registered_counts[reference_type_index(stored_type)];
-        *count += 1;
-        if *count > REGISTERED_REFERENCE_BOUND {
-            return Err(ControlPlaneError::invalid_argument(format!(
-                "durable control-plane {} reference registry exceeds its bound",
-                reference_type_name(stored_type)
-            )));
-        }
-        let reference = project_registered_reference(&run, stored_type, value)?;
-        if stored_type == reference_type {
-            references.push(reference);
-        }
-    }
+    references.extend(
+        registered_references(record, &run)?
+            .into_iter()
+            .filter(|reference| reference.reference_type == reference_type),
+    );
     references.sort_by(|left, right| left.reference.cmp(&right.reference));
     let mut unique: Vec<ControlPlaneReference> = Vec::with_capacity(references.len());
     for reference in references {
@@ -798,42 +774,57 @@ fn reference_type_index(reference_type: ControlPlaneReferenceType) -> usize {
     }
 }
 
-fn stored_reference_type(value: &Value) -> Result<ControlPlaneReferenceType, ControlPlaneError> {
-    match value["reference_type"].as_str() {
-        Some("artifact") => Ok(ControlPlaneReferenceType::Artifact),
-        Some("evidence") => Ok(ControlPlaneReferenceType::Evidence),
-        Some("external_reference") => Ok(ControlPlaneReferenceType::ExternalReference),
-        _ => Err(ControlPlaneError::invalid_argument(
-            "registered reference type is missing or unsupported",
-        )),
-    }
+/// The run's durable registry, refused whole when an entry is not valid or a
+/// type exceeds its bound.
+fn registered_references(
+    record: &AgentTaskRunRecord,
+    run: &RunId,
+) -> Result<Vec<ControlPlaneReference>, ControlPlaneError> {
+    let mut counts = [0usize; 3];
+    record
+        .controller_record()
+        .references
+        .iter()
+        .map(|registered| {
+            let count = &mut counts[reference_type_index(registered.reference_type)];
+            *count += 1;
+            if *count > REGISTERED_REFERENCE_BOUND {
+                return Err(ControlPlaneError::invalid_argument(format!(
+                    "durable control-plane {} reference registry exceeds its bound",
+                    reference_type_name(registered.reference_type)
+                )));
+            }
+            project_registered_reference(run, registered)
+        })
+        .collect()
 }
 
 fn project_registered_reference(
     run: &RunId,
-    reference_type: ControlPlaneReferenceType,
-    value: &Value,
+    registered: &RegisteredReference,
 ) -> Result<ControlPlaneReference, ControlPlaneError> {
-    let string = |name: &str, limit: usize| {
-        value[name]
-            .as_str()
-            .filter(|value| !value.trim().is_empty() && value.len() <= limit)
-            .map(str::to_string)
-            .ok_or_else(|| {
-                ControlPlaneError::invalid_argument(format!(
-                    "registered reference {name} is missing"
-                ))
-            })
-    };
-    let registered_at = string("registered_at", 128)?;
-    if DateTime::parse_from_rfc3339(&registered_at).is_err() {
+    for (name, value, limit) in [
+        ("registered_at", &registered.registered_at, 128),
+        ("idempotency_digest", &registered.idempotency_digest, 64),
+        ("reference", &registered.reference, 256),
+        ("kind", &registered.kind, 128),
+        ("uri", &registered.uri, 2048),
+        ("actor", &registered.actor, 256),
+    ] {
+        if value.trim().is_empty() || value.len() > limit {
+            return Err(ControlPlaneError::invalid_argument(format!(
+                "registered reference {name} is empty or exceeds its bound"
+            )));
+        }
+    }
+    if DateTime::parse_from_rfc3339(&registered.registered_at).is_err() {
         return Err(ControlPlaneError::invalid_argument(
             "registered reference timestamp is invalid",
         ));
     }
-    let idempotency_digest = string("idempotency_digest", 64)?;
-    if idempotency_digest.len() != 64
-        || !idempotency_digest
+    if registered.idempotency_digest.len() != 64
+        || !registered
+            .idempotency_digest
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit())
     {
@@ -844,12 +835,12 @@ fn project_registered_reference(
     Ok(ControlPlaneReference {
         schema: CONTROL_PLANE_REFERENCE_SCHEMA.to_string(),
         run: run.clone(),
-        reference_type,
-        reference: public_reference_id(&string("reference", 256)?)?,
-        kind: redacted_bounded(&string("kind", 128)?, 128),
-        uri: redacted_reference_uri(&string("uri", 2048)?, 2048),
-        registered_at: Some(registered_at),
-        actor: Some(redacted_bounded(&string("actor", 256)?, 256)),
+        reference_type: registered.reference_type,
+        reference: public_reference_id(&registered.reference)?,
+        kind: redacted_bounded(&registered.kind, 128),
+        uri: redacted_reference_uri(&registered.uri, 2048),
+        registered_at: Some(registered.registered_at.clone()),
+        actor: Some(redacted_bounded(&registered.actor, 256)),
     })
 }
 
@@ -874,15 +865,21 @@ fn register_reference_in_store(
 ) -> Result<ControlPlaneReference, ControlPlaneError> {
     public_reference_id(request.reference.as_str())?;
     let type_name = reference_type_name(reference_type);
-    let kind = redacted_bounded(&request.kind, 128);
-    let uri = redacted_reference_uri(&request.uri, 2048);
-    let actor = redacted_bounded(&request.actor, 256);
-    let idempotency_digest =
-        homeboy_engine_primitives::content_hash::sha256_hex(request.idempotency_key.as_bytes());
-    let registered_at = now_timestamp();
+    let registration = RegisteredReference {
+        reference_type,
+        reference: request.reference.to_string(),
+        kind: redacted_bounded(&request.kind, 128),
+        uri: redacted_reference_uri(&request.uri, 2048),
+        registered_at: now_timestamp(),
+        actor: redacted_bounded(&request.actor, 256),
+        idempotency_digest: homeboy_engine_primitives::content_hash::sha256_hex(
+            request.idempotency_key.as_bytes(),
+        ),
+    };
     let mut conflict = None;
     let updated = store
-        .mutate_record(run.as_str(), |record| {
+        .advance_when(run.as_str(), AgentTaskAdvance::ControllerRecord, |record, write| {
+            conflict = None;
             let automatic_id_exists = match reference_type {
                 ControlPlaneReferenceType::Artifact => artifact_refs(record),
                 ControlPlaneReferenceType::Evidence => evidence_refs(record),
@@ -897,86 +894,47 @@ fn register_reference_in_store(
                 )));
                 return false;
             }
-            let stored = record
-                .ensure_metadata_object()
-                .entry("control_plane_references".to_string())
-                .or_insert_with(|| serde_json::json!([]));
-            let Some(references) = stored.as_array_mut() else {
-                conflict = Some(ControlPlaneError::invalid_argument(
-                    "durable control-plane reference registry is not an array",
-                ));
-                return false;
-            };
-            if references.len() > REGISTERED_REFERENCE_BOUND * 3 {
-                conflict = Some(ControlPlaneError::invalid_argument(
-                    "durable control-plane reference registry exceeds its bound",
-                ));
+            if let Err(error) = registered_references(record, run) {
+                conflict = Some(error);
                 return false;
             }
-            let mut registered_counts = [0usize; 3];
-            for existing in references.iter() {
-                let validation = stored_reference_type(existing).and_then(|stored_type| {
-                    let count = &mut registered_counts[reference_type_index(stored_type)];
-                    *count += 1;
-                    if *count > REGISTERED_REFERENCE_BOUND {
-                        return Err(ControlPlaneError::invalid_argument(format!(
-                            "durable control-plane {} reference registry exceeds its bound",
-                            reference_type_name(stored_type)
-                        )));
-                    }
-                    project_registered_reference(run, stored_type, existing).map(|_| ())
-                });
-                if let Err(error) = validation {
-                    conflict = Some(error);
-                    return false;
-                }
-            }
-            if let Some(existing) = references.iter().find(|existing| {
-                existing["idempotency_digest"].as_str() == Some(idempotency_digest.as_str())
-            }) {
-                let matches = existing["reference_type"].as_str() == Some(type_name)
-                    && existing["reference"].as_str() == Some(request.reference.as_str())
-                    && existing["kind"].as_str() == Some(kind.as_str())
-                    && existing["uri"].as_str() == Some(uri.as_str())
-                    && existing["actor"].as_str() == Some(actor.as_str());
-                if !matches {
+            let references = &record.controller_record().references;
+            if let Some(existing) = references
+                .iter()
+                .find(|existing| existing.idempotency_digest == registration.idempotency_digest)
+            {
+                let replay = RegisteredReference {
+                    registered_at: existing.registered_at.clone(),
+                    ..registration.clone()
+                };
+                if *existing != replay {
                     conflict = Some(ControlPlaneError::invalid_argument(
                         "reference idempotency key was already used for different inputs",
                     ));
                 }
                 return false;
             }
-            if references.iter().any(|existing| {
-                existing["reference_type"].as_str() == Some(type_name)
-                    && existing["reference"].as_str() == Some(request.reference.as_str())
-            }) {
+            let same_type = || {
+                references
+                    .iter()
+                    .filter(|existing| existing.reference_type == reference_type)
+            };
+            if same_type().any(|existing| existing.reference == registration.reference) {
                 conflict = Some(ControlPlaneError::invalid_argument(format!(
                     "{type_name} reference identity is already registered with another idempotency key"
                 )));
                 return false;
             }
-            if references
-                .iter()
-                .filter(|existing| {
-                    existing["reference_type"].as_str() == Some(type_name)
-                })
-                .count()
-                >= REGISTERED_REFERENCE_BOUND
-            {
+            if same_type().count() >= REGISTERED_REFERENCE_BOUND {
                 conflict = Some(ControlPlaneError::invalid_argument(format!(
                     "run has reached the {REGISTERED_REFERENCE_BOUND} registered {type_name} reference limit"
                 )));
                 return false;
             }
-            references.push(serde_json::json!({
-                "reference_type": type_name,
-                "reference": request.reference,
-                "kind": kind,
-                "uri": uri,
-                "registered_at": registered_at,
-                "actor": actor,
-                "idempotency_digest": idempotency_digest,
-            }));
+            record
+                .controller_record_mut(write)
+                .references
+                .push(registration.clone());
             true
         })
         .map_err(map_lifecycle_error)?;
@@ -1016,73 +974,60 @@ fn provider_attempts(
             "run {run} contains duplicate task identity {task}"
         )));
     }
-    let executions = record
-        .metadata
-        .get("provider_executions")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    let mut attempts = executions
+    let mut attempts = record
+        .provider_executions()
         .iter()
-        .filter(|execution| execution["task_id"].as_str() == Some(task.as_str()))
-        .map(|execution| project_provider_attempt(&run, task, execution))
+        .filter(|entry| entry.task_id == task.as_str())
+        .map(|entry| project_provider_attempt(&run, task, entry))
         .collect::<Result<Vec<_>, _>>()?;
     attempts.sort_by_key(|attempt| attempt.attempt_number);
-    if attempts
-        .windows(2)
-        .any(|pair| pair[0].attempt_number == pair[1].attempt_number)
-    {
-        return Err(ControlPlaneError::invalid_argument(format!(
-            "run {run}, task {task} contains duplicate provider attempt numbers"
-        )));
-    }
     Ok(attempts)
 }
 
 fn project_provider_attempt(
     run: &RunId,
     task: &TaskId,
-    execution: &Value,
+    entry: &ProviderExecutionEntry,
 ) -> Result<ControlPlaneAttempt, ControlPlaneError> {
-    let number = execution["attempt"]
-        .as_u64()
-        .and_then(|value| u32::try_from(value).ok())
-        .filter(|value| *value > 0)
-        .ok_or_else(|| ControlPlaneError::invalid_argument("provider attempt number is invalid"))?;
-    let expected_id = format!("{run}:{task}:{number}");
-    let id = execution["owner_identity"].as_str().ok_or_else(|| {
-        ControlPlaneError::invalid_argument("provider attempt owner identity is missing")
-    })?;
-    if id != expected_id {
+    let number = entry.attempt;
+    if number == 0 {
+        return Err(ControlPlaneError::invalid_argument(
+            "provider attempt number is invalid",
+        ));
+    }
+    let id = entry.owner_identity.as_str();
+    if id != format!("{run}:{task}:{number}") {
         return Err(ControlPlaneError::invalid_argument(
             "provider attempt owner identity does not match its run, task, and number",
         ));
     }
-    let execution_id = execution
-        .get("execution_identity")
-        .and_then(Value::as_str)
-        .map(|execution_id| {
-            if execution_id != format!("{id}:execution") {
-                return Err(ControlPlaneError::invalid_argument(
-                    "provider execution identity does not match its attempt",
-                ));
-            }
-            ExecutionId::new(execution_id)
-                .map_err(|error| ControlPlaneError::invalid_argument(error.to_string()))
-        })
-        .transpose()?;
-    let state = execution["state"]
-        .as_str()
-        .and_then(provider_attempt_state)
-        .ok_or_else(|| ControlPlaneError::invalid_argument("provider attempt state is invalid"))?;
-    let started_at = execution["started_at"]
-        .as_str()
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| ControlPlaneError::invalid_argument("provider attempt start is missing"))?;
-    let finished_at = execution["finished_at"]
-        .as_str()
-        .filter(|value| !value.trim().is_empty())
-        .map(str::to_string);
+    if entry.execution_identity != format!("{id}:execution") {
+        return Err(ControlPlaneError::invalid_argument(
+            "provider execution identity does not match its attempt",
+        ));
+    }
+    let state = match entry.state {
+        ProviderExecutionState::Running => ControlPlaneState::Running,
+        ProviderExecutionState::Succeeded => ControlPlaneState::Succeeded,
+        ProviderExecutionState::CandidateRecoverable => ControlPlaneState::CandidateRecoverable,
+        ProviderExecutionState::Failed => ControlPlaneState::Failed,
+        ProviderExecutionState::Cancelled => ControlPlaneState::Cancelled,
+        ProviderExecutionState::TimedOut => ControlPlaneState::TimedOut,
+        ProviderExecutionState::AdmissionRefused => {
+            return Err(ControlPlaneError::invalid_argument(
+                "provider attempt state is invalid",
+            ))
+        }
+    };
+    if entry.started_at.trim().is_empty() {
+        return Err(ControlPlaneError::invalid_argument(
+            "provider attempt start is missing",
+        ));
+    }
+    let finished_at = entry
+        .finished_at
+        .clone()
+        .filter(|value| !value.trim().is_empty());
     if state.is_terminal() != finished_at.is_some() {
         return Err(ControlPlaneError::invalid_argument(
             "provider attempt terminal state and finish timestamp disagree",
@@ -1096,22 +1041,13 @@ fn project_provider_attempt(
             .map_err(|error| ControlPlaneError::invalid_argument(error.to_string()))?,
         attempt_number: number,
         state,
-        started_at: started_at.to_string(),
+        started_at: entry.started_at.clone(),
         finished_at,
-        execution: execution_id,
+        execution: Some(
+            ExecutionId::new(&entry.execution_identity)
+                .map_err(|error| ControlPlaneError::invalid_argument(error.to_string()))?,
+        ),
     })
-}
-
-fn provider_attempt_state(state: &str) -> Option<ControlPlaneState> {
-    match state {
-        "running" => Some(ControlPlaneState::Running),
-        "succeeded" => Some(ControlPlaneState::Succeeded),
-        "candidate_recoverable" => Some(ControlPlaneState::CandidateRecoverable),
-        "failed" => Some(ControlPlaneState::Failed),
-        "cancelled" => Some(ControlPlaneState::Cancelled),
-        "timed_out" => Some(ControlPlaneState::TimedOut),
-        _ => None,
-    }
 }
 
 fn encode_attempt_cursor(
@@ -1438,8 +1374,7 @@ fn review_promotion_candidates(
                 // A promotion that cannot be read is no continuation; the
                 // promote command reports why.
                 let continuation = crate::agent_task_service::recorded_promotion_report(
-                    &record.metadata,
-                )
+                    record.cook_delivery())
                 .ok()
                 .flatten()
                 .filter(|promotion| {
@@ -1563,17 +1498,10 @@ impl OrchestrationService<LifecycleStoreLookup> {
             .open_observation_initialized()
             .and_then(|store| store.artifact_root())
             .map_err(map_lifecycle_error)?;
-        if let Some(promotion) = durable_read
+        durable_read
             .record
-            .metadata
-            .pointer_mut("/cook_delivery/artifacts/promotion")
-        {
-            *promotion =
-                homeboy_core::observation::store::metadata_payloads::resolve_metadata_payload(
-                    promotion, &root,
-                )
-                .map_err(map_lifecycle_error)?;
-        }
+            .resolve_promotion_payload(&root)
+            .map_err(map_lifecycle_error)?;
         let snapshot = self
             .lookup
             .snapshot_from_pair(durable_read.record.clone(), durable_read.aggregate.clone())?;
@@ -1611,11 +1539,12 @@ impl OrchestrationService<LifecycleStoreLookup> {
             .as_ref()
             .map(review_failure_reasons)
             .filter(|reasons| !reasons.is_empty());
-        let delivery = CookDelivery::from_run_metadata(&record.metadata);
+        let delivery = record.cook_delivery().delivery();
         let canonical_candidate =
             review_canonical_candidate(delivery.as_ref(), aggregate_review.as_ref(), &resource);
-        let promotion = crate::agent_task_service::recorded_promotion_report(&record.metadata)
-            .map_err(map_lifecycle_error)?;
+        let promotion =
+            crate::agent_task_service::recorded_promotion_report(record.cook_delivery())
+                .map_err(map_lifecycle_error)?;
         let recipe_source = recipe
             .as_ref()
             .and_then(|recipe| recipe.finalization["source_worktree_path"].as_str());
@@ -1666,7 +1595,7 @@ impl OrchestrationService<LifecycleStoreLookup> {
                 evidence["contributing_attempt"] = serde_json::json!({
                     "run_id": latest.record.run_id,
                     "review_form": review_form,
-                    "verification": crate::agent_task_service::recorded_promotion_report(&latest.record.metadata)
+                    "verification": crate::agent_task_service::recorded_promotion_report(latest.record.cook_delivery())
                         .map_err(map_lifecycle_error)?,
                 });
             }
@@ -1892,7 +1821,13 @@ impl OrchestrationService<LifecycleStoreLookup> {
                 "agent_task_run",
                 &idempotency_digest,
                 |projection, run| {
-                    agent_task_admission_fence(projection, run, request.action, fenced)
+                    agent_task_admission_fence(
+                        &self.lookup.store,
+                        projection,
+                        run,
+                        request.action,
+                        fenced,
+                    )
                 },
             )
             .map_err(map_lifecycle_error)?;
@@ -2037,7 +1972,7 @@ impl OrchestrationService<LifecycleStoreLookup> {
                 .filter(|run| {
                     !run.state().is_terminal()
                         || crate::agent_task_lifecycle::CookRunState::of(run).live_owner
-                        || !run.owned_gate_jobs.is_empty()
+                        || !run.owned_gate_jobs().is_empty()
                 })
                 .map(|run| CancellationAttempt::capture(&self.lookup.store, run))
                 .collect::<Vec<_>>();
@@ -2812,17 +2747,14 @@ fn retry_action_run_id(
 }
 
 fn agent_task_admission_fence(
+    store: &AgentTaskLifecycleStore,
     projection: &homeboy_core::observation::ControlPlaneResourceProjection,
     run: Option<&homeboy_core::observation::RunRecord>,
     action: ControlPlaneAction,
     fenced: bool,
 ) -> homeboy_core::Result<ControlPlaneActionFence> {
     let reason = match run {
-        Some(run) => action_unavailability(
-            &crate::agent_task_lifecycle::snapshot_from_run(run)?,
-            action,
-            fenced,
-        ),
+        Some(run) => action_unavailability(&store.decode_run(run)?, action, fenced),
         None => Some("canonical control-plane resource not found".to_string()),
     };
     Ok(ControlPlaneActionFence {
@@ -3467,8 +3399,7 @@ fn review_candidate_diff(
     recipe_source: Option<&str>,
 ) -> Option<Value> {
     let candidate = record
-        .candidate
-        .as_ref()
+        .candidate()
         .or_else(|| delivery?.candidate.as_ref()?.candidate.as_ref())?;
     let (base, head) = (&candidate.base_sha, &candidate.candidate_sha);
     let is_oid =
@@ -3478,9 +3409,10 @@ fn review_candidate_diff(
         delivery.and_then(|delivery| delivery.destination.as_ref()?.path.as_deref()),
         recipe_source,
         record
-            .metadata
-            .pointer("/source_checkout/local_path")
-            .and_then(Value::as_str),
+            .materialization()
+            .source_checkout
+            .as_ref()
+            .and_then(|checkout| checkout.local_path()),
     ];
     let metrics = paths.into_iter().flatten().find_map(|path| {
         let path = std::path::Path::new(path);
@@ -3640,7 +3572,7 @@ fn review_next_actions(
 
 fn review_record_projection(record: &AgentTaskRunRecord) -> (Value, Vec<Value>) {
     let mut value = serde_json::to_value(record).unwrap_or(Value::Null);
-    if let Some(receipt) = value.pointer_mut("/metadata/cook_delivery/artifacts/finalization") {
+    if let Some(receipt) = value.pointer_mut("/cook_delivery/artifacts/finalization") {
         crate::agent_task_finalization::render_finalization_report(receipt);
     }
     let Some(metadata) = value.get_mut("metadata").and_then(Value::as_object_mut) else {
@@ -3841,21 +3773,16 @@ impl CancellationAttempt {
                     record
                         .promotion_progress()
                         .map(|progress| progress.phase.as_str())
-                        .or_else(|| {
-                            record
-                                .metadata
-                                .pointer("/cook_progress/phase")
-                                .and_then(Value::as_str)
-                        })
+                        .or_else(|| record.cook_progress_phase())
                         .map(str::to_owned)
                 });
         let gate_job = record
             .promotion_progress()
             .and_then(|progress| progress.runner_job_id.as_deref())
-            .and_then(|id| record.owned_gate_jobs.get_key_value(id))
+            .and_then(|id| record.owned_gate_jobs().get_key_value(id))
             .or_else(|| {
-                (record.owned_gate_jobs.len() == 1)
-                    .then(|| record.owned_gate_jobs.first_key_value())
+                (record.owned_gate_jobs().len() == 1)
+                    .then(|| record.owned_gate_jobs().first_key_value())
                     .flatten()
             });
         Self {
@@ -4234,7 +4161,7 @@ pub fn canonical_candidate_from_durable_record(
     };
     let resource = project_snapshot(&snapshot, false)
         .map_err(|error| homeboy_core::Error::internal_unexpected(error.message))?;
-    let delivery = CookDelivery::from_run_metadata(&record.metadata);
+    let delivery = record.cook_delivery().delivery();
     let review = aggregate.map(|aggregate| {
         crate::agent_task_aggregate::AgentTaskAggregateReport::from(aggregate.outcomes.clone())
     });
@@ -4551,6 +4478,22 @@ fn project_snapshot_with_recovery_plan(
                 .as_ref()
                 .map(|id| id.as_str())
                 .unwrap_or(&snapshot.record.run_id);
+            let review_form_command = format!("homeboy agent-task review {id}");
+            // Red gates are what stopped the Cook; the agent's own verdict is
+            // detail on that blocker.
+            if let Some(blocker) = resource
+                .blocker
+                .as_mut()
+                .filter(|_| gates_failed(snapshot.record.cook_delivery().delivery().as_ref()))
+            {
+                blocker.details.get_or_insert_with(|| {
+                    serde_json::json!({
+                        "incomplete_reason": homeboy_core::redaction::redact_string(&reason),
+                        "review_form": review_form_command,
+                    })
+                });
+                return Ok((resource, recovery_plan));
+            }
             // A candidate whose gates never passed can be re-gated first;
             // the review-form path stays available either way (#17802).
             let review_form = crate::agent_task_service::incomplete_review_recovery_command(id);
@@ -4572,9 +4515,7 @@ fn project_snapshot_with_recovery_plan(
                 )),
                 reason: Some(next),
                 // Bounded readers point here for the complete form.
-                details: Some(serde_json::json!({
-                    "review_form": format!("homeboy agent-task review {id}"),
-                })),
+                details: Some(serde_json::json!({ "review_form": review_form_command })),
                 state: None,
                 retry: None,
                 daemon: None,
@@ -4607,10 +4548,10 @@ fn project_summary_fields(
     if let Some(identities) = identities {
         resource.mission = Some(identities.mission);
     }
-    if let Some(mission) = fanout_mission(record)? {
+    if let Some(mission) = fanout_mission(record) {
         resource.mission = Some(mission);
     }
-    let delivery = CookDelivery::from_run_metadata(&record.metadata);
+    let delivery = record.cook_delivery().delivery();
     resource.state = run_state(record);
     resource.location = location(record);
     resource.placement = placement(record);
@@ -4650,7 +4591,7 @@ fn project_summary_fields(
     resource.publication = delivery.as_ref().and_then(publication);
     if resource.state != ControlPlaneState::Succeeded {
         if let Some(failure) =
-            crate::agent_task_service::recorded_promotion_report(&record.metadata)
+            crate::agent_task_service::recorded_promotion_report(record.cook_delivery())
                 .ok()
                 .flatten()
                 .and_then(|report| {
@@ -4795,7 +4736,9 @@ fn project_live_gate_owner(
 
 fn awaits_gate_verification(record: &AgentTaskRunRecord) -> bool {
     record.state() == RunExecutionState::CandidateRecoverable
-        && CookDelivery::from_run_metadata(&record.metadata)
+        && record
+            .cook_delivery()
+            .delivery()
             .is_some_and(|delivery| !delivery.published() && delivery.awaits_verification())
 }
 
@@ -5120,9 +5063,8 @@ fn identities_for_record(
         .map_err(|error| ControlPlaneError::invalid_argument(error.attributed_message()))
 }
 
-fn fanout_mission(record: &AgentTaskRunRecord) -> Result<Option<MissionId>, ControlPlaneError> {
-    crate::agent_task_lifecycle::canonical_fanout_mission(&record.metadata)
-        .map_err(|error| ControlPlaneError::invalid_argument(error.attributed_message()))
+fn fanout_mission(record: &AgentTaskRunRecord) -> Option<MissionId> {
+    record.submission()?.fanout.clone()
 }
 
 pub(crate) fn run_state(record: &AgentTaskRunRecord) -> ControlPlaneState {
@@ -5336,20 +5278,17 @@ pub(crate) fn phase(record: &AgentTaskRunRecord) -> Option<String> {
         if let Some(progress) = record.promotion_progress() {
             return Some(bounded(&progress.phase, STATE_BOUND));
         }
-        if record.metadata["cook_progress"]["phase"] == "provider_execution" {
+        if record.cook_progress_phase() == Some("provider_execution") {
             return Some("provider_execution".to_string());
         }
     }
     record
-        .metadata
-        .pointer("/cook_progress/phase")
-        .and_then(|value| value.as_str())
+        .cook_progress_phase()
         .filter(|value| !value.trim().is_empty())
         .map(|value| bounded(value, STATE_BOUND))
         .or_else(|| {
             record
-                .candidate_adoption
-                .as_ref()
+                .candidate_adoption()
                 .map(|adoption| bounded(&adoption.phase, STATE_BOUND))
                 .filter(|value| !value.is_empty())
         })
@@ -5364,12 +5303,7 @@ pub(crate) fn phase(record: &AgentTaskRunRecord) -> Option<String> {
 }
 
 fn has_running_provider_execution(record: &AgentTaskRunRecord) -> bool {
-    record.state() == RunExecutionState::Running
-        && record.metadata["provider_executions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|execution| execution["state"].as_str() == Some("running"))
+    record.state() == RunExecutionState::Running && record.running_provider_execution().is_some()
 }
 
 /// Read metadata for the finite stream references recorded at provider launch.
@@ -5382,21 +5316,13 @@ fn live_provider_liveness(
     if record.state() != RunExecutionState::Running {
         return None;
     }
-    let executions = record.metadata["provider_executions"].as_array()?;
-    let execution = executions
-        .iter()
-        .rev()
-        .find(|execution| execution["state"].as_str() == Some("running"))?;
-    let window_seconds = execution
-        .get("task_id")
-        .and_then(Value::as_str)
-        .and_then(|task_id| {
-            plan.and_then(|plan| {
-                plan.tasks
-                    .iter()
-                    .find(|task| task.task_id == task_id)
-                    .and_then(|task| task.limits.liveness_timeout_ms)
-            })
+    let entry = record.running_provider_execution()?;
+    let window_seconds = plan
+        .and_then(|plan| {
+            plan.tasks
+                .iter()
+                .find(|task| task.task_id == entry.task_id)
+                .and_then(|task| task.limits.liveness_timeout_ms)
         })
         .map(|milliseconds| milliseconds.saturating_add(999) / 1_000)
         .unwrap_or_else(|| {
@@ -5404,10 +5330,7 @@ fn live_provider_liveness(
                 .saturating_add(999)
                 / 1_000
         });
-    let started_at = execution
-        .get("started_at")
-        .and_then(Value::as_str)
-        .and_then(parse_timestamp);
+    let started_at = parse_timestamp(&entry.started_at);
     let latest = record.latest_job_progress();
     let (source, observed_at) = match latest {
         Some((source, observed_at)) => (Some(source), Some(observed_at)),
@@ -5547,7 +5470,23 @@ fn blocker(
     // The current delivery blocker outranks controller failure history, as
     // it does in `diagnose`.
     if let Some(blocker) = delivery.and_then(|delivery| delivery.blocker.as_ref()) {
-        return Some(delivery_blocker(blocker));
+        let mut projected = delivery_blocker(blocker);
+        // A settled Cook also recorded why no attempt follows the red gate.
+        if gates_failed(delivery) {
+            if let Some(reason) = record
+                .cook_delivery()
+                .outcome()
+                .filter(|outcome| outcome.is_settled())
+                .and_then(|outcome| outcome.stop_reason.as_deref())
+                .filter(|reason| !reason.contains(&blocker.message))
+            {
+                projected.message = homeboy_core::redaction::redact_string(&format!(
+                    "{}; no attempt follows: {reason}",
+                    blocker.message
+                ));
+            }
+        }
+        return Some(projected);
     }
     // Retain the original failure message even when agent evidence disproves
     // a legacy pre-execution classification.
@@ -5576,10 +5515,8 @@ fn blocker(
         }
     }
     if let Some(message) = record
-        .metadata
-        .pointer("/cook_controller_failure/message")
-        .or_else(|| record.metadata.pointer("/cook_controller_failure/detail"))
-        .and_then(|value| value.as_str())
+        .controller_failure()
+        .map(|failure| failure.message.as_str())
         .filter(|value| !value.trim().is_empty())
     {
         return Some(ControlPlaneBlocker {
@@ -5611,8 +5548,7 @@ fn blocker(
         }
     }
     record
-        .candidate_adoption
-        .as_ref()
+        .candidate_adoption()
         .and_then(|adoption| adoption.terminal_error.as_deref())
         .filter(|value| !value.trim().is_empty())
         .map(|message| ControlPlaneBlocker {
@@ -5647,7 +5583,7 @@ fn superseded_blocker(successor: &str) -> ControlPlaneBlocker {
 }
 
 fn cook_outcome_blocker(record: &AgentTaskRunRecord) -> Option<ControlPlaneBlocker> {
-    let outcome = crate::agent_task_service::CookOutcome::from_run_metadata(&record.metadata)?;
+    let outcome = record.cook_delivery().outcome().cloned()?;
     let status = outcome.status.filter(|status| !status.is_in_flight())?;
     // The candidate projection already gives this outcome a more useful
     // explanation and points to the agent's review summary.
@@ -5948,8 +5884,8 @@ fn owner(record: &AgentTaskRunRecord) -> ControlPlaneOwner {
 
 fn runtime(record: &AgentTaskRunRecord) -> Option<ControlPlaneRuntime> {
     record
-        .metadata
-        .pointer("/controller_runtime/originating/build_identity")
+        .annotation(crate::agent_task_lifecycle::RunAnnotation::ControllerRuntime)?
+        .pointer("/originating/build_identity")
         .and_then(|value| value.as_str())
         .filter(|value| !value.trim().is_empty())
         .map(|value| ControlPlaneRuntime {
@@ -5959,7 +5895,7 @@ fn runtime(record: &AgentTaskRunRecord) -> Option<ControlPlaneRuntime> {
 
 fn assigned_provider(record: &AgentTaskRunRecord) -> Option<ControlPlaneProviderSummary> {
     let model = executed_provider_model(record);
-    if let Some(evidence) = record.latest_executor_evidence.as_ref() {
+    if let Some(evidence) = record.latest_executor_evidence() {
         return Some(ControlPlaneProviderSummary {
             id: bounded(&evidence.backend, ID_BOUND),
             state: None,
@@ -5970,7 +5906,7 @@ fn assigned_provider(record: &AgentTaskRunRecord) -> Option<ControlPlaneProvider
             model,
         });
     }
-    if let Some(handle) = record.provider_handles.first() {
+    if let Some(handle) = record.provider_handles().first() {
         return Some(ControlPlaneProviderSummary {
             id: bounded(&handle.backend, ID_BOUND),
             state: handle.state.as_ref().map(|state| {
@@ -5987,25 +5923,12 @@ fn assigned_provider(record: &AgentTaskRunRecord) -> Option<ControlPlaneProvider
         });
     }
     record
-        .metadata
-        .get("provider_executions")
-        .and_then(|value| value.as_array())
-        .into_iter()
-        .flatten()
-        .find(|execution| {
-            execution.get("state").and_then(|value| value.as_str()) == Some("running")
-        })
-        .and_then(|execution| {
-            let id = execution.get("backend").and_then(|value| value.as_str())?;
-            Some(ControlPlaneProviderSummary {
-                id: bounded(id, ID_BOUND),
-                state: Some("running".to_string()),
-                session: execution
-                    .get("provider_run_id")
-                    .and_then(|value| value.as_str())
-                    .and_then(|id| ProviderSessionId::new(id).ok()),
-                model,
-            })
+        .running_provider_execution()
+        .map(|entry| ControlPlaneProviderSummary {
+            id: bounded(&entry.backend, ID_BOUND),
+            state: Some(entry.state.as_str().to_string()),
+            session: None,
+            model,
         })
 }
 
@@ -6019,26 +5942,15 @@ fn assigned_provider(record: &AgentTaskRunRecord) -> Option<ControlPlaneProvider
 fn executed_provider_model(record: &AgentTaskRunRecord) -> Option<String> {
     let non_empty = |model: &str| (!model.trim().is_empty()).then(|| bounded(model, ID_BOUND));
     record
-        .metadata
-        .get("provider_executions")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+        .provider_executions()
+        .iter()
         .rev()
-        .find_map(|execution| {
-            execution
-                .get("model")
-                .and_then(Value::as_str)
-                .and_then(non_empty)
-        })
+        .find_map(|entry| entry.model.as_deref().and_then(non_empty))
         .or_else(|| {
-            record.provider_handles.iter().find_map(|handle| {
-                handle
-                    .metadata
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .and_then(non_empty)
-            })
+            record
+                .provider_handles()
+                .iter()
+                .find_map(|handle| handle.model().and_then(non_empty))
         })
 }
 
@@ -6098,18 +6010,23 @@ fn heartbeat_at(record: &AgentTaskRunRecord) -> Option<String> {
         })
         .or_else(|| {
             record
-                .metadata
-                .pointer("/cook_progress/updated_at")
-                .and_then(Value::as_str)
-                .map(str::to_string)
+                .cook_progress()
+                .map(|progress| progress.updated_at.clone())
         })
         .or_else(|| {
             record
-                .candidate_adoption
-                .as_ref()
+                .candidate_adoption()
                 .map(|adoption| adoption.heartbeat_at.clone())
                 .filter(|value| !value.trim().is_empty())
         })
+}
+
+/// Deterministic gates rejected the delivery's candidate.
+fn gates_failed(delivery: Option<&CookDelivery>) -> bool {
+    delivery.and_then(CookDelivery::blocker_code)
+        == Some(crate::agent_task_service::CookDeliveryBlockerCode::Gate(
+            homeboy_core::cook_status::GateVerdict::GateFailed,
+        ))
 }
 
 /// The delivery blocker projected into the existing contract field: `reason`
@@ -6138,7 +6055,7 @@ fn candidate(
     record: &AgentTaskRunRecord,
     delivery: Option<&CookDelivery>,
 ) -> Option<ControlPlaneStateSummary> {
-    if let Some(adoption) = record.candidate_adoption.as_ref() {
+    if let Some(adoption) = record.candidate_adoption() {
         return Some(ControlPlaneStateSummary {
             id: nonempty_bounded(&adoption.candidate_sha, ID_BOUND),
             state: bounded(&adoption.state, STATE_BOUND),
@@ -6234,7 +6151,7 @@ fn publication(delivery: &CookDelivery) -> Option<ControlPlaneStateSummary> {
 
 fn evidence_refs(record: &AgentTaskRunRecord) -> Vec<ControlPlaneEvidenceRef> {
     record
-        .latest_executor_evidence
+        .latest_executor_evidence()
         .iter()
         .flat_map(|evidence| evidence.refs())
         .map(|evidence| {
@@ -7154,6 +7071,8 @@ mod tests {
     use crate::agent_task_lifecycle::observed_file_timestamp;
     use crate::agent_task_lifecycle::{
         AgentTaskArtifactRef, AgentTaskLifecycleStore, AgentTaskRunRecord, AgentTaskRunTask,
+        ProviderExecutionEntry, ProviderExecutionState, ProviderHeartbeatSource,
+        ProviderRuntimeEvidence,
     };
     use crate::agent_task_schedule::AgentTaskPlan;
     use base64::Engine;
@@ -7330,7 +7249,13 @@ mod tests {
                     request.idempotency_key.as_bytes(),
                 ),
                 |projection, run| {
-                    super::agent_task_admission_fence(projection, run, request.action, false)
+                    super::agent_task_admission_fence(
+                        &service.lookup.store,
+                        projection,
+                        run,
+                        request.action,
+                        false,
+                    )
                 },
             )
             .expect("enqueue action effect");
@@ -7456,31 +7381,40 @@ mod tests {
                 "backend": "claude",
                 "provider_run_id": "sess-1"
             }],
+            "cook_progress": { "current": {
+                "phase": "terminal", "updated_at": "2026-01-01T00:01:00Z"
+            }},
             "metadata": {
-                "cook_progress": { "phase": "terminal" },
                 "controller_runtime": {
                     "originating": { "build_identity": "homeboy 0.1.0+test" }
-                },
-                "cook_controller_failure": {
-                    "message": "provider failed token=super-secret"
                 }
-            }
+            },
+            "controller_record": { "failure": {
+                "message": "provider failed token=super-secret",
+                "diagnostic": { "message": "provider failed token=super-secret" }
+            }}
         }))
         .expect("record");
-        crate::agent_task_service::edit_cook_delivery_for_test(&mut record.metadata, |artifacts| {
-            artifacts.promotion = Some(json!({
-                "status": "applied",
-                "task_id": "review",
-                "deterministic_gates": [{ "id": "test", "status": "passed" }]
-            }));
-            artifacts.finalization = Some(json!({
-                "status": "published",
-                "pr_url": "https://example.invalid/pr/1"
-            }));
-        });
+        crate::agent_task_service::edit_cook_delivery_for_test(
+            record.cook_delivery_for_test(),
+            |artifacts| {
+                artifacts.promotion = Some(json!({
+                    "status": "applied",
+                    "task_id": "review",
+                    "deterministic_gates": [{ "id": "test", "status": "passed" }]
+                }));
+                artifacts.finalization = Some(json!({
+                    "status": "published",
+                    "pr_url": "https://example.invalid/pr/1"
+                }));
+            },
+        );
         record.plan_path = "/secret/workspace".to_string();
         record.set_runner_binding_for_test(Some("homeboy-lab"), Some("job-1"));
-        record.set_remote_run_id("remote-1");
+        record.set_remote_run_id(
+            &crate::agent_task_lifecycle::SealedWrite::for_test(),
+            "remote-1",
+        );
         record
     }
 
@@ -7488,7 +7422,7 @@ mod tests {
         let mut record = record(AGENT_TASK_RUN);
         record.set_state_for_test(RunExecutionState::CandidateRecoverable);
         crate::agent_task_service::set_cook_delivery_artifact_for_test(
-            &mut record.metadata,
+            record.cook_delivery_for_test(),
             "/promotion/status",
             json!("verification_pending"),
         );
@@ -7603,14 +7537,11 @@ mod tests {
         assert_eq!(provider.model, None);
 
         // Readiness skipped the primary and the ledger reserved the fallback.
-        bound.metadata["provider_executions"] = json!([{
-            "key": "review:1",
-            "task_id": "review",
-            "attempt": 1,
-            "backend": "pi",
-            "model": "openai/gpt-6-luna",
-            "state": "failed",
-        }]);
+        *bound.provider_executions_for_test() = vec![ProviderExecutionEntry {
+            backend: "pi".to_string(),
+            model: Some("openai/gpt-6-luna".to_string()),
+            ..review_execution(ProviderExecutionState::Failed)
+        }];
         let projected = project_record(&bound, None, None).expect("project run");
         assert_eq!(
             projected.provider.as_ref().expect("provider summary").model,
@@ -7619,15 +7550,12 @@ mod tests {
 
         // A running execution without executor evidence names its own model.
         let mut running = record("bound-model-running-execution");
-        running.provider_handles.clear();
-        running.metadata["provider_executions"] = json!([{
-            "key": "review:1",
-            "task_id": "review",
-            "attempt": 1,
-            "backend": "pi",
-            "model": "openai/gpt-6-luna",
-            "state": "running",
-        }]);
+        running.provider_handles_for_test().clear();
+        *running.provider_executions_for_test() = vec![ProviderExecutionEntry {
+            backend: "pi".to_string(),
+            model: Some("openai/gpt-6-luna".to_string()),
+            ..review_execution(ProviderExecutionState::Running)
+        }];
         let projected = project_record(&running, None, None).expect("project run");
         let provider = projected.provider.as_ref().expect("provider summary");
         assert_eq!(provider.state.as_deref(), Some("running"));
@@ -7639,7 +7567,7 @@ mod tests {
         executed_model: Option<String>,
     ) -> AgentTaskRunRecord {
         let mut bound = record(run_id);
-        bound.latest_executor_evidence = Some(
+        *bound.latest_executor_evidence_for_test() = Some(
             crate::agent_task_lifecycle::AgentTaskLatestExecutorEvidence {
                 task_id: "review".to_string(),
                 backend: "anthropic".to_string(),
@@ -7777,15 +7705,15 @@ mod tests {
         let mut record = record(AGENT_TASK_RUN);
         record.set_state_for_test(RunExecutionState::Running);
         record.updated_at = Some("1970-01-01T00:00:01Z".to_string());
-        record.metadata["provider_executions"] = json!([{
-            "task_id": "review",
-            "state": "running",
-            "started_at": "2020-01-01T00:00:00Z",
-            "runtime_evidence": {
-                "stdout": format!("file://{}", runtime_output.display()),
-                "structured_progress": format!("file://{}", structured_progress.display()),
-            },
-        }]);
+        *record.provider_executions_for_test() = vec![ProviderExecutionEntry {
+            started_at: "2020-01-01T00:00:00Z".to_string(),
+            runtime_evidence: Some(ProviderRuntimeEvidence {
+                stdout: Some(format!("file://{}", runtime_output.display())),
+                structured_progress: Some(format!("file://{}", structured_progress.display())),
+                ..Default::default()
+            }),
+            ..review_execution(ProviderExecutionState::Running)
+        }];
 
         let liveness =
             live_provider_liveness(&record, None, observed_at + chrono::Duration::seconds(5))
@@ -7817,7 +7745,7 @@ mod tests {
         let mut active = record.clone();
         record.set_state_for_test(RunExecutionState::Failed);
         record.runner_phase_for_test().phase = Some("in_flight".into());
-        record.metadata["cook_progress"] = json!({"phase": "in_flight"});
+        record.cook_progress_for_test().phase = "in_flight".into();
         record.runner_phase_for_test().pre_execution_failure = Some(json!({
             "phase": "lab_staging_controller",
             "error_code": "checkpoint.stage_intent",
@@ -7832,68 +7760,9 @@ mod tests {
         assert_eq!(blocker.message, "checkpoint.stage_intent failed closed");
 
         active.set_state_for_test(RunExecutionState::Running);
-        active.metadata["cook_progress"] = json!({"phase": "in_flight"});
+        active.cook_progress_for_test().phase = "in_flight".into();
         let resource = project_record(&active, None, None).expect("project staging attempt");
         assert_eq!(resource.phase.as_deref(), Some("in_flight"));
-    }
-
-    #[test]
-    fn silent_provider_becomes_silent_after_its_liveness_window() {
-        let mut record = record(AGENT_TASK_RUN);
-        record.set_state_for_test(RunExecutionState::Running);
-        record.metadata["provider_executions"] = json!([{
-            "task_id": "review",
-            "state": "running",
-            "started_at": "2020-01-01T00:00:00Z",
-        }]);
-
-        let liveness = live_provider_liveness(
-            &record,
-            None,
-            chrono::DateTime::parse_from_rfc3339("2020-01-02T00:00:00Z")
-                .expect("timestamp")
-                .with_timezone(&chrono::Utc),
-        )
-        .expect("running provider liveness");
-
-        assert_eq!(liveness.state, "silent");
-        assert_eq!(liveness.source, None);
-        assert_eq!(
-            liveness.last_observed_progress_at.as_deref(),
-            Some("2020-01-01T00:00:00+00:00")
-        );
-        assert!(liveness.age_seconds > liveness.window_seconds);
-    }
-
-    #[test]
-    fn aggregate_absence_keeps_active_provider_execution_phase() {
-        let mut record: AgentTaskRunRecord = serde_json::from_value(json!({
-            "schema": "homeboy/agent-task-run/v1",
-            "run_id": "aggregate-absent-provider",
-            "plan_id": "plan",
-            "state": "running",
-            "submitted_at": "2026-01-01T00:00:00Z",
-            "plan_path": "/plan",
-            "metadata": {
-                "provider_executions": [{
-                    "state": "running",
-                    "task_id": "provider"
-                }],
-                "cook_progress": {
-                    "phase": "provider_execution",
-                    "updated_at": "2026-01-01T00:00:05Z"
-                }
-            },
-            "run_owners": [{ "role": "provider", "pid": std::process::id() }]
-        }))
-        .expect("record");
-        record.metadata["aggregate_absent"] = json!(true);
-        assert_eq!(
-            project_record(&record, None, None)
-                .expect("projected status")
-                .phase,
-            Some("provider_execution".to_string())
-        );
     }
 
     #[test]
@@ -7907,10 +7776,10 @@ mod tests {
             "updated_at": chrono::Utc::now().to_rfc3339(),
             "plan_path": "/plan",
             "runner_phase": {"phase": "source_materialization"},
-            "metadata": {
-                "runner_id": "selected-lab",
-                "cook_progress": {"phase": "provider_start", "updated_at": "1970-01-01T00:00:01Z"}
-            }
+            "cook_progress": {"current": {
+                "phase": "provider_start", "updated_at": "1970-01-01T00:00:01Z"
+            }},
+            "metadata": {"runner_id": "selected-lab"}
         }))
         .expect("pre-handoff record");
         let projected = project_record(&record, None, None).expect("materializing status");
@@ -7923,48 +7792,69 @@ mod tests {
         assert!(record.has_fresh_controller_pre_provider_heartbeat());
     }
 
+    fn review_execution(state: ProviderExecutionState) -> ProviderExecutionEntry {
+        ProviderExecutionEntry::for_test(AGENT_TASK_RUN, "review", 1, state)
+    }
+
     #[test]
-    fn live_provider_liveness_uses_durable_workspace_activity() {
-        let mut record = record(AGENT_TASK_RUN);
-        record.set_state_for_test(RunExecutionState::Running);
-        record.metadata["provider_executions"] = json!([{
-            "task_id": "review",
-            "state": "running",
-            "started_at": "2020-01-01T00:00:00Z",
-            "workspace_activity_observed_at": "2020-01-01T00:00:05Z",
-        }]);
-
-        let liveness = live_provider_liveness(
-            &record,
-            None,
-            chrono::DateTime::parse_from_rfc3339("2020-01-01T00:00:10Z")
+    fn live_provider_liveness_uses_the_newest_durable_evidence() {
+        for (heartbeat, now, state, source, last_observed) in [
+            (
+                None,
+                "2020-01-02T00:00:00Z",
+                "silent",
+                None,
+                "2020-01-01T00:00:00+00:00",
+            ),
+            (
+                Some((
+                    "2020-01-01T00:00:05Z",
+                    ProviderHeartbeatSource::WorkspaceActivity,
+                )),
+                "2020-01-01T00:00:10Z",
+                "active",
+                Some("workspace_activity"),
+                "2020-01-01T00:00:05+00:00",
+            ),
+            (
+                Some((
+                    "2020-01-01T00:00:08Z",
+                    ProviderHeartbeatSource::DescendantActivity,
+                )),
+                "2020-01-01T00:00:10Z",
+                "active",
+                Some("descendant_activity"),
+                "2020-01-01T00:00:08+00:00",
+            ),
+        ] {
+            let mut record = record(AGENT_TASK_RUN);
+            record.set_state_for_test(RunExecutionState::Running);
+            *record.provider_executions_for_test() = vec![ProviderExecutionEntry {
+                started_at: "2020-01-01T00:00:00Z".to_string(),
+                heartbeat_at: heartbeat.map(|(at, _)| at.to_string()),
+                heartbeat_source: heartbeat.map(|(_, source)| source),
+                ..review_execution(ProviderExecutionState::Running)
+            }];
+            let now = chrono::DateTime::parse_from_rfc3339(now)
                 .expect("timestamp")
-                .with_timezone(&chrono::Utc),
-        )
-        .expect("running provider liveness");
+                .with_timezone(&chrono::Utc);
 
-        assert_eq!(liveness.state, "active");
-        assert_eq!(liveness.source.as_deref(), Some("workspace_activity"));
-        assert_eq!(
-            liveness.last_observed_progress_at.as_deref(),
-            Some("2020-01-01T00:00:05+00:00")
-        );
-        record.metadata["provider_executions"][0]["heartbeat_at"] = json!("2020-01-01T00:00:08Z");
-        record.metadata["provider_executions"][0]["heartbeat_source"] =
-            json!("descendant_activity");
-        let liveness = live_provider_liveness(
-            &record,
-            None,
-            chrono::DateTime::parse_from_rfc3339("2020-01-01T00:00:10Z")
-                .unwrap()
-                .with_timezone(&chrono::Utc),
-        )
-        .unwrap();
-        assert_eq!(liveness.source.as_deref(), Some("descendant_activity"));
-        assert_eq!(
-            liveness.last_observed_progress_at.as_deref(),
-            Some("2020-01-01T00:00:08+00:00")
-        );
+            let liveness =
+                live_provider_liveness(&record, None, now).expect("running provider liveness");
+
+            assert_eq!(liveness.state, state, "{heartbeat:?}");
+            assert_eq!(liveness.source.as_deref(), source, "{heartbeat:?}");
+            assert_eq!(
+                liveness.last_observed_progress_at.as_deref(),
+                Some(last_observed),
+                "{heartbeat:?}"
+            );
+            assert_eq!(
+                liveness.age_seconds > liveness.window_seconds,
+                state == "silent",
+                "{heartbeat:?}"
+            );
+        }
     }
 
     #[test]
@@ -8045,15 +7935,8 @@ mod tests {
         });
         let attempt = format!("{AGENT_TASK_RUN}:review:1");
         let execution = format!("{attempt}:execution");
-        record.metadata["provider_executions"] = json!([{
-            "task_id": "review",
-            "attempt": 1,
-            "owner_identity": attempt,
-            "execution_identity": execution,
-            "state": "succeeded",
-            "started_at": "2026-01-01T00:00:00Z",
-            "finished_at": "2026-01-01T00:01:00Z"
-        }]);
+        *record.provider_executions_for_test() =
+            vec![review_execution(ProviderExecutionState::Succeeded)];
         let mut request = event_append_request();
         request.task = Some(TaskId::new("review").expect("task"));
         request.attempt = Some(
@@ -8136,9 +8019,8 @@ mod tests {
     /// or delivery history, so only the cause under test can explain it.
     fn bare_terminal_snapshot(run_id: &str, state: RunExecutionState) -> RunSnapshot {
         let mut snapshot = snapshot(run_id, None);
-        let metadata = snapshot.record.metadata.as_object_mut().expect("metadata");
-        metadata.remove("cook_controller_failure");
-        metadata.retain(|key, _| !key.starts_with("cook_delivery"));
+        snapshot.record.controller_record_for_test().failure = None;
+        *snapshot.record.cook_delivery_for_test() = Default::default();
         snapshot.record.set_state_for_test(state);
         snapshot
     }
@@ -8180,7 +8062,7 @@ mod tests {
                 .accepted("job-1", "2026-01-01T00:01:00Z".to_string()),
             ),
         );
-        snapshot.record.observe_runner_job_events(&[homeboy_core::api_jobs::JobEvent {
+        snapshot.record.observe_runner_job_events(&crate::agent_task_lifecycle::SealedWrite::for_test(), &[homeboy_core::api_jobs::JobEvent {
             sequence: 1,
             job_id: uuid::Uuid::nil(),
             kind: homeboy_core::api_jobs::JobEventKind::Error,
@@ -8209,9 +8091,9 @@ mod tests {
         }
 
         // Without an envelope, the error and its stderr tail are the cause.
-        snapshot
-            .record
-            .observe_runner_job_events(&[homeboy_core::api_jobs::JobEvent {
+        snapshot.record.observe_runner_job_events(
+            &crate::agent_task_lifecycle::SealedWrite::for_test(),
+            &[homeboy_core::api_jobs::JobEvent {
                 sequence: 1,
                 job_id: uuid::Uuid::nil(),
                 kind: homeboy_core::api_jobs::JobEventKind::Error,
@@ -8221,7 +8103,8 @@ mod tests {
                     "error": "Remote command failed",
                     "error_details": {"exit_code": 2, "stderr": "fatal: no such checkout\n"},
                 })),
-            }]);
+            }],
+        );
         let blocker = project_snapshot(&snapshot, false).unwrap().blocker.unwrap();
         assert_eq!(
             blocker.message,
@@ -8395,26 +8278,14 @@ mod tests {
             task
         })
         .collect();
-        run_snapshot.record.metadata["provider_executions"] = json!([
-            {
-                "key": "m-task:1",
-                "task_id": "m-task",
-                "attempt": 1,
-                "state": "failed",
-                "started_at": "2026-01-01T00:00:00Z",
-                "finished_at": "2026-01-01T00:01:00Z",
-                "owner_identity": "run-with-tasks:m-task:1"
-            },
-            {
-                "key": "m-task:2",
-                "task_id": "m-task",
-                "attempt": 2,
-                "state": "running",
-                "started_at": "2026-01-01T00:02:00Z",
-                "owner_identity": "run-with-tasks:m-task:2",
-                "execution_identity": "run-with-tasks:m-task:2:execution"
-            }
-        ]);
+        *run_snapshot.record.provider_executions_for_test() = [
+            (1, ProviderExecutionState::Failed),
+            (2, ProviderExecutionState::Running),
+        ]
+        .map(|(attempt, state)| {
+            ProviderExecutionEntry::for_test("run-with-tasks", "m-task", attempt, state)
+        })
+        .to_vec();
         let service = OrchestrationService::new(MapLookup {
             snapshots: BTreeMap::from([("run-with-tasks".to_string(), run_snapshot)]),
         });
@@ -8636,43 +8507,30 @@ mod tests {
     #[test]
     fn malformed_durable_reference_registry_fails_closed() {
         let mut record = record(AGENT_TASK_RUN);
-        record.metadata["control_plane_references"] = json!({ "unexpected": true });
-
-        let error = references_for_record(&record, ControlPlaneReferenceType::ExternalReference)
-            .expect_err("malformed registry");
-
-        assert_eq!(error.class, ControlPlaneErrorClass::InvalidArgument);
-
-        record.metadata["control_plane_references"] = json!([{
-            "reference_type": "external_reference",
-            "reference": "runner?token=secret",
-            "kind": "runner_job",
-            "uri": "homeboy://runner/jobs/1",
-            "registered_at": "2026-01-01T00:00:00Z",
-            "actor": "broker:controller",
-            "idempotency_digest": "a".repeat(64),
-        }]);
-        references_for_record(&record, ControlPlaneReferenceType::ExternalReference)
-            .expect_err("unsafe persisted identity");
-
-        record.metadata["control_plane_references"] = Value::Array(
+        let registered = |reference: &str| super::RegisteredReference {
+            reference_type: ControlPlaneReferenceType::Artifact,
+            reference: reference.to_string(),
+            kind: "patch".to_string(),
+            uri: "homeboy://artifact/1".to_string(),
+            registered_at: "2026-01-01T00:00:00Z".to_string(),
+            actor: "broker:controller".to_string(),
+            idempotency_digest: "a".repeat(64),
+        };
+        for references in [
+            vec![registered("artifact?token=secret")],
+            vec![super::RegisteredReference {
+                registered_at: "yesterday".to_string(),
+                ..registered("artifact")
+            }],
             (0..=super::REGISTERED_REFERENCE_BOUND)
-                .map(|index| {
-                    json!({
-                        "reference_type": "artifact",
-                        "reference": format!("artifact-{index}"),
-                        "kind": "patch",
-                        "uri": format!("homeboy://artifact/{index}"),
-                        "registered_at": "2026-01-01T00:00:00Z",
-                        "actor": "broker:controller",
-                        "idempotency_digest": "a".repeat(64),
-                    })
-                })
+                .map(|index| registered(&format!("artifact-{index}")))
                 .collect(),
-        );
-        let error = references_for_record(&record, ControlPlaneReferenceType::Artifact)
-            .expect_err("over-bound registry");
-        assert_eq!(error.class, ControlPlaneErrorClass::InvalidArgument);
+        ] {
+            record.controller_record_for_test().references = references;
+            let error = references_for_record(&record, ControlPlaneReferenceType::Artifact)
+                .expect_err("malformed registry");
+            assert_eq!(error.class, ControlPlaneErrorClass::InvalidArgument);
+        }
     }
 
     #[test]
@@ -8705,15 +8563,13 @@ mod tests {
             ] {
                 let mut record = record(run_id);
                 record.submitted_at = submitted_at.to_string();
-                record.metadata = json!({
-                    "fanout": {
-                        "id": if run_id == "run-oldest" {
-                            "mission-b"
-                        } else {
-                            "mission-a"
-                        }
-                    }
-                });
+                let mission = if run_id == "run-oldest" {
+                    "mission-b"
+                } else {
+                    "mission-a"
+                };
+                record.submission_for_test().fanout =
+                    Some(MissionId::new(mission).expect("mission"));
                 store.write_record(&record).expect("record");
             }
             let service = OrchestrationService::new(LifecycleStoreLookup::new(store));
@@ -8834,15 +8690,15 @@ mod tests {
                 .expect("mission page");
             assert_eq!(missions.missions, vec![mission]);
             assert!(!missions.has_more);
+            let submitted = store.read_record(run_id).expect("record");
+            let submission = submitted.submission().expect("submission");
             assert_eq!(
-                store
-                    .read_record(run_id)
-                    .expect("record")
-                    .metadata
-                    .pointer("/fanout/id")
-                    .and_then(Value::as_str),
+                submission.fanout.as_ref().map(MissionId::as_str),
                 Some("prepared-fanout-mission")
             );
+            let bound = submission.control_plane.as_ref().expect("binding");
+            assert_eq!(bound.idempotency_key, run_id);
+            assert!(bound.queue_only);
 
             for invalid_run in ["prepared/control-plane-run", &"x".repeat(257)] {
                 let invalid = ControlPlaneSubmissionRequest {
@@ -8875,46 +8731,6 @@ mod tests {
                 .submit(&malformed_request)
                 .expect_err("run-shaped fanout cannot be persisted as a mission");
             assert!(!store.record_exists(malformed_run).expect("record absent"));
-        });
-    }
-
-    #[test]
-    fn review_preserves_authoritative_aggregate_absence() {
-        with_isolated_home(|_| {
-            let store = AgentTaskLifecycleStore::from_environment().expect("store");
-            let mut persisted = record(AGENT_TASK_RUN);
-            persisted.set_cook_id_for_test("unverified-cook");
-            // The stored outcome is authoritative even without an aggregate (#19398).
-            persisted.set_state_for_test(RunExecutionState::CandidateRecoverable);
-            store.write_record(&persisted).expect("record");
-            let service = OrchestrationService::new(LifecycleStoreLookup::new(store));
-
-            let review = service
-                .review(
-                    &RunId::new(AGENT_TASK_RUN).expect("run"),
-                    &ControlPlaneRunReviewRequest::default(),
-                )
-                .expect("review");
-
-            let detail = service
-                .run(&RunId::new(AGENT_TASK_RUN).expect("run"))
-                .expect("canonical detail");
-            assert_eq!(review.resource, detail);
-            assert_eq!(
-                review.resource.state,
-                ControlPlaneState::CandidateRecoverable
-            );
-            assert_eq!(review.evidence["record"]["state"], "candidate_recoverable");
-
-            assert!(review.evidence["aggregate"].is_null());
-            assert_eq!(
-                review.evidence["read"]["unavailable_sources"][0]["source"],
-                "aggregate"
-            );
-            assert_eq!(
-                review.evidence["read"]["unavailable_sources"][0]["reason_code"],
-                "durable_read.authoritative_aggregate_absent"
-            );
         });
     }
 
@@ -8991,14 +8807,14 @@ mod tests {
                 let run_id = format!("receipt-{index}");
                 let mut persisted = record(&run_id);
                 crate::agent_task_service::set_cook_delivery_artifact_for_test(
-                    &mut persisted.metadata,
+                    persisted.cook_delivery_for_test(),
                     "/finalization",
                     receipt.clone(),
                 );
                 // The publication receipt is the completion authority even
                 // when a promotion snapshot still says verification_pending.
                 crate::agent_task_service::set_cook_delivery_artifact_for_test(
-                    &mut persisted.metadata,
+                    persisted.cook_delivery_for_test(),
                     "/promotion/status",
                     json!("verification_pending"),
                 );
@@ -9092,19 +8908,19 @@ mod tests {
             candidate.set_state_for_test(RunExecutionState::CandidateRecoverable);
             candidate.set_cook_id_for_test(cook_id);
             crate::agent_task_service::set_cook_delivery_artifact_for_test(
-                &mut candidate.metadata,
+                candidate.cook_delivery_for_test(),
                 "/promotion",
                 json!({ "status": "gate_failed" }),
             );
             let mut latest = record(latest_id);
             latest.set_cook_membership_for_test(cook_id, 2);
             crate::agent_task_service::set_cook_delivery_artifact_for_test(
-                &mut latest.metadata,
+                latest.cook_delivery_for_test(),
                 "/promotion",
                 Value::Null,
             );
             crate::agent_task_service::set_cook_delivery_artifact_for_test(
-                &mut latest.metadata,
+                latest.cook_delivery_for_test(),
                 "/finalization",
                 Value::Null,
             );
@@ -9118,7 +8934,7 @@ mod tests {
             let ambient = AgentTaskLifecycleStore::from_environment().expect("ambient");
             let mut foreign = record(candidate_id);
             crate::agent_task_service::set_cook_delivery_artifact_for_test(
-                &mut foreign.metadata,
+                foreign.cook_delivery_for_test(),
                 "/finalization",
                 json!({ "status": "review_ready", "pr_number": 999 }),
             );
@@ -9155,7 +8971,19 @@ mod tests {
             assert!(review.evidence["candidate_selection"]["skipped_newer_run_ids"].is_null());
             assert_eq!(review.evidence["contributing_attempt"]["run_id"], latest_id);
             assert_eq!(review.evidence["canonical_candidate"]["finalized"], false);
+            // The stored outcome is authoritative without an aggregate (#19398).
+            assert_eq!(review.evidence["record"]["state"], "candidate_recoverable");
             assert!(review.evidence["aggregate"].is_null());
+            let unavailable = &review.evidence["read"]["unavailable_sources"][0];
+            assert_eq!(unavailable["source"], "aggregate");
+            assert_eq!(
+                unavailable["reason_code"],
+                "durable_read.authoritative_aggregate_absent"
+            );
+            let detail = service
+                .run(&RunId::new(candidate_id).expect("candidate"))
+                .expect("canonical detail");
+            assert_eq!(review.resource, detail);
             assert_eq!(
                 store.read_record_page(None, 20).expect("rows after"),
                 rows_before
@@ -9232,11 +9060,11 @@ mod tests {
         with_isolated_home(|_| {
             let store = AgentTaskLifecycleStore::from_environment().expect("store");
             let mut run = record(AGENT_TASK_RUN);
-            run.metadata["automatic_artifact_retention"] = json!({
+            run.metadata_for_test()["automatic_artifact_retention"] = json!({
                 "worktree_count": 2,
                 "worktrees": ["/private/unrelated-one", "/private/unrelated-two"],
             });
-            run.metadata["automatic_artifact_retention_inaccessible_roots"] = json!({
+            run.metadata_for_test()["automatic_artifact_retention_inaccessible_roots"] = json!({
                 "worktrees": ["/private/inaccessible"],
             });
             store.write_record(&run).expect("record");
@@ -9269,7 +9097,7 @@ mod tests {
         with_isolated_home(|_| {
             let store = AgentTaskLifecycleStore::from_environment().expect("store");
             store.write_record(&record(AGENT_TASK_RUN)).expect("record");
-            let service = OrchestrationService::new(LifecycleStoreLookup::new(store));
+            let service = OrchestrationService::new(LifecycleStoreLookup::new(store.clone()));
             let run = RunId::new(AGENT_TASK_RUN).expect("run");
             let request = ControlPlaneActionRequest {
                 schema: CONTROL_PLANE_ACTION_REQUEST_SCHEMA.to_string(),
@@ -9284,6 +9112,13 @@ mod tests {
                 },
                 confirmed: true,
             };
+            assert_eq!(
+                service
+                    .effect_status(&run, &request.effect_id)
+                    .expect("status before the action")
+                    .state,
+                ControlPlaneEffectExecutionState::NotStarted
+            );
             let first = service
                 .execute_action(&run, &request)
                 .expect("first action");
@@ -9296,6 +9131,14 @@ mod tests {
                 ControlPlaneCancelDisposition::TerminalWithoutCancellation
             );
             assert!(result.terminal);
+            // A restarted controller reads the same effect and replays it.
+            drop(service);
+            let service = OrchestrationService::new(LifecycleStoreLookup::new(store));
+            let status = service
+                .effect_status(&run, &request.effect_id)
+                .expect("status after restart");
+            assert_eq!(status.state, ControlPlaneEffectExecutionState::Succeeded);
+            assert_eq!(status.acknowledgement, Some(first.clone()));
             assert_eq!(
                 service.execute_action(&run, &request).expect("replay"),
                 first
@@ -9401,182 +9244,99 @@ mod tests {
         });
     }
 
+    /// A cancel admitted for a queued run reports what the run did next, and a
+    /// run that finished meanwhile does not hide an unrelated failure.
     #[test]
-    fn effect_status_survives_restart_and_preserves_the_immutable_request() {
-        with_isolated_home(|_| {
-            let store = AgentTaskLifecycleStore::from_environment().expect("store");
-            store.write_record(&record(AGENT_TASK_RUN)).expect("record");
-            let run = RunId::new(AGENT_TASK_RUN).expect("run");
-            let request = ControlPlaneActionRequest {
-                schema: CONTROL_PLANE_ACTION_REQUEST_SCHEMA.to_string(),
-                effect_id: EffectId("test:status-succeeded".to_string()),
-                action: ControlPlaneAction::Cancel,
-                idempotency_key: "status-succeeded".to_string(),
-                actor: "test".to_string(),
-                expected_updated_at: None,
-                parameters: ControlPlaneActionPayload {
-                    schema: CONTROL_PLANE_CANCEL_PARAMETERS_SCHEMA.to_string(),
-                    data: json!({ "reason": "stop" }),
-                },
-                confirmed: true,
-            };
-            let service = OrchestrationService::new(LifecycleStoreLookup::new(store.clone()));
-            assert_eq!(
-                service
-                    .effect_status(&run, &request.effect_id)
-                    .expect("not started")
-                    .state,
-                ControlPlaneEffectExecutionState::NotStarted
-            );
-            let first = service
-                .execute_action(&run, &request)
-                .expect("first action");
-            drop(service);
+    fn cancel_outcome_follows_the_run_after_admission() {
+        for (case, finishes, fails, outcome, state) in [
+            (
+                "still-queued",
+                false,
+                false,
+                ControlPlaneActionOutcome::Succeeded,
+                Some(ControlPlaneState::Cancelled),
+            ),
+            (
+                "finishes",
+                true,
+                false,
+                ControlPlaneActionOutcome::AlreadySatisfied,
+                Some(ControlPlaneState::Succeeded),
+            ),
+            (
+                "finishes-and-persistence-fails",
+                true,
+                true,
+                ControlPlaneActionOutcome::Failed,
+                None,
+            ),
+        ] {
+            with_isolated_home(|_| {
+                let store = AgentTaskLifecycleStore::from_environment().expect("store");
+                crate::agent_task_lifecycle::submit_plan_in_store(
+                    &store,
+                    &AgentTaskPlan::new(case, Vec::new()),
+                    Some(AGENT_TASK_RUN),
+                )
+                .expect("queued record");
+                if finishes {
+                    crate::agent_task_lifecycle::install_before_resolved_cancellation_for_test(
+                        || {
+                            crate::agent_task_lifecycle::rewrite_record_for_test(
+                                AGENT_TASK_RUN,
+                                |record| record.set_state_for_test(RunExecutionState::Succeeded),
+                            )
+                            .expect("finish after admission");
+                        },
+                    );
+                }
+                if fails {
+                    crate::agent_task_lifecycle::install_resolved_cancel_error_for_test(
+                        homeboy_core::Error::internal_unexpected("injected persistence failure"),
+                    );
+                }
+                let service = OrchestrationService::new(LifecycleStoreLookup::new(store));
+                let run = RunId::new(AGENT_TASK_RUN).expect("run");
+                let request = ControlPlaneActionRequest {
+                    schema: CONTROL_PLANE_ACTION_REQUEST_SCHEMA.to_string(),
+                    effect_id: EffectId(format!("test:cancel-{case}")),
+                    action: ControlPlaneAction::Cancel,
+                    idempotency_key: format!("cancel-{case}"),
+                    actor: "test".to_string(),
+                    expected_updated_at: None,
+                    parameters: ControlPlaneActionPayload {
+                        schema: CONTROL_PLANE_CANCEL_PARAMETERS_SCHEMA.to_string(),
+                        data: json!({ "reason": "stop" }),
+                    },
+                    confirmed: true,
+                };
 
-            let restarted = OrchestrationService::new(LifecycleStoreLookup::new(store.clone()));
-            let status = restarted
-                .effect_status(&run, &request.effect_id)
-                .expect("restarted status");
-            assert_eq!(status.state, ControlPlaneEffectExecutionState::Succeeded);
-            assert_eq!(status.acknowledgement, Some(first.clone()));
-            assert_eq!(
-                restarted
-                    .execute_action(&run, &request)
-                    .expect("duplicate replay"),
-                first
-            );
-        });
-    }
-
-    #[test]
-    fn accepted_cancel_returns_the_converged_resource_and_replays_without_waiting_again() {
-        with_isolated_home(|_| {
-            let store = AgentTaskLifecycleStore::from_environment().expect("store");
-            crate::agent_task_lifecycle::submit_plan_in_store(
-                &store,
-                &AgentTaskPlan::new("cancel-converges", Vec::new()),
-                Some(AGENT_TASK_RUN),
-            )
-            .expect("queued record");
-            let service = OrchestrationService::new(LifecycleStoreLookup::new(store));
-            let run = RunId::new(AGENT_TASK_RUN).expect("run");
-            let request = ControlPlaneActionRequest {
-                schema: CONTROL_PLANE_ACTION_REQUEST_SCHEMA.to_string(),
-                effect_id: EffectId("test:cancel-converges-1".to_string()),
-                action: ControlPlaneAction::Cancel,
-                idempotency_key: "cancel-converges-1".to_string(),
-                actor: "test".to_string(),
-                expected_updated_at: None,
-                parameters: ControlPlaneActionPayload {
-                    schema: CONTROL_PLANE_CANCEL_PARAMETERS_SCHEMA.to_string(),
-                    data: json!({ "reason": "not selected" }),
-                },
-                confirmed: true,
-            };
-
-            let first = service.execute_action(&run, &request).expect("cancel");
-            let result: ControlPlaneCancelResult =
-                serde_json::from_value(first.result.data.clone())
-                    .expect("typed cancellation result");
-            assert_eq!(first.outcome, ControlPlaneActionOutcome::Succeeded);
-            assert_eq!(first.resource.state, ControlPlaneState::Cancelled);
-            assert_eq!(result.disposition, ControlPlaneCancelDisposition::Cancelled);
-            assert!(result.terminal);
-            assert_eq!(result.poll_count, 0);
-            assert_eq!(
-                service.execute_action(&run, &request).expect("replay"),
-                first
-            );
-        });
-    }
-
-    #[test]
-    fn cancel_action_is_already_satisfied_when_the_run_finishes_after_admission() {
-        with_isolated_home(|_| {
-            let store = AgentTaskLifecycleStore::from_environment().expect("store");
-            crate::agent_task_lifecycle::submit_plan_in_store(
-                &store,
-                &AgentTaskPlan::new("cancel-finishes-after-admit", Vec::new()),
-                Some(AGENT_TASK_RUN),
-            )
-            .expect("queued record");
-            crate::agent_task_lifecycle::install_before_resolved_cancellation_for_test(|| {
-                crate::agent_task_lifecycle::rewrite_record_for_test(AGENT_TASK_RUN, |record| {
-                    record.set_state_for_test(RunExecutionState::Succeeded);
-                })
-                .expect("finish after admission");
+                let first = service.execute_action(&run, &request).expect(case);
+                assert_eq!(first.outcome, outcome, "{case}: {first:?}");
+                if let Some(state) = state {
+                    assert_eq!(first.resource.state, state, "{case}");
+                }
+                if fails {
+                    let message = first.message.as_deref().unwrap_or_default();
+                    assert!(
+                        message.contains("injected persistence failure"),
+                        "{case}: {message}"
+                    );
+                }
+                if !finishes {
+                    let result: ControlPlaneCancelResult =
+                        serde_json::from_value(first.result.data.clone())
+                            .expect("typed cancellation result");
+                    assert_eq!(result.disposition, ControlPlaneCancelDisposition::Cancelled);
+                    assert!(result.terminal);
+                    assert_eq!(result.poll_count, 0);
+                    assert_eq!(
+                        service.execute_action(&run, &request).expect("replay"),
+                        first
+                    );
+                }
             });
-            let service = OrchestrationService::new(LifecycleStoreLookup::new(store));
-            let run = RunId::new(AGENT_TASK_RUN).expect("run");
-            let request = ControlPlaneActionRequest {
-                schema: CONTROL_PLANE_ACTION_REQUEST_SCHEMA.to_string(),
-                effect_id: EffectId("test:cancel-finishes-after-admit".to_string()),
-                action: ControlPlaneAction::Cancel,
-                idempotency_key: "cancel-finishes-after-admit".to_string(),
-                actor: "test".to_string(),
-                expected_updated_at: None,
-                parameters: ControlPlaneActionPayload {
-                    schema: CONTROL_PLANE_CANCEL_PARAMETERS_SCHEMA.to_string(),
-                    data: json!({ "reason": "stop" }),
-                },
-                confirmed: true,
-            };
-
-            let acknowledgement = service
-                .execute_action(&run, &request)
-                .expect("terminal race is already satisfied");
-            assert_eq!(
-                acknowledgement.outcome,
-                ControlPlaneActionOutcome::AlreadySatisfied
-            );
-            assert_eq!(acknowledgement.resource.state, ControlPlaneState::Succeeded);
-        });
-    }
-
-    #[test]
-    fn cancel_action_preserves_unrelated_errors_when_the_run_is_terminal() {
-        with_isolated_home(|_| {
-            let store = AgentTaskLifecycleStore::from_environment().expect("store");
-            crate::agent_task_lifecycle::submit_plan_in_store(
-                &store,
-                &AgentTaskPlan::new("cancel-preserve-error", Vec::new()),
-                Some(AGENT_TASK_RUN),
-            )
-            .expect("queued record");
-            crate::agent_task_lifecycle::install_before_resolved_cancellation_for_test(|| {
-                crate::agent_task_lifecycle::rewrite_record_for_test(AGENT_TASK_RUN, |record| {
-                    record.set_state_for_test(RunExecutionState::Succeeded);
-                })
-                .expect("finish after admission");
-            });
-            crate::agent_task_lifecycle::install_resolved_cancel_error_for_test(
-                homeboy_core::Error::internal_unexpected("injected persistence failure"),
-            );
-            let service = OrchestrationService::new(LifecycleStoreLookup::new(store));
-            let run = RunId::new(AGENT_TASK_RUN).expect("run");
-            let request = ControlPlaneActionRequest {
-                schema: CONTROL_PLANE_ACTION_REQUEST_SCHEMA.to_string(),
-                effect_id: EffectId("test:cancel-preserve-error".to_string()),
-                action: ControlPlaneAction::Cancel,
-                idempotency_key: "cancel-preserve-error".to_string(),
-                actor: "test".to_string(),
-                expected_updated_at: None,
-                parameters: ControlPlaneActionPayload {
-                    schema: CONTROL_PLANE_CANCEL_PARAMETERS_SCHEMA.to_string(),
-                    data: json!({ "reason": "stop" }),
-                },
-                confirmed: true,
-            };
-
-            let acknowledgement = service
-                .execute_action(&run, &request)
-                .expect("failed acknowledgement");
-            assert_eq!(acknowledgement.outcome, ControlPlaneActionOutcome::Failed);
-            assert!(acknowledgement
-                .message
-                .as_deref()
-                .is_some_and(|message| message.contains("injected persistence failure")));
-        });
+        }
     }
 
     #[test]
@@ -9668,7 +9428,7 @@ mod tests {
                         }
                         if verifying {
                             crate::agent_task_service::set_cook_delivery_artifact_for_test(
-                                &mut record.metadata,
+                                record.cook_delivery_for_test(),
                                 "/promotion/status",
                                 json!("verification_pending"),
                             );
@@ -9838,7 +9598,9 @@ mod tests {
                     .rewrite_record_for_test(&attempt_id, |record| {
                         record.set_state_for_test(RunExecutionState::Running);
                         record.set_cook_id_for_test(&cook_id);
-                        record.metadata["provider_executions"] = json!([{ "state": "succeeded" }]);
+                        record.set_provider_execution_for_test(
+                            crate::agent_task_lifecycle::ProviderExecutionState::Succeeded,
+                        );
                         record.set_run_owner_for_test(
                             crate::agent_task_lifecycle::StoredRunOwner::for_test(
                                 crate::agent_task_lifecycle::RunOwnerRole::Runner,
@@ -10230,12 +9992,6 @@ mod tests {
                     .state(),
                 RunExecutionState::Cancelled
             );
-            assert!(store
-                .read_record(AGENT_TASK_RUN)
-                .expect("record")
-                .metadata
-                .get("cook_operation_claims")
-                .is_none());
             assert_eq!(
                 service
                     .execute_action(&run, &request)
@@ -10336,9 +10092,9 @@ mod tests {
             let store = AgentTaskLifecycleStore::from_environment().unwrap();
             let mut candidate = record(AGENT_TASK_RUN);
             candidate.set_state_for_test(RunExecutionState::Running);
-            candidate.metadata = json!({});
+            *candidate.metadata_for_test() = json!({});
             candidate.artifact_refs.clear();
-            candidate.provider_handles.clear();
+            candidate.provider_handles_for_test().clear();
             store.write_record(&candidate).unwrap();
             let aggregate = serde_json::from_value(json!({
                 "schema": "homeboy/agent-task-aggregate/v1",
@@ -10427,9 +10183,9 @@ mod tests {
             let store = AgentTaskLifecycleStore::from_environment().expect("store");
             let mut terminal = record(AGENT_TASK_RUN);
             terminal.set_state_for_test(RunExecutionState::Running);
-            terminal.metadata = json!({});
+            *terminal.metadata_for_test() = json!({});
             terminal.artifact_refs.clear();
-            terminal.provider_handles.clear();
+            terminal.provider_handles_for_test().clear();
             store.write_record(&terminal).expect("record");
             let aggregate = serde_json::from_value(json!({
                 "schema": "homeboy/agent-task-aggregate/v1",
@@ -10501,8 +10257,8 @@ mod tests {
             let mut stranded = record(AGENT_TASK_RUN);
             stranded.set_state_for_test(RunExecutionState::CandidateRecoverable);
             stranded.artifact_refs.clear();
-            stranded.provider_handles.clear();
-            stranded.metadata = json!({});
+            stranded.provider_handles_for_test().clear();
+            *stranded.metadata_for_test() = json!({});
             stranded.set_cook_id_for_test("cook-15668");
             store.write_record(&stranded).expect("record");
             store
@@ -10857,7 +10613,8 @@ mod tests {
         );
 
         let mut durable_record = record;
-        durable_record.metadata["fanout"] = legacy_plan.metadata["fanout"].clone();
+        durable_record.submission_for_test().fanout =
+            Some(MissionId::new("fanout-portfolio-1").expect("mission"));
         let durable = project_record(&durable_record, None, None).expect("durable projection");
         assert_eq!(
             durable.mission.as_ref().map(|mission| mission.as_str()),
@@ -10874,19 +10631,26 @@ mod tests {
         record.lifecycle.execution.state =
             homeboy_core::run_lifecycle_record::RunExecutionState::CandidateRecoverable;
         crate::agent_task_service::set_cook_delivery_artifact_for_test(
-            &mut record.metadata,
+            record.cook_delivery_for_test(),
             "/promotion/status",
             json!("gate_failed"),
         );
         crate::agent_task_service::set_cook_delivery_artifact_for_test(
-            &mut record.metadata,
+            record.cook_delivery_for_test(),
             "/promotion/deterministic_gates",
             json!([
-                { "id": "test", "status": "failed" }
+                {
+                    "id": "test",
+                    "status": "failed",
+                    "command": ["sh", "-c", "cargo test -p demo"],
+                    "exit_code": 101,
+                    "cwd": {"requested": "/work", "effective": "/work"},
+                    "stdout": "test parser::rejects_empty ... FAILED\ntest result: FAILED. 1 passed; 1 failed",
+                }
             ]),
         );
         crate::agent_task_service::set_cook_delivery_artifact_for_test(
-            &mut record.metadata,
+            record.cook_delivery_for_test(),
             "/finalization",
             serde_json::Value::Null,
         );
@@ -10906,6 +10670,11 @@ mod tests {
         let blocker = resource.blocker.expect("delivery blocker");
         assert_eq!(blocker.code.as_deref(), Some("gate_failed"));
         assert_eq!(blocker.message, "deterministic gate `test` failed");
+        let output = blocker.output.expect("gate failure output");
+        assert!(output.contains("exit code: 101"), "{output}");
+        assert!(output.contains("command: sh -c cargo test -p demo"));
+        assert!(output.contains("cwd: /work"));
+        assert!(output.contains("test parser::rejects_empty ... FAILED"));
     }
 
     #[test]
@@ -10913,12 +10682,12 @@ mod tests {
         let mut record = record(AGENT_TASK_RUN);
         record.set_state_for_test(RunExecutionState::CandidateRecoverable);
         crate::agent_task_service::set_cook_delivery_artifact_for_test(
-            &mut record.metadata,
+            record.cook_delivery_for_test(),
             "/promotion/status",
             json!("gate_environment_unavailable"),
         );
         crate::agent_task_service::set_cook_delivery_artifact_for_test(
-            &mut record.metadata,
+            record.cook_delivery_for_test(),
             "/promotion/deterministic_gates",
             json!([{
                 "id": "test", "status": "unavailable", "command": ["true"], "exit_code": 0,
@@ -10940,47 +10709,6 @@ mod tests {
     }
 
     #[test]
-    fn gate_failure_excerpt_projects_into_gate_failed_status_blocker() {
-        let mut record = record(AGENT_TASK_RUN);
-        record.set_state_for_test(
-            homeboy_lifecycle_contract::RunExecutionState::CandidateRecoverable,
-        );
-        record.lifecycle.execution.state =
-            homeboy_core::run_lifecycle_record::RunExecutionState::CandidateRecoverable;
-        crate::agent_task_service::set_cook_delivery_artifact_for_test(
-            &mut record.metadata,
-            "/promotion/status",
-            json!("gate_failed"),
-        );
-        crate::agent_task_service::set_cook_delivery_artifact_for_test(
-            &mut record.metadata,
-            "/promotion/deterministic_gates",
-            json!([{
-                "id": "test",
-                "status": "failed",
-                "command": ["sh", "-c", "cargo test -p demo"],
-                "exit_code": 101,
-                "cwd": {"requested": "/work", "effective": "/work"},
-                "stdout": "test parser::rejects_empty ... FAILED\ntest result: FAILED. 1 passed; 1 failed",
-            }]),
-        );
-        crate::agent_task_service::set_cook_delivery_artifact_for_test(
-            &mut record.metadata,
-            "/finalization",
-            serde_json::Value::Null,
-        );
-
-        let resource = project_record(&record, None, None).expect("project gate failure");
-        let blocker = resource.blocker.expect("delivery blocker");
-        assert_eq!(blocker.code.as_deref(), Some("gate_failed"));
-        let output = blocker.output.expect("gate failure output");
-        assert!(output.contains("exit code: 101"), "{output}");
-        assert!(output.contains("command: sh -c cargo test -p demo"));
-        assert!(output.contains("cwd: /work"));
-        assert!(output.contains("test parser::rejects_empty ... FAILED"));
-    }
-
-    #[test]
     fn moving_base_recovery_without_finalization_projects_a_base_conflict() {
         // #15017: the blocker is the base conflict and its recorded
         // continuation, read without mutating the record.
@@ -10989,12 +10717,12 @@ mod tests {
             homeboy_lifecycle_contract::RunExecutionState::CandidateRecoverable,
         );
         crate::agent_task_service::set_cook_delivery_artifact_for_test(
-            &mut record.metadata,
+            record.cook_delivery_for_test(),
             "/finalization",
             serde_json::Value::Null,
         );
         crate::agent_task_service::record_cook_delivery_blocker_for_test(
-            &mut record.metadata,
+            record.cook_delivery_for_test(),
             crate::agent_task_service::CookDeliveryBlockerCode::BaseConflict,
             "origin/main moved and src/lib.rs no longer applies cleanly",
             Some("homeboy agent-task recover cook-1"),
@@ -11097,8 +10825,7 @@ mod tests {
     fn live_execution_step_only_projects_submission_blocker_while_queued() {
         let mut record = record(AGENT_TASK_RUN);
         record.set_state_for_test(RunExecutionState::Queued);
-        let metadata = record.metadata.as_object_mut().unwrap();
-        metadata.remove("cook_controller_failure");
+        record.controller_record_for_test().failure = None;
         crate::agent_task_lifecycle::record_execution_step_fixture(&mut record, "cook");
         record.set_unmaterialized_admission_for_test(
             crate::agent_task_lifecycle::UnmaterializedAdmissionState::BlockedRunnerUnavailable,
@@ -11120,6 +10847,20 @@ mod tests {
         let running = project_record(&record, None, None).expect("project running step");
         assert_eq!(running.phase.as_deref(), Some("promotion_gates"));
         assert!(running.blocker.is_none(), "{:?}", running.blocker);
+
+        // A running step parked on admission is not running its gates either.
+        record
+            .execution_step_for_test()
+            .scheduling
+            .as_mut()
+            .expect("fixture scheduling")
+            .admission_wait = Some(
+            homeboy_core::pending_admission::PendingAdmission::held(Some("pressure"))
+                .record(json!({})),
+        );
+        let parked = project_record(&record, None, None).expect("project parked step");
+        assert_eq!(parked.state, ControlPlaneState::Running);
+        assert_eq!(parked.phase.as_deref(), Some("admission"));
     }
 
     #[test]
@@ -11284,19 +11025,15 @@ mod tests {
     fn published_candidate_ignores_a_stale_moving_base_recovery() {
         let mut published = record(AGENT_TASK_RUN);
         published.set_state_for_test(RunExecutionState::Succeeded);
-        published
-            .metadata
-            .as_object_mut()
-            .expect("metadata")
-            .remove("cook_controller_failure");
+        published.controller_record_for_test().failure = None;
         crate::agent_task_service::record_cook_delivery_blocker_for_test(
-            &mut published.metadata,
+            published.cook_delivery_for_test(),
             crate::agent_task_service::CookDeliveryBlockerCode::BaseConflict,
             "HEAD is behind or diverged from resolved base `main`",
             Some(&format!("homeboy agent-task recover {AGENT_TASK_RUN}")),
         );
         crate::agent_task_service::set_cook_delivery_artifact_for_test(
-            &mut published.metadata,
+            published.cook_delivery_for_test(),
             "/finalization",
             json!({
                 "status": "review_ready",
@@ -11316,14 +11053,10 @@ mod tests {
     fn project_record_names_a_runner_resource_guard_stop() {
         let mut failed = record(AGENT_TASK_RUN);
         failed.set_state_for_test(RunExecutionState::Failed);
-        failed
-            .metadata
-            .as_object_mut()
-            .expect("metadata")
-            .remove("cook_controller_failure");
+        failed.controller_record_for_test().failure = None;
         let rss_bytes: u64 = 13_173_456_896;
         let rss_limit_bytes: u64 = 17_179_869_184;
-        failed.metadata["runner_failure_diagnostics"] = json!({
+        failed.metadata_for_test()["runner_failure_diagnostics"] = json!({
             "exit_code": 1,
             "metrics": {
                 "guard_violation": {
@@ -11439,32 +11172,6 @@ mod tests {
     }
 
     #[test]
-    fn admission_pending_execution_step_projects_admission_not_promotion_gates() {
-        let mut queued = record(AGENT_TASK_RUN);
-        queued.set_state_for_test(RunExecutionState::Queued);
-        crate::agent_task_lifecycle::record_execution_step_fixture(&mut queued, "cook");
-        let resource = project_record(&queued, None, None).expect("project queued step");
-        assert_ne!(resource.state, ControlPlaneState::Succeeded);
-        assert_eq!(resource.phase.as_deref(), Some("admission"));
-
-        let mut parked = record(AGENT_TASK_RUN);
-        parked.set_state_for_test(RunExecutionState::Running);
-        crate::agent_task_lifecycle::record_execution_step_fixture(&mut parked, "cook");
-        parked
-            .execution_step_for_test()
-            .scheduling
-            .as_mut()
-            .expect("fixture scheduling")
-            .admission_wait = Some(
-            homeboy_core::pending_admission::PendingAdmission::held(Some("pressure"))
-                .record(json!({})),
-        );
-        let resource = project_record(&parked, None, None).expect("project parked step");
-        assert_ne!(resource.state, ControlPlaneState::Succeeded);
-        assert_eq!(resource.phase.as_deref(), Some("admission"));
-    }
-
-    #[test]
     fn completed_run_with_a_reused_owner_pid_stays_terminal() {
         let mut record = record(AGENT_TASK_RUN);
         record.set_runner_pid_for_test(std::process::id());
@@ -11477,7 +11184,7 @@ mod tests {
     #[test]
     fn dead_candidate_adoption_owner_is_projected_interrupted_without_writing() {
         let mut record = record(AGENT_TASK_RUN);
-        record.candidate_adoption = Some(
+        *record.candidate_adoption_for_test() = Some(
             serde_json::from_value(json!({
                 "candidate_sha": "candidate-sha",
                 "ai_model": "openai/gpt-5.6-terra",
@@ -11499,7 +11206,7 @@ mod tests {
         let resource = project_record(&record, None, None).expect("project stale adoption");
         assert_eq!(resource.candidate.expect("candidate").state, "interrupted");
         assert_eq!(
-            record.candidate_adoption.expect("durable adoption").state,
+            record.candidate_adoption().expect("durable adoption").state,
             "verification_running"
         );
         let actions = resource

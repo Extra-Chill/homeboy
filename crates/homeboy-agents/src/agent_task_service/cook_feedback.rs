@@ -357,8 +357,7 @@ pub(super) fn delivery_candidate(
 ) -> Option<String> {
     crate::agent_task_feedback::candidate_sha(record).or_else(|| {
         record
-            .candidate
-            .as_ref()
+            .candidate()
             .map(|candidate| candidate.candidate_sha.clone())
     })
 }

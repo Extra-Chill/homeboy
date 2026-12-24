@@ -9,7 +9,7 @@ use super::plan_steps::{
     build_preflight_steps, build_prepared_release_pr_resume_steps,
     build_release_steps_with_reconciliation,
 };
-use super::planning_changelog::{build_changelog_plan, generate_changelog_entries};
+use super::planning_changelog::{build_changelog_plan, changelog_entries_for_range};
 use super::planning_policy::release_skip_plan;
 use super::planning_semver::{
     authoritative_descendant_release_tag, build_semver_recommendation, current_version_tag_at_head,
@@ -39,6 +39,23 @@ pub(super) fn oversized_patch_release_bump(bump: &str, item_count: usize) -> &st
 ///
 /// Requires a clean working tree (uncommitted changes cause an error).
 pub(crate) fn plan(component_id: &str, options: &ReleaseOptions) -> Result<ReleasePlan> {
+    plan_with_tags(component_id, options, options.cascade_preview)
+}
+
+/// [`plan`] for a caller that has just fetched tags to resolve the bump. The
+/// plan reads the same local history, so both describe one commit range.
+pub(super) fn plan_with_fetched_tags(
+    component_id: &str,
+    options: &ReleaseOptions,
+) -> Result<ReleasePlan> {
+    plan_with_tags(component_id, options, true)
+}
+
+fn plan_with_tags(
+    component_id: &str,
+    options: &ReleaseOptions,
+    local_history: bool,
+) -> Result<ReleasePlan> {
     let component = load_component(component_id, options)?;
     let extensions = resolve_extensions(&component)?;
 
@@ -46,7 +63,7 @@ pub(crate) fn plan(component_id: &str, options: &ReleaseOptions) -> Result<Relea
     let mut warnings = Vec::new();
 
     let mut release_scope = ReleaseScope::resolve(&component, component_id)?;
-    if options.cascade_preview {
+    if local_history {
         release_scope = release_scope.with_local_history();
     }
     let version_info = v.capture(version::read_component_version(&component), "version");
@@ -140,14 +157,22 @@ pub(crate) fn plan(component_id: &str, options: &ReleaseOptions) -> Result<Relea
         effective_options.bump_policy.force_empty_release = true;
     }
     let options = &effective_options;
-    let mut semver_recommendation = if options.pipeline.head {
+    // The bump and the changelog describe one commit range, read once: a tag
+    // published while planning cannot give them different ranges.
+    let range = if options.pipeline.head {
         None
     } else {
-        build_semver_recommendation(&component, &options.bump_type, &release_scope)?
+        Some(super::planning_semver::resolve_tag_and_commits(
+            &release_scope,
+        )?)
+    };
+    let mut semver_recommendation = match &range {
+        Some(range) => build_semver_recommendation(&component, &options.bump_type, range)?,
+        None => None,
     };
 
     if has_refresh && semver_recommendation.is_none() {
-        let (latest_tag, _) = super::planning_semver::resolve_tag_and_commits(&release_scope)?;
+        let latest_tag = range.as_ref().and_then(|(tag, _)| tag.clone());
         semver_recommendation = Some(ReleaseSemverRecommendation {
             latest_tag,
             range: "dependency-stack-refresh".to_string(),
@@ -191,15 +216,14 @@ pub(crate) fn plan(component_id: &str, options: &ReleaseOptions) -> Result<Relea
         }
     }
 
-    let mut pending_entries = if options.pipeline.head {
-        Default::default()
-    } else {
-        v.capture(
-            generate_changelog_entries(&component, component_id, options, &release_scope),
-            "commits",
-        )
-        .unwrap_or_default()
-    };
+    let mut pending_entries = range
+        .and_then(|range| {
+            v.capture(
+                changelog_entries_for_range(&component, component_id, options, range),
+                "commits",
+            )
+        })
+        .unwrap_or_default();
 
     if let Some(refresh) = refresh.as_ref().filter(|_| has_refresh) {
         for edge in &refresh.edges {

@@ -367,10 +367,6 @@ fn lab_offload_handoff_persists_run_when_job_is_accepted() {
             daemon_lease_id: None,
             target_runner_id: None,
             target_project_id: None,
-            claim_id: None,
-            claimed_by_runner_id: None,
-            claimed_at_ms: None,
-            claim_expires_at_ms: None,
             artifacts: Vec::new(),
             runner_job_projection: None,
         };
@@ -1240,7 +1236,6 @@ fn routed_slow_child_streams_promotion_progress_and_replays_it_after_completion(
             None,
             None,
             None,
-            None,
         )
         .expect("persist controller proxy before daemon acceptance");
         let workspace = tempfile::tempdir().expect("workspace");
@@ -1430,7 +1425,6 @@ fn serialized_run_record_resolves_its_runner_job_and_remote_run() {
             None,
             None,
             None,
-            None,
         )
         .expect("persist run without an accepted handoff");
         record.set_runner_binding_for_test(Some("lab"), Some("daemon-job"));
@@ -1500,7 +1494,6 @@ fn foreground_portable_run_binds_the_daemon_job_before_terminal_projection(run_i
             run_id,
             "lab",
             "dispatching",
-            None,
             None,
             None,
             None,
@@ -2049,10 +2042,6 @@ fn terminal_lab_result_transport_error_preserves_recovery_ids() {
         daemon_lease_id: None,
         target_runner_id: None,
         target_project_id: None,
-        claim_id: None,
-        claimed_by_runner_id: None,
-        claimed_at_ms: None,
-        claim_expires_at_ms: None,
         artifacts: Vec::new(),
         runner_job_projection: None,
     };
@@ -2179,10 +2168,6 @@ fn daemon_polling_rejects_a_response_for_a_different_job() {
         daemon_lease_id: None,
         target_runner_id: None,
         target_project_id: None,
-        claim_id: None,
-        claimed_by_runner_id: None,
-        claimed_at_ms: None,
-        claim_expires_at_ms: None,
         artifacts: Vec::new(),
         runner_job_projection: None,
     };
@@ -2238,9 +2223,8 @@ fn older_build_live_job_completion_is_accepted_after_controller_upgrade() {
 
 #[test]
 fn daemon_polling_reloads_a_refreshed_session_endpoint() {
-    let unavailable = std::net::TcpListener::bind("127.0.0.1:0").expect("unavailable listener");
-    let stale_endpoint = format!("http://{}", unavailable.local_addr().expect("address"));
-    drop(unavailable);
+    let stopped = crate::test_support::RefusedEndpoint::reserve();
+    let stale_endpoint = stopped.url();
 
     let job = running_job();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("refreshed listener");
@@ -2307,16 +2291,10 @@ fn serve_one_job_poll(listener: std::net::TcpListener, job: Job) -> std::thread:
     })
 }
 
-fn closed_endpoint() -> String {
-    let unavailable = std::net::TcpListener::bind("127.0.0.1:0").expect("unavailable listener");
-    let endpoint = format!("http://{}", unavailable.local_addr().expect("address"));
-    drop(unavailable);
-    endpoint
-}
-
 #[test]
 fn daemon_polling_keeps_its_grace_window_when_a_reattach_cannot_reach_the_daemon_yet() {
-    let stale_endpoint = closed_endpoint();
+    let stopped = crate::test_support::RefusedEndpoint::reserve();
+    let stale_endpoint = stopped.url();
     let job = running_job();
     let job_id = job.id.to_string();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("refreshed listener");
@@ -2350,7 +2328,8 @@ fn daemon_polling_keeps_its_grace_window_when_a_reattach_cannot_reach_the_daemon
 
 #[test]
 fn daemon_polling_keeps_its_grace_window_when_a_reattach_waits_out_a_contended_runner_state_lock() {
-    let stale_endpoint = closed_endpoint();
+    let stopped = crate::test_support::RefusedEndpoint::reserve();
+    let stale_endpoint = stopped.url();
     let job = running_job();
     let job_id = job.id.to_string();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("refreshed listener");
@@ -2412,7 +2391,8 @@ fn daemon_polling_retries_a_request_the_daemon_dropped_without_responding() {
 
 #[test]
 fn daemon_polling_returns_an_authoritative_reattach_refusal_immediately() {
-    let stale_endpoint = closed_endpoint();
+    let stopped = crate::test_support::RefusedEndpoint::reserve();
+    let stale_endpoint = stopped.url();
     let job_id = running_job().id.to_string();
     let client = Client::builder().no_proxy().build().expect("client");
     let reloads = std::sync::atomic::AtomicUsize::new(0);
@@ -2531,10 +2511,6 @@ fn running_job() -> Job {
         daemon_lease_id: None,
         target_runner_id: None,
         target_project_id: None,
-        claim_id: None,
-        claimed_by_runner_id: None,
-        claimed_at_ms: None,
-        claim_expires_at_ms: None,
         artifacts: Vec::new(),
         runner_job_projection: None,
     }

@@ -34,6 +34,7 @@ pub(crate) fn update_lifecycle_from_record(record: &mut AgentTaskRunRecord, plan
 /// derived from these by [`AgentTaskRunRecord::provider_runtime`].
 pub(crate) fn project_outcome_models(
     record: &mut AgentTaskRunRecord,
+    write: &SealedWrite,
     aggregate: &AgentTaskAggregate,
 ) -> bool {
     let mut changed = false;
@@ -45,18 +46,15 @@ pub(crate) fn project_outcome_models(
         let Some(model) = outcome.selected_model() else {
             continue;
         };
-        let Some(executions) = record
-            .metadata
-            .get_mut("provider_executions")
-            .and_then(Value::as_array_mut)
-        else {
+        if record.provider_executions().is_empty() {
             continue;
-        };
-        for execution in executions.iter_mut().filter(|execution| {
-            execution["task_id"] == outcome.task_id && execution["state"] == "succeeded"
-        }) {
-            if execution["model"].as_str() != Some(model) {
-                execution["model"] = json!(model);
+        }
+        for entry in record.provider_executions_mut(write).iter_mut() {
+            if entry.task_id == outcome.task_id
+                && entry.state == ProviderExecutionState::Succeeded
+                && entry.model.as_deref() != Some(model)
+            {
+                entry.model = Some(model.to_string());
                 changed = true;
             }
         }
@@ -78,15 +76,13 @@ impl AgentTaskRunRecord {
     /// neither answers with its canonical executor outcome. Queued, blocked,
     /// and skipped tasks never ran and contribute nothing.
     pub fn provider_runtime(&self) -> Vec<ProviderRuntimeLifecycle> {
-        let durable_task_ids: std::collections::HashSet<&str> = self.metadata
-            ["provider_executions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|execution| execution["task_id"].as_str())
+        let durable_task_ids: std::collections::HashSet<&str> = self
+            .provider_executions()
+            .iter()
+            .map(|entry| entry.task_id.as_str())
             .collect();
         let mut runtime: Vec<ProviderRuntimeLifecycle> = self
-            .provider_handles
+            .provider_handles()
             .iter()
             .filter(|handle| !durable_task_ids.contains(handle.task_id.as_str()))
             .map(|handle| self.handle_runtime(handle))
@@ -98,7 +94,7 @@ impl AgentTaskRunRecord {
                 continue;
             }
             if self
-                .provider_handles
+                .provider_handles()
                 .iter()
                 .any(|handle| handle.task_id == task.task_id)
                 || matches!(
@@ -143,8 +139,7 @@ impl AgentTaskRunRecord {
         task: &'a AgentTaskRunTask,
     ) -> (&'a str, Option<&'a str>, Option<&'a str>) {
         match self
-            .latest_executor_evidence
-            .as_ref()
+            .latest_executor_evidence()
             .filter(|evidence| evidence.task_id == task.task_id)
         {
             Some(evidence) => (
@@ -197,35 +192,31 @@ fn provider_executions_for_task(
     record: &AgentTaskRunRecord,
     task_id: &str,
 ) -> Vec<ProviderRuntimeLifecycle> {
-    record.metadata["provider_executions"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|execution| execution["task_id"] == task_id)
-        .filter_map(|execution| {
-            let backend = execution["backend"].as_str()?.to_string();
-            let state = match execution["state"].as_str() {
-                Some("running") => ProviderRuntimeState::Running,
-                Some("succeeded") => ProviderRuntimeState::Succeeded,
-                Some("cancelled") => ProviderRuntimeState::Cancelled,
-                Some("timed_out") => ProviderRuntimeState::TimedOut,
-                Some("candidate_recoverable") => ProviderRuntimeState::Failed,
-                _ => ProviderRuntimeState::Failed,
-            };
-            Some(ProviderRuntimeLifecycle {
-                task_id: task_id.to_string(),
-                backend,
-                state,
-                stream_uri: None,
-                external_runtime_ids: Vec::new(),
-                metadata: json!({
-                    "evidence_source": "durable_provider_execution",
-                    "execution_key": execution["key"],
-                    "attempt": execution["attempt"],
-                    "model": execution["model"],
-                    "route": execution["route"],
-                }),
-            })
+    record
+        .provider_executions()
+        .iter()
+        .filter(|entry| entry.task_id == task_id)
+        .map(|entry| ProviderRuntimeLifecycle {
+            task_id: task_id.to_string(),
+            backend: entry.backend.clone(),
+            state: match entry.state {
+                ProviderExecutionState::Running => ProviderRuntimeState::Running,
+                ProviderExecutionState::Succeeded => ProviderRuntimeState::Succeeded,
+                ProviderExecutionState::Cancelled => ProviderRuntimeState::Cancelled,
+                ProviderExecutionState::TimedOut => ProviderRuntimeState::TimedOut,
+                ProviderExecutionState::CandidateRecoverable
+                | ProviderExecutionState::Failed
+                | ProviderExecutionState::AdmissionRefused => ProviderRuntimeState::Failed,
+            },
+            stream_uri: None,
+            external_runtime_ids: Vec::new(),
+            metadata: json!({
+                "evidence_source": "durable_provider_execution",
+                "execution_key": format!("{task_id}:{}", entry.attempt),
+                "attempt": entry.attempt,
+                "model": entry.model,
+                "route": entry.route,
+            }),
         })
         .collect()
 }

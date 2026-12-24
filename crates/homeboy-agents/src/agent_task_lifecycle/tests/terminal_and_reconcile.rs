@@ -49,13 +49,13 @@ fn reconcile_releases_recorded_cook_reservations_without_reading_payloads() {
         for i in 0..COOKS {
             let cook = format!("recorded-cook-{i}");
             let mut row = observations.get_run(&cook).unwrap().unwrap().metadata_json;
-            row["agent_task_run"]["metadata"]["cook_delivery"]["artifacts"]["promotion"]
+            row["agent_task_run"]["cook_delivery"]["artifacts"]["promotion"]
                 ["gate_feedback_baseline"]["current_diff"] =
                 json!(format!("{cook}: {}", "x".repeat(64 * 1024)));
             let stored = observations.update_run_metadata(&cook, row).unwrap();
             assert!(
-                stored.metadata_json["agent_task_run"]["metadata"]["cook_delivery"]["artifacts"]
-                    ["promotion"]["metadata_payload"]
+                stored.metadata_json["agent_task_run"]["cook_delivery"]["artifacts"]["promotion"]
+                    ["metadata_payload"]
                     .is_object()
             );
         }
@@ -88,8 +88,12 @@ fn reconcile_releases_recorded_cook_reservations_without_reading_payloads() {
 
         // Positive control: a payload consumer still reads and hydrates it.
         let record = store.read_record_bounded("recorded-cook-0").unwrap();
-        assert!(record.metadata["cook_delivery"]["artifacts"]["promotion"]
-            ["gate_feedback_baseline"]["current_diff"]
+        assert!(record
+            .cook_delivery()
+            .artifacts()
+            .promotion
+            .as_ref()
+            .unwrap()["gate_feedback_baseline"]["current_diff"]
             .is_string());
         assert!(payload_file_reads_for_test() > before);
     });
@@ -308,10 +312,10 @@ fn aggregate_transition_commits_record_aggregate_and_terminal_artifact_projectio
         homeboy_core::run_lifecycle_record::RunExecutionState::Succeeded
     );
     assert_eq!(persisted_aggregate, aggregate);
-    assert_eq!(
-        persisted.metadata["artifact_projection"]["status"],
-        "complete"
-    );
+    assert!(matches!(
+        persisted.terminal_evidence().artifact_projection,
+        Some(crate::agent_task_lifecycle::ArtifactProjection::Complete)
+    ));
 }
 
 #[test]
@@ -342,11 +346,11 @@ fn cancellation_routes_managed_service_cleanup_to_its_lab_owner() {
         let cancelled = cancel_run("service-runner-cancel", Some("fixture cancellation"))
             .expect("cancel routed service");
         assert_eq!(
-            cancelled.metadata["managed_service_cleanup"]["transport"],
+            cancelled.metadata()["managed_service_cleanup"]["transport"],
             "runner_command"
         );
         assert_eq!(
-            cancelled.metadata["managed_service_cleanup"]["state_ref"],
+            cancelled.metadata()["managed_service_cleanup"]["state_ref"],
             "homeboy://runner/fixture-lab/agent-task-runs/service-runner-cancel/service-supervisor/state"
         );
         assert_eq!(
@@ -557,12 +561,15 @@ fn staging_controller_cancellation_fixture(
     .expect("write rooted serving lease");
     lifecycle_store
         .advance_runner_phase(run_id, |record, write| {
-            record.metadata["lab_staging_controller_job_id"] = json!(controller_job_id);
+            record.controller_record_for_test().staging_job =
+                Some(crate::agent_task_lifecycle::LabStagingJob {
+                    job_id: controller_job_id.to_string(),
+                    runner_id: "homeboy-lab".to_string(),
+                });
             if reconcile {
                 record.runner_phase_mut(write).kind =
                     Some(crate::agent_task_lifecycle::LabRecordKind::LabOffloadControllerProxy);
-                record.metadata["provider_state"] = json!("pending");
-                record.metadata["provider_run_ids"] = json!([]);
+                record.provider_execution_mut(write).state = Some(ProviderState::Pending);
                 record.updated_at = Some("2020-01-01T00:00:00Z".into());
             }
             true
@@ -690,7 +697,6 @@ fn detached_cook_preacceptance_failure_terminalizes_attempt_proxy() {
             phase: "materializing",
             remote_workspace: None,
             source_checkout: None,
-            provider_rotation: None,
             durable_plan: Some(&plan),
         },
         &stub_lab_offload_submission,
@@ -745,7 +751,6 @@ fn failed_lab_preacceptance_reconstructs_only_authenticated_zero_execution_recov
             phase: "materializing",
             remote_workspace: None,
             source_checkout: None,
-            provider_rotation: None,
             durable_plan: Some(&plan),
         },
         &stub_lab_offload_submission,
@@ -789,12 +794,12 @@ fn failed_lab_preacceptance_reconstructs_only_authenticated_zero_execution_recov
     assert!(candidate_adoption_recovery_outcome(&wrong_phase, &plan.tasks[0]).is_none());
 
     let mut consumed_execution = record.clone();
-    consumed_execution.metadata["provider_executions"] = json!([{ "state": "succeeded" }]);
+    consumed_execution.set_provider_execution_for_test(ProviderExecutionState::Succeeded);
     assert!(candidate_adoption_recovery_outcome(&consumed_execution, &plan.tasks[0]).is_none());
 
     let mut provider_handle = record.clone();
     provider_handle
-        .provider_handles
+        .provider_handles_for_test()
         .push(AgentTaskRunProviderHandle {
             kind: Default::default(),
             task_id: "task-a".to_string(),
@@ -838,7 +843,6 @@ fn failed_lab_handoff_retry_recovers_the_materialized_user_plan() {
             phase: "materializing",
             remote_workspace: Some("pending"),
             source_checkout: None,
-            provider_rotation: None,
             durable_plan: Some(&plan),
         },
         &stub_lab_offload_submission,
@@ -885,10 +889,7 @@ fn controller_proxy_records_pre_execution_phase_progress() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let lifecycle_store =
         crate::agent_task_lifecycle::AgentTaskLifecycleStore::new(context.path_roots());
-    let source = json!({
-        "branch": "main",
-        "head": "abc123",
-    });
+    let source = SourceCheckout::at_path_for_test("/controller/repo");
     let materializing = record_lab_offload_phase_with_submission_in_store(
         &lifecycle_store,
         LabOffloadPhaseRecord {
@@ -897,7 +898,6 @@ fn controller_proxy_records_pre_execution_phase_progress() {
             phase: "materializing",
             remote_workspace: None,
             source_checkout: Some(&source),
-            provider_rotation: Some(&json!({"entries": [{"model": "openai/gpt-5.6-terra"}]})),
             durable_plan: None,
         },
         &stub_lab_offload_submission,
@@ -909,11 +909,13 @@ fn controller_proxy_records_pre_execution_phase_progress() {
         materializing.runner_phase().phase.as_deref(),
         Some("materializing")
     );
-    assert_eq!(materializing.metadata["provider_state"], "pending");
-    assert_eq!(materializing.metadata["source_checkout"]["head"], "abc123");
     assert_eq!(
-        materializing.metadata["provider_rotation"]["entries"][0]["model"],
-        "openai/gpt-5.6-terra"
+        materializing.provider_execution().state,
+        Some(ProviderState::Pending)
+    );
+    assert_eq!(
+        materializing.materialization().source_checkout.as_ref(),
+        Some(&source)
     );
     assert!(materializing.runner_job_id().is_none());
 
@@ -925,7 +927,6 @@ fn controller_proxy_records_pre_execution_phase_progress() {
             phase: "hydrating",
             remote_workspace: Some("/runner/workspace/repo"),
             source_checkout: Some(&source),
-            provider_rotation: None,
             durable_plan: None,
         },
         &stub_lab_offload_submission,
@@ -946,7 +947,10 @@ fn controller_proxy_records_pre_execution_phase_progress() {
     .expect("status resolves during setup")
     .record;
     assert_eq!(loaded.runner_phase().phase.as_deref(), Some("hydrating"));
-    assert_eq!(loaded.metadata["provider_state"], "pending");
+    assert_eq!(
+        loaded.provider_execution().state,
+        Some(ProviderState::Pending)
+    );
     let report = lifecycle_store
         .open_observation_initialized()
         .unwrap()
@@ -956,7 +960,7 @@ fn controller_proxy_records_pre_execution_phase_progress() {
         .spans
         .iter()
         .any(|span| span.id == "stage.lab.materializing"));
-    assert!(loaded.metadata.get("phase_history").is_none());
+    assert!(loaded.metadata().get("phase_history").is_none());
     assert!(loaded.runner_phase().phase_started_at.is_some());
 }
 
@@ -975,7 +979,6 @@ fn long_pre_submission_setup_survives_reconciliation_and_terminal_phase_writes_a
             phase: "materializing",
             remote_workspace: None,
             source_checkout: None,
-            provider_rotation: None,
             durable_plan: Some(&plan),
         },
         &stub_lab_offload_submission,
@@ -985,7 +988,6 @@ fn long_pre_submission_setup_survives_reconciliation_and_terminal_phase_writes_a
     // A setup phase may run longer than the handoff lease because no complete
     // request has crossed the durable submission boundary yet.
     assert!(materializing.lab_handoff().is_none());
-    assert!(materializing.metadata.get("handoff_acceptance").is_none());
     let hydrating = record_lab_offload_phase_with_submission_in_store(
         &lifecycle_store,
         LabOffloadPhaseRecord {
@@ -994,7 +996,6 @@ fn long_pre_submission_setup_survives_reconciliation_and_terminal_phase_writes_a
             phase: "hydrating",
             remote_workspace: Some("/runner/workspace/homeboy"),
             source_checkout: None,
-            provider_rotation: None,
             durable_plan: Some(&plan),
         },
         &stub_lab_offload_submission,
@@ -1017,7 +1018,6 @@ fn long_pre_submission_setup_survives_reconciliation_and_terminal_phase_writes_a
             phase: "provider_dispatch",
             remote_workspace: Some("/runner/workspace/homeboy"),
             source_checkout: None,
-            provider_rotation: None,
             durable_plan: Some(&plan),
         },
         &stub_lab_offload_submission,
@@ -1025,10 +1025,6 @@ fn long_pre_submission_setup_survives_reconciliation_and_terminal_phase_writes_a
     .expect("terminal phase write is a no-op");
     assert_eq!(after_terminal_phase, cancelled);
     assert!(after_terminal_phase.lab_handoff().is_none());
-    assert!(after_terminal_phase
-        .metadata
-        .get("handoff_acceptance")
-        .is_none());
 }
 
 #[test]
@@ -1113,29 +1109,35 @@ fn queued_runner_child_reports_fifo_capacity_ownership_before_its_claim() {
         record.runner_phase().phase.as_deref(),
         Some("waiting_for_capacity")
     );
-    assert_eq!(record.metadata["provider_state"], "queued");
+    let execution = record.provider_execution();
+    assert_eq!(execution.state, Some(ProviderState::Queued));
+    assert_eq!(execution.runner_job_last_seen_at, record.updated_at);
     assert_eq!(
-        record.metadata["runner_queue"],
-        json!({
-            "owner_runner_id": "homeboy-lab",
-            "ordering": "fifo",
-            "dispatch_eligibility": "runner_capacity_lease",
-            "state": "waiting_for_capacity",
+        execution.runner_queue,
+        Some(RunnerQueue {
+            state: RunnerQueueState::WaitingForCapacity,
+            owner_runner_id: Some("homeboy-lab".to_string()),
         })
     );
+    assert!(record.waiting_for_runner_capacity());
 
     snapshot.job.status = homeboy_core::api_jobs::JobStatus::Running;
     reconcile_runner_job_snapshot_in_store(&lifecycle_store, &mut record, &snapshot)
         .expect("claim reconciliation");
     assert_eq!(record.runner_phase().phase.as_deref(), Some("executing"));
-    assert_eq!(record.metadata["runner_queue"]["state"], "claimed");
+    assert_eq!(
+        record.provider_execution().state,
+        Some(ProviderState::Active)
+    );
+    assert!(!record.waiting_for_runner_capacity());
 }
 
+/// An accepted handoff names one run and one job. A snapshot naming another is
+/// refused before anything is written, whatever else the snapshot proves.
 #[test]
-fn terminal_child_projection_rejects_mismatched_persisted_run_identity() {
+fn runner_snapshot_of_another_job_or_run_is_refused_without_mutation() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
-    let lifecycle_store =
-        crate::agent_task_lifecycle::AgentTaskLifecycleStore::new(context.path_roots());
+    let lifecycle_store = AgentTaskLifecycleStore::new(context.path_roots());
     let command = vec!["homeboy".to_string(), "agent-task".to_string()];
     let mut record = record_detached_lab_run_in_store(
         &lifecycle_store,
@@ -1147,17 +1149,70 @@ fn terminal_child_projection_rejects_mismatched_persisted_run_identity() {
             remote_command: &command,
         },
     )
-    .expect("running proxy");
+    .expect("accepted detached handoff");
     let before = record.clone();
-    let mut snapshot = terminal_child_snapshot(&succeeded_aggregate(&test_plan()));
-    snapshot.events[0].data.as_mut().expect("event data")["identity"]["persisted_run_id"] =
-        json!("another-controller-run");
 
-    let error = reconcile_runner_job_snapshot_in_store(&lifecycle_store, &mut record, &snapshot)
-        .expect_err("mismatched child must be rejected");
-    assert_eq!(error.code, ErrorCode::ValidationInvalidArgument);
-    assert_eq!(record, before);
-    assert!(lifecycle_store.read_aggregate(&record.run_id).is_err());
+    let another_job =
+        uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000999").expect("job id");
+    let mut running_job = terminal_child_snapshot(&succeeded_aggregate(&test_plan()));
+    running_job.job.id = another_job;
+    running_job.job.status = homeboy_core::api_jobs::JobStatus::Running;
+    running_job.job.target_runner_id = Some("homeboy-lab".to_string());
+    running_job.events.clear();
+    let mut cancelled_job = pre_provider_cancellation_snapshot();
+    cancelled_job.job.id = another_job;
+    for event in &mut cancelled_job.events {
+        event.job_id = another_job;
+    }
+    let mut child_of_another_run = terminal_child_snapshot(&succeeded_aggregate(&test_plan()));
+    child_of_another_run.events[0]
+        .data
+        .as_mut()
+        .expect("event data")["identity"]["persisted_run_id"] = json!("another-controller-run");
+
+    for (name, snapshot, field) in [
+        ("another running job", running_job, "runner_job_id"),
+        (
+            "another job cancelled before its provider",
+            cancelled_job,
+            "runner_job_id",
+        ),
+        (
+            "terminal child of another run",
+            child_of_another_run,
+            "runner_lifecycle_identity",
+        ),
+    ] {
+        let error = match reconcile_runner_job_snapshot_in_store(
+            &lifecycle_store,
+            &mut record,
+            &snapshot,
+        ) {
+            Ok(()) => panic!("{name}: snapshot must be refused"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, ErrorCode::ValidationInvalidArgument, "{name}");
+        assert_eq!(error.details["field"], field, "{name}");
+        if field == "runner_job_id" {
+            assert!(
+                error.message.contains("does not match controller job"),
+                "{name}: {}",
+                error.message
+            );
+        }
+        assert_eq!(record, before, "{name}");
+        assert_eq!(
+            lifecycle_store
+                .read_record(&record.run_id)
+                .expect("stored run"),
+            before,
+            "{name}"
+        );
+        assert!(
+            lifecycle_store.read_aggregate(&record.run_id).is_err(),
+            "{name}"
+        );
+    }
 }
 
 #[test]
@@ -1653,7 +1708,10 @@ fn status_recovers_evicted_terminal_runner_job_from_durable_observation_once() {
             json!(run_id);
         rewrite_record_for_test(run_id, |record| {
             record.set_runner_status_for_test(snapshot.job.status);
-            record.observe_runner_job_events(&snapshot.events);
+            record.observe_runner_job_events(
+                &crate::agent_task_lifecycle::SealedWrite::for_test(),
+                &snapshot.events,
+            );
         })
         .expect("persist terminal daemon observation before controller restart");
 
@@ -1715,7 +1773,10 @@ fn lifecycle_runner_projection_compacts_remote_result_after_crash_recovery() {
         result.data = Some(json!({"stdout": stdout, "exit_code": 0, "status": "succeeded"}));
         rewrite_record_for_test(run_id, |record| {
             record.set_runner_status_for_test(snapshot.job.status);
-            record.observe_runner_job_events(std::slice::from_ref(&result));
+            record.observe_runner_job_events(
+                &crate::agent_task_lifecycle::SealedWrite::for_test(),
+                std::slice::from_ref(&result),
+            );
         })
         .expect("persist terminal result before aggregate projection");
 
@@ -1850,7 +1911,7 @@ fn verified_pre_provider_runner_cancellation_terminalizes_and_replays_idempotent
             .event_count,
         snapshot.events.len()
     );
-    assert!(record.metadata.get("runner_job_events").is_none());
+    assert!(record.metadata().get("runner_job_events").is_none());
     assert_eq!(
         record.cancellation().unwrap().provenance.as_ref().unwrap()["cause"],
         "pre_provider_cancellation"
@@ -1907,14 +1968,14 @@ fn stale_snapshot_pre_provider_cancellation_cannot_overwrite_a_concurrent_termin
 
     // Another writer terminalizes the run after the reconciler's read.
     lifecycle_store
-        .mutate_record(run_id, |record| {
-            record.metadata["cook_controller_failure"] =
-                json!({ "reason": "concurrent writer: controller failure" });
+        .rewrite_record_for_test(run_id, |record| {
+            record.controller_record_for_test().failure =
+                Some(crate::agent_task_lifecycle::CookControllerFailure::new(
+                    json!({ "reason": "concurrent writer: controller failure" }),
+                ));
             set_run_state(record, RunExecutionState::Failed);
-            true
         })
-        .expect("concurrent terminal write")
-        .expect("concurrent writer wrote");
+        .expect("concurrent terminal write");
 
     reconcile_runner_job_snapshot_in_store(
         &lifecycle_store,
@@ -1930,7 +1991,7 @@ fn stale_snapshot_pre_provider_cancellation_cannot_overwrite_a_concurrent_termin
         "lost update: a stale runner snapshot replaced the concurrent terminal state"
     );
     assert_eq!(
-        stored.metadata["cook_controller_failure"]["reason"],
+        stored.controller_failure().unwrap().diagnostic["reason"],
         "concurrent writer: controller failure",
         "lost update: the concurrent terminal evidence was erased"
     );
@@ -1946,36 +2007,6 @@ fn stale_snapshot_pre_provider_cancellation_cannot_overwrite_a_concurrent_termin
         stale, stored,
         "the caller adopts the stored terminal record instead of its stale copy"
     );
-}
-
-#[test]
-fn pre_provider_cancellation_rejects_mismatched_job_without_mutating_record() {
-    let context = homeboy_core::test_support::HermeticTestContext::new();
-    let lifecycle_store = AgentTaskLifecycleStore::new(context.path_roots());
-    let command = vec!["homeboy".to_string(), "agent-task".to_string()];
-    let mut record = record_detached_lab_run_in_store(
-        &lifecycle_store,
-        DetachedLabRunRecord {
-            run_id: "cook-14599-mismatched-job",
-            runner_id: "homeboy-lab",
-            runner_job_id: "00000000-0000-0000-0000-000000000123",
-            remote_workspace: "/runner/workspace/homeboy",
-            remote_command: &command,
-        },
-    )
-    .expect("accepted detached handoff");
-    let before = record.clone();
-    let mut snapshot = pre_provider_cancellation_snapshot();
-    snapshot.job.id =
-        uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000999").expect("job id");
-    for event in &mut snapshot.events {
-        event.job_id = snapshot.job.id;
-    }
-
-    reconcile_runner_job_snapshot_in_store(&lifecycle_store, &mut record, &snapshot)
-        .expect_err("mismatched job is rejected");
-    assert_eq!(record, before);
-    assert!(lifecycle_store.read_aggregate(&record.run_id).is_err());
 }
 
 /// A cancellation snapshot that does not prove the provider never started
@@ -2164,15 +2195,17 @@ fn typed_runner_failure_preserves_existing_provider_progress() {
         },
     )
     .expect("accepted detached handoff");
-    record.provider_handles.push(AgentTaskRunProviderHandle {
-        kind: Default::default(),
-        task_id: "task-a".to_string(),
-        backend: "test".to_string(),
-        provider_run_id: "provider-already-started".to_string(),
-        stream_uri: None,
-        state: Some(ControlPlaneState::Running),
-        metadata: Value::Null,
-    });
+    record
+        .provider_handles_for_test()
+        .push(AgentTaskRunProviderHandle {
+            kind: Default::default(),
+            task_id: "task-a".to_string(),
+            backend: "test".to_string(),
+            provider_run_id: "provider-already-started".to_string(),
+            stream_uri: None,
+            state: Some(ControlPlaneState::Running),
+            metadata: Value::Null,
+        });
     lifecycle_store
         .write_record(&record)
         .expect("provider progress is durable");
@@ -2184,10 +2217,10 @@ fn typed_runner_failure_preserves_existing_provider_progress() {
 
     assert_eq!(record.state(), RunExecutionState::Running);
     assert_eq!(
-        record.provider_handles[0].provider_run_id,
+        record.provider_handles()[0].provider_run_id,
         "provider-already-started"
     );
-    assert_eq!(record.metadata["candidate_preserved"], true);
+    assert!(record.candidate_acceptance().candidate_preserved);
     assert!(matches!(
         record.runner_synchronization(),
         Some(RunnerSynchronization::CandidatePreserved { .. })
@@ -2202,10 +2235,10 @@ fn typed_runner_failure_preserves_existing_provider_progress() {
         .expect("repeated transport failure is a no-op");
     assert_eq!(record.state(), RunExecutionState::Running);
     assert_eq!(
-        record.provider_handles[0].provider_run_id,
+        record.provider_handles()[0].provider_run_id,
         "provider-already-started"
     );
-    assert_eq!(record.metadata["candidate_preserved"], true);
+    assert!(record.candidate_acceptance().candidate_preserved);
     assert_eq!(
         record.runner_synchronization(),
         Some(RunnerSynchronization::CandidatePreserved { error_sequence: 7 })
@@ -2230,7 +2263,10 @@ fn restart_recovers_persisted_typed_runner_failure_before_live_reconciliation() 
             typed_pre_provider_runner_failure_snapshot(homeboy_core::api_jobs::JobStatus::Queued);
         rewrite_record_for_test(run_id, |record| {
             record.set_runner_status_for_test(snapshot.job.status);
-            record.observe_runner_job_events(&snapshot.events);
+            record.observe_runner_job_events(
+                &crate::agent_task_lifecycle::SealedWrite::for_test(),
+                &snapshot.events,
+            );
             record.runner_phase_for_test().phase = Some("provider_start".into());
         })
         .expect("persist contradictory pre-restart observation");
@@ -2590,7 +2626,10 @@ fn finished_lab_cook_attempt_fits_metadata_budget() {
         }));
         rewrite_record_for_test(run_id, |record| {
             record.set_runner_status_for_test(homeboy_core::api_jobs::JobStatus::Succeeded);
-            record.observe_runner_job_events(&snapshot.events);
+            record.observe_runner_job_events(
+                &crate::agent_task_lifecycle::SealedWrite::for_test(),
+                &snapshot.events,
+            );
         })
         .expect("persist historical daemon events");
         let _provider = RunnerContinuationTestGuard::install(Box::new(TerminalSnapshotProvider {
@@ -2644,7 +2683,7 @@ fn finished_lab_cook_attempt_fits_metadata_budget() {
             crate::orchestration::review_from_current_environment(run_id, &Default::default())
                 .expect("review imported runner evidence");
         let rendered_finalization =
-            &review.evidence["record"]["metadata"]["cook_delivery"]["artifacts"]["finalization"];
+            &review.evidence["record"]["cook_delivery"]["artifacts"]["finalization"];
         assert_eq!(
             rendered_finalization["normalized_gate_results"],
             expected_gates
@@ -2751,7 +2790,6 @@ fn finished_lab_cook_attempt_fits_metadata_budget() {
                 phase: "materializing",
                 remote_workspace: Some("pending"),
                 source_checkout: None,
-                provider_rotation: None,
                 durable_plan: Some(&plan),
             },
             &stub_lab_offload_submission,
@@ -2853,20 +2891,27 @@ fn terminal_transport_recovery_accepts_a_verified_older_controller_pin() {
         let pinned = temporary.path().join("older-homeboy");
         let identity = "homeboy verified-older-controller";
         let digest = fake_controller_artifact(&pinned, identity, "older controller");
-        record.metadata[homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY]
-            ["originating"]["build_identity"] = json!(identity);
-        record.metadata[homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY]
-            ["current"] = json!(identity);
-        record.metadata[homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY]
-            ["executed"] = json!(identity);
-        record.metadata[homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY]
-            ["requested"] = json!(identity);
-        record.metadata[homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY]
-            ["originating"]["executable"] = json!(&pinned);
-        record.metadata[homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY]
-            ["originating"]["pinned_executable"] = json!(&pinned);
-        record.metadata[homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY]
-            ["originating"]["sha256"] = json!(digest);
+        record.metadata_for_test()
+            [homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY]["originating"]
+            ["build_identity"] = json!(identity);
+        record.metadata_for_test()
+            [homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY]["current"] =
+            json!(identity);
+        record.metadata_for_test()
+            [homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY]["executed"] =
+            json!(identity);
+        record.metadata_for_test()
+            [homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY]["requested"] =
+            json!(identity);
+        record.metadata_for_test()
+            [homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY]["originating"]
+            ["executable"] = json!(&pinned);
+        record.metadata_for_test()
+            [homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY]["originating"]
+            ["pinned_executable"] = json!(&pinned);
+        record.metadata_for_test()
+            [homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY]["originating"]
+            ["sha256"] = json!(digest);
         test_lifecycle_store()
             .write_record(&record)
             .expect("older controller projection");
@@ -2891,7 +2936,10 @@ fn terminal_transport_recovery_accepts_a_verified_older_controller_pin() {
         }));
         rewrite_record_for_test(run_id, |record| {
             record.set_runner_status_for_test(homeboy_core::api_jobs::JobStatus::Succeeded);
-            record.observe_runner_job_events(&snapshot.events);
+            record.observe_runner_job_events(
+                &crate::agent_task_lifecycle::SealedWrite::for_test(),
+                &snapshot.events,
+            );
         })
         .expect("persist older controller daemon events");
         let _provider = RunnerContinuationTestGuard::install(Box::new(TerminalSnapshotProvider {
@@ -3274,10 +3322,8 @@ fn timed_out_recoverable_lab_candidate_hydrates_a_pathless_patch_idempotently() 
         // but without a controller projection or record-level runner identity.
         let mut legacy = store::read_record("detached-run").expect("legacy record");
         legacy.set_runner_binding_for_test(None, None);
-        legacy.ensure_metadata_object().insert(
-            "artifact_projection".to_string(),
-            json!({ "status": "complete" }),
-        );
+        legacy.terminal_evidence_for_test().artifact_projection =
+            Some(ArtifactProjection::Complete);
         test_lifecycle_store()
             .write_record(&legacy)
             .expect("persist legacy record");
@@ -3295,7 +3341,10 @@ fn timed_out_recoverable_lab_candidate_hydrates_a_pathless_patch_idempotently() 
         let record = reconcile_status("detached-run").expect("status");
         assert_eq!(record.state(), RunExecutionState::CandidateRecoverable);
         assert_eq!(record.runner_id().unwrap_or_default(), "local");
-        assert_eq!(record.metadata["artifact_projection"]["status"], "complete");
+        assert!(matches!(
+            record.terminal_evidence().artifact_projection,
+            Some(crate::agent_task_lifecycle::ArtifactProjection::Complete)
+        ));
         assert_eq!(
             terminal_artifact_projection_readiness_in_store(
                 &test_lifecycle_store(),
@@ -3399,7 +3448,7 @@ fn timed_out_gate_retains_start_of_log() {
             let run = lifecycle
                 .record_promotion(run_id, json!({"deterministic_gates": [report]}))
                 .expect("promotion recorded");
-            let log_ref = run.metadata["cook_delivery"]["artifacts"]["promotion"]
+            let log_ref = run.cook_delivery().artifacts().promotion.as_ref().unwrap()
                 ["deterministic_gates"][0]["log_artifact_ref"]
                 .as_str()
                 .expect("retained log reference");
@@ -3458,7 +3507,7 @@ fn gate_log_survives_reclaimed_inherited_temp_root() {
                 }]}),
             )
             .expect("gate log recorded without the inherited temp root");
-        let log_ref = run.metadata["cook_delivery"]["artifacts"]["promotion"]
+        let log_ref = run.cook_delivery().artifacts().promotion.as_ref().unwrap()
             ["deterministic_gates"][0]["log_artifact_ref"]
             .as_str()
             .expect("retained log reference");
@@ -3517,20 +3566,19 @@ fn record_promotion_persists_latest_event_on_run_metadata() {
     .record;
 
     assert_eq!(
-        updated.metadata["cook_delivery"]["artifacts"]["promotion"],
-        promotion
+        updated.cook_delivery().artifacts().promotion,
+        Some(promotion)
     );
     assert_eq!(
-        loaded.metadata["cook_delivery"]["artifacts"]["promotion"]["candidate_sha"],
+        loaded
+            .cook_delivery()
+            .artifacts()
+            .promotion
+            .as_ref()
+            .unwrap()["candidate_sha"],
         "candidate"
     );
-    assert_eq!(
-        loaded.metadata["cook_delivery"]["artifacts"]["promotions"]
-            .as_array()
-            .expect("events")
-            .len(),
-        1
-    );
+    assert_eq!(loaded.cook_delivery().artifacts().promotions.len(), 1);
 }
 
 #[test]
@@ -3546,7 +3594,7 @@ fn acceptance_is_created_after_green_promotion_and_persists_verifier_provenance(
         .submit_plan_with_runtime_admission(&plan, "acceptance-lifecycle", |_| Ok(json!({})))
         .expect("submitted");
     assert!(
-        submitted.acceptance.is_none(),
+        submitted.acceptance().is_none(),
         "submission is not acceptance-ready"
     );
 
@@ -3564,7 +3612,7 @@ fn acceptance_is_created_after_green_promotion_and_persists_verifier_provenance(
         before_gates.state(),
         RunExecutionState::CandidateRecoverable
     );
-    assert!(before_gates.acceptance.is_none());
+    assert!(before_gates.acceptance().is_none());
 
     let pending = record_promotion_in_store(
         &lifecycle_store,
@@ -3573,7 +3621,7 @@ fn acceptance_is_created_after_green_promotion_and_persists_verifier_provenance(
     )
     .expect("applied promotion recorded");
     assert_eq!(
-        pending.acceptance.expect("acceptance pending").verdict,
+        pending.acceptance().expect("acceptance pending").verdict,
         AgentTaskAcceptanceVerdict::Pending
     );
 
@@ -3586,11 +3634,12 @@ fn acceptance_is_created_after_green_promotion_and_persists_verifier_provenance(
         "fixture-token".to_string(),
     )
     .expect("acceptance recorded");
-    let acceptance = accepted.acceptance.expect("acceptance record");
+    let acceptance = accepted.acceptance().expect("acceptance record");
     assert_eq!(acceptance.verdict, AgentTaskAcceptanceVerdict::Accepted);
     assert_eq!(
         acceptance
             .verifier
+            .as_ref()
             .expect("verifier provenance")
             .configuration,
         "policy-revision-7"
@@ -3615,7 +3664,7 @@ fn acceptance_is_created_after_green_promotion_and_persists_verifier_provenance(
     )
     .expect("durable restart evidence")
     .record;
-    let restarted = restarted.acceptance.expect("durable acceptance");
+    let restarted = restarted.acceptance().expect("durable acceptance");
     assert_eq!(restarted.signature.as_deref(), Some("fixture-signature"));
     assert_eq!(restarted.key_id.as_deref(), Some("fixture-key"));
 
@@ -3627,7 +3676,7 @@ fn acceptance_is_created_after_green_promotion_and_persists_verifier_provenance(
         "fixture-token".to_string(),
     )
     .expect("idempotent acceptance replay");
-    assert!(replay.acceptance.expect("acceptance").history.is_empty());
+    assert!(replay.acceptance().expect("acceptance").history.is_empty());
 
     let invalidated = record_promotion_in_store(
         &lifecycle_store,
@@ -3635,7 +3684,7 @@ fn acceptance_is_created_after_green_promotion_and_persists_verifier_provenance(
         applied_acceptance_promotion("candidate-b", "base-a"),
     )
     .expect("changed candidate recorded");
-    let acceptance = invalidated.acceptance.expect("invalidated acceptance");
+    let acceptance = invalidated.acceptance().expect("invalidated acceptance");
     assert_eq!(acceptance.verdict, AgentTaskAcceptanceVerdict::Pending);
     assert_eq!(acceptance.candidate.head, "candidate-b");
     assert_eq!(acceptance.history.len(), 1);
@@ -3682,7 +3731,8 @@ fn acceptance_rejects_a_promotion_that_changes_during_authority_verification() {
     )
     .expect("durable status")
     .record
-    .acceptance
+    .acceptance()
+    .cloned()
     .expect("acceptance record");
     assert_eq!(acceptance.verdict, AgentTaskAcceptanceVerdict::Pending);
     assert_eq!(acceptance.candidate.head, "candidate-b");
@@ -3719,11 +3769,7 @@ fn rejection_allows_one_repair_and_restart_revalidates_before_finalization() {
     )
     .expect("rejection recorded");
     assert_eq!(
-        rejected
-            .acceptance
-            .as_ref()
-            .expect("acceptance")
-            .repair_attempts,
+        rejected.acceptance().expect("acceptance").repair_attempts,
         1
     );
 
@@ -3732,7 +3778,6 @@ fn rejection_allows_one_repair_and_restart_revalidates_before_finalization() {
             Ok(json!({}))
         })
         .expect("one rejection repair is available");
-    assert_eq!(repair.metadata["acceptance_repair_lineage"]["count"], 1);
     let persisted_repair_plan =
         load_plan_in_store(&lifecycle_store, &repair.run_id).expect("restart loads repair plan");
     assert!(persisted_repair_plan.tasks[0]
@@ -3743,7 +3788,11 @@ fn rejection_allows_one_repair_and_restart_revalidates_before_finalization() {
         "Handle the reviewer concern."
     );
     assert_eq!(
-        rejected.metadata["acceptance_repair"]["feedback"], "Handle the reviewer concern.",
+        rejected
+            .acceptance()
+            .expect("acceptance")
+            .rejection_feedback(),
+        Some("Handle the reviewer concern."),
         "reviewer feedback remains durable for the Cook repair planner"
     );
     let error = retry_with_runtime_admission_in_store(
@@ -3771,7 +3820,7 @@ fn rejection_allows_one_repair_and_restart_revalidates_before_finalization() {
         "fixture-token".to_string(),
     )
     .expect("acceptance recorded");
-    let acceptance = accepted.acceptance.expect("acceptance");
+    let acceptance = accepted.acceptance().cloned().expect("acceptance");
     let attestation = acceptance
         .attestation
         .as_ref()
@@ -3830,7 +3879,7 @@ fn acceptance_invalidates_a_dirty_candidate_replacement_at_the_same_head() {
         ),
     )
     .expect("dirty replacement recorded");
-    let acceptance = replaced.acceptance.expect("acceptance record");
+    let acceptance = replaced.acceptance().expect("acceptance record");
     assert_eq!(acceptance.verdict, AgentTaskAcceptanceVerdict::Pending);
     assert_eq!(acceptance.candidate.head, "unchanged-head");
     assert_eq!(acceptance.candidate.tree, "dirty-replacement-tree");
@@ -3935,10 +3984,12 @@ fn aggregate_only_remote_dispatch_failure_preserves_lab_outcome_details() {
         assert_eq!(loaded.tasks[0].task_id, "cook-conductor");
         assert_eq!(loaded.tasks[0].state(), ControlPlaneState::Failed);
         assert_eq!(loaded.tasks[0].backend, "fixture.agent-task-executor");
-        assert_eq!(loaded.provider_handles.len(), 1);
-        assert_eq!(loaded.provider_handles[0].provider_run_id, "provider-run-1");
+        assert_eq!(loaded.provider_handles().len(), 1);
+        assert_eq!(
+            loaded.provider_handles()[0].provider_run_id,
+            "provider-run-1"
+        );
         assert_eq!(loaded.remote_run_id().unwrap_or_default(), "remote-run");
-        assert_eq!(loaded.metadata["remote_plan_path"], "remote-plan");
         assert!(
             log.events.iter().any(|event| event.data["message"].as_str()
                 == Some("Remote provider agent task failed.")),
@@ -3980,8 +4031,7 @@ fn completed_generic_executor_outcome_preserves_runtime_evidence_without_provide
             .next()
             .expect("canonical executor runtime evidence");
 
-        assert!(record.provider_handles.is_empty());
-        assert_eq!(record.metadata["provider_run_ids"], json!([]));
+        assert!(record.provider_handles().is_empty());
         assert_eq!(runtime.backend, "pi");
         assert_eq!(runtime.state, ProviderRuntimeState::Succeeded);
         // The task keeps what was requested; the runtime names what ran.
@@ -3996,7 +4046,7 @@ fn completed_generic_executor_outcome_preserves_runtime_evidence_without_provide
             "openai/gpt-5.6-terra"
         );
         assert!(record
-            .metadata
+            .metadata()
             .get("automatic_artifact_retention")
             .is_none());
     });
@@ -4138,9 +4188,8 @@ fn runner_cancellation_is_stored_and_every_read_agrees_without_writing() {
     running_run(&store, run_id);
     // The runner's job is gone; no read may need it.
     store
-        .mutate_record(run_id, |record| {
+        .rewrite_record_for_test(run_id, |record| {
             record.set_runner_binding_for_test(Some("missing-runner"), Some("pruned-job"));
-            true
         })
         .unwrap();
     assert_eq!(
@@ -4228,8 +4277,8 @@ fn append_runner_progress_events(store: &AgentTaskLifecycleStore, run_id: &str, 
         })
         .collect::<Vec<_>>();
     store
-        .mutate_record(run_id, |record| {
-            record.observe_runner_job_events(&events);
+        .advance_runner_phase(run_id, |record, write| {
+            record.observe_runner_job_events(write, &events);
             true
         })
         .expect("runner progress events appended");
@@ -4354,12 +4403,12 @@ fn cancel_run_reclaims_stale_running_record() {
 
     assert_eq!(cancelled.state(), RunExecutionState::Cancelled);
     assert_eq!(cancelled.tasks[0].state(), ControlPlaneState::Cancelled);
-    assert_eq!(cancelled.metadata["cancelled_stale_running"], json!(true));
+    assert!(cancelled.terminal_evidence().cancelled_stale_running);
     assert_eq!(
-        cancelled.metadata["provider_executions"][0]["state"],
-        json!("cancelled")
+        cancelled.provider_executions()[0].state,
+        ProviderExecutionState::Cancelled
     );
-    assert!(cancelled.metadata["provider_executions"][0]["finished_at"].is_string());
+    assert!(cancelled.provider_executions()[0].finished_at.is_some());
     assert!(!cancelled.is_stale_running());
     let recovery = cancelled
         .cancellation()
@@ -4405,10 +4454,10 @@ fn replaying_cancel_repairs_stale_provider_execution() {
 
     assert_eq!(repaired.state(), RunExecutionState::Cancelled);
     assert_eq!(
-        repaired.metadata["provider_executions"][0]["state"],
-        "cancelled"
+        repaired.provider_executions()[0].state,
+        ProviderExecutionState::Cancelled
     );
-    assert!(repaired.metadata["provider_executions"][0]["finished_at"].is_string());
+    assert!(repaired.provider_executions()[0].finished_at.is_some());
 }
 
 #[test]
@@ -4478,8 +4527,8 @@ fn replaying_cancel_recovers_stale_released_and_orphaned_scratch_before_bounded_
 
         let repaired = cancel_run(run_id, None).expect("replayed cancellation");
         assert_eq!(
-            repaired.metadata["provider_executions"][0]["state"],
-            "cancelled"
+            repaired.provider_executions()[0].state,
+            ProviderExecutionState::Cancelled
         );
 
         let preview = crate::controller_scratch::cleanup(
@@ -4576,16 +4625,13 @@ fn local_provider_reservation_persists_reusable_owner_identity_before_execution(
         .expect("provider owner");
     assert_eq!(owner.pid(), Some(std::process::id()));
     assert!(owner.process_owner().unwrap().start_identity.is_some());
-    let execution = &record.metadata["provider_executions"][0];
+    let execution = &record.provider_executions()[0];
+    assert_eq!(execution.owner_identity, "owner-identity:task-a:1");
     assert_eq!(
-        execution["owner_identity"],
-        json!("owner-identity:task-a:1")
+        execution.execution_identity,
+        "owner-identity:task-a:1:execution"
     );
-    assert_eq!(
-        execution["execution_identity"],
-        json!("owner-identity:task-a:1:execution")
-    );
-    assert_eq!(execution["state"], json!("running"));
+    assert!(execution.is_running());
 }
 
 #[test]
@@ -4606,7 +4652,7 @@ fn status_does_not_terminalize_a_live_owner_after_provider_success() {
             "owner-live-late-import",
             "task-a",
             1,
-            "succeeded",
+            ProviderExecutionState::Succeeded,
         )
         .expect("provider success recorded");
 
@@ -4615,10 +4661,6 @@ fn status_does_not_terminalize_a_live_owner_after_provider_success() {
             let record =
                 reconcile_status("owner-live-late-import").expect("status before aggregate import");
             assert_eq!(record.state(), RunExecutionState::Running);
-            assert_eq!(
-                record.metadata["provider_executions"][0]["owner_state"],
-                json!("live")
-            );
         }
     });
 }
@@ -4637,20 +4679,12 @@ fn legacy_provider_reservation_without_owner_proof_remains_joinable() {
         )
         .expect("reserved");
         rewrite_record_for_test("owner-legacy", |record| {
-            let execution = record.metadata["provider_executions"][0]
-                .as_object_mut()
-                .expect("provider execution object");
-            execution.remove("owner_identity");
             record.release_run_owner(&SealedWrite::for_test(), RunOwnerRole::Provider);
         })
         .expect("legacy reservation fixture");
 
         let record = reconcile_status("owner-legacy").expect("legacy status");
         assert_eq!(record.state(), RunExecutionState::Running);
-        assert_eq!(
-            record.metadata["provider_executions"][0]["owner_state"],
-            json!("unverifiable")
-        );
     });
 }
 
@@ -4680,10 +4714,6 @@ fn pid_starttime_mismatch_reclaims_a_reused_provider_pid_without_signalling_it()
 
         let record = reconcile_status("owner-pid-reused").expect("reconcile PID reuse");
         assert_eq!(record.state(), RunExecutionState::Failed);
-        assert_eq!(
-            record.metadata["provider_executions"][0]["owner_state"],
-            json!("identity_mismatch")
-        );
         assert!(homeboy_engine_primitives::command::process_is_running(
             std::process::id()
         ));
@@ -4713,16 +4743,30 @@ fn interrupted_owner_without_provider_execution_reports_before_provider_start() 
         assert_eq!(failed.state(), RunExecutionState::Failed);
         assert_eq!(failed.provider_executions_consumed(), json!(0));
         assert_eq!(
-            failed.metadata["stop_reason"],
-            json!("local Cook observer was interrupted before the provider started; no work was produced")
+            failed
+                .terminal_evidence()
+                .interrupted_owner
+                .as_ref()
+                .expect("interrupted owner")
+                .stop_reason,
+            "local Cook observer was interrupted before the provider started; no work was produced"
         );
         assert_eq!(
-            failed.metadata["interrupted_owner"]["cause"],
-            json!("observer_interrupted_before_provider_execution")
+            failed
+                .terminal_evidence()
+                .interrupted_owner
+                .as_ref()
+                .expect("interrupted owner")
+                .cause,
+            "observer_interrupted_before_provider_execution"
         );
-        assert_eq!(
-            failed.metadata["interrupted_owner"]["provider_budget_consumed"],
-            json!(false)
+        assert!(
+            !failed
+                .terminal_evidence()
+                .interrupted_owner
+                .as_ref()
+                .expect("interrupted owner")
+                .provider_budget_consumed
         );
     });
 }
@@ -4767,29 +4811,42 @@ fn dead_local_provider_owner_terminalizes_running_reservation_once() {
             .and_then(|c| c.reason.as_ref())
             .is_none());
         assert_eq!(
-            replay.metadata["provider_executions"][0]["state"],
-            json!("failed")
+            replay.provider_executions()[0].state,
+            ProviderExecutionState::Failed
         );
         assert_eq!(
-            replay.metadata["local_provider_ownership"]["state"],
-            json!("owner_dead")
+            replay
+                .provider_execution()
+                .local_ownership
+                .as_ref()
+                .map(|ownership| ownership.state),
+            Some(LocalProviderOwnershipState::OwnerDead)
         );
         assert_eq!(
-            replay.metadata["stop_reason"],
-            json!("local Cook observer was interrupted during provider execution")
-        );
-        assert_eq!(
-            replay.metadata["terminal_failure_classification"],
-            json!("interrupted_owner")
+            replay
+                .terminal_evidence()
+                .interrupted_owner
+                .as_ref()
+                .expect("interrupted owner")
+                .stop_reason,
+            "local Cook observer was interrupted during provider execution"
         );
         assert_eq!(replay.provider_executions_consumed(), json!(1));
-        assert_eq!(
-            replay.metadata["interrupted_owner"]["provider_budget_consumed"],
-            json!(true)
+        assert!(
+            replay
+                .terminal_evidence()
+                .interrupted_owner
+                .as_ref()
+                .expect("interrupted owner")
+                .provider_budget_consumed
         );
-        assert_eq!(
-            replay.metadata["interrupted_owner"]["in_flight_work_may_be_duplicated"],
-            json!(true)
+        assert!(
+            replay
+                .terminal_evidence()
+                .interrupted_owner
+                .as_ref()
+                .expect("interrupted owner")
+                .in_flight_work_may_be_duplicated
         );
         let aggregate = test_lifecycle_store()
             .read_aggregate("owner-dead")
@@ -4820,10 +4877,6 @@ fn observer_interruption_is_retryable_but_operator_cancellation_stays_terminal()
                     &crate::agent_task_lifecycle::SealedWrite::for_test(),
                     crate::agent_task_lifecycle::RunOwnerRole::Runner,
                 );
-                let execution = record.metadata["provider_executions"][0]
-                    .as_object_mut()
-                    .expect("provider execution");
-                execution.remove("owner_identity");
                 record.release_run_owner(&SealedWrite::for_test(), RunOwnerRole::Provider);
             })
             .expect("unverifiable owner");
@@ -4857,7 +4910,7 @@ fn observer_interruption_is_retryable_but_operator_cancellation_stays_terminal()
             .expect("observe after cancellation");
         assert_eq!(observed.state(), RunExecutionState::Cancelled);
         assert_eq!(observed.revision, cancelled.revision);
-        assert!(observed.metadata.get("interrupted_owner").is_none());
+        assert!(observed.terminal_evidence().interrupted_owner.is_none());
     });
 }
 
@@ -4869,7 +4922,7 @@ fn interrupted_local_owner_leaves_remotely_owned_attempts_running() {
         let store = test_lifecycle_store();
         for (run_id, key) in [
             ("remote-runner-job", "runner_job_id"),
-            ("remote-staging-job", "lab_staging_controller_job_id"),
+            ("remote-staging-job", "staging_job"),
         ] {
             submit_plan(&test_plan(), Some(run_id)).expect("submitted");
             mark_running(run_id).expect("running");
@@ -4877,7 +4930,11 @@ fn interrupted_local_owner_leaves_remotely_owned_attempts_running() {
                 if key == "runner_job_id" {
                     record.set_runner_binding_for_test(Some("homeboy-lab"), Some("remote-owner"));
                 } else {
-                    record.metadata[key] = json!("remote-owner");
+                    record.controller_record_for_test().staging_job =
+                        Some(crate::agent_task_lifecycle::LabStagingJob {
+                            job_id: "remote-owner".to_string(),
+                            runner_id: "homeboy-lab".to_string(),
+                        });
                 }
             })
             .expect("remote owner fixture");
@@ -4908,7 +4965,7 @@ fn dead_owner_does_not_call_late_provider_success_a_candidate_without_artifact()
             "owner-late-success",
             "task-a",
             1,
-            "succeeded",
+            ProviderExecutionState::Succeeded,
         )
         .expect("provider success recorded");
         let mut owner = Command::new("sleep")
@@ -4934,16 +4991,17 @@ fn dead_owner_does_not_call_late_provider_success_a_candidate_without_artifact()
             "provider completion without a harvested artifact is not a recoverable candidate"
         );
         assert_eq!(
-            recovered.metadata["provider_executions"][0]["state"],
-            json!("succeeded")
+            recovered.provider_executions()[0].state,
+            ProviderExecutionState::Succeeded
         );
         assert_eq!(
-            recovered.metadata["terminal_failure_classification"],
-            json!("interrupted_owner")
-        );
-        assert_eq!(
-            recovered.metadata["interrupted_owner"]["candidate_status"],
-            json!("unavailable")
+            recovered
+                .terminal_evidence()
+                .interrupted_owner
+                .as_ref()
+                .expect("interrupted owner")
+                .candidate_status,
+            InterruptedCandidate::Unavailable
         );
         test_lifecycle_store()
             .read_aggregate("owner-late-success")
@@ -4953,26 +5011,37 @@ fn dead_owner_does_not_call_late_provider_success_a_candidate_without_artifact()
 
 // A terminal provider result remains authoritative when the observer exits
 // before importing it. Reconciliation must persist the aggregate once.
+#[cfg(unix)]
 #[test]
-fn ownerless_terminal_provider_results_converge_once() {
+fn terminal_provider_results_converge_once_without_a_live_owner() {
     with_isolated_home(|_| {
         let plan = test_plan();
         let store = test_lifecycle_store();
-        for (provider_state, run_state, task_state, ownership) in [
+        // A released owner is unverifiable; a reaped one is proven dead.
+        for (owner, provider_state, run_state, task_state, ownership) in [
             (
-                "failed",
+                "dead",
+                ProviderExecutionState::Failed,
                 RunExecutionState::Failed,
                 ControlPlaneState::Failed,
                 "provider_failed",
             ),
             (
-                "cancelled",
+                "released",
+                ProviderExecutionState::Failed,
+                RunExecutionState::Failed,
+                ControlPlaneState::Failed,
+                "provider_failed",
+            ),
+            (
+                "released",
+                ProviderExecutionState::Cancelled,
                 RunExecutionState::Cancelled,
                 ControlPlaneState::Cancelled,
                 "provider_cancelled",
             ),
         ] {
-            let run_id = format!("provider-{provider_state}-no-owner");
+            let run_id = format!("provider-{}-{owner}-owner", provider_state.as_str());
             submit_plan(&plan, Some(&run_id)).expect("submitted");
             mark_running(&run_id).expect("running");
             reserve_provider_execution_in_store(&store, &run_id, &plan.tasks[0], 1)
@@ -4985,13 +5054,24 @@ fn ownerless_terminal_provider_results_converge_once() {
                 provider_state,
             )
             .expect("provider result recorded");
+            let dead_owner = (owner == "dead").then(|| {
+                let mut owner = Command::new("sleep")
+                    .arg("60")
+                    .spawn()
+                    .expect("start foreground owner");
+                let stored = StoredRunOwner::for_test(RunOwnerRole::Provider, owner.id(), None);
+                owner.kill().expect("interrupt foreground owner");
+                owner.wait().expect("reap foreground owner");
+                stored
+            });
             rewrite_record_for_test(&run_id, |record| {
                 record.set_runner_pid_for_test(u32::MAX);
-                let execution = record.metadata["provider_executions"][0]
-                    .as_object_mut()
-                    .expect("provider execution");
-                execution.remove("owner_identity");
-                record.release_run_owner(&SealedWrite::for_test(), RunOwnerRole::Provider);
+                match &dead_owner {
+                    Some(owner) => record.set_run_owner_for_test(owner.clone()),
+                    None => {
+                        record.release_run_owner(&SealedWrite::for_test(), RunOwnerRole::Provider);
+                    }
+                }
             })
             .expect("interrupted foreground owner fixture");
 
@@ -5000,18 +5080,20 @@ fn ownerless_terminal_provider_results_converge_once() {
                 assert_eq!(record.state(), run_state, "{run_id}");
                 assert_eq!(record.tasks[0].state(), task_state, "{run_id}");
                 assert_eq!(
-                    record.metadata["local_provider_ownership"]["state"],
-                    ownership
+                    json!(record.provider_execution().local_ownership)["state"],
+                    ownership,
+                    "{run_id}"
                 );
                 assert_eq!(
-                    record.metadata["provider_executions"][0]["state"],
-                    provider_state
+                    record.provider_executions()[0].state,
+                    provider_state,
+                    "{run_id}"
                 );
             }
             let aggregate = store
                 .read_aggregate(&run_id)
                 .expect("interrupted-owner aggregate");
-            assert_eq!(aggregate.status(), run_state);
+            assert_eq!(aggregate.status(), run_state, "{run_id}");
             if run_state == RunExecutionState::Failed {
                 assert_eq!(
                     aggregate.outcomes[0].diagnostics[0].class,
@@ -5019,59 +5101,6 @@ fn ownerless_terminal_provider_results_converge_once() {
                 );
             }
         }
-    });
-}
-
-/// The provider result survives a caller interruption even when the original
-/// foreground owner had a verifiable process identity.
-#[cfg(unix)]
-#[test]
-fn interrupted_foreground_owner_converges_terminal_provider_failure() {
-    with_isolated_home(|_| {
-        let plan = test_plan();
-        submit_plan(&plan, Some("provider-failed-owner-dead")).expect("submitted");
-        mark_running("provider-failed-owner-dead").expect("running");
-        reserve_provider_execution_in_store(
-            &test_lifecycle_store(),
-            "provider-failed-owner-dead",
-            &plan.tasks[0],
-            1,
-        )
-        .expect("reserved");
-        record_provider_execution_terminal_in_store(
-            &test_lifecycle_store(),
-            "provider-failed-owner-dead",
-            "task-a",
-            1,
-            "failed",
-        )
-        .expect("provider failure recorded");
-        let mut owner = Command::new("sleep")
-            .arg("60")
-            .spawn()
-            .expect("start foreground owner");
-        rewrite_record_for_test("provider-failed-owner-dead", |record| {
-            record.set_runner_pid_for_test(u32::MAX);
-            record.set_run_owner_for_test(StoredRunOwner::for_test(
-                RunOwnerRole::Provider,
-                owner.id(),
-                None,
-            ));
-        })
-        .expect("foreground owner fixture");
-        owner.kill().expect("interrupt foreground owner");
-        owner.wait().expect("reap foreground owner");
-
-        let terminal = reconcile_status("provider-failed-owner-dead").expect("reconciled status");
-        assert_eq!(terminal.state(), RunExecutionState::Failed);
-        assert_eq!(
-            terminal.metadata["provider_executions"][0]["owner_state"],
-            json!("dead")
-        );
-        assert_eq!(
-            terminal.metadata["local_provider_ownership"]["state"],
-            json!("provider_failed")
-        );
     });
 }
 
@@ -5093,7 +5122,7 @@ fn cancellation_race_defers_to_a_durable_provider_success() {
             "cancel-race",
             "task-a",
             1,
-            "succeeded",
+            ProviderExecutionState::Succeeded,
         )
         .expect("provider success recorded");
 
@@ -5104,8 +5133,8 @@ fn cancellation_race_defers_to_a_durable_provider_success() {
         assert_eq!(deferred.state(), RunExecutionState::Running);
         assert_eq!(replay.state(), RunExecutionState::Running);
         assert_eq!(
-            replay.metadata["provider_executions"][0]["state"],
-            json!("succeeded")
+            replay.provider_executions()[0].state,
+            ProviderExecutionState::Succeeded
         );
         assert_eq!(replay.provider_executions_consumed(), json!(1));
     });
@@ -5125,13 +5154,9 @@ fn provider_terminalization_observes_cancellation_that_won_the_race() {
         )
         .expect("reserved");
         rewrite_record_for_test("provider-terminal-cancel-race", |record| {
-            let execution = record.metadata["provider_executions"][0]
-                .as_object_mut()
-                .expect("provider execution object");
             // The test covers durable ordering, not process signalling. Remove
             // the reservation's libtest PID so cancelling this fixture cannot
             // kill subprocesses belonging to parallel tests (#11897).
-            execution.remove("owner_identity");
             let write = &SealedWrite::for_test();
             record.release_run_owner(write, RunOwnerRole::Provider);
             record.release_run_owner(write, RunOwnerRole::Runner);
@@ -5145,14 +5170,14 @@ fn provider_terminalization_observes_cancellation_that_won_the_race() {
             "provider-terminal-cancel-race",
             "task-a",
             1,
-            "timed_out",
+            ProviderExecutionState::TimedOut,
         )
         .expect("provider timeout observes the durable cancellation");
 
         assert_eq!(terminal.state(), RunExecutionState::Cancelled);
         assert_eq!(
-            terminal.metadata["provider_executions"][0]["state"],
-            json!("cancelled")
+            terminal.provider_executions()[0].state,
+            ProviderExecutionState::Cancelled
         );
         assert_eq!(terminal.provider_executions_consumed(), json!(1));
     });
@@ -5177,15 +5202,16 @@ fn provider_terminalization_rejects_invalid_requests_without_writing() {
             "invalid-provider-terminal-state",
             "task-a",
             1,
-            "running",
+            ProviderExecutionState::Running,
         )
         .expect_err("running is not a terminal provider state");
         assert_eq!(error.code, ErrorCode::ValidationInvalidArgument);
         assert_eq!(
             reconcile_status("invalid-provider-terminal-state")
                 .expect("durable record")
-                .metadata["provider_executions"][0]["state"],
-            json!("running")
+                .provider_executions()[0]
+                .state,
+            ProviderExecutionState::Running
         );
 
         submit_plan(&plan, Some("missing-provider-terminal-attempt")).expect("submitted");
@@ -5194,7 +5220,7 @@ fn provider_terminalization_rejects_invalid_requests_without_writing() {
             "missing-provider-terminal-attempt",
             "task-a",
             1,
-            "timed_out",
+            ProviderExecutionState::TimedOut,
         )
         .expect_err("a terminal result needs a reserved execution attempt");
         assert_eq!(error.code, ErrorCode::InternalUnexpected);
@@ -5223,6 +5249,22 @@ fn record_health_reports_current_records_without_repairing_invalid_snapshots() {
     old_run_schema["agent_task_run"]["schema"] = json!("old-run-schema");
     let mut old_lifecycle_schema = current.clone();
     old_lifecycle_schema["agent_task_run"]["lifecycle"]["schema"] = json!("old-lifecycle-schema");
+    // Every variant the decoder refuses is listed in
+    // `malformed_typed_handoff_variants_fail_closed`.
+    let malformed_handoff = AgentTaskLabHandoff::pending(
+        "homeboy-lab",
+        "invalid".to_string(),
+        "2026-01-01T00:02:00+00:00".to_string(),
+    );
+    let mut stored_malformed_handoff = current.clone();
+    stored_malformed_handoff["agent_task_run"]["lab_handoff"] = json!(malformed_handoff);
+    // The validated writer refuses the same handoff, so only a raw row can hold it (#11446).
+    let refused = lifecycle_store
+        .rewrite_record_for_test("repairable-metadata", |record| {
+            record.set_lab_handoff(&SealedWrite::for_test(), Some(malformed_handoff));
+        })
+        .expect_err("validated writer rejects a malformed handoff");
+    assert_eq!(refused.code, ErrorCode::InternalJsonError);
 
     use AgentTaskRecordHealthReason::{MalformedMetadata, MissingMetadata};
     for (name, metadata, reason) in [
@@ -5237,6 +5279,11 @@ fn record_health_reports_current_records_without_repairing_invalid_snapshots() {
         (
             "old lifecycle schema",
             old_lifecycle_schema,
+            Some(MalformedMetadata),
+        ),
+        (
+            "malformed typed handoff",
+            stored_malformed_handoff,
             Some(MalformedMetadata),
         ),
     ] {
@@ -5355,7 +5402,7 @@ fn controller_failure_cannot_terminalize_a_successful_aggregate() {
         assert_eq!(terminal.state(), RunExecutionState::Failed);
         assert!(terminal.totals.is_some());
         assert_eq!(
-            terminal.metadata["cook_controller_failure"]["code"],
+            terminal.controller_failure().unwrap().diagnostic["code"],
             "controller_failure"
         );
     });
@@ -5473,11 +5520,14 @@ fn dead_retry_launcher_persists_terminal_failure_under_strict_config_locking() {
                 store.read_aggregate(run_id).expect("aggregate").status(),
                 RunExecutionState::Failed
             );
-            assert_eq!(
-                store.read_record(run_id).expect("durable record").metadata["artifact_projection"]
-                    ["status"],
-                "complete"
-            );
+            assert!(matches!(
+                store
+                    .read_record(run_id)
+                    .expect("durable record")
+                    .terminal_evidence()
+                    .artifact_projection,
+                Some(ArtifactProjection::Complete)
+            ));
         })
     });
 }
@@ -5554,7 +5604,7 @@ fn post_provider_transport_failure_preserves_the_succeeded_candidate() {
         assert_eq!(marker["phase"], "detached_lab_handoff_preacceptance");
         assert_eq!(marker["candidate_preserved"], true);
         assert_eq!(marker["retryable"], true);
-        assert_eq!(preserved.metadata["candidate_preserved"], true);
+        assert!(preserved.candidate_acceptance().candidate_preserved);
 
         // The durable record on disk agrees — recovery can adopt this candidate
         // without rerunning the provider.
@@ -5893,7 +5943,7 @@ fn foreground_succeeded_result_without_aggregate_is_retained_with_projection_rea
     let record = lifecycle_store.read_record(run_id).expect("record");
     assert_eq!(record.state(), RunExecutionState::Succeeded);
     assert_eq!(
-        record.metadata["runner_result_projection"],
+        json!(record.controller_record().result_projection),
         json!({ "reason": "stdout_not_json", "stdout_bytes": stdout.len() })
     );
     let terminal = record.runner_job_terminal().expect("runner job terminal");
@@ -5983,11 +6033,10 @@ impl crate::agent_task_service::WorkJobHandler for PolledContinuation {
             _ => Some(CookContinuationStage::Completed),
         };
         if let Some(stage) = stage.filter(|_| poll % POLLS == 0) {
-            lifecycle.mutate_record("polled", |record| {
+            lifecycle.rewrite_record_for_test("polled", |record| {
                 let mut continuation = record.cook_continuation().cloned().unwrap();
                 continuation.work.as_mut().unwrap().stage = stage;
                 record.set_cook_continuation_for_test(Some(continuation));
-                true
             })?;
         }
         Ok(
@@ -6020,11 +6069,10 @@ fn polled_continuation_saves_progress_only_when_it_changes() {
             .submit_plan_with_runtime_admission(&test_plan(), "polled", |_| Ok(json!({})))
             .unwrap();
         lifecycle
-            .mutate_record("polled", |record| {
+            .rewrite_record_for_test("polled", |record| {
                 record.set_cook_continuation_for_test(Some(
                     CookContinuation::claimed_by_this_process_for_test("polled-cook"),
                 ));
-                true
             })
             .unwrap();
         let handler = Arc::new(PolledContinuation {

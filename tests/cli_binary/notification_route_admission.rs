@@ -98,6 +98,15 @@ fn cook_startup_persists_the_route_resolved_from_caller_context() {
     let repository = tempfile::tempdir().expect("repository");
     super::cook_preview_lifecycle::initialize_git_repository(repository.path());
     let run_id = "agent-task-notification-route-fixture";
+    let _submitted = super::submitted_cook::SubmittedCook {
+        cook_id: run_id,
+        repo: repository.path(),
+        command: || {
+            let mut command = command(&home, &[]);
+            command.env("PATH", &path);
+            command
+        },
+    };
     let output = command(
         &home,
         &[
@@ -119,7 +128,7 @@ fn cook_startup_persists_the_route_resolved_from_caller_context() {
         ],
     )
     .current_dir(repository.path())
-    .env("PATH", path)
+    .env("PATH", &path)
     .output()
     .expect("run Cook admission");
     assert!(output.status.success(), "{output:?}");
@@ -131,11 +140,11 @@ fn cook_startup_persists_the_route_resolved_from_caller_context() {
     );
     let record = store.read_record_bounded(run_id).expect("admitted Cook");
     assert_eq!(
-        record.metadata["notification_route"]["transport"],
+        record.metadata()["notification_route"]["transport"],
         "test.completed"
     );
     assert_eq!(
-        record.metadata["notification_route"]["route"],
+        record.metadata()["notification_route"]["route"],
         "discord:v1:thread:42"
     );
 }

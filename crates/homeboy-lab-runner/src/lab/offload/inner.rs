@@ -500,8 +500,8 @@ pub(crate) fn exec_lab_context(
     let pre_dispatch_started = std::time::Instant::now();
     let source_checkout = context
         .source_snapshot
-        .as_ref()
-        .and_then(|snapshot| serde_json::to_value(snapshot).ok());
+        .clone()
+        .map(|snapshot| agent_task_lifecycle::SourceCheckout::Synced(Box::new(snapshot)));
     if let Some(run_id) = context.agent_task_run_id.as_deref() {
         agent_task_lifecycle::record_lab_offload_phase_in_store(
             &lab_lifecycle_store,
@@ -511,7 +511,6 @@ pub(crate) fn exec_lab_context(
                 phase: "executor_preflight",
                 remote_workspace: Some(&remote_cwd),
                 source_checkout: source_checkout.as_ref(),
-                provider_rotation: None,
                 durable_plan: request.durable_agent_task_plan,
             },
         )?;
@@ -568,7 +567,6 @@ pub(crate) fn exec_lab_context(
                 phase: "provider_dispatch",
                 remote_workspace: Some(&remote_cwd),
                 source_checkout: source_checkout.as_ref(),
-                provider_rotation: None,
                 durable_plan: request.durable_agent_task_plan,
             },
         )?;
@@ -1624,7 +1622,9 @@ pub(crate) fn run_lab_offload_inner(
     if let Some(warning) = misplaced_runner_exec_wait_timeout_warning(request.normalized_args) {
         messages.push(warning);
     }
-    let source_checkout = lab_source_checkout_metadata(&source_path);
+    let source_checkout = lab_source_checkout(&source_path);
+    let recorded_checkout = agent_task_lifecycle::SourceCheckout::Observed(source_checkout.clone());
+    let source_checkout = serde_json::json!(source_checkout);
     // Every non-resident execution owns a mutable checkout. Durable agent-task
     // attempts provide their own stable identity; ordinary commands get a fresh
     // job identity so concurrent same-ref reviews cannot share a reapable cwd.
@@ -1641,9 +1641,6 @@ pub(crate) fn run_lab_offload_inner(
     let pre_acceptance_run_id = pre_acceptance_lifecycle
         .as_ref()
         .map(|(_, run_id)| run_id.clone());
-    let provider_rotation =
-        serde_json::to_value(homeboy_core::defaults::load_config().agent_task.rotation)
-            .unwrap_or(serde_json::Value::Null);
     if let Some(run_id) = pre_acceptance_run_id.as_deref() {
         agent_task_lifecycle::record_lab_offload_phase_in_store(
             &lab_lifecycle_store,
@@ -1652,8 +1649,7 @@ pub(crate) fn run_lab_offload_inner(
                 runner_id,
                 phase: "validation",
                 remote_workspace: None,
-                source_checkout: Some(&source_checkout),
-                provider_rotation: Some(&provider_rotation),
+                source_checkout: Some(&recorded_checkout),
                 durable_plan: request.durable_agent_task_plan,
             },
         )?;
@@ -1664,8 +1660,7 @@ pub(crate) fn run_lab_offload_inner(
                 runner_id,
                 phase: "materializing",
                 remote_workspace: None,
-                source_checkout: Some(&source_checkout),
-                provider_rotation: Some(&provider_rotation),
+                source_checkout: Some(&recorded_checkout),
                 durable_plan: request.durable_agent_task_plan,
             },
         )?;
@@ -2096,8 +2091,7 @@ pub(crate) fn run_lab_offload_inner(
                 runner_id,
                 phase: "hydrating",
                 remote_workspace: Some(&remote_cwd),
-                source_checkout: Some(&source_checkout),
-                provider_rotation: Some(&provider_rotation),
+                source_checkout: Some(&recorded_checkout),
                 durable_plan: request.durable_agent_task_plan,
             },
         )?;
@@ -2130,8 +2124,7 @@ pub(crate) fn run_lab_offload_inner(
                 runner_id,
                 phase: "dispatching",
                 remote_workspace: Some(&remote_cwd),
-                source_checkout: Some(&source_checkout),
-                provider_rotation: Some(&provider_rotation),
+                source_checkout: Some(&recorded_checkout),
                 durable_plan: request.durable_agent_task_plan,
             },
         )?;
@@ -3311,7 +3304,7 @@ mod tests {
             assert!(record.runner_id().is_none());
             assert!(record.runner_job_id().is_none());
             assert_eq!(
-                record.metadata["lab_identity_fallback"]["identity_drift"]["mismatch_predicate"],
+                record.metadata()["lab_identity_fallback"]["identity_drift"]["mismatch_predicate"],
                 "active_daemon_control_plane_build_identity != job_command_binary_build_identity"
             );
             assert_eq!(
@@ -3713,7 +3706,6 @@ mod tests {
             active_job_state: RunnerActiveJobState::Available,
             active_job_source: None,
             active_job_error: None,
-            active_job_recovery_evidence: None,
             recent_observation_failure: None,
             session_path: "/tmp/homeboy-lab.json".to_string(),
         }

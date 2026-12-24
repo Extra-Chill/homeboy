@@ -302,4 +302,67 @@ mod tests {
             assert_eq!(retried["deferred"], serde_json::json!([]));
         });
     }
+
+    /// A step that ends in this daemon is delivered, and the successor its
+    /// consumer commits is scheduled, without waiting for the poll interval.
+    #[test]
+    fn an_ended_step_and_its_successor_do_not_wait_for_the_next_poll() {
+        use crate::daemon::step_job;
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+        with_isolated_home(|home| {
+            let (scheduled, observed) = mpsc::channel();
+            let scheduled = Mutex::new(scheduled);
+            register_work_intent_scheduler(
+                "test",
+                1,
+                Arc::new(move |payload| {
+                    let id = payload["id"].as_str().unwrap().to_string();
+                    scheduled.lock().unwrap().send(id).unwrap();
+                    WorkIntentReceipt::scheduled("job")
+                }),
+            )
+            .unwrap();
+            step_job::register_step_terminal_consumer(
+                "test.successor",
+                Arc::new(|_| {
+                    commit_intents(&["successor"]);
+                    Ok(serde_json::json!({ "committed": true }))
+                }),
+            );
+            step_job::register_step_job_driver();
+            let request = step_job::StepJobRequest::new(
+                "ended-step",
+                "/bin/true",
+                vec![],
+                "/tmp",
+                Default::default(),
+                "test.successor",
+            );
+            let harness = crate::test_support::ControllerJobHarness::durable_queued(
+                Arc::new(step_job::StepJobDriver),
+                serde_json::to_value(&request).unwrap(),
+                &home.path().join("step-jobs.json"),
+                "ended-step-lease",
+            )
+            .unwrap();
+            commit_intents(&["first-pass"]);
+            let (stop, stopped) = mpsc::channel();
+            let deliverer = crate::daemon::spawn_work_intent_deliverer(
+                harness.store().clone(),
+                crate::paths::observation_db().unwrap(),
+                Duration::from_secs(3600),
+                stopped,
+            );
+            // The first pass has delivered, so only the step's end can start
+            // another one.
+            let next = || observed.recv_timeout(Duration::from_secs(30));
+            assert_eq!(next().as_deref(), Ok("first-pass"));
+            harness.start_via_controller_boundary().unwrap();
+            harness.wait_until_terminal().unwrap();
+            assert_eq!(next().as_deref(), Ok("successor"));
+            stop.send(()).unwrap();
+            deliverer.join().unwrap();
+        });
+    }
 }

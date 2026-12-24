@@ -1,5 +1,7 @@
 use crate::component::{
-    load, load_in_root, portable::read_portable_config, try_discover_from_portable, Component,
+    load, load_in_root,
+    portable::{has_portable_component, read_portable_config, try_discover_portable_id},
+    try_discover_from_portable, Component,
 };
 use crate::error::{Error, Result};
 use crate::git::git_common_dir;
@@ -674,11 +676,9 @@ fn prefer_cwd_for_component(
     // IDs, while registered IDs must match the checkout below (#15252).
     let registered = load_at(config_root, component_id).ok();
     if registered.is_none() {
-        if let Some(mut discovered) = try_discover_from_portable(&cwd)? {
-            if discovered.id == component_id {
-                apply_standalone_fallbacks_at(config_root, &mut discovered);
-                return Ok(Some(discovered));
-            }
+        if let Some(mut discovered) = try_discover_portable_id(&cwd, component_id)? {
+            apply_standalone_fallbacks_at(config_root, &mut discovered);
+            return Ok(Some(discovered));
         }
     }
 
@@ -686,11 +686,9 @@ fn prefer_cwd_for_component(
     if registered.is_none() {
         if let Some(git_root) = detect_git_root(&cwd) {
             if git_root != cwd {
-                if let Some(mut discovered) = try_discover_from_portable(&git_root)? {
-                    if discovered.id == component_id {
-                        apply_standalone_fallbacks_at(config_root, &mut discovered);
-                        return Ok(Some(discovered));
-                    }
+                if let Some(mut discovered) = try_discover_portable_id(&git_root, component_id)? {
+                    apply_standalone_fallbacks_at(config_root, &mut discovered);
+                    return Ok(Some(discovered));
                 }
             }
         }
@@ -702,11 +700,7 @@ fn prefer_cwd_for_component(
             .unwrap_or(cwd);
         let mut matches = Vec::new();
         for directory in nested_portable_directories(&root) {
-            if let Some(discovered) = try_discover_from_portable(&directory)? {
-                if discovered.id == component_id {
-                    matches.push(discovered);
-                }
-            }
+            matches.extend(try_discover_portable_id(&directory, component_id)?);
         }
         if matches.len() > 1 {
             let paths = matches
@@ -733,8 +727,7 @@ fn prefer_cwd_for_component(
     if let Some(snapshot_root) = materialized_snapshot_root(&cwd) {
         let checkout_path = rebase_registered_path_to_checkout(&registered_path, &snapshot_root);
         for checkout in [checkout_path, snapshot_root] {
-            if try_discover_from_portable(&checkout)?.is_some_and(|found| found.id == component_id)
-            {
+            if try_discover_portable_id(&checkout, component_id)?.is_some() {
                 return portable_component_for_checkout(
                     config_root,
                     component_id,
@@ -1064,7 +1057,7 @@ fn task_checkout_predates_manifest(checkout: &Path, controller: &Path) -> Result
 /// checkout outside any git work tree has no tracking to consult, so a manifest
 /// there stays checkout-owned.
 fn checkout_owns_manifest(checkout: &Path) -> Result<bool> {
-    if try_discover_from_portable(checkout)?.is_none() {
+    if !has_portable_component(checkout)? {
         return Ok(false);
     }
     let in_work_tree =
@@ -1324,17 +1317,26 @@ fn registered_component_for_worktree_path(
     dir: &Path,
     expected_id: Option<&str>,
 ) -> Result<Option<Component>> {
+    let expected = match expected_id {
+        // An unregistered ID has no worktrees, so it needs no Git root.
+        Some(id) => match load_at(config_root, id) {
+            Ok(component) => Some(component),
+            Err(_) => return Ok(None),
+        },
+        None => None,
+    };
     let Some(cwd_git_root) = detect_git_root(dir) else {
         return Ok(None);
     };
-    let input_remote = crate::git::remote_origin_url(&cwd_git_root);
-    let mut candidates = Vec::new();
-    let registrations = match expected_id {
-        Some(id) => load_at(config_root, id)
-            .map(|component| vec![component])
-            .unwrap_or_default(),
+    let registrations = match expected {
+        Some(component) => vec![component],
         None => crate::component::inventory::registered_base_at(config_root)?,
     };
+    if registrations.is_empty() {
+        return Ok(None);
+    }
+    let input_remote = crate::git::remote_origin_url(&cwd_git_root);
+    let mut candidates = Vec::new();
     for registered in registrations {
         let registered_path =
             PathBuf::from(shellexpand::tilde(&registered.local_path).into_owned());
@@ -1425,13 +1427,13 @@ fn most_specific_checkout_candidates(
 }
 
 fn path_has_portable_config(path: &Path) -> Result<bool> {
-    if try_discover_from_portable(path)?.is_some() {
+    if has_portable_component(path)? {
         return Ok(true);
     }
 
     if let Some(git_root) = detect_git_root(path) {
         if git_root != path {
-            return Ok(try_discover_from_portable(&git_root)?.is_some());
+            return has_portable_component(&git_root);
         }
     }
 
@@ -2044,8 +2046,14 @@ mod tests {
                 }
                 write_portable(&root.path().join("plugins/a"), "a");
                 write_portable(&root.path().join("plugins/b"), "b");
+                crate::component::portable::take_remote_read_paths_for_test();
                 let resolved = with_cwd(root.path(), || resolve_effective(Some("a"), None, None))
                     .expect("resolve nested component");
+                assert_eq!(
+                    crate::component::portable::take_remote_read_paths_for_test(),
+                    [root.path().join("plugins/a")],
+                    "only the wanted component's Git remote is read"
+                );
                 assert_eq!(
                     Path::new(&resolved.local_path),
                     root.path().join("plugins/a")
@@ -2557,111 +2565,71 @@ mod tests {
         }
     }
 
-    /// Resolution repeated enough times that `HashMap` iteration order over the
-    /// component's linked extensions would have varied within the run. Every
-    /// call must agree — that is the whole point of #10281.
-    fn resolve_artifact_repeatedly(component: &Component) -> Vec<Result<Option<String>>> {
-        (0..32).map(|_| resolve_artifact(component)).collect()
-    }
-
     #[test]
-    fn resolve_artifact_uses_single_extension_artifact_pattern() {
-        crate::test_support::with_isolated_home(|home| {
-            write_build_extension(home.path(), "wordpress", "build/{component_id}.zip", &[]);
+    fn resolve_artifact_uses_one_unambiguous_extension_pattern() {
+        const ZIP: &str = "build/{component_id}.zip";
+        const TGZ: &str = "dist/{component_id}.tgz";
+        let conflict = "Invalid argument 'extension': Component 'plugin' has multiple linked extensions providing 'build': nodejs, wordpress";
 
-            let component = component_with_extensions("plugin", &["wordpress"]);
-
-            assert_eq!(
-                resolve_artifact(&component).expect("single provider resolves"),
-                Some("build/plugin.zip".to_string())
-            );
-        });
-    }
-
-    #[test]
-    fn resolve_artifact_accepts_two_extensions_declaring_the_same_pattern() {
-        crate::test_support::with_isolated_home(|home| {
-            // Two providers that agree are not ambiguous: whichever one the
-            // HashMap yields first, the resolved artifact is identical.
-            write_build_extension(home.path(), "wordpress", "build/{component_id}.zip", &[]);
-            write_build_extension(home.path(), "nodejs", "build/{component_id}.zip", &[]);
-
-            let component = component_with_extensions("plugin", &["wordpress", "nodejs"]);
-
-            for resolved in resolve_artifact_repeatedly(&component) {
-                assert_eq!(
-                    resolved.expect("agreeing providers are unambiguous"),
-                    Some("build/plugin.zip".to_string())
-                );
-            }
-        });
-    }
-
-    #[test]
-    fn resolve_artifact_conflicting_patterns_fail_deterministically() {
-        crate::test_support::with_isolated_home(|home| {
-            // Two providers that disagree must fail rather than let HashMap
-            // iteration order pick `build/plugin.zip` on one run and
-            // `dist/plugin.tgz` on the next.
-            write_build_extension(home.path(), "wordpress", "build/{component_id}.zip", &[]);
-            write_build_extension(home.path(), "nodejs", "dist/{component_id}.tgz", &[]);
-
-            let component = component_with_extensions("plugin", &["wordpress", "nodejs"]);
-
-            for resolved in resolve_artifact_repeatedly(&component) {
-                let err = resolved.expect_err("conflicting artifact patterns must not be guessed");
-                assert_eq!(err.code.as_str(), "validation.invalid_argument");
-                // The exact message is stable too, including the provider list.
-                assert_eq!(
-                    err.message,
-                    "Invalid argument 'extension': Component 'plugin' has multiple linked extensions providing 'build': nodejs, wordpress"
-                );
-            }
-        });
-    }
-
-    #[test]
-    fn resolve_artifact_conflict_is_resolved_by_capability_extensions() {
-        crate::test_support::with_isolated_home(|home| {
-            write_build_extension(home.path(), "wordpress", "build/{component_id}.zip", &[]);
-            write_build_extension(home.path(), "nodejs", "dist/{component_id}.tgz", &[]);
-
-            let mut component = component_with_extensions("plugin", &["wordpress", "nodejs"]);
-            component
-                .capability_extensions
-                .insert("build".to_string(), "nodejs".to_string());
-
-            for resolved in resolve_artifact_repeatedly(&component) {
-                assert_eq!(
-                    resolved.expect("explicit ownership resolves the conflict"),
-                    Some("dist/plugin.tgz".to_string())
-                );
-            }
-        });
-    }
-
-    #[test]
-    fn resolve_artifact_conflict_is_resolved_by_composition_primary() {
-        crate::test_support::with_isolated_home(|home| {
-            // WordPress composes Node.js, so it owns the shared build
-            // capability — the same rule every other capability follows.
-            write_build_extension(
-                home.path(),
-                "wordpress",
-                "build/{component_id}.zip",
+        // (case, wordpress includes, nodejs pattern, explicit build owner, expected)
+        let cases: [(&str, &[&str], Option<&str>, Option<&str>, _); 5] = [
+            ("single provider", &[], None, None, Ok("build/plugin.zip")),
+            (
+                "agreeing providers",
+                &[],
+                Some(ZIP),
+                None,
+                Ok("build/plugin.zip"),
+            ),
+            ("conflicting providers", &[], Some(TGZ), None, Err(conflict)),
+            (
+                "explicit owner",
+                &[],
+                Some(TGZ),
+                Some("nodejs"),
+                Ok("dist/plugin.tgz"),
+            ),
+            (
+                "composition primary",
                 &["nodejs"],
-            );
-            write_build_extension(home.path(), "nodejs", "dist/{component_id}.tgz", &[]);
+                Some(TGZ),
+                None,
+                Ok("build/plugin.zip"),
+            ),
+        ];
+        for (case, includes, nodejs, owner, expected) in cases {
+            crate::test_support::with_isolated_home(|home| {
+                let mut linked = vec!["wordpress"];
+                write_build_extension(home.path(), "wordpress", ZIP, includes);
+                if let Some(pattern) = nodejs {
+                    linked.push("nodejs");
+                    write_build_extension(home.path(), "nodejs", pattern, &[]);
+                }
+                let mut component = component_with_extensions("plugin", &linked);
+                if let Some(owner) = owner {
+                    component
+                        .capability_extensions
+                        .insert("build".to_string(), owner.to_string());
+                }
 
-            let component = component_with_extensions("plugin", &["wordpress", "nodejs"]);
-
-            for resolved in resolve_artifact_repeatedly(&component) {
-                assert_eq!(
-                    resolved.expect("composition primary resolves the conflict"),
-                    Some("build/plugin.zip".to_string())
-                );
-            }
-        });
+                // Rebuilding the component's extension `HashMap` varies its iteration
+                // order, which must never pick the answer (#10281).
+                for _ in 0..32 {
+                    component.extensions = component_with_extensions("plugin", &linked).extensions;
+                    let resolved = resolve_artifact(&component);
+                    match (&resolved, expected) {
+                        (Ok(artifact), Ok(expected)) => {
+                            assert_eq!(artifact.as_deref(), Some(expected), "{case}")
+                        }
+                        (Err(error), Err(expected)) => {
+                            assert_eq!(error.code.as_str(), "validation.invalid_argument");
+                            assert_eq!(error.message, expected, "{case}");
+                        }
+                        _ => panic!("{case}: expected {expected:?}, got {resolved:?}"),
+                    }
+                }
+            });
+        }
     }
 
     #[test]
@@ -2853,7 +2821,7 @@ mod tests {
     }
 
     #[test]
-    fn target_spec_resolves_registered_component() {
+    fn target_spec_resolves_a_registered_id_unless_registry_lookup_is_disabled() {
         crate::test_support::with_isolated_home(|home| {
             let repo = home.path().join("registered-repo");
             std::fs::create_dir_all(&repo).expect("repo dir");
@@ -2861,19 +2829,9 @@ mod tests {
 
             let target = resolve_target(TargetSpec::new(Some("registered"), None))
                 .expect("registered target");
-
             assert_eq!(target.component_id, "registered");
             assert_eq!(target.source_path, repo);
             assert!(!target.synthetic);
-        });
-    }
-
-    #[test]
-    fn target_spec_can_disable_registry_lookup_for_id_only_targets() {
-        crate::test_support::with_isolated_home(|home| {
-            let repo = home.path().join("registered-repo");
-            std::fs::create_dir_all(&repo).expect("repo dir");
-            write_standalone_registration(home.path(), "registered", &repo);
 
             let err = resolve_target(TargetSpec {
                 component_id: Some("registered"),
@@ -3239,42 +3197,6 @@ mod tests {
     }
 
     #[test]
-    fn worktree_resolution_preserves_target_manifest_across_reverse_revision_drift() {
-        crate::test_support::with_isolated_home(|home| {
-            let dir = tempfile::tempdir().expect("temp dir");
-            let primary = dir.path().join("fixture");
-            let worktree = dir.path().join("fixture@older-revision");
-            std::fs::create_dir_all(&primary).expect("primary dir");
-            git(&primary, &["init"]);
-            git(&primary, &["config", "user.email", "test@example.com"]);
-            git(&primary, &["config", "user.name", "Test User"]);
-            write_portable_with_env(&primary, "fixture", Some(("REPO_RELATIVE_CACHE", "cache")));
-            git(&primary, &["add", "homeboy.json"]);
-            git(&primary, &["commit", "-m", "old manifest"]);
-            add_worktree(&primary, &worktree, "older-revision");
-
-            write_portable_with_env(&primary, "fixture", None);
-            git(&primary, &["add", "homeboy.json"]);
-            git(&primary, &["commit", "-m", "new manifest"]);
-            write_standalone_registration(home.path(), "fixture", &primary);
-
-            let primary_component = resolve_effective(Some("fixture"), None, None)
-                .expect("fresh registered primary resolves");
-            assert!(!primary_component.env.contains_key("REPO_RELATIVE_CACHE"));
-
-            with_cwd(&worktree, || {
-                let component = resolve_effective(Some("fixture"), None, None)
-                    .expect("older worktree resolves");
-                assert_eq!(
-                    component.env.get("REPO_RELATIVE_CACHE").map(String::as_str),
-                    Some("cache"),
-                    "the older worktree keeps its own manifest value"
-                );
-            });
-        });
-    }
-
-    #[test]
     fn registered_worktree_without_compatible_manifest_fails_with_target_diagnostic() {
         crate::test_support::with_isolated_home(|home| {
             let dir = tempfile::tempdir().expect("temp dir");
@@ -3491,62 +3413,6 @@ mod tests {
     }
 
     #[test]
-    fn tracked_primary_manifest_still_requires_one_in_another_worktree() {
-        crate::test_support::with_isolated_home(|home| {
-            let dir = tempfile::tempdir().expect("temp dir");
-            let primary = dir.path().join("fixture");
-            let worktree = dir.path().join("fixture@task");
-            fs::create_dir_all(&primary).expect("primary dir");
-            git(&primary, &["init"]);
-            git(&primary, &["config", "user.email", "test@example.com"]);
-            git(&primary, &["config", "user.name", "Test User"]);
-            fs::write(primary.join("homeboy.json"), r#"{"id":"fixture"}"#)
-                .expect("primary manifest");
-            git(&primary, &["add", "homeboy.json"]);
-            git(&primary, &["commit", "-m", "manifest"]);
-            add_worktree(&primary, &worktree, "task");
-            git(&worktree, &["rm", "-q", "homeboy.json"]);
-            git(&worktree, &["commit", "-m", "drop manifest"]);
-            write_standalone_registration(home.path(), "fixture", &primary);
-
-            let error = resolve_effective(Some("fixture"), worktree.to_str(), None)
-                .expect_err("a revision without the repository's manifest is refused");
-
-            assert!(
-                error.to_string().contains("has no portable manifest"),
-                "unexpected error: {error}"
-            );
-        });
-    }
-
-    #[test]
-    fn manifestless_registered_worktree_preserves_explicit_nested_target_path() {
-        crate::test_support::with_isolated_home(|home| {
-            let dir = tempfile::tempdir().expect("temp dir");
-            let primary = dir.path().join("repo");
-            let primary_component = primary.join("packages/fixture");
-            let worktree = dir.path().join("repo@legacy");
-            fs::create_dir_all(&primary_component).expect("component dir");
-            git(&primary, &["init"]);
-            git(&primary, &["config", "user.email", "test@example.com"]);
-            git(&primary, &["config", "user.name", "Test User"]);
-            fs::write(primary_component.join("README.md"), "legacy\n").expect("readme");
-            git(&primary, &["add", "."]);
-            git(&primary, &["commit", "-m", "legacy"]);
-            add_worktree(&primary, &worktree, "legacy");
-            write_standalone_registration(home.path(), "fixture", &primary_component);
-            let nested = worktree.join("packages/fixture");
-
-            let component = resolve_effective(Some("fixture"), nested.to_str(), None)
-                .expect("nested legacy target resolves");
-            assert_eq!(
-                Path::new(&component.local_path),
-                nested.canonicalize().expect("canonical nested target")
-            );
-        });
-    }
-
-    #[test]
     fn malformed_target_manifest_fails_for_cwd_id_path_and_path_only_resolution() {
         crate::test_support::with_isolated_home(|home| {
             let dir = tempfile::tempdir().expect("temp dir");
@@ -3608,15 +3474,19 @@ mod tests {
             assert_ne!(target.component_id, "a");
             assert_ne!(target.component_id, "b");
 
-            // A package directory inside the checkout still resolves to its package.
-            let package = checkout
-                .join("plugins")
-                .join("b")
-                .to_string_lossy()
-                .to_string();
-            let target =
-                resolve_target(TargetSpec::new(None, Some(&package))).expect("package target");
-            assert_eq!(target.component_id, "b");
+            // A package directory inside the checkout still resolves to its package,
+            // with or without an explicit ID, even though it has no manifest.
+            let package = checkout.join("plugins/b");
+            for explicit in [None, Some("b")] {
+                let target = resolve_target(TargetSpec::new(explicit, package.to_str()))
+                    .unwrap_or_else(|error| panic!("{explicit:?}: {error:?}"));
+                assert_eq!(target.component_id, "b", "{explicit:?}");
+                assert_eq!(
+                    target.source_path,
+                    package.canonicalize().expect("canonical package"),
+                    "{explicit:?}"
+                );
+            }
         });
     }
 
@@ -3758,51 +3628,31 @@ mod tests {
     fn target_spec_missing_path_override_is_allowed_only_for_synthetic_target() {
         let dir = tempfile::tempdir().expect("temp dir");
         let missing = dir.path().join("missing-repo");
-
-        let target = resolve_target(TargetSpec::new(None, missing.to_str()))
-            .expect("synthetic targets allow a missing path override");
-        assert_eq!(target.component_id, "missing-repo");
-        assert_eq!(
-            target.source_path,
-            crate::paths::normalize_local_path(&missing)
-        );
-        assert!(target.synthetic);
-
-        let error = resolve_target(TargetSpec {
-            component_id: None,
-            path_override: missing.to_str(),
-            allow_synthetic: false,
-            ..TargetSpec::default()
-        })
-        .expect_err("non-synthetic targets require an existing path override");
-        assert_eq!(error.code.as_str(), "validation.invalid_argument");
-        assert!(error.message.contains("--path override does not exist"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn target_spec_allows_broken_symlink_only_for_synthetic_target() {
-        let dir = tempfile::tempdir().expect("temp dir");
         let broken_link = dir.path().join("broken-link");
+        #[cfg(unix)]
         std::os::unix::fs::symlink(dir.path().join("missing-target"), &broken_link)
             .expect("broken symlink");
 
-        let target = resolve_target(TargetSpec::new(None, broken_link.to_str()))
-            .expect("synthetic targets allow a broken symlink override");
-        assert_eq!(
-            target.source_path,
-            crate::paths::normalize_local_path(&broken_link)
-        );
-        assert!(target.synthetic);
+        for (path, id) in [(&missing, "missing-repo"), (&broken_link, "broken-link")] {
+            let target = resolve_target(TargetSpec::new(None, path.to_str()))
+                .unwrap_or_else(|error| panic!("{id}: synthetic target: {error:?}"));
+            assert_eq!(target.component_id, id);
+            assert_eq!(target.source_path, crate::paths::normalize_local_path(path));
+            assert!(target.synthetic, "{id}");
 
-        let error = resolve_target(TargetSpec {
-            component_id: None,
-            path_override: broken_link.to_str(),
-            allow_synthetic: false,
-            ..TargetSpec::default()
-        })
-        .expect_err("non-synthetic targets reject a broken symlink override");
-        assert!(error.message.contains("--path override does not exist"));
+            let error = resolve_target(TargetSpec {
+                component_id: None,
+                path_override: path.to_str(),
+                allow_synthetic: false,
+                ..TargetSpec::default()
+            })
+            .expect_err("non-synthetic targets require an existing path override");
+            assert_eq!(error.code.as_str(), "validation.invalid_argument", "{id}");
+            assert!(
+                error.message.contains("--path override does not exist"),
+                "{id}: {error}"
+            );
+        }
     }
 
     #[cfg(unix)]

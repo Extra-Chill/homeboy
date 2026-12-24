@@ -162,8 +162,7 @@ pub struct LabOffloadPhaseRecord<'a> {
     pub runner_id: &'a str,
     pub phase: &'a str,
     pub remote_workspace: Option<&'a str>,
-    pub source_checkout: Option<&'a Value>,
-    pub provider_rotation: Option<&'a Value>,
+    pub source_checkout: Option<&'a SourceCheckout>,
     pub durable_plan: Option<&'a AgentTaskPlan>,
 }
 
@@ -173,8 +172,7 @@ pub fn record_lab_offload_phase(
     runner_id: &str,
     phase: &str,
     remote_workspace: Option<&str>,
-    source_checkout: Option<&Value>,
-    provider_rotation: Option<&Value>,
+    source_checkout: Option<&SourceCheckout>,
     durable_plan: Option<&AgentTaskPlan>,
 ) -> Result<AgentTaskRunRecord> {
     record_lab_offload_phase_in_store(
@@ -185,7 +183,6 @@ pub fn record_lab_offload_phase(
             phase,
             remote_workspace,
             source_checkout,
-            provider_rotation,
             durable_plan,
         },
     )
@@ -222,7 +219,6 @@ pub(crate) fn record_lab_offload_phase_with_submission_in_store(
             if super::is_transport_proxy(&record)
                 && record.runner_id() == Some(input.runner_id)
                 && record.runner_job_id().is_none()
-                && record.lab_handoff_validation_error().is_none()
                 && lifecycle_store.read_controller_plan(&record.run_id).is_ok() =>
         {
             record
@@ -248,7 +244,7 @@ pub(crate) fn record_lab_offload_phase_with_submission_in_store(
             record.updated_at = Some(now_timestamp());
             let phase_started_at = record.updated_at.clone().unwrap_or_else(now_timestamp);
             if let Some(workspace) = input.remote_workspace {
-                record.set_remote_workspace(workspace);
+                record.set_remote_workspace(write, workspace);
             }
             enter_lab_offload_phase(
                 lifecycle_store,
@@ -257,13 +253,9 @@ pub(crate) fn record_lab_offload_phase_with_submission_in_store(
                 input.phase,
                 &phase_started_at,
             );
-            let metadata = record.ensure_metadata_object();
-            metadata.insert("provider_state".to_string(), json!("pending"));
+            record.provider_execution_mut(write).state = Some(ProviderState::Pending);
             if let Some(source_checkout) = input.source_checkout {
-                metadata.insert("source_checkout".to_string(), source_checkout.clone());
-            }
-            if let Some(provider_rotation) = input.provider_rotation {
-                metadata.insert("provider_rotation".to_string(), provider_rotation.clone());
+                record.materialization_mut(write).source_checkout = Some(source_checkout.clone());
             }
             true
         },
@@ -299,18 +291,8 @@ pub fn record_local_lab_identity_fallback(
     }
 
     record.updated_at = Some(now_timestamp());
-    let metadata = record.ensure_metadata_object();
-    for key in [
-        "handoff_acceptance",
-        "lab_staging_controller_job_id",
-        "lab_staging_controller_runner_id",
-        "remote_command",
-    ] {
-        metadata.remove(key);
-    }
-    metadata.insert("provider_state".to_string(), json!("pending"));
-    metadata.insert(
-        "lab_identity_fallback".to_string(),
+    record.annotate(
+        RunAnnotation::LabIdentityFallback,
         json!({
             "schema": "homeboy/lab-identity-fallback/v1",
             "selected_runner": runner_id,
@@ -327,54 +309,20 @@ pub fn record_local_lab_identity_fallback(
         |record, write| {
             record.set_lab_handoff(write, None);
             record.set_runner_binding(write, None, None);
+            let controller = record.controller_record_mut(write);
+            controller.staging_job = None;
+            controller.remote_command.clear();
             record.runner_phase_mut(write).enter(
                 "local_fallback",
                 "Lab identity drift returned the attempt to controller-local execution",
             );
-            record.clear_runner_transport();
+            record.provider_execution_mut(write).state = Some(ProviderState::Pending);
+            record.clear_runner_transport(write);
             record.release_run_owner(write, RunOwnerRole::LabAdmission);
             Ok(())
         },
     )?;
     Ok(record)
-}
-
-/// The store-rooted counterpart of [`record_lab_offload_phase_executions`].
-///
-/// The terminal guard is read from the same record the execution ids are
-/// written back onto, so a staging job cannot be recorded against a run that
-/// another installation already finished (#7505).
-pub fn record_lab_offload_phase_executions_in_store(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    run_id: &str,
-    phase: &str,
-    execution_ids: impl IntoIterator<Item = String>,
-) -> Result<AgentTaskRunRecord> {
-    let run_id = sanitize_run_id(run_id);
-    let execution_ids: Vec<String> = execution_ids
-        .into_iter()
-        .filter(|id| !id.trim().is_empty())
-        .collect();
-    advance_live_runner_phase(lifecycle_store, &run_id, |record, write| {
-        record.updated_at = Some(now_timestamp());
-        let phase_started_at = record.updated_at.clone().unwrap_or_else(now_timestamp);
-        enter_lab_offload_phase(
-            lifecycle_store,
-            &run_id,
-            record.runner_phase_mut(write),
-            phase,
-            &phase_started_at,
-        );
-        let metadata = record.ensure_metadata_object();
-        metadata.insert(
-            "materialization_execution_ids".to_string(),
-            json!(execution_ids),
-        );
-        metadata.insert(
-            "materialization_resume".to_string(),
-            json!("resume reuses the controller proxy and recorded completed staging"),
-        );
-    })
 }
 
 /// The store-rooted counterpart of [`record_lab_staging_controller_job`].
@@ -401,16 +349,10 @@ pub fn record_lab_staging_controller_job_in_store(
                 "materializing",
                 &started_at,
             );
-            let metadata = record.ensure_metadata_object();
-            metadata.insert(
-                "lab_staging_controller_job_id".to_string(),
-                json!(controller_job_id),
-            );
-            metadata.insert(
-                "lab_staging_controller_runner_id".to_string(),
-                json!(runner_id),
-            );
-            metadata.insert("materialization_owner".to_string(), json!("controller_job"));
+            record.controller_record_mut(write).staging_job = Some(super::LabStagingJob {
+                job_id: controller_job_id.to_string(),
+                runner_id: runner_id.to_string(),
+            });
         },
     )
 }
@@ -465,9 +407,8 @@ pub fn record_lab_staging_controller_failure_in_store(
 ) -> Result<AgentTaskRunRecord> {
     let run_id = sanitize_run_id(run_id);
     let record = lifecycle_store.mutate_record(&run_id, |record| {
-        let metadata = record.ensure_metadata_object();
-        metadata.insert(
-            "lab_staging_controller_failure".to_string(),
+        record.annotate(
+            RunAnnotation::LabStagingControllerFailure,
             json!({
                 "phase": phase,
                 "controller_job_id": controller_job_id,
@@ -513,12 +454,11 @@ pub fn record_lab_staging_json_error(
     });
     let mut differs = false;
     lifecycle_store.mutate_record(&sanitize_run_id(run_id), |record| {
-        let metadata = record.ensure_metadata_object();
-        if let Some(existing) = metadata.get("lab_staging_diagnostic") {
+        if let Some(existing) = record.annotation(RunAnnotation::LabStagingDiagnostic) {
             differs = existing != &diagnostic;
             return RecordMutation::Skip;
         }
-        metadata.insert("lab_staging_diagnostic".to_string(), diagnostic);
+        record.annotate(RunAnnotation::LabStagingDiagnostic, diagnostic);
         record.updated_at = Some(now_timestamp());
         RecordMutation::RenewWorkspace
     })?;
@@ -645,14 +585,6 @@ pub(crate) fn record_detached_lab_run_with_submission_locked_in_store(
         }
         Err(error) => return Err(error),
     };
-    if let Some(problem) = record.lab_handoff_validation_error() {
-        return Err(Error::validation_invalid_argument(
-            "lab_handoff",
-            problem,
-            Some(record.run_id.clone()),
-            None,
-        ));
-    }
     // The accepted handoff is the controller-side attachment authority. Capture
     // the exact durable run binding here so later attachment writes cannot be
     // authorized by a substituted workspace claim. The claim ledger is a
@@ -771,16 +703,6 @@ pub(crate) fn record_detached_lab_run_with_submission_locked_in_store(
             accepted_at.clone(),
         )
     });
-    let metadata = record.ensure_metadata_object();
-    metadata.insert("provider_state".to_string(), json!("active"));
-    metadata.insert("remote_command".to_string(), json!(input.remote_command));
-    record_pending_dispatch_acceptance_receipt(
-        metadata,
-        &run_id,
-        input.runner_id,
-        input.runner_job_id,
-        &accepted_at,
-    )?;
     // Fenced at the revision the acceptance was validated against: a write
     // committed since (a cancellation request, progress, a competing
     // acceptance) fails this commit instead of being overwritten (#15718).
@@ -790,6 +712,14 @@ pub(crate) fn record_detached_lab_run_with_submission_locked_in_store(
         AgentTaskAdvance::BindLabHandoff,
         |record, write| {
             record.set_lab_handoff(write, Some(accepted));
+            record.controller_record_mut(write).remote_command = input.remote_command.to_vec();
+            record.provider_execution_mut(write).state = Some(ProviderState::Active);
+            record_dispatch_acceptance_receipt(
+                record.candidate_acceptance_mut(write),
+                &run_id,
+                &input,
+                &accepted_at,
+            );
             let phase = record.runner_phase_mut(write);
             phase.kind = Some(LabRecordKind::LabOffloadDetachedHandoff);
             phase.retryable = Some(true);
@@ -807,8 +737,8 @@ pub(crate) fn record_detached_lab_run_with_submission_locked_in_store(
                     .to_owned(),
             );
             record.set_runner_binding(write, None, None);
-            record.clear_runner_transport();
-            record.set_remote_workspace(input.remote_workspace);
+            record.clear_runner_transport(write);
+            record.set_remote_workspace(write, input.remote_workspace);
             record.release_run_owner(write, RunOwnerRole::LabAdmission);
             Ok(())
         },
@@ -819,40 +749,29 @@ pub(crate) fn record_detached_lab_run_with_submission_locked_in_store(
 /// The runner daemon is the authority that accepts a detached dispatch. Bind a
 /// retry receipt in this same record write, rather than trusting the controller
 /// dispatcher to record an acknowledgement after the handoff has returned.
-fn record_pending_dispatch_acceptance_receipt(
-    metadata: &mut serde_json::Map<String, Value>,
+fn record_dispatch_acceptance_receipt(
+    acceptance: &mut CandidateAcceptance,
     run_id: &str,
-    runner_id: &str,
-    runner_job_id: &str,
+    input: &DetachedLabRunRecord<'_>,
     accepted_at: &str,
-) -> Result<()> {
+) {
     // Dispatch is content-addressed by the accepted run, just like its outbox effect.
     let operation_key = format!("dispatch:{run_id}");
-    let receipts = metadata
-        .entry("cook_dispatch_acceptance_receipts".to_string())
-        .or_insert_with(|| json!([]));
-    let Some(receipts) = receipts.as_array_mut() else {
-        return Err(Error::internal_unexpected(
-            "dispatch acceptance receipt ledger is not an array",
-        ));
-    };
-    if receipts
-        .iter()
-        .any(|receipt| receipt["operation_key"] == json!(operation_key))
-    {
-        return Ok(());
+    if acceptance.dispatch_receipt(&operation_key).is_some() {
+        return;
     }
-    receipts.push(json!({
-        "schema": "homeboy/cook-dispatch-acceptance-receipt/v1",
-        "operation_key": operation_key,
-        "accepted_at": accepted_at,
-        "receipt": {
-            "accepted_by": "runner_daemon",
-            "runner_id": runner_id,
-            "runner_job_id": runner_job_id,
-        },
-    }));
-    Ok(())
+    acceptance
+        .dispatch_receipts
+        .push(DispatchAcceptanceReceipt {
+            schema: "homeboy/cook-dispatch-acceptance-receipt/v1".to_string(),
+            operation_key,
+            accepted_at: accepted_at.to_string(),
+            receipt: DispatchAcceptance {
+                accepted_by: "runner_daemon".to_string(),
+                runner_id: input.runner_id.to_string(),
+                runner_job_id: input.runner_job_id.to_string(),
+            },
+        });
 }
 
 /// Persist the controller-owned Lab proxy inside an explicitly rooted store.
@@ -908,14 +827,6 @@ fn record_lab_offload_proxy_in_store(
         }
         Err(error) => return Err(error),
     };
-    if let Some(problem) = record.lab_handoff_validation_error() {
-        return Err(Error::validation_invalid_argument(
-            "lab_handoff",
-            problem,
-            Some(record.run_id.clone()),
-            None,
-        ));
-    }
     if let Some(accepted) = record
         .lab_handoff()
         .filter(|_| CookRunState::accepted_lab_handoff(&record))
@@ -956,40 +867,42 @@ fn record_lab_offload_proxy_in_store(
     if record.state().is_terminal() {
         return Ok(record);
     }
-    lifecycle_store.advance_when(&run_id, AgentTaskAdvance::BindRunnerExecution, |stored, write| {
-        if stored.state().is_terminal() || stored.lab_handoff() != record.lab_handoff() {
-            return false;
-        }
-        stored.plan_path.clone_from(&record.plan_path);
-        stored.set_runner_binding(write, Some(runner_id), None);
-        if remote_workspace != "pending" {
-            stored.set_remote_workspace(remote_workspace);
-        }
-        stored.runner_observation_mut().execution = Some(homeboy_core::runner_execution_envelope::RunnerExecutionRecord::planned(&run_id, runner_id, "daemon"));
-        let phase = stored.runner_phase_mut(write);
-        phase.kind = Some(LabRecordKind::LabOffloadControllerProxy);
-        phase.retryable = Some(true);
-        let metadata = stored.ensure_metadata_object();
-        if !durable_plan
-            .map(|plan| plan.services.is_empty())
-            .unwrap_or(true)
-        {
-            metadata.insert(
-                "managed_service_supervisor".to_string(),
-                json!({
-                    "runner_id": runner_id,
-                    "remote_workspace": remote_workspace,
-                    "state_ref": format!("homeboy://runner/{runner_id}/agent-task-runs/{run_id}/service-supervisor/state"),
-                    "operations": ["status", "stop", "reconcile"],
-                }),
+    lifecycle_store.advance_when(
+        &run_id,
+        AgentTaskAdvance::BindRunnerExecution,
+        |stored, write| {
+            if stored.state().is_terminal() || stored.lab_handoff() != record.lab_handoff() {
+                return false;
+            }
+            stored.plan_path.clone_from(&record.plan_path);
+            stored.set_runner_binding(write, Some(runner_id), None);
+            if remote_workspace != "pending" {
+                stored.set_remote_workspace(write, remote_workspace);
+            }
+            stored.runner_observation_mut().execution = Some(
+                homeboy_core::runner_execution_envelope::RunnerExecutionRecord::planned(
+                    &run_id, runner_id, "daemon",
+                ),
             );
-        }
-        if !remote_command.is_empty() {
-            metadata.insert("remote_command".to_string(), json!(remote_command));
-        }
-        stored.updated_at = Some(now_timestamp());
-        true
-    })?;
+            let phase = stored.runner_phase_mut(write);
+            phase.kind = Some(LabRecordKind::LabOffloadControllerProxy);
+            phase.retryable = Some(true);
+            if !durable_plan
+                .map(|plan| plan.services.is_empty())
+                .unwrap_or(true)
+            {
+                stored.materialization_mut(write).service_supervisor = Some(ServiceSupervisor {
+                    runner_id: runner_id.to_string(),
+                    remote_workspace: remote_workspace.to_string(),
+                });
+            }
+            if !remote_command.is_empty() {
+                stored.controller_record_mut(write).remote_command = remote_command.to_vec();
+            }
+            stored.updated_at = Some(now_timestamp());
+            true
+        },
+    )?;
     lifecycle_store.read_record(&run_id)
 }
 
@@ -1049,10 +962,19 @@ mod admission_tests {
                 "provider_dispatch",
                 Some("/runner/workspace"),
                 None,
-                None,
                 Some(&plan),
             )
             .expect("seed unaccepted proxy");
+            let reserved = record_lab_admission_reservation_in_store(
+                &AgentTaskLifecycleStore::from_environment().expect("lifecycle store"),
+                run_id,
+                "homeboy-lab",
+                "daemon-lease",
+                "reservation-job",
+                1,
+            )
+            .expect("reserve Lab admission");
+            assert!(reserved.run_owner(RunOwnerRole::LabAdmission).is_some());
 
             record_local_lab_identity_fallback(
                 run_id,
@@ -1064,20 +986,21 @@ mod admission_tests {
 
             let record = store::read_record(run_id).expect("fallback record");
             assert!(record.lab_handoff().is_none());
+            assert!(record.run_owner(RunOwnerRole::LabAdmission).is_none());
             assert_eq!(
-                record.metadata["lab_identity_fallback"]["selected_runner"],
+                record.metadata()["lab_identity_fallback"]["selected_runner"],
                 "homeboy-lab"
             );
             assert_eq!(
-                record.metadata["lab_identity_fallback"]["final_placement"],
+                record.metadata()["lab_identity_fallback"]["final_placement"],
                 "local"
             );
             assert_eq!(
-                record.metadata["lab_identity_fallback"]["runner_jobs_created"],
+                record.metadata()["lab_identity_fallback"]["runner_jobs_created"],
                 0
             );
             assert_eq!(
-                record.metadata["lab_identity_fallback"]["transport_retry_attempts"],
+                record.metadata()["lab_identity_fallback"]["transport_retry_attempts"],
                 0
             );
         });

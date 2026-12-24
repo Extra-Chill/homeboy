@@ -74,7 +74,7 @@ fn status_recorded_failure_handles_stalled_cancelled_and_recoverable_without_los
 fn status_current_delivery_blocker_outranks_provider_diagnostic_and_success_has_none() {
     let mut snapshot = fixture("provider-timeout");
     crate::agent_task_service::edit_cook_delivery_for_test(
-        &mut snapshot.record.metadata,
+        snapshot.record.cook_delivery_for_test(),
         |artifacts| {
             artifacts.promotion = Some(
                 json!({"status":"gate_failed", "deterministic_gates":[{"id":"check", "status":"failed"}]}),

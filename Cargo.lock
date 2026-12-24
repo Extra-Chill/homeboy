@@ -718,7 +718,7 @@ dependencies = [
 
 [[package]]
 name = "homeboy"
-version = "0.565.10"
+version = "0.566.4"
 dependencies = [
  "base64",
  "chrono",
@@ -765,7 +765,6 @@ dependencies = [
  "homeboy-test-support",
  "homeboy-upgrade",
  "libc",
- "proc-macro2",
  "regex",
  "reqwest",
  "rusqlite",
@@ -775,7 +774,6 @@ dependencies = [
  "serde_path_to_error",
  "sha2",
  "shellexpand",
- "syn",
  "tempfile",
  "uuid",
  "windows-sys 0.61.2",

@@ -24,14 +24,12 @@ fn annotation_cannot_replace_sealed_promotion_progress() {
     store
         .mutate_record(run_id, |record| {
             record.set_promotion_progress_for_test(None);
-            record.metadata["test_annotation"] = json!(true);
             true
         })
-        .unwrap();
+        .expect_err("an annotation cannot change the promotion progress");
     let after = store.read_record(run_id).unwrap();
     assert_eq!(after.promotion_progress(), before.promotion_progress());
     assert!(after.promotion_progress().unwrap().active);
-    assert_eq!(after.metadata["test_annotation"], true);
 }
 
 /// Persist a snapshot directly, bypassing the owning writer so no progress
@@ -130,15 +128,18 @@ fn lab_handoff_replayed_transport_snapshot_has_content_scoped_events() {
         .unwrap();
     for (timestamp, phase) in [(1000, "pressure_wait"), (2000, "lab_handoff")] {
         store
-            .mutate_record(run_id, |record| {
-                record.observe_runner_job_events(&[homeboy_core::api_jobs::JobEvent {
-                    job_id: uuid::Uuid::from_u128(1),
-                    sequence: 1,
-                    kind: homeboy_core::api_jobs::JobEventKind::Progress,
-                    timestamp_ms: timestamp,
-                    message: None,
-                    data: Some(json!({ "phase": phase })),
-                }]);
+            .advance_runner_phase(run_id, |record, write| {
+                record.observe_runner_job_events(
+                    write,
+                    &[homeboy_core::api_jobs::JobEvent {
+                        job_id: uuid::Uuid::from_u128(1),
+                        sequence: 1,
+                        kind: homeboy_core::api_jobs::JobEventKind::Progress,
+                        timestamp_ms: timestamp,
+                        message: None,
+                        data: Some(json!({ "phase": phase })),
+                    }],
+                );
                 true
             })
             .expect("rebuilt transport evidence must not collide");
@@ -200,13 +201,14 @@ fn replacement_gate_retry_with_changed_results_gets_distinct_events() {
         .submit_plan_with_runtime_admission(&test_plan(), run_id, |_| Ok(json!({})))
         .unwrap();
     for command in ["false", "true"] {
-        store.mutate_record(run_id, |record| {
-            record.metadata["cook_delivery"] = json!({"schema": "homeboy/cook-delivery/v2", "artifacts": {"promotions": [{
-                "status": "gate_failed",
-                "deterministic_gates": [{"command": [command], "status": "failed"}]
-            }]}});
-            true
-        }).expect("changed replacement gate evidence must append");
+        store
+            .rewrite_record_for_test(run_id, |record| {
+                record.set_cook_delivery_for_test(json!({"artifacts": {"promotions": [{
+                    "status": "gate_failed",
+                    "deterministic_gates": [{"command": [command], "status": "failed"}]
+                }]}}));
+            })
+            .expect("changed replacement gate evidence must append");
     }
     let events = durable_events(&store, run_id);
     assert_eq!(
@@ -216,65 +218,6 @@ fn replacement_gate_retry_with_changed_results_gets_distinct_events() {
             .count(),
         2
     );
-}
-
-#[test]
-fn failed_action_retry_and_distinct_cooks_have_distinct_event_identities() {
-    let context = homeboy_core::test_support::HermeticTestContext::new();
-    let store = AgentTaskLifecycleStore::new(context.path_roots());
-    for run_id in ["first-cook", "second-cook"] {
-        store
-            .submit_plan_with_runtime_admission(&test_plan(), run_id, |_| Ok(json!({})))
-            .unwrap();
-        let key = "control-plane-action:retry:https://github.com/example/repo/issues/1";
-        // Exercise action-event projection independently of Cook ownership.
-        // Historical action evidence still projects through write_record_guarded.
-        for attempt in 1..=3 {
-            store
-                .mutate_record(run_id, |record| {
-                    record.metadata["cook_operation_claims"] = json!([{
-                        "operation_key": key,
-                        "event_identity": format!("attempt-{attempt}"),
-                        "leased_at": record.submitted_at,
-                        "result": {"outcome": if attempt == 3 { "succeeded" } else { "failed" }},
-                    }]);
-                    true
-                })
-                .unwrap();
-        }
-        let before = durable_events(&store, run_id);
-        store.mutate_record(run_id, |_| true).unwrap();
-        assert_eq!(
-            durable_events(&store, run_id),
-            before,
-            "identical projection replays stored events"
-        );
-        assert_eq!(
-            before
-                .iter()
-                .filter(|event| event.kind == "action.accepted")
-                .count(),
-            3
-        );
-    }
-    let observation = store.open_observation_readonly().unwrap();
-    let first_receipts = observation
-        .control_plane_event_receipt_digests(&RunId::new("first-cook").unwrap())
-        .unwrap();
-    let second_receipts = observation
-        .control_plane_event_receipt_digests(&RunId::new("second-cook").unwrap())
-        .unwrap();
-    assert!(first_receipts
-        .iter()
-        .all(|key| !second_receipts.contains(key)));
-    let first = durable_events(&store, "first-cook");
-    let second = durable_events(&store, "second-cook");
-    for event in first
-        .iter()
-        .filter(|event| event.kind.starts_with("action."))
-    {
-        assert!(second.iter().all(|other| other.event != event.event));
-    }
 }
 
 #[test]
@@ -347,14 +290,14 @@ fn provider_terminal_survives_observation_reconcile_of_a_long_run() {
         run_id,
         &plan.tasks[0].task_id,
         1,
-        "succeeded",
+        ProviderExecutionState::Succeeded,
     )
     .expect("terminal");
 
     let record = lifecycle_store.read_record(run_id).expect("record");
     assert_eq!(
-        record.metadata["provider_executions"][0]["state"],
-        "succeeded"
+        record.provider_executions()[0].state,
+        ProviderExecutionState::Succeeded
     );
 }
 
@@ -398,14 +341,14 @@ fn provider_terminal_survives_a_foreign_stale_stamp_on_a_live_run() {
         run_id,
         &plan.tasks[0].task_id,
         1,
-        "succeeded",
+        ProviderExecutionState::Succeeded,
     )
     .expect("terminal");
 
     let record = lifecycle_store.read_record(run_id).expect("record");
     assert_eq!(
-        record.metadata["provider_executions"][0]["state"],
-        "succeeded"
+        record.provider_executions()[0].state,
+        ProviderExecutionState::Succeeded
     );
     let row = observation
         .get_run(run_id)
@@ -471,14 +414,7 @@ fn logs_read_does_not_append_historical_metadata_progress() {
         .submit_plan_with_runtime_admission(&test_plan(), run_id, |_| Ok(json!({})))
         .expect("submitted");
     rewrite_record_in_store(&lifecycle_store, run_id, |record| {
-        record.metadata["provider_executions"] = json!([{
-            "key": "task-a:1",
-            "task_id": "task-a",
-            "attempt": 1,
-            "backend": "pi",
-            "state": "running",
-            "started_at": "2026-07-24T00:00:00Z"
-        }]);
+        record.set_provider_execution_for_test(ProviderExecutionState::Running);
     })
     .expect("rewrote historical metadata");
 
@@ -617,7 +553,7 @@ fn live_runner_snapshot_projects_logs_and_appends_progress_once() {
 
     let before = durable_events(&lifecycle_store, &record.run_id).len();
     record.runner_phase_for_test().phase = Some("awaiting_runner_synchronization".into());
-    record.provider_handles.clear();
+    record.provider_handles_for_test().clear();
     record.tasks.clear();
     lifecycle_store
         .write_record(&record)
@@ -912,17 +848,17 @@ fn provider_success_and_enrichment_keep_stable_receipts() {
     reserve_provider_execution_in_store(&lifecycle_store, run_id, &plan.tasks[0], 1)
         .expect("reserved");
     rewrite_record_in_store(&lifecycle_store, run_id, |record| {
-        record.metadata["provider_executions"][0]["heartbeat_at"] = json!("2026-07-24T00:00:30Z");
-        record.metadata["provider_executions"][0]["launch_context"] = json!({"ok": true});
+        record.provider_executions_for_test()[0].heartbeat_at =
+            Some("2026-07-24T00:00:30Z".to_string());
     })
     .expect("enriched running execution");
     rewrite_record_in_store(&lifecycle_store, run_id, |record| {
-        record.metadata["provider_executions"][0]["state"] = json!("succeeded");
-        record.metadata["provider_executions"][0]["finished_at"] = json!("2026-07-24T00:01:00Z");
+        record.provider_executions_for_test()[0]
+            .finish(ProviderExecutionState::Succeeded, "2026-07-24T00:01:00Z");
     })
     .expect("succeeded");
     rewrite_record_in_store(&lifecycle_store, run_id, |record| {
-        record.metadata["provider_executions"][0]["model"] = json!("openai/gpt-5.6-terra");
+        record.provider_executions_for_test()[0].model = Some("openai/gpt-5.6-terra".to_string());
     })
     .expect("corrected terminal model");
     let states: Vec<_> = durable_events(&lifecycle_store, run_id)
@@ -1126,30 +1062,7 @@ fn seed_historical_fixture(store: &AgentTaskLifecycleStore, run_id: &str) -> Age
         .submit_plan_with_runtime_admission(&test_plan(), run_id, |_| Ok(json!({})))
         .expect("submitted");
     let mut record = store.read_record(run_id).expect("record");
-    record.metadata["provider_executions"] = json!([{
-        "key": "task-a:1",
-        "task_id": "task-a",
-        "attempt": 1,
-        "backend": "pi",
-        "state": "running",
-        "started_at": "2026-07-24T00:00:00Z"
-    }]);
-    record.metadata["cook_operation_claims"] = json!([
-        {
-            "operation_key": "control-plane-action:cancel:receipted",
-            "leased_at": "2026-07-24T00:00:01Z",
-            "completed_at": "2026-07-24T00:00:02Z",
-            "intent": { "action": "cancel" },
-            "result": { "outcome": "succeeded" }
-        },
-        {
-            "operation_key": "control-plane-action:cancel:unreceipted",
-            "leased_at": "2026-07-24T00:00:03Z",
-            "completed_at": "2026-07-24T00:00:04Z",
-            "intent": { "action": "cancel" },
-            "result": { "outcome": "succeeded" }
-        }
-    ]);
+    record.set_provider_execution_for_test(ProviderExecutionState::Running);
     persist_record_without_writer(store, &record);
     let record = store.read_record(run_id).expect("persisted record");
     append_ledger_event(
@@ -1244,9 +1157,6 @@ fn owning_write_migrates_historical_progress_twice_without_read_writes() {
     assert!(first
         .iter()
         .any(|event| event.kind == "run.progress" && event.data["message"] == "external note"));
-    assert!(first.iter().any(|event| {
-        event.kind == "action.accepted" && event.data.get("acknowledgement").is_none()
-    }));
     assert!(first
         .iter()
         .any(|event| event.kind == "action.succeeded"
@@ -1283,134 +1193,6 @@ fn obsolete_event_cursors_expire_with_reset_guidance() {
 }
 
 #[test]
-fn canonical_already_satisfied_does_not_synthesize_a_claim_succeeded() {
-    let context = homeboy_core::test_support::HermeticTestContext::new();
-    let lifecycle_store = AgentTaskLifecycleStore::new(context.path_roots());
-    let run_id = "canonical-action-no-duplicate-terminal";
-    lifecycle_store
-        .submit_plan_with_runtime_admission(&test_plan(), run_id, |_| Ok(json!({})))
-        .expect("submitted");
-    let mut record = lifecycle_store.read_record(run_id).expect("record");
-    append_ledger_event(
-        &lifecycle_store,
-        &record,
-        action_append_request(
-            "control-plane-action:reconcile:canonical",
-            "action.accepted",
-            json!({
-                "acknowledgement": "canonical",
-                "operation_digest": homeboy_engine_primitives::content_hash::sha256_hex(
-                    b"control-plane-action:reconcile:canonical"
-                )
-            }),
-        ),
-    );
-    append_ledger_event(
-        &lifecycle_store,
-        &record,
-        action_append_request(
-            "control-plane-action:reconcile:canonical",
-            "action.already_satisfied",
-            json!({
-                "acknowledgement": "canonical",
-                "outcome": "already_satisfied",
-                "operation_digest": homeboy_engine_primitives::content_hash::sha256_hex(
-                    b"control-plane-action:reconcile:canonical"
-                )
-            }),
-        ),
-    );
-    record.metadata["cook_operation_claims"] = json!([
-        {
-            "operation_key": "control-plane-action:reconcile:canonical",
-            "leased_at": "2026-07-24T00:00:01Z",
-            "completed_at": "2026-07-24T00:00:02Z",
-            "intent": { "action": "reconcile" },
-            "result": { "outcome": "succeeded" }
-        },
-        {
-            "operation_key": "control-plane-action:cancel:legacy",
-            "leased_at": "2026-07-24T00:00:03Z",
-            "completed_at": "2026-07-24T00:00:04Z",
-            "intent": { "action": "cancel" },
-            "result": { "outcome": "succeeded" }
-        }
-    ]);
-    lifecycle_store
-        .write_record(&record)
-        .expect("backfill mixed claims");
-    let actions: Vec<_> = durable_events(&lifecycle_store, run_id)
-        .into_iter()
-        .filter(|event| event.kind.starts_with("action."))
-        .map(|event| event.kind)
-        .collect();
-    assert_eq!(
-        actions
-            .iter()
-            .filter(|kind| *kind == "action.already_satisfied")
-            .count(),
-        1
-    );
-    assert_eq!(
-        actions
-            .iter()
-            .filter(|kind| *kind == "action.succeeded")
-            .count(),
-        1,
-        "legacy unreceipted claim may backfill succeeded; canonical already_satisfied must not"
-    );
-    assert_eq!(
-        actions
-            .iter()
-            .filter(|kind| *kind == "action.accepted")
-            .count(),
-        2
-    );
-    assert!(!actions.iter().any(|kind| kind == "action.failed"));
-}
-
-#[test]
-fn interrupted_canonical_accepted_does_not_synthesize_a_terminal() {
-    let context = homeboy_core::test_support::HermeticTestContext::new();
-    let lifecycle_store = AgentTaskLifecycleStore::new(context.path_roots());
-    let run_id = "interrupted-canonical-accepted";
-    lifecycle_store
-        .submit_plan_with_runtime_admission(&test_plan(), run_id, |_| Ok(json!({})))
-        .expect("submitted");
-    let mut record = lifecycle_store.read_record(run_id).expect("record");
-    append_ledger_event(
-        &lifecycle_store,
-        &record,
-        action_append_request(
-            "control-plane-action:reconcile:interrupted",
-            "action.accepted",
-            json!({
-                "acknowledgement": "in-flight",
-                "operation_digest": homeboy_engine_primitives::content_hash::sha256_hex(
-                    b"control-plane-action:reconcile:interrupted"
-                )
-            }),
-        ),
-    );
-    record.metadata["cook_operation_claims"] = json!([{
-        "operation_key": "control-plane-action:reconcile:interrupted",
-        "leased_at": "2026-07-24T00:00:01Z",
-        "completed_at": "2026-07-24T00:00:02Z",
-        "intent": { "action": "reconcile" },
-        "result": { "outcome": "succeeded" }
-    }]);
-    lifecycle_store
-        .write_record(&record)
-        .expect("recover interrupted action");
-    let actions: Vec<_> = durable_events(&lifecycle_store, run_id)
-        .into_iter()
-        .filter(|event| event.kind.starts_with("action."))
-        .map(|event| event.kind)
-        .collect();
-    assert_eq!(actions, ["action.accepted"]);
-}
-
-#[test]
 fn run_state_reads_without_resolving_externalized_payloads() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let store = AgentTaskLifecycleStore::new(context.path_roots());
@@ -1425,7 +1207,7 @@ fn run_state_reads_without_resolving_externalized_payloads() {
         .expect("observation db");
     db.execute(
         "UPDATE runs SET metadata_json = json_set(metadata_json, \
-         '$.agent_task_run.metadata.cook_delivery', json(?2)) WHERE id = ?1",
+         '$.agent_task_run.cook_delivery', json(?2)) WHERE id = ?1",
         rusqlite::params![
             run_id,
             json!({"artifacts": {"promotion": reference}}).to_string()

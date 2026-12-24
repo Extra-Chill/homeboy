@@ -134,7 +134,7 @@ fn promotion_resume_reference_keeps_private_gates_out_of_review_commands() {
         record_candidate(run_id);
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
             homeboy_agents::agent_task_service::set_cook_delivery_artifact_for_test(
-                &mut record.metadata,
+                record.cook_delivery_for_test(),
                 "/promotion",
                 json!({
                     "status": "gate_failed",
@@ -180,7 +180,7 @@ fn review_does_not_advertise_a_command_for_an_invalid_resume_gate_contract() {
         record_candidate(run_id);
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
             homeboy_agents::agent_task_service::set_cook_delivery_artifact_for_test(
-                &mut record.metadata,
+                record.cook_delivery_for_test(),
                 "/promotion",
                 json!({
                     "status": "gate_failed",
@@ -636,8 +636,9 @@ fn review_measures_the_published_immutable_candidate_without_a_patch() {
 
         // Model a run persisted before the checkpoint projection was fixed.
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.metadata["cook_delivery"]["delivery"]["candidate"]["target_applied"] =
-                json!(false);
+            let mut delivery = json!(record.cook_delivery());
+            delivery["delivery"]["candidate"]["target_applied"] = json!(false);
+            record.set_cook_delivery_for_test(delivery);
         })
         .unwrap();
         let review = || {

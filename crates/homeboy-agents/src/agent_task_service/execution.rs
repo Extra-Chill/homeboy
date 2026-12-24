@@ -2428,13 +2428,10 @@ fn retryable_cook_attempt(
     if source.runner_phase().failure().is_object() && !retryable_pre_execution_failure {
         return Ok(None);
     }
-    let acceptance_repair = source.acceptance.as_ref().is_some_and(|acceptance| {
-        acceptance.verdict == agent_task_lifecycle::AgentTaskAcceptanceVerdict::Rejected
-            && acceptance.repair_attempts == 1
-            && source.metadata["acceptance_repair"]["feedback"]
-                .as_str()
-                .is_some_and(|feedback| !feedback.is_empty())
-    });
+    let acceptance_repair = source
+        .acceptance()
+        .filter(|acceptance| acceptance.repair_attempts == 1)
+        .and_then(|acceptance| acceptance.rejection_feedback());
     let failed_provider_without_candidate = matches!(
         source.state(),
         homeboy_lifecycle_contract::RunExecutionState::Failed
@@ -2456,7 +2453,7 @@ fn retryable_cook_attempt(
     let source_is_retryable = retryable_pre_execution_failure
         || replay_without_aggregate
         || failed_provider_without_candidate
-        || acceptance_repair
+        || acceptance_repair.is_some()
         || operator_revision;
     if replaces_source_attempt
         && !recipe
@@ -2632,10 +2629,7 @@ fn retryable_cook_attempt(
     if operator_revision {
         bind_operator_revision(lifecycle_store, &recipe, source, &mut plan)?;
     }
-    if acceptance_repair {
-        let feedback = source.metadata["acceptance_repair"]["feedback"]
-            .as_str()
-            .expect("acceptance repair feedback was checked above");
+    if let Some(feedback) = acceptance_repair {
         for task in &mut plan.tasks {
             task.instructions.push_str(&format!(
                 "\n\nAddress this reviewer remediation feedback, then preserve the Cook's normal verification and review-form contract:\n{feedback}"
@@ -4145,7 +4139,7 @@ mod tests {
             // A record written before retry lineage was typed is refused.
             let mut untyped = store.read_record(&reserved.run_id).unwrap();
             untyped.set_retry_lineage_for_test(None);
-            untyped.metadata["retry_of"] = json!(preparation.source_run_id);
+            untyped.metadata_for_test()["retry_of"] = json!(preparation.source_run_id);
             store.write_record(&untyped).unwrap();
             assert!(prepare_reserved_cook_retry(&store, &reserved.run_id, &preparation).is_err());
         });
@@ -4387,12 +4381,8 @@ mod tests {
                 homeboy_lifecycle_contract::RunExecutionState::Succeeded
             );
             assert_eq!(
-                record.metadata["provider_executions"][0]["state"],
-                "succeeded"
-            );
-            assert!(
-                record.metadata["provider_executions"][0]["post_provider_cleanup_finished_at"]
-                    .is_string()
+                record.provider_executions()[0].state,
+                crate::agent_task_lifecycle::ProviderExecutionState::Succeeded
             );
             let aggregate = store.read_aggregate(run_id).expect("rooted aggregate");
             assert!(aggregate.outcomes[0].candidate.is_some());

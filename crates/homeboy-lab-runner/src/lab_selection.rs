@@ -1350,7 +1350,6 @@ fn connected_runner_connect_report(
             remote_daemon_address: session.remote_daemon_address,
             tunnel_pid: session.tunnel_pid,
             remote_daemon_pid: session.remote_daemon_pid,
-            connection_warning: None,
             homeboy_version: Some(session.homeboy_version),
             homeboy_build_identity: session.homeboy_build_identity,
             session_path: Some(status.session_path),
@@ -1791,7 +1790,6 @@ mod daemon_repair_step_tests {
             active_job_state: RunnerActiveJobState::NotQueried,
             active_job_source: None,
             active_job_error: None,
-            active_job_recovery_evidence: None,
             recent_observation_failure: None,
             session_path: "/tmp/lab.json".to_string(),
         }
@@ -2191,7 +2189,6 @@ mod placement_readiness_tests {
             active_job_state: RunnerActiveJobState::Available,
             active_job_source: None,
             active_job_error: None,
-            active_job_recovery_evidence: None,
             recent_observation_failure: None,
             session_path: "/tmp/lab.json".to_string(),
         }

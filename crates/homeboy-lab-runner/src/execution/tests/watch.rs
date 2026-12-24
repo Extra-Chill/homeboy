@@ -127,7 +127,6 @@ fn watch_follow_reproduces_the_daemon_event_log_and_reports_promotion_once() {
             None,
             None,
             None,
-            None,
         )
         .expect("persist controller proxy before daemon acceptance");
         let workspace = tempfile::tempdir().expect("workspace");
@@ -503,13 +502,11 @@ fn watch_follow_resumes_a_dropped_connection_without_losing_events() {
         // from the same cursor.
         std::fs::write(&resume, "resume").expect("resume workload");
         let fourth = wait_for_progress_event(&client, &daemon_url, &job_id, "four");
-        let unavailable = std::net::TcpListener::bind("127.0.0.1:0").expect("dead listener");
-        let dead_endpoint = format!("http://{}", unavailable.local_addr().expect("dead address"));
-        drop(unavailable);
+        let dead_endpoint = crate::test_support::RefusedEndpoint::reserve();
         let reloads = AtomicUsize::new(0);
         let (resumed, endpoint) = fetch_daemon_watch_resilient_with_endpoint_reload(
             &client,
-            &dead_endpoint,
+            &dead_endpoint.url(),
             &job_id,
             follow.cursor,
             || {

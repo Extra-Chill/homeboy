@@ -48,6 +48,9 @@ another recovery path. File feature ideas as issues. Remove this section when #2
   through the public interface. Extend an existing table or test that covers
   the same behavior; add a new test function only when none fits, and say why
   in the PR. Pure refactors show the same test results before and after.
+- When you break code on purpose to see a test fail, do it in a scratch copy,
+  never in the worktree you will deliver. If your time runs out mid-check, that
+  worktree is what gets published.
 - Cover each behavior once. Prefer one end-to-end check over many unit tests
   that restate the implementation. Wait on observed state, not a fixed sleep,
   and do not assert a tight wall-clock limit. When a change removes a behavior,
@@ -58,8 +61,7 @@ another recovery path. File feature ideas as issues. Remove this section when #2
   publishing, and merging need (2) or (3).
 - Run the tests CI runs for what you touched before publishing, not just
   `cargo check`: the affected crates' tests (`cargo test -p <crate>`), the
-  `tests/` binaries that exercise the command, ratchets such as
-  `metadata_key_ratchet`, and an extension's self-checks
+  `tests/` binaries that exercise the command, and an extension's self-checks
   (`extensions/<name>/scripts/...`) when you change that extension. When you
   change an output shape or remove a field, find and update every test that
   reads it.

@@ -11,10 +11,21 @@ use super::command_runner::ProviderReadinessInvocationResult;
 use crate::agent_task::{
     AgentTaskDiagnostic, AgentTaskFailureClassification, AgentTaskOutcome, AgentTaskOutcomeStatus,
 };
+use crate::agent_task_process_containment::AgentTaskProcessContainment;
 
 const OUTPUT_INSTRUCTIONS: &str = include_str!("pi-outputs.prompt.md");
-/// Bound for the one tool-less turn that restates omitted outputs.
-const RESUME_TIMEOUT: Duration = Duration::from_secs(300);
+const TIMEOUT_CONFIRMATION: &str = include_str!("pi-timeout-confirmation.prompt.md");
+const RESUME_TIMEOUT: Duration =
+    Duration::from_millis(crate::agent_task_timeout::PROVIDER_RESUME_TURN_MS);
+
+/// What a resumed session may do in its one turn.
+#[derive(Clone, Copy, PartialEq)]
+enum ResumeTurn {
+    /// Restate or correct outputs of finished work, with tools off.
+    Restate(usize),
+    /// Settle the worktree of a session stopped at its deadline, with tools.
+    ConfirmCandidate,
+}
 
 pub(super) fn command(config: &Value) -> Result<(String, Vec<String>), String> {
     let program = config
@@ -201,26 +212,38 @@ pub(super) fn resume_for_unusable_outputs(
     args: &[String],
     artifacts: &Path,
     command: &dyn Fn() -> Option<Command>,
+    stopped: &dyn Fn() -> bool,
     invalid: &dyn Fn(&Value) -> Vec<(String, String)>,
 ) {
     for turn in 1..=2 {
-        if !resume_turn(result, request, args, artifacts, turn, command(), invalid) {
+        let turn = ResumeTurn::Restate(turn);
+        if !resume_turn(
+            result,
+            request,
+            args,
+            artifacts,
+            turn,
+            command(),
+            stopped,
+            invalid,
+        ) {
             return;
         }
     }
 }
 
-/// Ask a session killed at its deadline (often with a tool call in flight) for
-/// its required declared outputs once, tool-less, after the process and its
-/// tool call have settled (#20438). Only the supplied outputs are kept: the
-/// timeout stays the run's verdict, and a still-missing review form stops
-/// publication in its recoverable missing-title state.
-pub(super) fn resume_for_outputs_after_timeout(
+/// Give a session killed at its deadline one short turn, after the process and
+/// its tool call have settled, to check its diff, restore anything it broke on
+/// purpose, and supply its required declared outputs (#20438, #21118). The
+/// timeout stays the run's verdict. The outputs are the confirmation: without
+/// them the harvested candidate is not published.
+pub(super) fn confirm_candidate_after_timeout(
     result: &mut AgentTaskOutcome,
     request: &Value,
     args: &[String],
     artifacts: &Path,
     command: Option<Command>,
+    stopped: &dyn Fn() -> bool,
 ) {
     let missing: Vec<String> = declarations(request)
         .iter()
@@ -242,9 +265,17 @@ pub(super) fn resume_for_outputs_after_timeout(
         }],
         ..Default::default()
     };
-    if !resume_turn(&mut probe, request, args, artifacts, 1, command, &|_| {
-        Vec::new()
-    }) {
+    let turn = ResumeTurn::ConfirmCandidate;
+    if !resume_turn(
+        &mut probe,
+        request,
+        args,
+        artifacts,
+        turn,
+        command,
+        stopped,
+        &|_| Vec::new(),
+    ) {
         return;
     }
     if !result.outputs.is_object() {
@@ -258,14 +289,16 @@ pub(super) fn resume_for_outputs_after_timeout(
     result.diagnostics.extend(probe.diagnostics);
 }
 
-/// One tool-less resume turn. Returns whether it changed `result`.
+/// One resume turn. Returns whether it changed `result`.
+#[allow(clippy::too_many_arguments)]
 fn resume_turn(
     result: &mut AgentTaskOutcome,
     request: &Value,
     args: &[String],
     artifacts: &Path,
-    turn: usize,
+    turn: ResumeTurn,
     command: Option<Command>,
+    stopped: &dyn Fn() -> bool,
     invalid: &dyn Fn(&Value) -> Vec<(String, String)>,
 ) -> bool {
     let missing_index = result
@@ -295,7 +328,9 @@ fn resume_turn(
         return false;
     };
     let mut feedback = Vec::new();
-    if !missing.is_empty() {
+    if turn == ResumeTurn::ConfirmCandidate {
+        feedback.push(TIMEOUT_CONFIRMATION.trim().to_string());
+    } else if !missing.is_empty() {
         feedback.push(format!(
             "Your final answer did not include the required output(s): {}. Describe the work you just finished.",
             missing.join(", ")
@@ -312,15 +347,21 @@ fn resume_turn(
         output_instructions(request)
     );
     let task = safe_segment(request["task_id"].as_str().unwrap_or_default());
-    let suffix = if turn == 1 {
-        String::new()
-    } else {
-        format!("-{turn}")
+    let suffix = match turn {
+        ResumeTurn::Restate(1) => String::new(),
+        ResumeTurn::Restate(turn) => format!("-{turn}"),
+        ResumeTurn::ConfirmCandidate => "-confirm".to_string(),
     };
     let stdout_path = artifacts.join(format!("{task}-pi-resume{suffix}.jsonl"));
-    let Ok(mut child) = command
-        .args(args)
-        .arg("--no-tools")
+    command.args(args);
+    if turn != ResumeTurn::ConfirmCandidate {
+        command.arg("--no-tools");
+    }
+    // The confirming turn runs tools, so the turn owns its whole process tree.
+    let Ok(containment) = AgentTaskProcessContainment::prepare_agent(&mut command) else {
+        return false;
+    };
+    let Ok(child) = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -328,7 +369,12 @@ fn resume_turn(
     else {
         return false;
     };
-    let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+    let Ok(mut child) = containment.supervise(child) else {
+        return false;
+    };
+    let (Some(stdin), Some(stdout)) = (child.take_stdin(), child.take_stdout()) else {
+        return false;
+    };
     let reader = std::thread::spawn(move || {
         let mut retained = std::fs::File::create(stdout_path).ok();
         let mut stream = String::new();
@@ -349,17 +395,22 @@ fn resume_turn(
         stream
     });
     let deadline = Instant::now() + RESUME_TIMEOUT;
+    let mut poll_interval = Duration::from_millis(1);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(200)),
+            Ok(None) if Instant::now() < deadline && !stopped() => {
+                std::thread::sleep(poll_interval);
+                poll_interval = (poll_interval * 2).min(Duration::from_millis(200));
+            }
             _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+                let _ = child.terminate_live();
                 return false;
             }
         }
     };
+    // Reap before joining the reader: a descendant may still hold the pipe.
+    let _ = child.reap_after_exit();
     let stream = reader.join().unwrap_or_default();
     let resumed = outcome(request, &stream, "", status.code(), "", None);
     let Value::Object(supplied) = resumed.outputs.clone() else {

@@ -61,9 +61,8 @@ pub(crate) fn feedback(args: CookFeedbackArgs) -> CmdResult<Value> {
         service::submit_cook_feedback(submission.expect("feedback text required"))?
     };
     if result["state"] == "queued" {
-        // The intent is already durable. Daemon startup or replacement may
-        // wait for unrelated work, so neither inherits this caller's pipes.
-        if let Err(error) = wake_feedback_scheduler() {
+        // The intent is already durable, so a failed wake is only a warning.
+        if let Err(error) = service::wake_scheduling_daemon() {
             result["scheduler_warning"] = Value::String(format!(
                 "Feedback is saved; run `homeboy daemon ensure-running` to schedule it: {error}"
             ));
@@ -101,7 +100,7 @@ pub(crate) fn steer(args: super::args::SteerArgs) -> CmdResult<Value> {
         },
     )?;
     if record["delivery_mode"] == "continuation" {
-        if let Err(error) = wake_feedback_scheduler() {
+        if let Err(error) = homeboy::agents::agent_task_service::wake_scheduling_daemon() {
             record["scheduler_warning"] = serde_json::json!(error.to_string());
         }
     }
@@ -117,19 +116,4 @@ pub(super) fn attach_steers(value: &mut Value, cook_id: &str) {
             value["steers"] = serde_json::json!(records);
         }
     }
-}
-
-fn wake_feedback_scheduler() -> homeboy::core::Result<()> {
-    use std::process::{Command, Stdio};
-
-    let program = homeboy::core::daemon::step_job::durable_step_program()?;
-    homeboy::core::process::spawn_detached(
-        Command::new(program)
-            .args(["daemon", "ensure-running"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null()),
-    )
-    .map(|_| ())
-    .map_err(|error| homeboy::core::Error::internal_io(error.to_string(), None))
 }

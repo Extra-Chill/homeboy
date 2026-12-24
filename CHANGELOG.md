@@ -4,6 +4,210 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.566.4] - 2026-12-24
+
+### Changed
+- decide ownership and recovery from one run projection
+- drop handoff re-checks the store already makes
+
+## [0.566.3] - 2026-12-24
+
+### Changed
+- give every private run-record field a sealed row
+
+## [0.566.2] - 2026-12-24
+
+### Changed
+- seal the remaining run-record fields
+
+## [0.566.1] - 2026-12-24
+
+### Fixed
+- drop triggers this version does not declare
+
+## [0.566.0] - 2026-12-24
+
+### Added
+- let a gate declare its failure final
+
+### Changed
+- run metadata accepts only a closed set of annotations
+
+### Fixed
+- do not re-run the gates of a red candidate on a moved target
+
+## [0.565.37] - 2026-12-24
+
+### Changed
+- controller failure and staging ownership as typed fields
+
+## [0.565.36] - 2026-12-24
+
+### Changed
+- provider executions as a typed ledger
+
+## [0.565.35] - 2026-12-24
+
+### Fixed
+- count a timed-out provider execution once
+
+## [0.565.34] - 2026-12-24
+
+### Fixed
+- let an agent declare that no change is needed
+
+## [0.565.33] - 2026-12-24
+
+### Fixed
+- stop one job's processes from holding every gate
+
+## [0.565.32] - 2026-12-24
+
+### Changed
+- progress and workspace evidence as typed fields
+
+## [0.565.31] - 2026-12-24
+
+### Changed
+- reuse just-fetched tags when planning a release
+
+### Fixed
+- give local agents and gates their own admission slots
+
+## [0.565.30] - 2026-12-24
+
+### Changed
+- materialization evidence as typed fields
+- check only a run's own leases when removing scratch
+
+## [0.565.29] - 2026-12-24
+
+### Fixed
+- count deleted and renamed files when choosing tests
+
+## [0.565.28] - 2026-12-23
+
+### Changed
+- stop refetching full history for partial-clone bundles
+
+## [0.565.27] - 2026-12-23
+
+### Changed
+- provider execution state as one typed field
+
+### Fixed
+- run the full suite when a changed file may affect tests
+
+## [0.565.26] - 2026-12-23
+
+### Changed
+- terminal failure and stale-run evidence as typed fields
+
+### Fixed
+- tell agents how to wait for background work
+- report a detached Cook as launched when its step starts first
+
+## [0.565.25] - 2026-12-23
+
+### Fixed
+- stop the hermetic runner script racing other tests
+
+## [0.565.24] - 2026-12-23
+
+### Changed
+- candidate adoption and acceptance as typed fields
+
+## [0.565.23] - 2026-12-23
+
+### Changed
+- delivery and publication state as typed fields
+- deliver finished steps without waiting for the next poll
+
+## [0.565.22] - 2026-12-23
+
+### Changed
+- optimize SQLite, clap and serde_json in dev builds
+
+### Fixed
+- run the full suite when a build manifest changes
+
+## [0.565.21] - 2026-12-23
+
+### Fixed
+- skip a needless process scan and make the steer test wait for its provider
+- settle a Cook whose pull request already merged or closed without an alert
+
+## [0.565.20] - 2026-12-23
+
+### Fixed
+- keep waiting through a GitHub connection failure
+- keep submission identity on runs recorded before it became typed
+
+## [0.565.19] - 2026-12-23
+
+### Changed
+- notice a finished provider without waiting out the poll interval
+- delete the reverse-broker job claim fields
+
+### Fixed
+- keep a Cook cancelled during launch cancelled
+- wait for a head's workflow runs to finish, not only its listed checks
+
+## [0.565.18] - 2026-12-23
+
+### Fixed
+- show the tool call in flight and tell agents to search only their workspace
+- keep Cook identity on runs recorded before it became a typed field
+
+## [0.565.17] - 2026-12-23
+
+### Fixed
+- repair a check that still fails after one base update
+
+## [0.565.16] - 2026-12-23
+
+### Changed
+- notice a finished command without waiting out the poll interval
+- delete uncalled runner and contract code
+
+### Fixed
+- follow payload references in every run record reader
+
+## [0.565.15] - 2026-12-23
+
+### Changed
+- delete uncalled worktree and cleanup code
+
+## [0.565.14] - 2026-12-23
+
+### Changed
+- start the next step as soon as a step ends
+
+### Fixed
+- replace a macOS daemon that lost its login session
+- keep Latest on the highest version
+
+## [0.565.13] - 2026-12-23
+
+### Changed
+- repository, controller and fanout identity as typed fields
+- start the next ordered child as soon as a merge is confirmed
+
+### Fixed
+- stop a finished preview phase waiting for its heartbeat
+
+## [0.565.12] - 2026-12-23
+
+### Fixed
+- keep step start and finish times after job compaction
+- confirm a timed-out agent's diff before publishing it
+- ignore the primary checkout's untracked files at Cook admission
+
+## [0.565.11] - 2026-12-23
+
+### Changed
+- delete the unused reserved-CPU gate lane
+
 ## [0.565.10] - 2026-12-23
 
 ### Changed

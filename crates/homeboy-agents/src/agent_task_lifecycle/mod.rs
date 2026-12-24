@@ -36,6 +36,7 @@ pub mod agent_task_lifecycle_event;
 mod aggregate_transition;
 pub(crate) mod artifact_materialization;
 mod cancellation;
+mod candidate_acceptance;
 mod control_plane_identities;
 mod conversion;
 mod cook_baselines;
@@ -68,7 +69,10 @@ mod private_attachment;
 mod promotion_state;
 mod record_rebase;
 mod records;
+mod run_annotations;
 mod run_cancellation;
+pub use run_annotations::RunAnnotation;
+use run_annotations::RunAnnotations;
 pub(crate) mod run_owner;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod run_processes;
@@ -92,10 +96,10 @@ pub use action_eligibility::*;
 pub use admission_wait_owner::*;
 pub(crate) use aggregate_transition::*;
 pub use cancellation::*;
+pub(crate) use control_plane_identities::canonical_fanout_mission;
 pub use control_plane_identities::{
     canonical_control_plane_identities, canonical_control_plane_identities_for_run,
-    canonical_fanout_mission, canonical_mission, split_transport_retry_suffix,
-    CanonicalControlPlaneIdentities,
+    canonical_mission, split_transport_retry_suffix, CanonicalControlPlaneIdentities,
 };
 pub(crate) use conversion::legacy_remote_run_id;
 pub use cook_continuation::*;
@@ -138,27 +142,56 @@ pub use lifecycle_store::{cook_index_from_observations, AgentTaskLifecycleStore,
 #[cfg(any(test, feature = "test-support"))]
 pub use lifecycle_store::{observation_opens_for_test, record_reads_for_test};
 pub(crate) use lifecycle_store::{
-    run_state_from_observations, snapshot_from_run, AgentTaskRecordPageRecord, SealedWrite,
+    run_state_from_observations, AgentTaskRecordPageRecord, SealedWrite,
 };
 pub use lifecycle_transport_proxy::*;
 pub use logs_projection::*;
 pub use private_attachment::*;
 mod cook_baseline;
 pub use cook_baseline::{CookBaseline, PriorAttemptCandidate};
+mod controller_record;
 mod cook_membership;
+mod cook_progress;
 mod cook_workspace_binding;
+mod materialization;
+mod provider_execution;
+mod provider_ledger;
 mod retry_lineage;
+mod run_submission;
+mod terminal_evidence;
+pub use candidate_acceptance::{
+    CandidateAcceptance, DispatchAcceptance, DispatchAcceptanceReceipt,
+};
+pub(crate) use candidate_acceptance::{InfrastructureWaiver, OperatorAcceptance, WaivedGate};
+pub use controller_record::{
+    ClientContext, ControllerRecord, CookControllerFailure, LabStagingJob, RecoveredBy,
+    RegisteredReference, RunnerResultProjection, RunnerResultSource,
+};
 pub use cook_membership::CookMembership;
+pub use cook_progress::CookProgress;
 pub use cook_workspace_binding::*;
+pub use materialization::{
+    LabSourceCheckout, Materialization, ServiceSupervisor, SourceCheckout,
+    LAB_SOURCE_CHECKOUT_SCHEMA,
+};
 pub use promotion_state::{PromotionProgress, PromotionProgressFrame};
 pub(crate) use promotion_state::{
     ReplacementGateExecution, ReplacementGateFence, ReplacementGateFenceSupersession,
     ReplacementGateJob, ReplacementGateJobAdoption,
 };
+pub use provider_execution::{
+    LocalProviderOwnership, LocalProviderOwnershipState, ProviderExecution, ProviderState,
+    RunnerQueue, RunnerQueueState,
+};
+pub use provider_ledger::{
+    provider_executions_of_run, ProviderExecutionEntry, ProviderExecutionState,
+    ProviderHeartbeatSource, ProviderRuntimeEvidence,
+};
 pub use records::*;
 pub use retry_lineage::RetryLineage;
 pub use run_cancellation::*;
 pub use run_owner::{DaemonJobOwner, ProcessOwner, RunOwnerRole, StoredRunOwner};
+pub use run_submission::{ControlPlaneSubmission, CookRepositoryComponent, RunSubmission};
 #[cfg(any(test, feature = "test-support"))]
 pub use runner_continuation::{
     clear_runner_continuation_provider_for_test, RunnerContinuationTestGuard,
@@ -169,7 +202,15 @@ pub use runner_continuation::{
 };
 pub use runner_exec::*;
 pub(crate) use runner_job_terminal::RunnerJobTerminal;
+pub(crate) use runner_phase::{
+    LabExecutionIdentity, LabPreExecutionCircuit, LostAcceptedRunnerJob, RemoteDispatchCommand,
+};
 pub use runner_phase::{LabRecordKind, ManagedRecovery, RunnerPhase};
+pub use terminal_evidence::{
+    ArtifactProjection, ArtifactProjectionFailure, ArtifactRecoveryAction,
+    DetachedHandoffCancellation, InterruptedCandidate, InterruptedOwner, PreExecutionRecovery,
+    TerminalEvidence,
+};
 pub(crate) use terminal_transition::{
     project_task_state, reset_for_requeue, set_run_state, settle_run, start_run,
     StateWriteAuthority,

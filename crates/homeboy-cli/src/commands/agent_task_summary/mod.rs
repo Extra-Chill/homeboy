@@ -472,25 +472,39 @@ fn render_local_holders(lines: &mut Vec<String>, local: &Value) {
     }
 }
 
-/// Host-wide local gate queue (#18555): slots, pressure, holders, then
-/// waiters in admission order with the Lab step queue's line shape.
+/// Host-wide local queue (#18555): pressure, each kind's slots and hold,
+/// holders, then waiters in admission order with the Lab step queue's line
+/// shape.
 fn render_local_capacity(lines: &mut Vec<String>, local: &Value) {
     if local["available"].as_bool() != Some(true) {
         lines.push("Local: capacity unavailable".to_string());
         return;
     }
     let pressure = &local["pressure"];
-    let load = pressure["load_average_1m"]
+    let load = pressure["cpu_demand"]
         .as_f64()
-        .map(|load| format!("load {load:.2} of {}", pressure["max_load"]))
-        .unwrap_or_else(|| "load unknown".to_string());
-    lines.push(format!(
-        "Local: {} active slots, {} free slots (limit {}); pressure: {load}",
-        local["active_slots"], local["free_slots"], local["slot_limit"]
-    ));
-    render_admission_hold(lines, &local["hold"]);
+        .map(|load| format!("CPU demand {load:.2} of {}", pressure["max_load"]))
+        .unwrap_or_else(|| "CPU demand unknown".to_string());
+    lines.push(format!("Local: pressure: {load}"));
+    for kind in ["agents", "gates"] {
+        let slots = &local[kind];
+        lines.push(format!(
+            "Local {kind}: {} active slots, {} free slots (limit {})",
+            slots["active_slots"], slots["free_slots"], slots["slot_limit"]
+        ));
+        render_admission_hold(lines, &slots["hold"]);
+    }
     render_local_holders(lines, local);
-    render_queue_waiters(lines, "Local", local);
+    for waiter in local["waiting"].as_array().into_iter().flatten() {
+        render_queue_waiters(
+            lines,
+            &format!("Local {}", waiter["kind"].as_str().unwrap_or("gate")),
+            &serde_json::json!({
+                "waiting": [waiter],
+                "holders": homeboy::core::local_gate_admission::waiter_holders(local, waiter),
+            }),
+        );
+    }
 }
 
 /// Why the next admission waits (#19790): the winning constraint with its
@@ -1321,29 +1335,37 @@ fn agent_task_capacity_lists_lab_step_queue_with_eta() {
 #[test]
 fn local_capacity_admission_summary_exposes_queue_and_holders() {
     let local = serde_json::json!({
-        "available": true, "active_slots": 1, "free_slots": 0, "slot_limit": 1,
-        "pressure": {"load_average_1m": 2.5, "max_load": 8.0, "blocked": false},
-        "holders": [{"owner": "cook-a", "cook_id": "cook-a", "gate": "gate-1", "elapsed_seconds": 50}],
-        "waiting": [{"queue_position": 1, "owner": "wf-import", "cook_id": "cook-b", "gate": "gate-2",
+        "available": true,
+        "agents": {"active_slots": 1, "free_slots": 7, "slot_limit": 8},
+        "gates": {"active_slots": 1, "free_slots": 0, "slot_limit": 1},
+        "pressure": {"cpu_demand": 2.5, "max_load": 8.0, "blocked": false},
+        "holders": [
+            {"owner": "cook-a", "cook_id": "cook-a", "kind": "gate", "gate": "gate-1", "elapsed_seconds": 50},
+            {"owner": "cook-c", "cook_id": "cook-c", "kind": "agent", "gate": "provider", "elapsed_seconds": 90}],
+        "waiting": [{"queue_position": 1, "owner": "wf-import", "cook_id": "cook-b", "kind": "gate", "gate": "gate-2",
             "priority": "normal", "waited_seconds": 20, "eta_seconds": 40}]
     });
     let capacity = serde_json::json!({"schema": "homeboy/agent-task-capacity/v1", "routes": [], "local_capacity": local});
     let summary = render_capacity_summary(&capacity).unwrap();
-    assert!(
-        summary
-            .contains("Local: 1 active slots, 0 free slots (limit 1); pressure: load 2.50 of 8.0"),
-        "{summary}"
-    );
+    for expected in [
+        "Local: pressure: CPU demand 2.50 of 8.0",
+        "Local agents: 1 active slots, 7 free slots (limit 8)",
+        "Local gates: 1 active slots, 0 free slots (limit 1)",
+    ] {
+        assert!(summary.contains(expected), "{summary}");
+    }
     assert!(
         summary.contains("holder: cook-a gate-1 (50s elapsed)"),
         "{summary}"
     );
     assert!(
-        summary.contains("Local queued 1: wf-import (normal lane, 0 ahead, 1 holders), ETA <= 40s"),
+        summary.contains(
+            "Local gate queued 1: wf-import (normal lane, 0 ahead, 1 holders), ETA <= 40s"
+        ),
         "{summary}"
     );
     let status = serde_json::json!({"schema": "homeboy/control-plane-run/v1", "run": "cook-b", "state": "running",
-        "local_admission": {"queue_position": 1, "waiters_ahead": 0, "priority": "normal",
+        "local_admission": {"kind": "gate", "queue_position": 1, "waiters_ahead": 0, "priority": "normal",
             "eta_seconds": 40, "holders": local["holders"]}});
     let summary = render_status_summary(&status).unwrap();
     assert!(
@@ -1358,21 +1380,22 @@ fn local_capacity_admission_summary_exposes_queue_and_holders() {
 #[test]
 fn local_pressure_hold_summary_names_the_winning_constraint() {
     let hold = serde_json::json!({"constraint": "pressure", "measured": 26.77, "threshold": 18.0,
-        "detail": "load 26.77 >= 18.00",
-        "clear_condition": "1-minute load average drops below 18.00, or all 1 running local gates finish",
+        "detail": "CPU demand 26.77 >= 18.00",
+        "clear_condition": "CPU demand drops below 18.00, or all 1 running local gates finish",
         "eta_seconds": 90, "recheck_seconds": 0.25});
     let local = serde_json::json!({
-        "available": true, "active_slots": 1, "free_slots": 0, "slot_limit": 10,
-        "admissible": false, "hold": hold,
-        "pressure": {"load_average_1m": 26.77, "max_load": 18.0, "blocked": true},
+        "available": true,
+        "agents": {"active_slots": 0, "free_slots": 0, "slot_limit": 8, "admissible": false, "hold": hold},
+        "gates": {"active_slots": 1, "free_slots": 0, "slot_limit": 10, "admissible": false, "hold": hold},
+        "pressure": {"cpu_demand": 26.77, "max_load": 18.0, "blocked": true},
         "holders": [{"cook_id": "cook-a", "gate": "gate-2", "elapsed_seconds": 30, "light": false}],
         "waiting": [{"cook_id": "cook-b", "queue_position": 1, "eta_seconds": 90, "priority": "normal", "light": false, "hold_detail": hold}]
     });
     let capacity = serde_json::json!({"schema": "homeboy/agent-task-capacity/v1", "routes": [], "local_capacity": local});
     let summary = render_capacity_summary(&capacity).unwrap();
-    let expected = "held by pressure: load 26.77 >= 18.00; clears when 1-minute load average drops below 18.00, or all 1 running local gates finish, ETA <= 90s; re-checked every 0.25s";
+    let expected = "held by pressure: CPU demand 26.77 >= 18.00; clears when CPU demand drops below 18.00, or all 1 running local gates finish, ETA <= 90s; re-checked every 0.25s";
     assert!(
-        summary.contains("Local: 1 active slots, 0 free slots (limit 10)"),
+        summary.contains("Local gates: 1 active slots, 0 free slots (limit 10)"),
         "{summary}"
     );
     assert!(summary.contains(expected), "{summary}");
@@ -1553,7 +1576,8 @@ fn render_status_summary(payload: &Value) -> Option<String> {
                 .map(|seconds| format!(", ETA <= {seconds}s (estimate from declared budgets)"))
                 .unwrap_or_else(|| ", ETA unavailable (missing or exhausted budgets)".to_string());
             lines.push(format!(
-                "Local gate queue position {position} ({} lane, {} ahead){eta}",
+                "Local {} queue position {position} ({} lane, {} ahead){eta}",
+                waiting["kind"].as_str().unwrap_or("gate"),
                 waiting["priority"].as_str().unwrap_or("normal"),
                 position.saturating_sub(1),
             ));
@@ -1828,7 +1852,19 @@ fn provider_activity_line(payload: &Value) -> Option<String> {
     if let Some(elapsed) = count("elapsed_ms") {
         line.push_str(&format!(" · {}s elapsed", elapsed / 1000));
     }
-    if let (Some(activity), Some(age)) = (text("last_activity"), count("last_activity_age_ms")) {
+    // A call still running outranks the last event, which may be the finish of
+    // another call that the same turn started.
+    let running = activity.get("tool_in_flight").and_then(|running| {
+        Some((
+            running["call"].as_str()?,
+            running["running_ms"].as_u64()? / 1000,
+        ))
+    });
+    if let Some((call, seconds)) = running {
+        line.push_str(&format!(" · tool running {seconds}s: {call}"));
+    } else if let (Some(activity), Some(age)) =
+        (text("last_activity"), count("last_activity_age_ms"))
+    {
         line.push_str(&format!(" · {activity} {}s ago", age / 1000));
     }
     Some(line)

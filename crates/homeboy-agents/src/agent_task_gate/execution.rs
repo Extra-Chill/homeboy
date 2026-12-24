@@ -336,7 +336,7 @@ fn caller_regates_unavailable() -> bool {
 }
 
 /// Run a gate, re-gating a supervision stop or environment failure once and
-/// re-running a candidate failure once.
+/// re-running a candidate failure once unless the command declared it final.
 ///
 /// A supervision stop (wall-clock or no-progress limit) never reached the
 /// command's verdict, so it is re-run once on the same candidate, under the
@@ -367,6 +367,15 @@ fn regate_after_supervision_stop(
         return Ok(report);
     }
     report.supervision_regate = supervision_regate;
+    if report.verdict_final {
+        if let Some(evidence) = &mut report.failure_evidence {
+            const NOTE: &str =
+                "The gate declared this failure final, so Homeboy did not re-run it to confirm it.";
+            evidence.summary.push_str(&format!("\n{NOTE}"));
+            evidence.agent_feedback.push_str(&format!("\n{NOTE}"));
+        }
+        placement::rebuild_terminal_step(&mut report);
+    }
     if SUPPRESS_FAILURE_RERUN.with(std::cell::Cell::get)
         || !report.reruns_on_failure()
         || cancelled()
@@ -1040,7 +1049,7 @@ pub(super) fn run_gate_argv_local(
     } else {
         None
     };
-    let (stdout, stderr) = match output_heads {
+    let (mut stdout, mut stderr) = match output_heads {
         Some(heads) => (
             stopped_gate_output(&heads.stdout, &output.stdout, &mut output.capture.stdout),
             stopped_gate_output(&heads.stderr, &output.stderr, &mut output.capture.stderr),
@@ -1050,6 +1059,11 @@ pub(super) fn run_gate_argv_local(
             String::from_utf8_lossy(&output.stderr).into_owned(),
         ),
     };
+    // Only a run that completed and failed has a verdict to declare final.
+    let declared_final = termination == AgentTaskGateTermination::Completed
+        && runner_exit_code != 0
+        && (super::phases::take_final_verdict(&mut stdout)
+            | super::phases::take_final_verdict(&mut stderr));
     // Declared adapters own their typed result. Legacy shell gates retain the
     // historical Cargo-output projection for compatibility.
     let test_result = declared_plan
@@ -1201,6 +1215,9 @@ pub(super) fn run_gate_argv_local(
         evidence.summary.push_str(&format!("; {diagnosis}"));
         evidence.agent_feedback.push_str(&format!(" {diagnosis}"));
     }
+    // A failure Homeboy would not re-run anyway (a lost environment, a broken
+    // declaration) is not the command's verdict, whatever it declared.
+    report.verdict_final = declared_final && report.reruns_on_failure();
     report.cleanup_warning = cleanup_warning;
     #[cfg(unix)]
     {

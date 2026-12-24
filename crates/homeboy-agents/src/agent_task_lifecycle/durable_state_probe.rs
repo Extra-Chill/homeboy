@@ -124,7 +124,7 @@ pub fn seed_status_purity_fixtures_for_test() -> super::Result<Vec<StatusPurityF
                 current.revision,
                 AgentTaskTransition::Terminate {
                     outcome,
-                    metadata: serde_json::Map::new(),
+                    metadata: Vec::new(),
                 },
             )
             .map_err(Error::from)?;
@@ -147,7 +147,7 @@ pub fn seed_status_purity_fixtures_for_test() -> super::Result<Vec<StatusPurityF
     let (status, events) = terminal_runner_observation(lab_run, &purity_aggregate(&plan));
     rewrite_record_for_test(lab_run, |record| {
         record.runner_observation_mut().status = Some(status);
-        record.observe_runner_job_events(&events);
+        record.observe_runner_job_events(&super::SealedWrite::for_test(), &events);
     })?;
     push("pending_runner_snapshot", lab_run);
 
@@ -198,11 +198,7 @@ pub fn seed_status_purity_fixtures_for_test() -> super::Result<Vec<StatusPurityF
         (no_change_retry, serde_json::json!({"state": "no_change"})),
     ] {
         rewrite_record_for_test(run_id, |record| {
-            record.metadata["cook_delivery"] = serde_json::json!({
-                "schema": crate::agent_task_service::COOK_DELIVERY_SCHEMA,
-                "delivery": delivery,
-                "artifacts": {},
-            });
+            record.set_cook_delivery_for_test(serde_json::json!({ "delivery": delivery }));
         })?;
     }
     push("gate_refused_cook_after_no_change_retry", no_change_retry);
@@ -257,7 +253,7 @@ fn seed_terminal_cook_attempts(
                     current.revision,
                     super::AgentTaskTransition::Terminate {
                         outcome,
-                        metadata: serde_json::Map::new(),
+                        metadata: Vec::new(),
                     },
                 )
                 .map_err(super::Error::from)?;

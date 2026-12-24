@@ -501,11 +501,16 @@ pub fn process_group_is_running(pgid: u32) -> std::result::Result<bool, String> 
 
     #[cfg(unix)]
     {
+        let exists = unsafe { libc::kill(-(pgid as libc::pid_t), 0) == 0 };
+        // The kernel reporting no such group settles it. Only a group that
+        // exists can be all zombies, which takes a scan of every process.
         #[cfg(target_os = "linux")]
-        if let Ok(live) = process_group_live_members(pgid) {
-            return Ok(!live.is_empty());
+        if exists || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+            if let Ok(live) = process_group_live_members(pgid) {
+                return Ok(!live.is_empty());
+            }
         }
-        Ok(unsafe { libc::kill(-(pgid as libc::pid_t), 0) == 0 })
+        Ok(exists)
     }
 
     #[cfg(not(unix))]
@@ -3642,6 +3647,10 @@ mod process_group_liveness_tests {
         );
 
         reap_exited_process_group_children(pid);
+        assert!(
+            !process_group_is_running(pid).expect("probe process group"),
+            "a group with no members left must not be reported as alive"
+        );
     }
 
     /// The zombie allowance must not blind the probe to a group that is running.

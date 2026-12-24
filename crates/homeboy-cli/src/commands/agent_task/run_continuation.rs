@@ -364,7 +364,7 @@ pub(crate) fn preflight_continue_cook(args: CookContinueArgs) -> CmdResult<Value
             Ok(observation) => {
                 let record = &observation.0;
                 candidate_fingerprint =
-                    agent_task_service::recorded_promotion_report(&record.metadata)
+                    agent_task_service::recorded_promotion_report(record.cook_delivery())
                         .ok()
                         .flatten()
                         .and_then(|mut promotion| {
@@ -407,15 +407,16 @@ pub(crate) fn preflight_continue_cook(args: CookContinueArgs) -> CmdResult<Value
         report["failure_context"]["next_action"]["command"] = Value::Null;
         return Ok((report, 1));
     }
-    if let Some(finalization) = agent_task_service::recorded_finalization_receipt(&record.metadata)
-        .filter(|finalization| !finalization.is_null())
-        .filter(|_| {
-            matches!(
-                record.state(),
-                homeboy_lifecycle_contract::RunExecutionState::Succeeded
-                    | homeboy_lifecycle_contract::RunExecutionState::CandidateRecoverable
-            )
-        })
+    if let Some(finalization) =
+        agent_task_service::recorded_finalization_receipt(record.cook_delivery())
+            .filter(|finalization| !finalization.is_null())
+            .filter(|_| {
+                matches!(
+                    record.state(),
+                    homeboy_lifecycle_contract::RunExecutionState::Succeeded
+                        | homeboy_lifecycle_contract::RunExecutionState::CandidateRecoverable
+                )
+            })
     {
         phases.push(serde_json::json!({
             "phase": "finalization_receipt",
@@ -461,7 +462,7 @@ pub(crate) fn preflight_continue_cook(args: CookContinueArgs) -> CmdResult<Value
                     "execution_required": false,
                     "run_id": selected_run_id,
                     "selected_attempt": { "run_id": run_id },
-                    "candidate": record.metadata.get("candidate"),
+                    "candidate": record.candidate(),
                     "candidate_fingerprint": candidate_fingerprint,
                     "finalization": finalization,
                     "continuation_command": continuation_command(),
@@ -628,8 +629,9 @@ pub(crate) fn preflight_continue_cook(args: CookContinueArgs) -> CmdResult<Value
             ))
         }
     };
-    if let Some(finalization) = agent_task_service::recorded_finalization_receipt(&record.metadata)
-        .filter(|finalization| !finalization.is_null())
+    if let Some(finalization) =
+        agent_task_service::recorded_finalization_receipt(record.cook_delivery())
+            .filter(|finalization| !finalization.is_null())
     {
         phases.push(serde_json::json!({
             "phase": "finalization_receipt",
@@ -917,12 +919,7 @@ pub(super) fn cook_continuation_status(
 ) -> Value {
     let run_id = &record.run_id;
     let runner_id = record.runner_id();
-    let waiting_for_capacity = record
-        .metadata
-        .pointer("/runner_queue/state")
-        .and_then(Value::as_str)
-        == Some("waiting_for_capacity");
-    let runner_disconnected = record.runner_disconnected();
+    let phase = agent_task_lifecycle::CookRunState::of(record).phase;
     let placement_authority = record.execution_placement_decision().map(|decision| {
         use homeboy_lab_contract::{Placement, RunnerSelectionSource};
         let runner_source = decision.runner.as_ref().map(|runner| runner.source);
@@ -938,7 +935,7 @@ pub(super) fn cook_continuation_status(
             "recipe_pinned"
         }
     });
-    let (status, guidance) = if runner_disconnected {
+    let (status, guidance) = if record.runner_disconnected() {
         (
             "recovery_required",
             serde_json::json!({
@@ -947,8 +944,8 @@ pub(super) fn cook_continuation_status(
                 "message": "The runner could not be reached during bounded reconciliation; inspect the scoped recovery before retrying provider work."
             }),
         )
-    } else if waiting_for_capacity
-        || record.state() == homeboy_lifecycle_contract::RunExecutionState::Queued
+    } else if phase == agent_task_lifecycle::CookRunPhase::Queued
+        || record.waiting_for_runner_capacity()
     {
         let command = runner_id
             .map(|runner_id| format!("homeboy runner status {runner_id}"))

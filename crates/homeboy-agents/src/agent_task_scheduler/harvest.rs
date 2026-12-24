@@ -2102,78 +2102,14 @@ mod committed_harvest_tests {
         assert!(diff.contains("+late provider change"));
     }
 
+    /// A controller-local cell binds no Lab transport, so ambient Lab metadata
+    /// from another run changes nothing about its harvest preflight.
     #[test]
-    fn controller_context_ignores_ambient_lab_signal_without_leaking_it_to_local_cells() {
+    fn local_harvest_preflight_ignores_ambient_lab_metadata() {
         let _guard = LAB_ENV_LOCK
             .get_or_init(|| Mutex::new(()))
             .lock()
             .expect("Lab environment lock");
-        std::env::remove_var(homeboy_core::observation::SOURCE_SNAPSHOT_METADATA_ENV);
-        std::env::set_var(
-            homeboy_core::observation::LAB_OFFLOAD_METADATA_ENV,
-            r#"{"status":"run_local"}"#,
-        );
-        let workspace = tempfile::tempdir().expect("workspace");
-        let request = AgentTaskRequest {
-            schema: AGENT_TASK_REQUEST_SCHEMA.to_string(),
-            task_id: "local-task".to_string(),
-            group_key: None,
-            parent_plan_id: None,
-            executor: AgentTaskExecutor {
-                backend: "test".to_string(),
-                selector: None,
-                runtime_selection: None,
-                required_capabilities: Vec::new(),
-                secret_env: Vec::new(),
-                model: None,
-                config: serde_json::Value::Null,
-            },
-            instructions: String::new(),
-            inputs: serde_json::Value::Null,
-            source_refs: Vec::new(),
-            workspace: AgentTaskWorkspace {
-                root: Some(workspace.path().display().to_string()),
-                ..Default::default()
-            },
-            component_contracts: Vec::new(),
-            policy: AgentTaskPolicy::default(),
-            limits: AgentTaskLimits::default(),
-            expected_artifacts: Vec::new(),
-            artifact_declarations: Vec::new(),
-            output_declarations: Vec::new(),
-            runtime_tools: Vec::new(),
-            metadata: serde_json::Value::Null,
-            provider_readiness_routing: None,
-            cook_baseline: None,
-        };
-
-        let preflight =
-            prepare_committed_harvest(&request, None, &HarvestExecutionContext::default())
-                .expect("local controller cell ignores ambient Lab metadata");
-
-        assert!(preflight.base_sha.is_none());
-        assert!(preflight.source_provenance.is_none());
-        assert!(!workspace.path().join(".git").exists());
-        assert!(std::env::var(homeboy_core::observation::LAB_OFFLOAD_METADATA_ENV).is_ok());
-        std::env::remove_var(homeboy_core::observation::LAB_OFFLOAD_METADATA_ENV);
-    }
-
-    #[test]
-    fn local_git_workspace_ignores_unrelated_lab_snapshot_metadata() {
-        let _guard = LAB_ENV_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .expect("Lab environment lock");
-        let workspace = tempfile::tempdir().expect("workspace");
-        git(workspace.path(), &["init", "--quiet", "-b", "main"]);
-        git(
-            workspace.path(),
-            &["config", "user.email", "test@homeboy.invalid"],
-        );
-        git(workspace.path(), &["config", "user.name", "Homeboy Test"]);
-        std::fs::write(workspace.path().join("file.txt"), "baseline\n").expect("source");
-        git(workspace.path(), &["add", "file.txt"]);
-        git(workspace.path(), &["commit", "--quiet", "-m", "baseline"]);
         std::env::remove_var(homeboy_core::observation::SOURCE_SNAPSHOT_METADATA_ENV);
         std::env::set_var(
             homeboy_core::observation::LAB_OFFLOAD_METADATA_ENV,
@@ -2184,48 +2120,24 @@ mod committed_harvest_tests {
             })
             .to_string(),
         );
-        let request = AgentTaskRequest {
-            schema: AGENT_TASK_REQUEST_SCHEMA.to_string(),
-            task_id: "local-git-task".to_string(),
-            group_key: None,
-            parent_plan_id: None,
-            executor: AgentTaskExecutor {
-                backend: "test".to_string(),
-                selector: None,
-                runtime_selection: None,
-                required_capabilities: Vec::new(),
-                secret_env: Vec::new(),
-                model: None,
-                config: serde_json::Value::Null,
-            },
-            instructions: String::new(),
-            inputs: serde_json::Value::Null,
-            source_refs: Vec::new(),
-            workspace: AgentTaskWorkspace {
-                root: Some(workspace.path().display().to_string()),
-                ..Default::default()
-            },
-            component_contracts: Vec::new(),
-            policy: AgentTaskPolicy::default(),
-            limits: AgentTaskLimits::default(),
-            expected_artifacts: Vec::new(),
-            artifact_declarations: Vec::new(),
-            output_declarations: Vec::new(),
-            runtime_tools: Vec::new(),
-            metadata: serde_json::Value::Null,
-            provider_readiness_routing: None,
-            cook_baseline: None,
-        };
+        let temp = tempfile::tempdir().expect("tempdir");
+        let directory = temp.path().join("directory");
+        std::fs::create_dir(&directory).expect("plain directory");
+        let (repository, head) = candidate_attempt_repo(temp.path());
 
-        let preflight =
-            prepare_committed_harvest(&request, None, &HarvestExecutionContext::default())
-                .expect("local Git harvest preflight ignores unrelated Lab metadata");
-
-        assert_eq!(
-            preflight.base_sha.as_deref(),
-            Some(git(workspace.path(), &["rev-parse", "HEAD"]).as_str())
-        );
-        assert!(preflight.source_provenance.is_none());
+        for (case, workspace, base) in [
+            ("plain directory", directory, None),
+            ("Git repository", repository, Some(head)),
+        ] {
+            let mut request = gate_feedback_request(&workspace, String::new());
+            request.inputs = serde_json::Value::Null;
+            request.metadata = serde_json::Value::Null;
+            let preflight =
+                prepare_committed_harvest(&request, None, &HarvestExecutionContext::default())
+                    .expect(case);
+            assert_eq!(preflight.base_sha, base, "{case}");
+            assert!(preflight.source_provenance.is_none(), "{case}");
+        }
         std::env::remove_var(homeboy_core::observation::LAB_OFFLOAD_METADATA_ENV);
     }
 
@@ -2399,7 +2311,8 @@ mod committed_harvest_tests {
         let base = git(&workspace, &["rev-parse", "HEAD"]);
         std::fs::write(workspace.join("file.txt"), "agent change\n").expect("agent edit");
         git(&workspace, &["commit", "--quiet", "-am", "agent change"]);
-        let running = committed_harvest_running_task(temp.path(), &workspace, None, base);
+        let head = git(&workspace, &["rev-parse", "HEAD"]);
+        let running = committed_harvest_running_task(temp.path(), &workspace, None, base.clone());
 
         // The provider committed a real change, but its declared review form
         // missed the structural schema, so the executor reported a recoverable
@@ -2413,11 +2326,8 @@ mod committed_harvest_tests {
         harvest_candidate_commit(&mut outcome, &running).expect("harvest candidate");
         assert_candidate_patch(&outcome, &workspace);
         let candidate = outcome.candidate.as_ref().unwrap();
-        assert!(git(
-            &workspace,
-            &["diff", &candidate.base_sha, &candidate.candidate_sha]
-        )
-        .contains("agent change"));
+        assert_eq!(candidate.base_sha, base);
+        assert_eq!(candidate.candidate_sha, head, "keeps the provider's commit");
         assert_eq!(outcome.status, AgentTaskOutcomeStatus::CandidateRecoverable);
     }
 
@@ -3166,7 +3076,9 @@ mod committed_harvest_tests {
         );
 
         let record = store.read_record(&run_id).unwrap();
-        let blocker = crate::agent_task_service::CookDelivery::from_run_metadata(&record.metadata)
+        let blocker = record
+            .cook_delivery()
+            .delivery()
             .and_then(|delivery| delivery.blocker)
             .expect("the conflict is a recorded delivery blocker");
         assert_eq!(
@@ -3186,7 +3098,11 @@ mod committed_harvest_tests {
             (true, crate::agent_task_service::CookRecoveryStep::Publish),
         ] {
             let mut inputs = crate::agent_task_service::CookRecoveryInputs {
-                status: "candidate_recoverable",
+                run_state: Some(
+                    crate::agent_task_lifecycle::CookRunState::settled_as_for_test(
+                        "candidate_recoverable",
+                    ),
+                ),
                 recovery_legal: true,
                 run_id: &run_id,
                 verified_unpublished,
@@ -3390,27 +3306,6 @@ mod committed_harvest_tests {
         git(&controller, &["add", "--all"]);
         assert_eq!(git(&controller, &["write-tree"]), candidate.tree_sha);
         assert_eq!(git(&controller, &["rev-parse", "HEAD"]), candidate.base_sha);
-    }
-
-    #[test]
-    fn committed_attempt_candidate_keeps_provider_commits() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let (workspace, base) = candidate_attempt_repo(temp.path());
-        std::fs::write(workspace.join("file.txt"), "agent change\n").expect("agent edit");
-        git(&workspace, &["commit", "--quiet", "-am", "agent change"]);
-        let head = git(&workspace, &["rev-parse", "HEAD"]);
-        let index_before = std::fs::read(workspace.join(".git/index")).expect("index");
-        let running = committed_harvest_running_task(temp.path(), &workspace, None, base.clone());
-
-        let candidate = harvested_candidate(&running).expect("committed attempt has a candidate");
-
-        assert_eq!(
-            std::fs::read(workspace.join(".git/index")).expect("index"),
-            index_before
-        );
-        assert_eq!(candidate.base_sha, base);
-        assert_eq!(candidate.candidate_sha, head);
-        assert_eq!(candidate.tree_sha, final_worktree_tree(&workspace));
     }
 
     #[test]

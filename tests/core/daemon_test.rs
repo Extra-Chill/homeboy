@@ -1306,54 +1306,37 @@ fn write_daemon_state_for_test(state: &DaemonState) -> Option<DaemonOwnerLock> {
 
 #[test]
 fn status_reports_active_job_recovery_evidence_without_mutating_the_store() {
-    let _home = HomeGuard::new();
-    let mut state = daemon_state_for_test(u32::MAX, "127.0.0.1:49152");
-    state.lease_id = "evidence-lease".to_string();
-    let _owner = write_daemon_state_for_test(&state);
-    let path = crate::paths::observation_db().expect("jobs path");
-    let store = JobStore::open_without_reconciliation(&path)
-        .expect("store")
-        .with_daemon_lease(state.lease_id.clone());
-    let job = store.create("runner.exec");
-    store.start(job.id).expect("start job");
-    let before = crate::api_jobs::sql_store::store_generation_at_path(&path).expect("generation");
+    use crate::api_jobs::DaemonActiveJobRecoveryDisposition as Disposition;
+    for (case, pid, expected) in [
+        ("dead lease", u32::MAX, Disposition::BlockingAmbiguous),
+        (
+            "live lease, job without a child PID",
+            std::process::id(),
+            Disposition::MissingChildIdentityRecoverable,
+        ),
+    ] {
+        let _home = HomeGuard::new();
+        let state = daemon_state_for_test(pid, "127.0.0.1:49152");
+        let _owner = write_daemon_state_for_test(&state);
+        let path = crate::paths::observation_db().expect("jobs path");
+        let store = JobStore::open_without_reconciliation(&path)
+            .expect("store")
+            .with_daemon_lease(state.lease_id);
+        let job = store.create("runner.exec");
+        store.start(job.id).expect("start job");
+        let generation =
+            || crate::api_jobs::sql_store::store_generation_at_path(&path).expect("generation");
+        let before = generation();
 
-    let status = read_status().expect("status");
+        let status = read_status().expect("status");
 
-    assert_eq!(
-        crate::api_jobs::sql_store::store_generation_at_path(&path).expect("generation"),
-        before
-    );
-    assert_eq!(status.active_job_recovery_evidence.len(), 1);
-    let evidence = &status.active_job_recovery_evidence[0];
-    assert_eq!(evidence.job_id, job.id);
-    assert_eq!(evidence.operation, "runner.exec");
-    assert_eq!(
-        evidence.disposition,
-        crate::api_jobs::DaemonActiveJobRecoveryDisposition::BlockingAmbiguous
-    );
-}
-
-#[test]
-fn status_marks_pidless_jobs_non_recoverable_while_the_lease_is_live() {
-    let _home = HomeGuard::new();
-    let mut state = daemon_state_for_test(std::process::id(), "127.0.0.1:49152");
-    state.lease_id = "live-evidence-lease".to_string();
-    let _owner = write_daemon_state_for_test(&state);
-    let path = crate::paths::observation_db().expect("jobs path");
-    let store = JobStore::open_without_reconciliation(&path)
-        .expect("store")
-        .with_daemon_lease(state.lease_id);
-    let job = store.create("runner.exec");
-    store.start(job.id).expect("start job");
-
-    let status = read_status().expect("status");
-
-    assert_eq!(status.active_job_recovery_evidence.len(), 1);
-    assert_eq!(
-        status.active_job_recovery_evidence[0].disposition,
-        crate::api_jobs::DaemonActiveJobRecoveryDisposition::MissingChildIdentityRecoverable
-    );
+        assert_eq!(generation(), before, "{case}");
+        assert_eq!(status.active_job_recovery_evidence.len(), 1, "{case}");
+        let evidence = &status.active_job_recovery_evidence[0];
+        assert_eq!(evidence.job_id, job.id, "{case}");
+        assert_eq!(evidence.operation, "runner.exec", "{case}");
+        assert_eq!(evidence.disposition, expected, "{case}");
+    }
 }
 
 fn write_runner_config(id: &str, value: &serde_json::Value) {
@@ -1453,27 +1436,69 @@ fn health_and_version_routes_return_the_lease_without_writing_it() {
     }
 }
 
+/// What makes a live lease stale, and which differences from the caller do not.
 #[test]
-fn read_status_accepts_a_replaced_executable() {
-    let _home = HomeGuard::new();
-    let executable_dir = tempfile::tempdir().expect("executable fixture");
-    let executable = executable_dir.path().join("homeboy");
+fn live_lease_freshness_depends_on_the_contract_not_the_build() {
+    let fixture = tempfile::tempdir().expect("tempdir");
+    let executable = fixture.path().join("homeboy");
     std::fs::write(&executable, "build-a").expect("write build A");
-    let mut state = daemon_state_for_test(std::process::id(), "127.0.0.1:49152");
-    state.executable = ExecutableIdentity::of(&executable).expect("build A identity");
+    let build_a = ExecutableIdentity::of(&executable).expect("build A identity");
     // An upgrade renames a new file over the path the daemon started from.
-    let replacement = executable_dir.path().join("homeboy.new");
+    let replacement = fixture.path().join("homeboy.new");
     std::fs::write(&replacement, "build-b").expect("write build B");
     std::fs::rename(&replacement, &executable).expect("replace executable");
-    let _owner = write_daemon_state_for_test(&state);
+    let runtime_path = fixture.path().join("runtime");
+    std::fs::write(&runtime_path, "loaded").expect("runtime file");
 
-    let status = read_status().expect("status");
+    let replaced_executable = |state: &mut DaemonState| state.executable = build_a.clone();
+    let different_build = |state: &mut DaemonState| {
+        state.build_identity.version = "0.0.0".to_string();
+        state.build_identity.display = "homeboy 0.0.0".to_string();
+    };
+    let other_schema = |state: &mut DaemonState| {
+        state.schema = "homeboy.daemon.session_lease.v0".to_string();
+    };
+    let runtime_drift = |state: &mut DaemonState| {
+        state.runtime_paths.paths.push(DaemonRuntimePathSnapshot {
+            env: "HOMEBOY_TEST_RUNTIME_PATH".to_string(),
+            path: runtime_path.display().to_string(),
+            fingerprint: "old".to_string(),
+        });
+    };
+    let cases: [(
+        &str,
+        &dyn Fn(&mut DaemonState),
+        Option<DaemonStaleReasonCode>,
+    ); 4] = [
+        ("replaced executable", &replaced_executable, None),
+        ("different build", &different_build, None),
+        (
+            "schema mismatch",
+            &other_schema,
+            Some(DaemonStaleReasonCode::LeaseSchemaMismatch),
+        ),
+        (
+            "runtime paths drift",
+            &runtime_drift,
+            Some(DaemonStaleReasonCode::RuntimePathsDrift),
+        ),
+    ];
+    for (case, mutate, stale_reason) in cases {
+        let _home = HomeGuard::new();
+        let mut state = daemon_state_for_test(std::process::id(), "127.0.0.1:49152");
+        mutate(&mut state);
+        let _owner = write_daemon_state_for_test(&state);
 
-    assert!(status.running);
-    assert!(status.fresh);
-    assert!(status.reachable);
-    assert!(status.admits_work());
-    assert_eq!(status.freshness.stale_reason_code, None);
+        let status = read_status().expect("status");
+
+        assert_eq!(status.freshness.stale_reason_code, stale_reason, "{case}");
+        if stale_reason.is_none() {
+            assert!(status.running, "{case}");
+            assert!(status.fresh, "{case}");
+            assert!(status.reachable, "{case}");
+            assert!(status.admits_work(), "{case}");
+        }
+    }
 }
 
 #[test]
@@ -1509,35 +1534,6 @@ fn corrupt_leases_fail_closed_without_identity() {
             .unwrap_or_default()
             .contains("invalid daemon lease"));
     }
-}
-
-#[test]
-fn freshness_report_classifies_schema_mismatch() {
-    let _home = HomeGuard::new();
-    let mut state = daemon_state_for_test(std::process::id(), "127.0.0.1:49152");
-    state.schema = "homeboy.daemon.session_lease.v0".to_string();
-    let _owner = write_daemon_state_for_test(&state);
-
-    let status = read_status().expect("status");
-
-    assert_eq!(
-        status.freshness.stale_reason_code,
-        Some(DaemonStaleReasonCode::LeaseSchemaMismatch)
-    );
-}
-
-#[test]
-fn freshness_report_accepts_a_different_build() {
-    let _home = HomeGuard::new();
-    let mut state = daemon_state_for_test(std::process::id(), "127.0.0.1:49152");
-    state.build_identity.version = "0.0.0".to_string();
-    state.build_identity.display = "homeboy 0.0.0".to_string();
-    let _owner = write_daemon_state_for_test(&state);
-
-    let status = read_status().expect("status");
-
-    assert!(status.fresh);
-    assert_eq!(status.freshness.stale_reason_code, None);
 }
 
 /// The four daemon-status fixtures of #13621, each pinned deterministically:
@@ -1585,6 +1581,33 @@ fn daemon_status_dead_lease_reports_a_dead_process_and_an_unblocked_idle_replace
         !status.summary.contains("daemon process is live"),
         "{}",
         status.summary
+    );
+    // #10302: the local path fills the same evidence fields as the SSH path.
+    assert_eq!(
+        status.freshness.recovery_evidence,
+        Some(crate::daemon::DaemonRecoveryEvidence::ProvenDead)
+    );
+    let ownership = status
+        .freshness
+        .ownership_evidence
+        .as_deref()
+        .expect("ownership evidence");
+    assert!(
+        ownership.contains("test-lease") && ownership.contains(&u32::MAX.to_string()),
+        "ownership evidence must name the exact lease and PID it proved dead: {ownership}"
+    );
+    // Zero durable jobs are at risk, so the generation-aware lifecycle can
+    // rotate the selected authority without splitting stop and start stores.
+    assert!(status.freshness.restartable);
+    assert_eq!(
+        status
+            .freshness
+            .repair_plan
+            .iter()
+            .map(|step| (step.code.as_str(), step.command.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("daemon_ensure_running", "homeboy daemon ensure-running")],
+        "a dead generation is repaired by starting its successor"
     );
 }
 
@@ -1643,71 +1666,6 @@ fn daemon_status_live_and_fresh_daemon_reports_every_independent_field_true() {
         status.summary.contains("daemon contract is compatible"),
         "{}",
         status.summary
-    );
-}
-
-#[test]
-fn freshness_report_classifies_runtime_paths_drift() {
-    let _home = HomeGuard::new();
-    let temp = tempfile::tempdir().expect("tempdir");
-    let runtime_path = temp.path().join("runtime");
-    std::fs::write(&runtime_path, "loaded").expect("runtime file");
-    let mut state = daemon_state_for_test(std::process::id(), "127.0.0.1:49152");
-    state.runtime_paths.paths.push(DaemonRuntimePathSnapshot {
-        env: "HOMEBOY_TEST_RUNTIME_PATH".to_string(),
-        path: runtime_path.display().to_string(),
-        fingerprint: "old".to_string(),
-    });
-    let _owner = write_daemon_state_for_test(&state);
-
-    let status = read_status().expect("status");
-
-    assert_eq!(
-        status.freshness.stale_reason_code,
-        Some(DaemonStaleReasonCode::RuntimePathsDrift)
-    );
-}
-
-#[test]
-fn local_freshness_report_carries_the_same_evidence_fields_as_the_remote_producer() {
-    // #10302: `recovery_evidence` / `ownership_evidence` / `repair_plan`
-    // are populated on the local path exactly as on the SSH path, so
-    // consumers can rely on one contract.
-    let _home = HomeGuard::new();
-    let state = daemon_state_for_test(u32::MAX, "127.0.0.1:49152");
-    let _owner = write_daemon_state_for_test(&state);
-
-    let status = read_status().expect("status");
-
-    assert_eq!(
-        status.freshness.stale_reason_code,
-        Some(DaemonStaleReasonCode::PidDead)
-    );
-    assert_eq!(
-        status.freshness.recovery_evidence,
-        Some(crate::daemon::DaemonRecoveryEvidence::ProvenDead)
-    );
-    let ownership = status
-        .freshness
-        .ownership_evidence
-        .as_deref()
-        .expect("ownership evidence");
-    assert!(
-        ownership.contains("test-lease") && ownership.contains(&u32::MAX.to_string()),
-        "ownership evidence must name the exact lease and PID it proved dead: {ownership}"
-    );
-    // Zero durable jobs are at risk, so the generation-aware lifecycle can
-    // rotate the selected authority without splitting stop and start stores.
-    assert!(status.freshness.restartable);
-    assert_eq!(
-        status
-            .freshness
-            .repair_plan
-            .iter()
-            .map(|step| (step.code.as_str(), step.command.as_str()))
-            .collect::<Vec<_>>(),
-        vec![("daemon_ensure_running", "homeboy daemon ensure-running")],
-        "a dead generation is repaired by starting its successor"
     );
 }
 
@@ -1977,25 +1935,6 @@ fn force_stop_matching_zero_job_stale_daemon_is_terminated_and_verified() {
         .exists());
 }
 
-#[cfg(unix)]
-#[test]
-fn force_stop_escalates_when_a_token_owned_daemon_ignores_sigterm() {
-    let _home = HomeGuard::new();
-    let startup_token = "force-stop-ignores-term";
-    let pid = spawn_term_resistant_daemon(startup_token);
-    let mut state = daemon_state_for_test(pid, "127.0.0.1:1");
-    make_stale(&mut state);
-    state.startup_token = startup_token.to_string();
-    let _owner = write_daemon_state_for_test(&state);
-
-    let result = force_stop_for_lease(&state.lease_id).expect("bounded forced stop");
-
-    assert!(result.stopped);
-    let evidence = result.termination_evidence.expect("termination evidence");
-    assert!(evidence.os_evidence.contains("stopped with SIGKILL"));
-    assert!(!process_is_running(pid));
-}
-
 /// A TERM-resistant daemon fixture: the exact single-process shape the CLI
 /// launches, a token-owned `daemon serve` with nothing above it to signal.
 #[cfg(unix)]
@@ -2029,32 +1968,49 @@ fn spawn_term_resistant_daemon(startup_token: &str) -> u32 {
 
 #[cfg(unix)]
 #[test]
-fn ordinary_stop_escalates_a_term_resistant_daemon_whether_fresh_or_mixed_version() {
-    for mixed_version in [true, false] {
+fn stop_escalates_a_term_resistant_daemon_whether_mixed_version_or_stale() {
+    for (case, stale) in [
+        ("ordinary stop, mixed version", false),
+        ("forced stop, stale lease", true),
+    ] {
         let _home = HomeGuard::new();
         let startup_token = "term-resistant-daemon";
         let daemon_pid = spawn_term_resistant_daemon(startup_token);
         let mut state = daemon_state_for_test(daemon_pid, "127.0.0.1:1");
-        if mixed_version {
+        state.startup_token = startup_token.to_string();
+        if stale {
+            make_stale(&mut state);
+        } else {
             state.build_identity.version = "0.321.1".to_string();
             state.build_identity.display = "homeboy 0.321.1+92323a8adef6".to_string();
         }
-        state.startup_token = startup_token.to_string();
         let _owner = write_daemon_state_for_test(&state);
 
         let started = Instant::now();
-        let result = stop().expect("ordinary stop converges");
+        let result = if stale {
+            force_stop_for_lease(&state.lease_id)
+        } else {
+            stop()
+        }
+        .expect(case);
 
-        assert!(result.stopped, "mixed_version={mixed_version}");
-        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(result.stopped, "{case}");
+        assert!(started.elapsed() < Duration::from_secs(10), "{case}");
         let evidence = result.termination_evidence.expect("termination evidence");
-        assert!(evidence
-            .os_evidence
-            .contains(&format!("daemon pid {daemon_pid} stopped with SIGKILL")));
-        assert!(!process_is_running(daemon_pid));
-        assert!(!crate::paths::daemon_state_file()
-            .expect("state path")
-            .exists());
+        assert!(
+            evidence
+                .os_evidence
+                .contains(&format!("daemon pid {daemon_pid} stopped with SIGKILL")),
+            "{case}: {}",
+            evidence.os_evidence
+        );
+        assert!(!process_is_running(daemon_pid), "{case}");
+        assert!(
+            !crate::paths::daemon_state_file()
+                .expect("state path")
+                .exists(),
+            "{case}"
+        );
     }
 }
 
@@ -2101,27 +2057,6 @@ fn lease_bound_stop_recovers_only_the_exact_daemon_after_binary_rebuild() {
 
 #[cfg(unix)]
 #[test]
-fn force_stop_matching_idle_lease_retires_a_reused_pid_without_signaling() {
-    let _home = HomeGuard::new();
-    let mut child = spawn_force_stop_test_process(None);
-    let mut state = daemon_state_for_test(child.id(), "127.0.0.1:1");
-    make_stale(&mut state);
-    let _owner = write_daemon_state_for_test(&state);
-
-    let result = force_stop_for_lease(&state.lease_id).expect("retire unowned idle lease");
-
-    assert!(!result.stopped);
-    assert!(result.already_absent);
-    assert!(process_is_running(child.id()));
-    assert!(!crate::paths::daemon_state_file()
-        .expect("state path")
-        .exists());
-    child.kill().expect("cleanup test process");
-    child.wait().expect("reap test process");
-}
-
-#[cfg(unix)]
-#[test]
 fn termination_revalidation_classifies_lost_ownership_or_released_lease_as_absent() {
     let _home = HomeGuard::new();
     let mut child = spawn_force_stop_test_process(None);
@@ -2160,8 +2095,12 @@ fn stop_retires_a_live_unowned_stale_lease_without_signaling() {
     let lease_id = state.lease_id.clone();
     let ordinary = || stop();
     let lease_bound = || stop_for_lease(&lease_id);
-    let stops: [(&str, &dyn Fn() -> crate::Result<DaemonStopResult>); 2] =
-        [("ordinary", &ordinary), ("lease-bound", &lease_bound)];
+    let forced = || force_stop_for_lease(&lease_id);
+    let stops: [(&str, &dyn Fn() -> crate::Result<DaemonStopResult>); 3] = [
+        ("ordinary", &ordinary),
+        ("lease-bound", &lease_bound),
+        ("forced", &forced),
+    ];
 
     for (label, stop_fn) in stops {
         let _owner = write_daemon_state_for_test(&state);
@@ -2473,14 +2412,6 @@ fn cancelling_daemon_exec_job_terminates_process_tree() {
 
 #[cfg(unix)]
 fn wait_for_pid_file(path: &std::path::Path) -> libc::pid_t {
-    wait_for_pid_file_with(path, |_| {})
-}
-
-#[cfg(unix)]
-fn wait_for_pid_file_with(
-    path: &std::path::Path,
-    mut on_incomplete: impl FnMut(&str),
-) -> libc::pid_t {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         if let Ok(contents) = std::fs::read_to_string(path) {
@@ -2489,7 +2420,6 @@ fn wait_for_pid_file_with(
                     return pid;
                 }
             }
-            on_incomplete(&contents);
         }
         assert!(
             Instant::now() < deadline,
@@ -2498,105 +2428,6 @@ fn wait_for_pid_file_with(
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-}
-
-#[cfg(unix)]
-fn assert_pid_exits(pid: libc::pid_t) {
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while homeboy_engine_primitives::command::process_is_running(pid as u32)
-        && Instant::now() < deadline
-    {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(
-        !homeboy_engine_primitives::command::process_is_running(pid as u32),
-        "process {pid} remained live"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn pid_file_reader_rejects_empty_and_partial_publication() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let pid_file = temp.path().join("descendant.pid");
-    std::fs::write(&pid_file, b"").expect("create empty PID file");
-
-    let (incomplete_tx, incomplete_rx) = mpsc::channel();
-    let (continue_tx, continue_rx) = mpsc::channel();
-    let reader_path = pid_file.clone();
-    let reader = std::thread::spawn(move || {
-        wait_for_pid_file_with(&reader_path, |contents| {
-            incomplete_tx
-                .send(contents.to_string())
-                .expect("reader remains alive");
-            continue_rx.recv().expect("test releases PID reader");
-        })
-    });
-
-    assert_eq!(
-        incomplete_rx.recv().expect("empty publication observed"),
-        ""
-    );
-    std::fs::write(&pid_file, b"12345").expect("publish partial PID");
-    continue_tx.send(()).expect("release empty publication");
-    assert_eq!(
-        incomplete_rx.recv().expect("partial publication observed"),
-        "12345"
-    );
-    std::fs::write(&pid_file, b"12345\n").expect("complete PID publication");
-    continue_tx.send(()).expect("release partial publication");
-
-    assert_eq!(reader.join().expect("PID reader completed"), 12345);
-}
-
-#[cfg(unix)]
-#[test]
-fn daemon_cancellation_reaps_cooperative_child_process_group() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let descendant = temp.path().join("descendant.pid");
-    let mut command = Command::new("sh");
-    command.args([
-        "-c",
-        &format!(
-            "sleep 30 & echo $! > {}; wait",
-            homeboy_engine_primitives::shell::quote_path(&descendant.display().to_string())
-        ),
-    ]);
-    crate::engine::command::isolate_process_tree(&mut command);
-    let mut child = command.spawn().expect("spawn cooperative process group");
-    let descendant_pid = wait_for_pid_file(&descendant);
-
-    let output =
-        crate::engine::command::wait_with_bounded_output_until_cancelled(&mut child, 1024, || true)
-            .expect("bounded cancellation reaps cooperative group");
-
-    assert!(!output.status.success());
-    assert_pid_exits(descendant_pid);
-}
-
-#[cfg(unix)]
-#[test]
-fn daemon_cancellation_escalates_and_reaps_term_resistant_parent_and_descendant() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let descendant = temp.path().join("descendant.pid");
-    let mut command = Command::new("sh");
-    command.args([
-        "-c",
-        &format!(
-            "trap '' TERM; sh -c 'trap \"\" TERM; while :; do :; done' & echo $! > {}; wait",
-            homeboy_engine_primitives::shell::quote_path(&descendant.display().to_string())
-        ),
-    ]);
-    crate::engine::command::isolate_process_tree(&mut command);
-    let mut child = command.spawn().expect("spawn resistant process group");
-    let root_pid = child.id() as libc::pid_t;
-    let descendant_pid = wait_for_pid_file(&descendant);
-
-    crate::engine::command::wait_with_bounded_output_until_cancelled(&mut child, 1024, || true)
-        .expect("bounded cancellation escalates and reaps resistant group");
-
-    assert_pid_exits(root_pid);
-    assert_pid_exits(descendant_pid);
 }
 
 #[test]

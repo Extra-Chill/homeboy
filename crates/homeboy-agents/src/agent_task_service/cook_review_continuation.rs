@@ -62,9 +62,7 @@ fn run_review_continuation(
     }
     let title_policy = PrTitlePolicy::from_plan(&options.identity.initial_plan);
     let record = lifecycle_store.read_record(run_id)?;
-    if super::cook_promotion::supplied_review_form_from_metadata(&record.metadata, run_id)?
-        .is_some()
-    {
+    if super::cook_promotion::supplied_review_form(&record).is_some() {
         return Ok(true);
     }
     let aggregate = lifecycle_store.read_aggregate(run_id)?;
@@ -73,6 +71,11 @@ fn run_review_continuation(
         Ok(Some(form)) if form.validate(title_policy).is_ok()
     ) {
         return Ok(true);
+    }
+    // A read-only turn cannot restore what a stopped agent left broken, so it
+    // must not vouch for that candidate (#21118).
+    if super::cook::unconfirmed_timeout_candidate(&aggregate).is_some() {
+        return Ok(false);
     }
     let plan = lifecycle_store.read_controller_plan(run_id)?;
     let selected = aggregate

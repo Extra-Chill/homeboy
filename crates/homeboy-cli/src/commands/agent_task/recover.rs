@@ -636,7 +636,7 @@ mod tests {
             )
             .unwrap();
             store
-                .mutate_record(cook_id, |record| {
+                .rewrite_record_for_test(cook_id, |record| {
                     record.detached_handoff_for_test().admission = homeboy::agents::agent_task_lifecycle::DetachedAdmission::Failed { reason: String::new(), boundary: homeboy::agents::agent_task_lifecycle::DetachedFailureBoundary::Launch };
                     record.execution_step_for_test().failure = Some(serde_json::json!({
                         "code": "internal.io_error",
@@ -644,7 +644,6 @@ mod tests {
                     }));
                     record
                         .set_state_for_test(homeboy_lifecycle_contract::RunExecutionState::Failed);
-                    true
                 })
                 .unwrap();
 
@@ -701,8 +700,16 @@ mod tests {
                 source.state(),
                 homeboy_lifecycle_contract::RunExecutionState::Failed
             );
-            assert_eq!(source.metadata["recovered_by"]["run_id"], relaunch_id);
-            assert_eq!(relaunch.metadata["recovered_from"]["run_id"], cook_id);
+            assert_eq!(
+                source
+                    .controller_record()
+                    .recovered_by
+                    .as_ref()
+                    .unwrap()
+                    .run_id,
+                relaunch_id
+            );
+            assert_eq!(relaunch.metadata()["recovered_from"]["run_id"], cook_id);
             // The relaunch admits the same request: its admission inputs equal
             // the source's except for the run identity.
             let without_run_id = |record: &agent_task_lifecycle::AgentTaskRunRecord, id: &str| {
@@ -860,14 +867,6 @@ mod tests {
             let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment().unwrap();
             let write_live_gate = |admission_wait: serde_json::Value| {
                 let now = chrono::Utc::now().to_rfc3339();
-                let mut metadata = serde_json::json!({
-                    "cook_id": "cook-gate-replace",
-                });
-                homeboy::agents::agent_task_service::set_cook_delivery_artifact_for_test(
-                    &mut metadata,
-                    "/promotion",
-                    serde_json::json!({ "status": "verification_pending" }),
-                );
                 let mut record: agent_task_lifecycle::AgentTaskRunRecord =
                     serde_json::from_value(serde_json::json!({
                         "schema": "homeboy/agent-task-run/v1", "run_id": run_id,
@@ -887,7 +886,12 @@ mod tests {
                     }))
                     .unwrap(),
                 ));
-                record.metadata = metadata;
+                *record.metadata_for_test() = serde_json::json!({ "cook_id": "cook-gate-replace" });
+                homeboy::agents::agent_task_service::set_cook_delivery_artifact_for_test(
+                    record.cook_delivery_for_test(),
+                    "/promotion",
+                    serde_json::json!({ "status": "verification_pending" }),
+                );
                 // This test process is the live driver running the gate.
                 record.set_run_owner_for_test(agent_task_lifecycle::StoredRunOwner::for_test(
                     agent_task_lifecycle::RunOwnerRole::Promotion,

@@ -60,12 +60,6 @@ pub(crate) fn recover_reserved_lab_runner_job_in_store(
         return Ok(false);
     };
     let remote_workspace = record.remote_workspace().unwrap_or_default();
-    let remote_command = record
-        .metadata
-        .get("remote_command")
-        .cloned()
-        .and_then(|value| serde_json::from_value::<Vec<String>>(value).ok())
-        .unwrap_or_default();
     record_detached_lab_run_in_store(
         lifecycle_store,
         DetachedLabRunRecord {
@@ -73,7 +67,7 @@ pub(crate) fn recover_reserved_lab_runner_job_in_store(
             runner_id: &runner_id,
             runner_job_id: &runner_job_id,
             remote_workspace,
-            remote_command: &remote_command,
+            remote_command: &record.controller_record().remote_command,
         },
     )?;
     Ok(true)
@@ -120,16 +114,12 @@ pub fn run_owes_candidate_follow_up_in_store(
 ) -> Result<bool> {
     match lifecycle_store.read_record(&sanitize_run_id(run_id)) {
         Ok(record) => Ok(record.runner_phase().transport_follow_up_failure.is_some()
+            || record.candidate_acceptance().candidate_preserved
             || record
-                .metadata
-                .get("candidate_preserved")
-                .and_then(Value::as_bool)
-                == Some(true)
-            || record
-                .metadata
-                .pointer("/artifact_projection/status")
-                .and_then(Value::as_str)
-                .is_some_and(|status| matches!(status, "pending" | "failed"))),
+                .terminal_evidence()
+                .artifact_projection
+                .as_ref()
+                .is_some_and(|projection| projection.failure().is_some())),
         Err(_) => Ok(false),
     }
 }
@@ -348,7 +338,7 @@ pub(crate) fn reconcile_live_gate_job_in_store(
     let Some((job_id, owner)) = record
         .active_promotion_progress()
         .and_then(|progress| progress.runner_job_id.as_deref())
-        .and_then(|id| record.owned_gate_jobs.get_key_value(id))
+        .and_then(|id| record.owned_gate_jobs().get_key_value(id))
     else {
         return Ok(None);
     };
@@ -503,7 +493,7 @@ pub(crate) fn terminalize_lost_accepted_lab_job_in_store(
         crate::agent_task_scheduler::managed_services::reconcile_run_services_on_owner_at(
             &lifecycle_store.data_root(),
             &run_id,
-            record.metadata.get("managed_service_supervisor"),
+            record.materialization().service_supervisor.as_ref(),
             "accepted_lab_runner_job_lost",
         )
         .map_err(Error::internal_unexpected)?;
@@ -522,19 +512,15 @@ pub(crate) fn terminalize_lost_accepted_lab_job_in_store(
                 "accepted runner job was confirmed absent across authoritative daemon generations",
             );
             phase.retryable = Some(true);
-            let metadata = stored.ensure_metadata_object();
+            phase.lost_accepted_runner_job = Some(LostAcceptedRunnerJob {
+                runner_id,
+                runner_job_id,
+                checked_generations,
+                safe_next_action: format!("homeboy agent-task retry {run_id} --run"),
+            });
             if service_cleanup != serde_json::json!({ "transport": "local", "services": [] }) {
-                metadata.insert("managed_service_cleanup".to_string(), service_cleanup);
+                stored.annotate(RunAnnotation::ManagedServiceCleanup, service_cleanup);
             }
-            metadata.insert(
-                "lost_accepted_runner_job".to_string(),
-                json!({
-                    "runner_id": runner_id,
-                    "runner_job_id": runner_job_id,
-                    "checked_generations": checked_generations,
-                    "safe_next_action": format!("homeboy agent-task retry {run_id} --run"),
-                }),
-            );
             true
         })?
         .expect("lost runner annotation");
@@ -565,7 +551,10 @@ pub(crate) fn apply_runner_job_terminal_state(
         .runner_id()
         .zip(record.runner_job_id())
         .map(|(runner_id, runner_job_id)| (runner_id.to_string(), runner_job_id.to_string()));
-    record.observe_runner_job_events(events);
+    record.observe_runner_job_events(
+        &crate::agent_task_lifecycle::SealedWrite::for_test(),
+        events,
+    );
     record.runner_observation_mut().status = Some(status);
     if let Some((runner_id, runner_job_id)) = runner_identity {
         record.runner_observation_mut().execution = Some(
@@ -589,6 +578,7 @@ pub(crate) fn apply_runner_job_terminal_state(
 /// record. `observed` are the events this write saw, for its ledger replay.
 pub(crate) fn record_runner_job_terminal_metadata(
     record: &mut AgentTaskRunRecord,
+    write: &SealedWrite,
     status: homeboy_core::api_jobs::JobStatus,
     terminal: &RunnerJobTerminal,
     observed: &[homeboy_core::api_jobs::JobEvent],
@@ -597,7 +587,7 @@ pub(crate) fn record_runner_job_terminal_metadata(
         .runner_id()
         .zip(record.runner_job_id())
         .map(|(runner_id, runner_job_id)| (runner_id.to_string(), runner_job_id.to_string()));
-    record.record_runner_job_terminal(terminal, observed);
+    record.record_runner_job_terminal(write, terminal, observed);
     record.runner_observation_mut().status = Some(status);
     if let Some((runner_id, runner_job_id)) = runner_identity {
         record.runner_observation_mut().execution = Some(

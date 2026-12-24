@@ -241,7 +241,7 @@ pub(crate) fn compare(
     let mut flaky = Vec::new();
     let mut final_failures = first;
     let mut regressions = new.clone();
-    if !new.is_empty() && !cancelled() {
+    if !new.is_empty() && !report.verdict_final && !cancelled() {
         let rerun = super::verdict::without_reuse(run)?;
         match runner.failures(&rerun) {
             Ok(confirmed) if confirmed.passed > 0 || !confirmed.ids.is_empty() => {
@@ -277,6 +277,7 @@ pub(crate) fn compare(
             report.status = AgentTaskGateStatus::Succeeded;
             report.exit_code = 0;
             report.failure_evidence = None;
+            report.verdict_final = false;
             report.failing_statement = None;
         }
     } else {
@@ -424,5 +425,27 @@ mod tests {
         let delta = result.cook_test_delta.unwrap();
         assert_eq!(delta.pre_existing, ["a.test.ts > inherited"]);
         assert_eq!(delta.flaky, ["b.test.ts > transient"]);
+
+        // #21228: a failure declared final is not confirmed by a second run.
+        calls.set(0);
+        let result = compare(
+            "base",
+            &base,
+            TestRunner::Vitest,
+            || {
+                calls.set(calls.get() + 1);
+                let mut report = report(
+                    1,
+                    "FAIL b.test.ts > confirmed\nTests 1 failed | 2 passed (3)",
+                );
+                report.verdict_final = true;
+                Ok(report)
+            },
+            || false,
+        )
+        .unwrap();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(result.status, AgentTaskGateStatus::Failed);
+        assert!(result.verdict_final);
     }
 }

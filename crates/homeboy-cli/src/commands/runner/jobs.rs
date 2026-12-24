@@ -194,7 +194,7 @@ fn project_job_list(
                 daemon_source: Some(job.source.clone()),
                 state: Some(job.status),
                 command: Some(job.command.clone()),
-                owner: job.claim.claimed_by_runner_id.clone(),
+                owner: Some(job.runner_id.clone()),
                 correlation: job.durable_run_id.clone(),
                 run_id: job.durable_run_id.clone().or_else(|| {
                     homeboy::core::observation::runs_service::command_run_id_label(&job.command)
@@ -897,7 +897,6 @@ fn runner_job_terminal(status: JobStatus) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use homeboy::core::api_jobs::JobClaimMetadata;
     use homeboy::runner::runners::{RunnerJob, RunnerLifecycleOwner};
     use homeboy::runner::{
         runners::{RunnerSession, RunnerSessionRole, RunnerTunnelMode},
@@ -934,13 +933,6 @@ mod tests {
             updated_at_ms: Some(1500),
             elapsed_ms: Some(500),
             heartbeat_age_ms: Some(0),
-            claim: JobClaimMetadata {
-                claim_id: Some("claim-1".to_string()),
-                claimed_by_runner_id: Some("operator-a".to_string()),
-                claimed_at_ms: Some(1000),
-                claim_expires_at_ms: None,
-            },
-            claim_expires_in_ms: None,
             durable_run_id: Some("run-11770".to_string()),
             stale_reason: None,
             artifact_refs: Vec::new(),

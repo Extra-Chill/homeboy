@@ -1,14 +1,15 @@
 //! The Cook delivery record (#16049).
 //!
 //! Delivery is everything after the provider finishes: apply, gates, base
-//! convergence, commit, push and PR. It is persisted as one versioned
-//! `cook_delivery` record (schema [`COOK_DELIVERY_SCHEMA`]), the only stored
-//! form of delivery: its facts ([`CookDelivery`]) and the full artifacts
-//! callers replay or authenticate ([`CookDeliveryArtifacts`]). The lifecycle
-//! store's single delivery writer projects the facts from the artifacts when a
-//! step records them; [`CookDelivery::from_run_metadata`] only reads them back.
-//! A run without the record has no delivery facts. Reporters read the typed
-//! result instead of the raw JSON, so they agree on one answer.
+//! convergence, commit, push and PR. It is persisted in one field of the run
+//! record, `cook_delivery` ([`CookDeliveryRecord`]), the only stored form of
+//! delivery: its facts ([`CookDelivery`]), the full artifacts callers replay
+//! or authenticate ([`CookDeliveryArtifacts`]) and what publication recorded
+//! beside them. The lifecycle store's single delivery writer projects the
+//! facts from the artifacts when a step records them;
+//! [`CookDeliveryRecord::delivery`] only reads them back. A run without the
+//! record has no delivery facts. Reporters read the typed result, so they
+//! agree on one answer.
 //!
 //! [`CookDelivery::lifecycle`] is the one place a delivery decides what it
 //! contributes to its run's state and its Cook's status.
@@ -39,12 +40,6 @@ use crate::agent_task_lifecycle::{self, AgentTaskLifecycleStore, AgentTaskRunRec
 use crate::agent_task_promotion::{AgentTaskPromotionReport, AgentTaskPromotionStatus};
 use crate::agent_task_timeout::expired_cook_deadline;
 
-/// Schema of the persisted `cook_delivery` run-metadata record.
-pub const COOK_DELIVERY_SCHEMA: &str = "homeboy/cook-delivery/v2";
-
-/// Run-metadata key of the persisted delivery record.
-pub(crate) const COOK_DELIVERY_KEY: &str = "cook_delivery";
-
 /// Evidence pointer of a blocker [`ensure_published`] records in the
 /// `cook_delivery` record itself, for steps that leave no receipt of their own.
 pub(super) const RECORDED_BLOCKER_EVIDENCE: &str = "/cook_delivery/blocker";
@@ -66,17 +61,67 @@ pub struct CookDelivery {
     pub blocker: Option<CookDeliveryBlocker>,
 }
 
-/// The persisted `cook_delivery` record: the delivery facts under a schema
-/// tag, beside the full artifacts the delivery steps recorded.
-#[derive(Serialize, Deserialize)]
-struct CookDeliveryRecord {
-    schema: String,
+/// The run record's `cook_delivery` field: the delivery facts, the full
+/// artifacts the delivery steps recorded, and what publication recorded beside
+/// them. It is sealed on the run and changes only through a typed transition.
+/// Once a run has it, it stays, empty or not, so a cleared outcome cannot be
+/// taken for one an older process dropped.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CookDeliveryRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delivery: Option<CookDelivery>,
-    #[serde(default)]
+    #[serde(
+        default,
+        skip_serializing_if = "CookDeliveryArtifacts::is_empty",
+        deserialize_with = "inline_only"
+    )]
     artifacts: CookDeliveryArtifacts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     outcome: Option<CookOutcome>,
+    /// The operator published this incomplete candidate on purpose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) partial_delivery: Option<PartialDelivery>,
+    /// The GitHub identity publication acts as.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) publication_identity: Option<String>,
+    /// The review form supplied outside the provider execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) recovery_review_form: Option<RecoveryReviewForm>,
+}
+
+/// Every field of these records is optional, so a reference to an externalized
+/// payload would read as an empty one. Refuse it: the lifecycle store then
+/// reads the row again with its payloads resolved.
+pub(crate) fn inline_only<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = Value::deserialize(deserializer)?;
+    if value.get("metadata_payload").is_some() {
+        return Err(serde::de::Error::custom("unresolved metadata payload"));
+    }
+    serde_json::from_value(value).map_err(serde::de::Error::custom)
+}
+
+/// Receipt of an operator's `--publish-partial`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PartialDelivery {
+    pub(crate) remaining_scope: String,
+    /// The issue that tracks the remaining scope.
+    pub(crate) source: String,
+    /// The follow-up issue older receipts created for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) follow_up_url: Option<String>,
+}
+
+/// An operator's recovery form or the review continuation's (#20482), with the
+/// provenance of the submission.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct RecoveryReviewForm {
+    pub(crate) submission: AgentTaskSuppliedReviewForm,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub(crate) provenance: Value,
 }
 
 /// The outcome a Cook's latest attempt records on its `cook_delivery` record
@@ -85,7 +130,7 @@ struct CookDeliveryRecord {
 /// It is the one durable outcome detail beside the run's
 /// `RunExecutionState` (the phase) and the delivery facts. `cook_progress`
 /// carries only live progress; nothing reads a verdict from it. Every writer
-/// goes through [`CookOutcome::write`], which records the status the delivery
+/// goes through [`CookDeliveryRecord::write_outcome`], which records the status the delivery
 /// reports in the same commit, so readers take `status` as the answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CookOutcome {
@@ -103,59 +148,14 @@ pub struct CookOutcome {
 }
 
 impl CookOutcome {
-    /// The outcome a run's `cook_delivery` record holds, if any.
-    pub fn from_run_metadata(metadata: &Value) -> Option<Self> {
-        CookDeliveryRecord::read(metadata).and_then(|record| record.outcome)
-    }
-
     /// The Cook settled: its terminal report recorded a status and exit code.
     pub(crate) fn is_settled(&self) -> bool {
         self.status.is_some() && self.exit_code.is_some()
     }
 
-    /// Record the `pre_execution_failure` status of a run that failed before
-    /// any provider work, beside the failure the same commit records.
-    pub(crate) fn record_pre_execution_failure(metadata: &mut Value, failure: &Value) {
-        let status =
-            if failure["details"]["classification"] == super::cook_test_baseline::BASELINE_RED {
-                CookStatus::BaselineRed
-            } else if failure["error_code"]
-                == homeboy_core::ErrorCode::DependencyHydrationFailed.as_str()
-            {
-                CookStatus::DependencyHydrationFailed
-            } else {
-                CookStatus::PreExecutionFailure
-            };
-        Self::write(
-            metadata,
-            Some(Self {
-                status: Some(status),
-                exit_code: None,
-                stop_reason: None,
-            }),
-        );
-    }
-
-    /// Retire a `pre_execution_failure` status once its failure no longer
-    /// describes the run: the run was rearmed, or runner evidence superseded
-    /// the controller's failure.
-    pub(crate) fn retire_pre_execution_failure(metadata: &mut Value) {
-        if Self::from_run_metadata(metadata).is_some_and(|outcome| {
-            matches!(
-                outcome.status,
-                Some(
-                    CookStatus::PreExecutionFailure
-                        | CookStatus::DependencyHydrationFailed
-                        | CookStatus::BaselineRed
-                )
-            )
-        }) {
-            Self::write(metadata, None);
-        }
-    }
-
     /// `outcome` with the status `delivery` reports, when it reports one. A
-    /// settled outcome whose status changes takes that status's exit code.
+    /// settled outcome whose status changes takes that status's exit code; a
+    /// failure keeps why the Cook stopped.
     fn reported_by(outcome: Option<Self>, delivery: Option<&CookDelivery>) -> Option<Self> {
         let Some(status) = delivery.and_then(|delivery| delivery.lifecycle().cook_status) else {
             return outcome;
@@ -166,12 +166,13 @@ impl CookOutcome {
         {
             return outcome;
         }
+        let (exit_code, stop_reason) = outcome.map_or((None, None), |outcome| {
+            (outcome.exit_code, outcome.stop_reason)
+        });
         Some(Self {
             status: Some(status),
-            exit_code: outcome
-                .and_then(|outcome| outcome.exit_code)
-                .map(|_| i32::from(!status.is_success_exit())),
-            stop_reason: None,
+            exit_code: exit_code.map(|_| i32::from(!status.is_success_exit())),
+            stop_reason: stop_reason.filter(|_| !status.is_success_exit()),
         })
     }
 
@@ -188,44 +189,6 @@ impl CookOutcome {
             && reported(next).is_none()
             && ((self.exit_code.is_none() && self.status == reported(previous))
                 || self.status == Some(CookStatus::Gate(GateVerdict::GateEnvironmentUnavailable)))
-    }
-
-    /// Record `outcome` (or clear it with `None`) on the run's `cook_delivery`
-    /// record, leaving its delivery facts and artifacts untouched. The status
-    /// the record's delivery reports outranks the one given. Returns whether
-    /// the metadata changed. A record written by a newer binary is left
-    /// alone.
-    pub(crate) fn write(metadata: &mut Value, outcome: Option<Self>) -> bool {
-        if metadata.get(COOK_DELIVERY_KEY).is_some() && CookDeliveryRecord::read(metadata).is_none()
-        {
-            return false;
-        }
-        let mut record = CookDeliveryRecord::read(metadata).unwrap_or(CookDeliveryRecord {
-            schema: COOK_DELIVERY_SCHEMA.to_string(),
-            delivery: None,
-            artifacts: CookDeliveryArtifacts::default(),
-            outcome: None,
-        });
-        let outcome = Self::reported_by(outcome, record.delivery.as_ref());
-        if record.outcome == outcome {
-            return false;
-        }
-        record.outcome = outcome;
-        let Some(metadata) = metadata.as_object_mut() else {
-            return false;
-        };
-        if record.delivery.is_none()
-            && record.outcome.is_none()
-            && record.artifacts == CookDeliveryArtifacts::default()
-        {
-            metadata.remove(COOK_DELIVERY_KEY);
-        } else {
-            metadata.insert(
-                COOK_DELIVERY_KEY.to_string(),
-                serde_json::to_value(record).expect("a Cook delivery always serializes"),
-            );
-        }
-        true
     }
 }
 
@@ -296,11 +259,8 @@ impl CookManualPublication {
 }
 
 impl CookDeliveryArtifacts {
-    /// The artifacts a run's `cook_delivery` record holds; empty without one.
-    pub fn from_run_metadata(metadata: &Value) -> Self {
-        CookDeliveryRecord::read(metadata)
-            .map(|record| record.artifacts)
-            .unwrap_or_default()
+    fn is_empty(&self) -> bool {
+        self == &Self::default()
     }
 }
 
@@ -310,11 +270,132 @@ impl CookDeliveryArtifacts {
 pub mod test_support;
 
 impl CookDeliveryRecord {
-    /// The record a run's metadata holds, if it is one this binary understands.
-    fn read(metadata: &Value) -> Option<Self> {
-        serde_json::from_value::<Self>(metadata.get(COOK_DELIVERY_KEY)?.clone())
-            .ok()
-            .filter(|record| record.schema == COOK_DELIVERY_SCHEMA)
+    /// The run's delivery facts. `None` without delivery evidence (no
+    /// promotion, publication or manual publication).
+    pub fn delivery(&self) -> Option<CookDelivery> {
+        let mut delivery = self.delivery.clone()?;
+        // Older projections dropped the post-apply proof when the final gate
+        // report replaced the checkpoint. Reuse that same durable proof on read.
+        if let Some(candidate) = delivery
+            .candidate
+            .as_mut()
+            .filter(|candidate| !candidate.target_applied)
+        {
+            candidate.target_applied = can_have_applied(candidate.promotion)
+                && self
+                    .artifacts
+                    .source_checkpoint
+                    .as_ref()
+                    .is_some_and(|checkpoint| {
+                        let proof = read_candidate(
+                            checkpoint,
+                            AgentTaskPromotionStatus::VerificationPending,
+                            None,
+                        );
+                        let destination = read_destination(Some(checkpoint), None);
+                        proof.target_applied
+                            && proof.candidate == candidate.candidate
+                            && destination
+                                .as_ref()
+                                .zip(delivery.destination.as_ref())
+                                .is_some_and(|(recorded, current)| {
+                                    recorded.worktree == current.worktree
+                                        && recorded.path == current.path
+                                })
+                    });
+        }
+        Some(delivery)
+    }
+
+    /// The full artifacts the delivery steps recorded.
+    pub fn artifacts(&self) -> &CookDeliveryArtifacts {
+        &self.artifacts
+    }
+
+    pub(crate) fn artifacts_mut(&mut self) -> &mut CookDeliveryArtifacts {
+        &mut self.artifacts
+    }
+
+    /// The outcome the run's Cook recorded, if any.
+    pub fn outcome(&self) -> Option<&CookOutcome> {
+        self.outcome.as_ref()
+    }
+
+    /// Whether the delivery facts, artifacts and outcome equal `other`'s.
+    pub(crate) fn same_delivery(&self, other: &Self) -> bool {
+        self.delivery == other.delivery
+            && self.artifacts == other.artifacts
+            && self.outcome == other.outcome
+    }
+
+    /// Store `delivery` and the artifacts it was projected from, with the
+    /// outcome the change leaves standing (see [`Self::write_outcome`]).
+    pub(crate) fn store(
+        &mut self,
+        delivery: Option<&CookDelivery>,
+        artifacts: &CookDeliveryArtifacts,
+    ) {
+        let previous = self.delivery();
+        let mut outcome = self
+            .outcome
+            .take()
+            .filter(|outcome| !outcome.superseded(previous.as_ref(), delivery));
+        // A delivery that changes the status leaves the old reason behind.
+        let reported = delivery.and_then(|delivery| delivery.lifecycle().cook_status);
+        if let Some(outcome) = outcome
+            .as_mut()
+            .filter(|outcome| reported.is_some() && outcome.status != reported)
+        {
+            outcome.stop_reason = None;
+        }
+        self.delivery = delivery.cloned();
+        self.artifacts = artifacts.clone();
+        self.write_outcome(outcome);
+    }
+
+    /// Record `outcome` (or clear it with `None`), leaving the delivery facts
+    /// and artifacts untouched. The status the delivery reports outranks the
+    /// one given. Returns whether the outcome changed.
+    pub(crate) fn write_outcome(&mut self, outcome: Option<CookOutcome>) -> bool {
+        let outcome = CookOutcome::reported_by(outcome, self.delivery.as_ref());
+        let changed = self.outcome != outcome;
+        self.outcome = outcome;
+        changed
+    }
+
+    /// Record the `pre_execution_failure` status of a run that failed before
+    /// any provider work, beside the failure the same commit records.
+    pub(crate) fn record_pre_execution_failure(&mut self, failure: &Value) {
+        let status =
+            if failure["details"]["classification"] == super::cook_test_baseline::BASELINE_RED {
+                CookStatus::BaselineRed
+            } else if failure["error_code"]
+                == homeboy_core::ErrorCode::DependencyHydrationFailed.as_str()
+            {
+                CookStatus::DependencyHydrationFailed
+            } else {
+                CookStatus::PreExecutionFailure
+            };
+        self.write_outcome(Some(CookOutcome {
+            status: Some(status),
+            exit_code: None,
+            stop_reason: None,
+        }));
+    }
+
+    /// Whether the outcome is the `pre_execution_failure` status that
+    /// [`Self::record_pre_execution_failure`] records.
+    pub(crate) fn reports_pre_execution_failure(&self) -> bool {
+        self.outcome.as_ref().is_some_and(|outcome| {
+            matches!(
+                outcome.status,
+                Some(
+                    CookStatus::PreExecutionFailure
+                        | CookStatus::DependencyHydrationFailed
+                        | CookStatus::BaselineRed
+                )
+            )
+        })
     }
 }
 
@@ -555,7 +636,7 @@ pub struct CookDeliveryBlocker {
     /// Immutable finalization verdict, when the target moved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) target_move: Option<crate::agent_task_finalization::TargetMoveRefusal>,
-    /// JSON pointer into run metadata holding the blocker's evidence.
+    /// JSON pointer into the run record holding the blocker's evidence.
     pub evidence: String,
     /// Bounded output excerpt of the failed gate behind this blocker (#16218).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -578,10 +659,26 @@ impl CookDeliveryBlocker {
         })
     }
 
-    pub(super) fn legacy_target_move_cause(&self) -> Option<&str> {
-        self.cause
+    /// Refuse to repair a moved target whose tip was never recorded: blockers
+    /// from before the verdict was stored name only the move.
+    pub(super) fn require_target_tip(&self, cook_id: &str) -> Result<()> {
+        let moved = self
+            .cause
             .as_deref()
-            .filter(|cause| self.target_move.is_none() && cause.starts_with("target_move."))
+            .is_some_and(|cause| cause.starts_with("target_move."));
+        if !moved || self.target_move.is_some() {
+            return Ok(());
+        }
+        let command = format!(
+            "homeboy agent-task recover {} --replace --reason 'target tip not recorded'",
+            homeboy_core::error::posix_quote_arg(cook_id)
+        );
+        Err(Error::validation_invalid_argument(
+            "base",
+            format!("The delivery blocker of Cook {cook_id} says its target moved but records no target tip, so its candidate cannot be repaired onto one. Replace the attempt with `{command}`."),
+            Some(cook_id.to_string()),
+            Some(vec![command]),
+        ))
     }
 
     pub(super) fn recovery_step(&self) -> Option<super::CookRecoveryStep> {
@@ -623,84 +720,13 @@ impl CookDeliveryBlocker {
 }
 
 impl CookDelivery {
-    /// Read delivery from a run's `cook_delivery` record. `None` when the run
-    /// has no record, or a record without delivery evidence (no promotion,
-    /// publication or manual publication).
-    pub fn from_run_metadata(metadata: &Value) -> Option<Self> {
-        let record = metadata.get(COOK_DELIVERY_KEY).filter(|record| {
-            record.get("schema").and_then(Value::as_str) == Some(COOK_DELIVERY_SCHEMA)
-        })?;
-        let mut delivery: Self = serde_json::from_value(record.get("delivery")?.clone()).ok()?;
-        // Older projections dropped the post-apply proof when the final gate
-        // report replaced the checkpoint. Reuse that same durable proof on read.
-        if let Some(candidate) = delivery
-            .candidate
-            .as_mut()
-            .filter(|candidate| !candidate.target_applied)
-        {
-            candidate.target_applied = can_have_applied(candidate.promotion)
-                && record
-                    .pointer("/artifacts/source_checkpoint")
-                    .is_some_and(|checkpoint| {
-                        let proof = read_candidate(
-                            checkpoint,
-                            AgentTaskPromotionStatus::VerificationPending,
-                            None,
-                        );
-                        let destination = read_destination(Some(checkpoint), None);
-                        proof.target_applied
-                            && proof.candidate == candidate.candidate
-                            && destination
-                                .as_ref()
-                                .zip(delivery.destination.as_ref())
-                                .is_some_and(|(recorded, current)| {
-                                    recorded.worktree == current.worktree
-                                        && recorded.path == current.path
-                                })
-                    });
-        }
-        Some(delivery)
-    }
-
-    /// Store `delivery` and the artifacts it was projected from as
-    /// `metadata`'s versioned `cook_delivery` record, with the outcome the
-    /// change leaves standing (see [`CookOutcome::write`]). Returns whether
-    /// the metadata changed.
-    pub(crate) fn store(
-        metadata: &mut Value,
-        delivery: Option<&Self>,
-        artifacts: &CookDeliveryArtifacts,
-    ) -> bool {
-        let before = metadata.get(COOK_DELIVERY_KEY).cloned();
-        let previous = Self::from_run_metadata(metadata);
-        let outcome = CookOutcome::from_run_metadata(metadata)
-            .filter(|outcome| !outcome.superseded(previous.as_ref(), delivery));
-        let Some(object) = metadata.as_object_mut() else {
-            return false;
-        };
-        if delivery.is_none() && *artifacts == CookDeliveryArtifacts::default() {
-            object.remove(COOK_DELIVERY_KEY);
-        } else {
-            object.insert(
-                COOK_DELIVERY_KEY.to_string(),
-                serde_json::to_value(CookDeliveryRecord {
-                    schema: COOK_DELIVERY_SCHEMA.to_string(),
-                    delivery: delivery.cloned(),
-                    artifacts: artifacts.clone(),
-                    outcome: None,
-                })
-                .expect("a Cook delivery always serializes"),
-            );
-        }
-        CookOutcome::write(metadata, outcome);
-        metadata.get(COOK_DELIVERY_KEY) != before.as_ref()
-    }
-
     /// The delivery `blocker` records before any promotion: only a recorded
-    /// harvest base conflict stops delivery there.
+    /// harvest base conflict or an already resolved task stops delivery there.
     pub(crate) fn before_promotion(blocker: &CookDeliveryBlocker) -> Option<Self> {
-        (blocker.code == CookDeliveryBlockerCode::BaseConflict
-            && blocker.evidence == RECORDED_BLOCKER_EVIDENCE)
+        (matches!(
+            blocker.code,
+            CookDeliveryBlockerCode::BaseConflict | CookDeliveryBlockerCode::ResolvedExternally
+        ) && blocker.evidence == RECORDED_BLOCKER_EVIDENCE)
             .then(|| Self {
                 state: CookDeliveryState::Blocked,
                 candidate: None,
@@ -729,8 +755,9 @@ impl CookDelivery {
             && manual_intent.is_none()
             && manual_failure.is_none()
         {
-            // A harvest base conflict stops delivery before any promotion
-            // exists; a later promotion of a candidate supersedes it (#20391).
+            // A harvest base conflict or an already resolved task stops
+            // delivery before any promotion exists; a later promotion of a
+            // candidate supersedes it (#20391, #20363).
             return recorded
                 .filter(|recorded| recorded.candidate.is_none())
                 .and_then(|recorded| recorded.blocker.as_ref())
@@ -1470,7 +1497,10 @@ impl<'a> CookDeliveryContext<'a, '_> {
             code,
             CookDeliveryBlockerCode::ReviewMissing | CookDeliveryBlockerCode::Environment
         )
-        .then(|| format!("homeboy agent-task recover {}", self.cook_id));
+        .then(|| match error.details["next_action"].as_str() {
+            Some(action) => action.to_string(),
+            None => format!("homeboy agent-task recover {}", self.cook_id),
+        });
         let blocker =
             CookDeliveryBlocker::from_target_move(&error).unwrap_or_else(|| CookDeliveryBlocker {
                 code,
@@ -1615,11 +1645,6 @@ pub(super) fn ensure_verified(
             let selection_required = error.details["selection_required"] == Value::Bool(true);
             let diagnostic = bounded_error_diagnostic(&error);
             let stop_reason = if selection_required {
-                lifecycle_store.record_metadata_value(
-                    run_id,
-                    "cook_selection_required",
-                    error.details.clone(),
-                )?;
                 "Cook found distinct canonical patch candidates. Select one of the exact commands in failure_context before promotion.".to_string()
             } else {
                 let cause = diagnostic["deepest_cause"]["message"]
@@ -1731,7 +1756,7 @@ pub(super) fn deliver_local_candidate(
         LocalDelivery::Refused(_) => "deterministic gates completed green; local fast-forward refused; see candidate status for the reason and apply command",
     };
     let delivery = serde_json::to_value(delivery).expect("local delivery receipt serializes");
-    agent_task_lifecycle::record_cook_delivery(store, run, |_, draft| {
+    agent_task_lifecycle::record_cook_delivery(store, run, |_, draft, _| {
         draft.artifacts.local_delivery = Some(delivery.clone());
         Some(agent_task_lifecycle::CookDeliveryCommit::FollowDelivery)
     })?;
@@ -1903,18 +1928,17 @@ mod step_tests {
                 store.controller_plan_path(run).display().to_string(),
                 "2026-11-30T00:00:00Z".to_string(),
             );
-            record.ensure_metadata_object();
             crate::agent_task_service::set_cook_delivery_artifact_for_test(
-                &mut record.metadata,
+                record.cook_delivery_for_test(),
                 "/promotion",
                 serde_json::to_value(&report).unwrap(),
             );
             store.write_record(&record).unwrap();
             let deliver = || {
                 deliver_local_candidate(&store, "local-delivery", run, &report).unwrap();
-                CookDeliveryArtifacts::from_run_metadata(&store.read_record(run).unwrap().metadata)
-                    .local_delivery
-                    .unwrap()
+                let record = store.read_record(run).unwrap();
+                let artifacts = record.cook_delivery().artifacts();
+                artifacts.local_delivery.clone().unwrap()
             };
 
             std::fs::write(repo.join("candidate"), "operator edit").unwrap();
@@ -1965,10 +1989,10 @@ mod step_tests {
                     .to_string(),
                 "2026-11-30T00:00:00Z".to_string(),
             );
-            record.metadata = serde_json::json!({});
+            *record.metadata_for_test() = serde_json::json!({});
             record.set_cook_id_for_test(&cook_id);
             crate::agent_task_service::set_cook_delivery_artifact_for_test(
-                &mut record.metadata,
+                record.cook_delivery_for_test(),
                 "/promotion",
                 serde_json::to_value(promotion(&run_id)).expect("promotion"),
             );
@@ -2010,13 +2034,12 @@ mod step_tests {
             assert_eq!(report.value.status, CookStatus::CandidateRecoverable);
             assert_eq!(report.exit_code, 1);
             assert!(report.value.finalization.is_none());
-            let delivery = CookDelivery::from_run_metadata(
-                &lifecycle_store
-                    .read_record(&run_id)
-                    .expect("record")
-                    .metadata,
-            )
-            .expect("delivery");
+            let delivery = lifecycle_store
+                .read_record(&run_id)
+                .expect("record")
+                .cook_delivery()
+                .delivery()
+                .expect("delivery");
             let blocker = delivery.blocker.expect("blocker");
             assert_eq!(blocker.code, CookDeliveryBlockerCode::FeedbackUnconsumed);
             assert!(

@@ -56,23 +56,7 @@ pub struct RunnerAvailability {
     pub reasons: Vec<String>,
 }
 
-/// The authoritative runner condition used by callers that need to decide
-/// whether to reconnect, wait for capacity, or recover a stale daemon.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RunnerRecoveryState {
-    Disconnected,
-    StaleDaemon { active_job_count: usize },
-    Busy { active_job_count: usize },
-    Idle,
-}
-
 impl RunnerAvailability {
-    /// A connected runner with an authoritative capacity limit may accept work
-    /// into its durable broker queue even though it cannot start it yet.
-    pub fn is_capacity_exhausted(&self) -> bool {
-        self.reasons == ["capacity_reached"]
-    }
-
     pub fn from_status_parts(
         runner_id: impl Into<String>,
         connected: bool,
@@ -142,14 +126,6 @@ pub struct RunnerActiveJobError {
     pub message: String,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct RunnerActiveJobRecoveryEvidence {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub reconciled_job_ids: Vec<String>,
-    pub prior_active_job_count: usize,
-    pub active_job_count: usize,
-}
-
 // RunnerArtifactRef is behavior-free data; it now lives in the shared
 // runner-contract crate so core can name it without a core -> runner edge.
 // Re-exported so internal/CLI call sites resolve unchanged. The
@@ -195,10 +171,6 @@ pub struct RunnerJob {
     pub elapsed_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heartbeat_age_ms: Option<u64>,
-    #[serde(flatten)]
-    pub claim: homeboy_core::api_jobs::JobClaimMetadata,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub claim_expires_in_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub durable_run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -224,8 +196,6 @@ impl From<&ActiveRunnerJobSummary> for RunnerJob {
             updated_at_ms: Some(job.updated_at_ms),
             elapsed_ms: Some(job.elapsed_ms),
             heartbeat_age_ms: Some(job.heartbeat_age_ms),
-            claim: job.claim.clone(),
-            claim_expires_in_ms: job.claim_expires_in_ms,
             durable_run_id: job.durable_run_id.clone(),
             stale_reason: job.stale_reason.clone(),
             artifact_refs: Vec::new(),
@@ -259,13 +229,6 @@ impl RunnerJob {
             updated_at_ms: Some(job.updated_at_ms),
             elapsed_ms: None,
             heartbeat_age_ms: None,
-            claim: homeboy_core::api_jobs::JobClaimMetadata {
-                claim_id: job.claim_id.clone(),
-                claimed_by_runner_id: job.claimed_by_runner_id.clone(),
-                claimed_at_ms: job.claimed_at_ms,
-                claim_expires_at_ms: job.claim_expires_at_ms,
-            },
-            claim_expires_in_ms: None,
             durable_run_id: None,
             stale_reason: job.stale_reason.clone(),
             artifact_refs: job
@@ -350,10 +313,6 @@ mod tests {
             daemon_lease_id: None,
             target_runner_id: None,
             target_project_id: None,
-            claim_id: None,
-            claimed_by_runner_id: None,
-            claimed_at_ms: None,
-            claim_expires_at_ms: None,
             artifacts: Vec::new(),
             runner_job_projection: None,
         };
@@ -525,9 +484,6 @@ pub struct RunnerConnectReport {
     pub tunnel_pid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_daemon_pid: Option<u32>,
-    /// Drift observed while reattaching the exact remote daemon lease and PID.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub connection_warning: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub homeboy_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -577,7 +533,6 @@ pub struct RunnerStatusReport {
     pub active_job_state: RunnerActiveJobState,
     pub active_job_source: Option<RunnerActiveJobSource>,
     pub active_job_error: Option<RunnerActiveJobError>,
-    pub active_job_recovery_evidence: Option<RunnerActiveJobRecoveryEvidence>,
     /// The most recent job-observation failure this controller recorded for
     /// the runner, while it is still recent (#17648).
     pub recent_observation_failure: Option<crate::observation_health::RunnerObservationFailure>,
@@ -824,7 +779,7 @@ impl Serialize for RunnerStatusReport {
         // Serialize the captured observation only. Reading runner state again
         // here would create a second point-in-time truth while rendering an
         // already observed status.
-        let mut state = serializer.serialize_struct("RunnerStatusReport", 19)?;
+        let mut state = serializer.serialize_struct("RunnerStatusReport", 18)?;
         state.serialize_field("runner_id", &self.runner_id)?;
         state.serialize_field("connected", &self.connected)?;
         state.serialize_field("state", &self.state)?;
@@ -860,9 +815,6 @@ impl Serialize for RunnerStatusReport {
         }
         if let Some(active_job_error) = &self.active_job_error {
             state.serialize_field("active_job_error", active_job_error)?;
-        }
-        if let Some(evidence) = &self.active_job_recovery_evidence {
-            state.serialize_field("active_job_recovery_evidence", evidence)?;
         }
         if let Some(failure) = &self.recent_observation_failure {
             state.serialize_field("recent_observation_failure", failure)?;
@@ -1254,22 +1206,6 @@ impl RunnerStatusReport {
         self.admission_action()
             .unwrap_or_else(|| status_action(&self.runner_id))
     }
-
-    pub fn recovery_state(&self) -> RunnerRecoveryState {
-        if !self.is_connected() {
-            RunnerRecoveryState::Disconnected
-        } else if self.admission_blocking_stale_daemon().is_some() {
-            RunnerRecoveryState::StaleDaemon {
-                active_job_count: self.active_job_count,
-            }
-        } else if self.active_job_count > 0 {
-            RunnerRecoveryState::Busy {
-                active_job_count: self.active_job_count,
-            }
-        } else {
-            RunnerRecoveryState::Idle
-        }
-    }
 }
 
 fn status_action(runner_id: &str) -> ExecutableAction {
@@ -1325,7 +1261,6 @@ mod status_serialization_tests {
             active_job_state: RunnerActiveJobState::NotQueried,
             active_job_source: None,
             active_job_error: None,
-            active_job_recovery_evidence: None,
             recent_observation_failure: None,
             session_path: "test".to_string(),
         }
@@ -1404,7 +1339,6 @@ mod status_serialization_tests {
             active_job_state: RunnerActiveJobState::NotQueried,
             active_job_source: None,
             active_job_error: None,
-            active_job_recovery_evidence: None,
             recent_observation_failure: None,
             session_path: "test".to_string(),
         };
@@ -1419,7 +1353,6 @@ mod status_serialization_tests {
             "stale_runner_jobs",
             "active_job_source",
             "active_job_error",
-            "active_job_recovery_evidence",
         ] {
             assert!(value.get(field).is_none(), "{field} must be omitted");
         }

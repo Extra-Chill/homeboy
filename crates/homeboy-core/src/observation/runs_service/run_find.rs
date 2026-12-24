@@ -311,11 +311,12 @@ impl RunFacts {
         repos.extend(prefixed(
             meta,
             AGENT_TASK_METADATA,
-            &[
-                "/activity_context/repository",
-                "/cook_repository_identity/component_id",
-                "/repo",
-            ],
+            &["/activity_context/repository"],
+        ));
+        repos.extend(prefixed(
+            meta,
+            AGENT_TASK,
+            &["/submission/repository/component_id"],
         ));
         repos.extend(run.component_id.clone());
         repos.extend(strings(meta, &["/repo", "/repository"]));
@@ -341,7 +342,7 @@ impl RunFacts {
         // Cook records its branch as the finalization head.
         let branches = prefixed(
             meta,
-            AGENT_TASK_METADATA,
+            AGENT_TASK,
             &[
                 "/cook_delivery/artifacts/finalization/head",
                 "/cook_delivery/artifacts/finalization/publication_intent/target/head",
@@ -495,8 +496,8 @@ fn placement(run: &RunRecord) -> String {
 /// `cook_delivery` publication receipts, in the shapes the writer records.
 fn publication_pointers() -> [&'static str; 2] {
     [
-        "/agent_task_run/metadata/cook_delivery/delivery/publication",
-        "/agent_task_run/metadata/cook_delivery/outcome/publication",
+        "/agent_task_run/cook_delivery/delivery/publication",
+        "/agent_task_run/cook_delivery/outcome/publication",
     ]
 }
 
@@ -604,14 +605,15 @@ mod tests {
                 json!({
                     "run_id": "agent-task-7f3e2a10-cook",
                     "plan_id": "plan-ssi",
+                    "submission": {"repository": {"component_id": "importer-component"}},
                     "candidate": {
                         "base_sha": "1111aaaa2222bbbb",
                         "candidate_sha": "6cb73e9d0011",
                     },
                     "runner_binding": {"runner_id": "homeboy-lab", "job_id": "daemon-job-51c2"},
                     "remote_run_id": "remote-run-88d4",
+                    "cook_delivery": {"artifacts": {"finalization": {"head": "fix/3674-import"}}},
                     "metadata": {
-                        "cook_delivery": {"artifacts": {"finalization": {"head": "fix/3674-import"}}},
                         "activity_contexts": [{
                             "task_url": "https://github.com/Automattic/static-site-importer/pull/3674",
                             "repository": "Automattic/static-site-importer",
@@ -631,11 +633,11 @@ mod tests {
                             "task_url": "https://github.com/Extra-Chill/homeboy/issues/3674",
                             "repository": "Extra-Chill/homeboy",
                         }],
-                        "cook_delivery": {"outcome": {"publication": {
-                            "pushed_sha": "abcdef123456",
-                            "pr_url": "https://github.com/Extra-Chill/homeboy/pull/3700",
-                        }}},
                     },
+                    "cook_delivery": {"outcome": {"publication": {
+                        "pushed_sha": "abcdef123456",
+                        "pr_url": "https://github.com/Extra-Chill/homeboy/pull/3700",
+                    }}},
                 }),
             ),
             RunRecord {
@@ -725,6 +727,11 @@ mod tests {
                     "plan-other",
                     &["agent-task-0b9c-older"],
                     Some(RunHandleKind::IdFragment),
+                ),
+                (
+                    "importer-component@fix-3674-import",
+                    &["agent-task-7f3e2a10-cook"],
+                    Some(RunHandleKind::Branch),
                 ),
                 ("no-such-handle", &[], None),
                 ("other-repo#3674", &[], None),

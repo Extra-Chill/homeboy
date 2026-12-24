@@ -178,7 +178,7 @@ fn reconcile_availability(
 }
 
 fn dead_candidate_adoption_owner(record: &AgentTaskRunRecord) -> bool {
-    record.candidate_adoption.as_ref().is_some_and(|adoption| {
+    record.candidate_adoption().is_some_and(|adoption| {
         (adoption.state == "verification_running"
             && super::lifecycle_candidate_adoption::adoption_owner_is_missing(record))
             || (adoption.state == "interrupted"
@@ -193,9 +193,7 @@ fn placement_update_availability(
     if state.phase != CookRunPhase::Queued || !super::is_unmaterialized_cook_admission(record) {
         return unavailable("placement updates require a queued unmaterialized Cook admission");
     }
-    if record.metadata["provider_executions"]
-        .as_array()
-        .is_some_and(|executions| !executions.is_empty())
+    if !record.provider_executions().is_empty()
         || record
             .detached_handoff()
             .is_some_and(|handoff| handoff.materializing_attempt_run_id.is_some())
@@ -248,11 +246,7 @@ fn resume_availability(
     record: &AgentTaskRunRecord,
     state: &CookRunState,
 ) -> (ControlPlaneActionAvailability, String) {
-    if state.recoverable
-        && record.runner_id().is_some()
-        && record.runner_job_id().is_some()
-        && record.cook_id().is_some()
-    {
+    if state.recoverable && record.runner_job_id().is_some() && record.cook_id().is_some() {
         let cook_id = record.cook_id().expect("checked cook_id");
         return unavailable(format!(
             "candidate_recoverable holds an unpromoted candidate; resume only re-reads terminal evidence and cannot verify it: recover the cook with `homeboy agent-task recover {cook_id}`"
@@ -273,7 +267,7 @@ fn resume_availability(
             "pre-supervisor Cook admission has no replayable request; rerun the original Cook invocation to reclaim a dead or expired launcher",
         );
     }
-    if state.terminal && record.runner_id().is_some() && record.runner_job_id().is_some() {
+    if state.terminal && record.runner_job_id().is_some() {
         return available(
             "terminal runner evidence may be reprojected idempotently without reopening execution",
         );
@@ -338,7 +332,7 @@ fn retry_availability(
     if !state.retryable && !terminal_cook {
         return unavailable("retry requires a failed, cancelled, or partial-failure run");
     }
-    if record.acceptance.as_ref().is_some_and(|acceptance| {
+    if record.acceptance().is_some_and(|acceptance| {
         acceptance.repair_attempts > 1
             || (acceptance.repair_attempts > 0
                 && acceptance.verdict != super::AgentTaskAcceptanceVerdict::Rejected)
@@ -385,6 +379,7 @@ fn retry_availability(
 
 #[cfg(test)]
 mod tests {
+    use super::super::ProviderExecutionState;
     use super::*;
     use homeboy_lifecycle_contract::RunExecutionState;
 
@@ -599,9 +594,9 @@ mod tests {
                     .supervisor = Some(supervisor);
             }
             if legacy {
-                record.metadata["execution_step_owner"] =
+                record.metadata_for_test()["execution_step_owner"] =
                     json!(process(pid, Some(identity.clone())));
-                record.metadata["local_cook_supervisor"] = json!({
+                record.metadata_for_test()["local_cook_supervisor"] = json!({
                     "job_id": job_id,
                     "job_type": homeboy_core::daemon::step_job::STEP_JOB_TYPE,
                     "state": "supervising",
@@ -612,8 +607,9 @@ mod tests {
             let record: AgentTaskRunRecord =
                 serde_json::from_value(serde_json::to_value(&record).unwrap()).unwrap();
             if legacy {
-                let custody = record.execution_custody().expect("scheduling fence");
-                assert!(custody.step.is_none() && custody.supervisor.is_none());
+                assert!(record.current_execution_intent_id().is_some());
+                assert!(record.execution_step_process().is_none());
+                assert!(record.execution_supervisor().is_none());
             }
             let state = CookRunState::of_at(&record, now, &jobs);
             let report = project_action_eligibility(&record, None, &state);
@@ -646,12 +642,11 @@ mod tests {
     fn every_stored_owner_role_reads_one_liveness() {
         use super::super::run_owner::{live_run_owner_pid, OwnerLiveness};
         use super::super::{
-            annotate_local_provider_ownership, LocalProviderOwnerDecision, ProcessOwner,
-            RunOwnerRole, StoredRunOwner,
+            local_provider_owner_decision, LocalProviderOwnerDecision, ProcessOwner, RunOwnerRole,
+            StoredRunOwner,
         };
         use crate::agent_task_scheduler::persisted_claim_is_recoverable_for_test;
         use crate::agent_task_service::replacement_gate_execution_owner_live;
-        use serde_json::json;
 
         let pid = std::process::id();
         let identity = homeboy_core::process::process_start_identity(pid)
@@ -706,24 +701,18 @@ mod tests {
                 }
             }
             RunOwnerRole::Provider => {
-                record.metadata["provider_executions"] = json!([{ "state": "running" }]);
-                let decision = annotate_local_provider_ownership(record);
-                match record.metadata["provider_executions"][0]["owner_state"].as_str() {
-                    Some("live") => {
-                        assert!(matches!(decision, LocalProviderOwnerDecision::StayRunning));
+                record.set_provider_execution_for_test(ProviderExecutionState::Running);
+                match local_provider_owner_decision(record) {
+                    LocalProviderOwnerDecision::Interrupted { .. } => OwnerLiveness::Dead,
+                    LocalProviderOwnerDecision::StayRunning
+                        if live_run_owner_pid(record, role).is_some() =>
+                    {
                         OwnerLiveness::Live
                     }
-                    Some("identity_mismatch") => {
-                        assert!(matches!(
-                            decision,
-                            LocalProviderOwnerDecision::Interrupted { .. }
-                        ));
-                        OwnerLiveness::Dead
-                    }
-                    _ => {
-                        // An unverifiable owner of a running provider fences it.
-                        assert!(matches!(decision, LocalProviderOwnerDecision::StayRunning));
-                        OwnerLiveness::Unverifiable
+                    // An unverifiable owner of a running provider fences it.
+                    LocalProviderOwnerDecision::StayRunning => OwnerLiveness::Unverifiable,
+                    LocalProviderOwnerDecision::NotApplicable => {
+                        unreachable!("the provider is running")
                     }
                 }
             }
@@ -1018,7 +1007,7 @@ mod tests {
             ),
             ControlPlaneActionAvailability::Available
         );
-        record.metadata["provider_executions"] = serde_json::json!([{ "state": "running" }]);
+        record.set_provider_execution_for_test(ProviderExecutionState::Running);
         assert_eq!(
             decision(
                 &lifecycle_action_eligibility(&record, None),
@@ -1034,7 +1023,11 @@ mod tests {
         recovered.set_runner_pid_for_test(std::process::id());
 
         let mut staging = record(RunExecutionState::Queued);
-        staging.metadata["lab_staging_controller_job_id"] = serde_json::json!("controller-job");
+        staging.controller_record_for_test().staging_job =
+            Some(crate::agent_task_lifecycle::LabStagingJob {
+                job_id: "controller-job".to_string(),
+                runner_id: "homeboy-lab".to_string(),
+            });
 
         let mut submission = record(RunExecutionState::Queued);
         submission.set_runner_binding_for_test(Some("homeboy-lab"), None);

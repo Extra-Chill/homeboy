@@ -54,8 +54,9 @@ fn candidate_recoverable_verbs_do_not_cycle() {
     use crate::agent_task_finalization::{PublicationTarget, PublicationTargetKind, TargetMove};
     use homeboy_core::gate::{HomeboyGateKind, HomeboyGateResult, HomeboyGateStatus};
 
-    with_corrected_gate_candidate(|options, _, promotion| {
+    super::candidate_continuation::with_own_green_gates(|options, _| {
         let run = options.identity.initial_run_id.as_str();
+        let promotion = persisted_promotion_for_attempt(run).unwrap().unwrap();
         let store = test_lifecycle_store();
         let candidate = promotion.candidate.as_ref().unwrap();
         let target = PublicationTarget {
@@ -326,7 +327,8 @@ fn gate_failed_operator_override_publishes_the_same_candidate_and_records_proof(
         assert_eq!(report.step, CookRecoveryStep::Regate);
         let record = test_lifecycle_store().read_record(run).unwrap();
         let receipt =
-            crate::agent_task_service::recorded_finalization_receipt(&record.metadata).unwrap();
+            crate::agent_task_service::recorded_finalization_receipt(record.cook_delivery())
+                .unwrap();
         assert_eq!(
             receipt["operator_override"],
             json!({
@@ -428,7 +430,8 @@ fn assert_infrastructure_draft_publication(lab_transport: bool) {
         assert_eq!(report.status, "draft_published");
         let record = store.read_record(run).unwrap();
         let receipt =
-            crate::agent_task_service::recorded_finalization_receipt(&record.metadata).unwrap();
+            crate::agent_task_service::recorded_finalization_receipt(record.cook_delivery())
+                .unwrap();
         assert_eq!(receipt["operator_acceptance"]["evidence"], evidence);
         assert_eq!(
             receipt["operator_acceptance"]["infrastructure_gates"],

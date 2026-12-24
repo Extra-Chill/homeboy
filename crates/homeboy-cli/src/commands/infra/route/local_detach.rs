@@ -163,8 +163,8 @@ fn emit_cook_receipt(
     // `--human` reads the queued wait as a line of text, so a launch is
     // never silent to an operator shell, TTY or not (#20476).
     let stdout_text = if crate::commands::utils::response::human_output() {
-        let reason = wait.map_or("", |(_, reason)| reason);
-        format!("Cook {cook_id} queued. {reason} Follow it: {status_command}\n")
+        let reason = wait.map_or(String::new(), |(_, reason)| format!("{reason} "));
+        format!("Cook {cook_id} queued. {reason}Follow it: {status_command}\n")
     } else {
         receipt
     };
@@ -489,8 +489,9 @@ fn intercept_local_detached_cook_once(
             .and_then(|submission| controller_client.submit_with_disposition(submission)),
     )?;
     let job_id = submission.job.id.to_string();
-    // Transfer custody before start: a slow step must not lose its admission
+    // Transfer custody to the step: a slow one must not lose its admission
     // when the launcher exits before the child can project its own identity.
+    // Submission already started it, so its child may have bound first.
     let admitted = agent_task_lifecycle::record_claimed_detached_cook_step_admission_in_store(
         &admission.store,
         &cook_id,
@@ -1524,8 +1525,8 @@ mod tests {
             );
             assert!(
                 cancelled
-                    .metadata
-                    .get("detached_cook_handoff_cancellation")
+                    .terminal_evidence()
+                    .detached_handoff_cancellation
                     .is_some(),
                 "cancellation must record detached child termination"
             );
@@ -1578,8 +1579,8 @@ mod tests {
             );
             assert!(
                 cancelled
-                    .metadata
-                    .get("detached_cook_handoff_cancellation")
+                    .terminal_evidence()
+                    .detached_handoff_cancellation
                     .is_some(),
                 "cancellation must use the durable child identity"
             );

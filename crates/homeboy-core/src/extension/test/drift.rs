@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use homeboy_core::error::{Error, Result};
+use homeboy_core::git::{ChangedFile, ChangedFileState};
 use homeboy_engine_primitives::test_path::is_test_path;
 pub use homeboy_extension_contract::test_workflow::{
     ChangeType, DriftReport, DriftedTest, ProductionChange,
@@ -43,6 +44,10 @@ pub struct DriftOptions {
     /// separate files that reference its symbols would skip the tests sitting
     /// directly beside the change.
     pub inline_tests: bool,
+    /// Build manifests that the component's extensions declare because their
+    /// names look like ordinary source, as paths that match at the component
+    /// root and in every nested package.
+    pub build_manifests: Vec<String>,
 }
 
 impl DriftOptions {
@@ -65,6 +70,7 @@ impl DriftOptions {
             source_patterns: glob_patterns(&config.source_dirs, extensions),
             test_patterns: glob_patterns(&config.test_dirs, extensions),
             inline_tests: config.inline_tests,
+            build_manifests: Vec::new(),
         }
     }
 }
@@ -187,7 +193,7 @@ fn get_file_diff(root: &Path, since: &str, file: &str) -> Result<String> {
 ///
 /// `git diff <base> -- <file>` compares the merge base to the working tree,
 /// so drift extraction sees committed, staged, and unstaged edits. This keeps
-/// it aligned with `git::get_files_changed_since`, which already includes
+/// it aligned with `git::get_changes_since`, which already includes
 /// dirty files in changed-since scopes.
 fn merge_base(root: &Path, since: &str) -> Result<String> {
     let output = crate::git::run_git_output(root.as_ref(), &["merge-base", since, "HEAD"], "git")
@@ -497,171 +503,123 @@ pub fn declares_test_function(contents: &str) -> bool {
     })
 }
 
-/// True when `path` is a production or test source file the component cares
-/// about — i.e. it matches the drift source patterns, the drift test patterns,
-/// or is a recognized test path. Used to decide whether an empty changed-scope
-/// test selection is a false-green (source changed, no tests) versus a
-/// legitimate documentation/config-only no-test scope. (#8340)
-pub fn is_source_relevant_change(opts: &DriftOptions, path: &str) -> bool {
-    matches_any_pattern(path, &opts.source_patterns)
-        || matches_any_pattern(path, &opts.test_patterns)
-        || is_test_path(path)
-        || is_test_harness_config_path(&opts.root, path)
+/// What a changed file tells a changed-scope test run about the tests it needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeEffect {
+    /// Known not to affect tests, so it may select none.
+    Documentation,
+    /// Source or a test. Test selection covers it, and the full suite is the
+    /// fallback when the whole change selects nothing.
+    Source,
+    /// Anything else: scripts, build and CI configuration, data files. Tests may
+    /// execute or read it, and nothing says which, so only the full suite is
+    /// evidence for it, whatever tests changed beside it.
+    Unknown,
 }
 
-/// True when `path` configures how tests are discovered, provisioned, or run.
+/// True for documentation outside test and `src` trees, where a document may be
+/// a fixture or be compiled in.
 ///
-/// These files are config by extension, so no source pattern matches them and
-/// the docs/config fallback treats them as inert. That made a change to the
-/// test harness itself select zero tests and pass, which is the one change for
-/// which a green run proves the least: the harness was never exercised.
-///
-/// `path` is relative to the component `root`, whose Cargo config names the
-/// runner that every Cargo test binary is launched through.
-///
-/// Deliberately narrow. Only the files that define test execution qualify, not
-/// configuration generally — a component's application config stays inert.
-pub fn is_test_harness_config_path(root: &Path, path: &str) -> bool {
-    // Cargo and nextest read these from the workspace root only.
-    if path == ".config/nextest.toml" || path == CARGO_CONFIG_PATH {
-        return true;
+/// Every other file that selects no test runs the full suite, so add a type here
+/// only when tests cannot depend on it.
+fn is_documentation_path(path: &str) -> bool {
+    if is_test_path(path) || path.split('/').any(|directory| directory == "src") {
+        return false;
     }
-
     let lower = path.to_lowercase();
     let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+    let (stem, extension) = file_name.rsplit_once('.').unwrap_or((file_name, ""));
 
-    // CI workflow definitions own dependency pins, provisioning, and which
-    // suites execute at all.
-    if lower.contains(".github/workflows/") {
-        return true;
+    match extension {
+        "md" | "markdown" | "rst" | "adoc" | "license" => true,
+        "" | "txt"
+            if matches!(
+                stem,
+                "license"
+                    | "notice"
+                    | "changelog"
+                    | "readme"
+                    | "authors"
+                    | "contributors"
+                    | "codeowners"
+            ) =>
+        {
+            true
+        }
+        "txt" | "png" | "jpg" | "jpeg" | "gif" | "svg" | "ico" => {
+            lower.starts_with("docs/") || lower.contains("/docs/")
+        }
+        _ => false,
     }
-
-    // Homeboy's own component manifest declares suites, runtime settings, and
-    // validation dependencies.
-    if file_name == "homeboy.json" {
-        return true;
-    }
-
-    // Test runner configuration: phpunit.xml(.dist), jest/vitest/playwright
-    // configs, and the PHP/JS test bootstraps they reference.
-    file_name.starts_with("phpunit")
-        && (file_name.ends_with(".xml") || file_name.ends_with(".xml.dist"))
-        || file_name.starts_with("jest.config.")
-        || file_name.starts_with("vitest.config.")
-        || file_name.starts_with("playwright.config.")
-        || file_name == "phpunit.xml"
-        || file_name == "phpunit.xml.dist"
-        || is_cargo_runner(root, path)
 }
 
-const CARGO_CONFIG_PATH: &str = ".cargo/config.toml";
-
-/// True when `path` is a runner program declared by the component's Cargo
-/// config, under `target.<triple>.runner` or `target.'cfg(..)'.runner`.
-///
-/// Follows Cargo's own resolution: a string is split on whitespace and an array
-/// is taken as is, the first element is the program, and a program containing
-/// a slash is relative to the directory that holds `.cargo`. A bare name is
-/// looked up on `PATH`, so it names no component file. A missing or unparsable
-/// config declares no runner.
-fn is_cargo_runner(root: &Path, path: &str) -> bool {
-    let Some(config) = std::fs::read_to_string(root.join(CARGO_CONFIG_PATH))
-        .ok()
-        .and_then(|contents| contents.parse::<toml::Table>().ok())
-    else {
-        return false;
-    };
-    let Some(targets) = config.get("target").and_then(toml::Value::as_table) else {
-        return false;
-    };
-
-    let changed = root.join(path);
-    targets
-        .values()
-        .filter_map(|target| match target.get("runner")? {
-            toml::Value::String(command) => command.split_whitespace().next(),
-            toml::Value::Array(command) => command.first()?.as_str(),
-            _ => None,
-        })
-        .filter(|program| program.contains('/'))
-        .any(|program| root.join(program) == changed)
-}
-
-/// Documentation, config, and other non-source file suffixes/paths that are
-/// never release-relevant on their own. Used as the conservative fallback when
-/// drift patterns are unconfigured so the gate flags real source changes
-/// instead of silently passing. Kept intentionally small — anything not
-/// obviously docs/config is treated as source (fail closed). (#8927)
-fn is_docs_or_config_path(path: &str) -> bool {
+/// True for file types that hold configuration or data, never source.
+fn is_config_path(path: &str) -> bool {
     let lower = path.to_lowercase();
-    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
-
-    const DOC_CONFIG_SUFFIXES: &[&str] = &[
-        ".md",
-        ".markdown",
-        ".txt",
-        ".rst",
-        ".adoc",
-        ".png",
-        ".jpg",
-        ".jpeg",
-        ".gif",
-        ".svg",
-        ".ico",
+    [
         ".lock",
         ".toml",
         ".yml",
         ".yaml",
         ".json",
+        ".xml",
+        ".xml.dist",
         ".cfg",
         ".ini",
-        ".editorconfig",
-        ".gitignore",
-        ".gitattributes",
-        ".license",
-    ];
-
-    const DOC_CONFIG_NAMES: &[&str] = &[
-        "license",
-        "notice",
-        "changelog",
-        "readme",
-        "authors",
-        "contributors",
-        "codeowners",
-    ];
-
-    DOC_CONFIG_SUFFIXES
-        .iter()
-        .any(|suffix| file_name.ends_with(suffix))
-        || DOC_CONFIG_NAMES.contains(&file_name)
-        || lower.starts_with("docs/")
-        || lower.contains("/docs/")
-        || lower.starts_with(".github/")
+    ]
+    .iter()
+    .any(|suffix| lower.ends_with(suffix))
 }
 
 impl DriftOptions {
     /// Whether this options set has any usable source or test glob patterns.
     ///
-    /// An empty pattern set means drift/source-relevance detection is
-    /// misconfigured (e.g. a component whose language extension declares no
-    /// file extensions). When this is false, the changed-scope gate must NOT
-    /// trust pattern-based source-relevance — it would silently pass every
-    /// change. Callers fall back to a conservative docs/config heuristic and
-    /// warn. (#8927)
+    /// An empty pattern set means the component's language is unknown (e.g. no
+    /// extension, or one that declares no drift file extensions), so source
+    /// cannot be told from other files by pattern. (#8927)
     pub fn has_usable_patterns(&self) -> bool {
         !self.source_patterns.is_empty() || !self.test_patterns.is_empty()
     }
-}
 
-/// Conservative source-relevance check for when drift patterns are unconfigured.
-///
-/// Treats any changed file that is not obviously documentation or config as
-/// source-relevant, plus recognized test paths. This fails closed: an
-/// unconfigured component still flags real source changes instead of silently
-/// passing a zero-test scope. (#8927)
-pub fn is_source_relevant_change_unconfigured(root: &Path, path: &str) -> bool {
-    is_test_path(path) || is_test_harness_config_path(root, path) || !is_docs_or_config_path(path)
+    /// The one answer to how a change to `path` can affect tests.
+    ///
+    /// Deleting or renaming a file is a change like any other: a test can depend
+    /// on the old path, and nothing shows that one still covers what moved. So a
+    /// deleted path and both sides of a rename get the answer an edit would.
+    pub fn change_effect(&self, path: &str) -> ChangeEffect {
+        if is_documentation_path(path) {
+            return ChangeEffect::Documentation;
+        }
+
+        let is_source = if self.is_suite_config_source(path) {
+            false
+        } else if self.has_usable_patterns() {
+            matches_any_pattern(path, &self.source_patterns)
+                || matches_any_pattern(path, &self.test_patterns)
+                || super::is_test_file_name(path)
+        } else {
+            // Without patterns any file that is not configuration may be source.
+            !is_config_path(path)
+        };
+        if is_source {
+            ChangeEffect::Source
+        } else {
+            ChangeEffect::Unknown
+        }
+    }
+
+    /// True for suite-wide configuration written in the component's own
+    /// language, which its name or a source pattern would pass off as source.
+    fn is_suite_config_source(&self, path: &str) -> bool {
+        let file_name = path.rsplit('/').next().unwrap_or(path);
+        ["jest.config.", "vitest.config.", "playwright.config."]
+            .iter()
+            .any(|prefix| file_name.starts_with(prefix))
+            || self
+                .build_manifests
+                .iter()
+                .any(|declared| Path::new(path).ends_with(declared))
+    }
 }
 
 /// Defined symbol names (fn/struct/enum/trait/method/class) added and removed
@@ -732,32 +690,24 @@ fn defined_symbol_delta(file: &str, diff: &str) -> FileSymbolDelta {
 /// and remains so after. A pure move need not trigger a full-suite fallback
 /// because there is no new untested surface to cover. (#8927)
 ///
-/// Returns the subset of `source_files` that are coverage-neutral relocations —
+/// Returns the subset of `changed_files` that are coverage-neutral relocations —
 /// every symbol they removed reappears (added) in another changed source file,
 /// and every symbol they added arrived (removed) from another changed source
 /// file, with no net-new or net-deleted defined symbols. Files with any
 /// non-relocation symbol change are excluded (they may need test coverage).
+///
+/// Only a move between files that both remain counts. A deleted or renamed file
+/// takes its path away as well, which includes, module declarations, and
+/// autoloaders may name.
 pub fn relocation_only_source_files(
     opts: &DriftOptions,
-    source_files: &[String],
+    changed_files: &[ChangedFile],
 ) -> BTreeSet<String> {
-    // Only reason about source-relevant files; ignore anything else. When drift
-    // patterns are unconfigured, fall back to the conservative docs/config
-    // heuristic so relocation detection still works (mirrors the gate's own
-    // unconfigured fallback). (#8927)
-    let has_patterns = opts.has_usable_patterns();
-    let files: Vec<&String> = source_files
+    let files: Vec<&String> = changed_files
         .iter()
-        .filter(|f| {
-            if is_test_path(f) {
-                return false;
-            }
-            if has_patterns {
-                matches_any_pattern(f, &opts.source_patterns)
-            } else {
-                !is_docs_or_config_path(f)
-            }
-        })
+        .filter(|file| file.state == ChangedFileState::Edited)
+        .map(|file| &file.path)
+        .filter(|file| !is_test_path(file) && opts.change_effect(file) == ChangeEffect::Source)
         .collect();
 
     if files.len() < 2 {
@@ -942,14 +892,14 @@ fn find_drift_references(
 
 #[cfg(test)]
 fn detect_drift_since_for_test(component: &str, opts: &DriftOptions) -> Result<DriftReport> {
-    let changed =
-        homeboy_core::git::get_files_changed_since(&opts.root.to_string_lossy(), &opts.since)?;
-    detect_drift_for_changed_files(component, opts, &changed)
+    let changed = homeboy_core::git::get_changes_since(&opts.root.to_string_lossy(), &opts.since)?;
+    detect_drift_for_changed_files(component, opts, &changed.all_paths())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use homeboy_core::git::ChangeSet;
 
     use crate::test_support::run_git_command as run_git;
 
@@ -1009,6 +959,7 @@ mod tests {
             source_patterns: vec!["src/**/*.rs".to_string()],
             test_patterns: vec!["tests/**/*.rs".to_string()],
             inline_tests: false,
+            build_manifests: Vec::new(),
         };
 
         let report = detect_drift_since_for_test("fixture", &opts).expect("drift report");
@@ -1050,6 +1001,7 @@ mod tests {
             source_patterns: vec!["inc/**/*.php".to_string()],
             test_patterns: vec!["tests/**/*.php".to_string()],
             inline_tests: false,
+            build_manifests: Vec::new(),
         };
 
         let report = detect_drift_since_for_test("fixture", &opts).expect("drift report");
@@ -1099,11 +1051,12 @@ mod tests {
             source_patterns: vec!["src/**/*.rs".to_string()],
             test_patterns: vec!["tests/**/*.rs".to_string()],
             inline_tests: false,
+            build_manifests: Vec::new(),
         };
 
         let relocated = relocation_only_source_files(
             &opts,
-            &["src/source.rs".to_string(), "src/dest.rs".to_string()],
+            ChangeSet::from_edited_paths(["src/source.rs".into(), "src/dest.rs".into()]).files(),
         );
 
         assert!(
@@ -1151,11 +1104,12 @@ mod tests {
             source_patterns: vec!["src/**/*.rs".to_string()],
             test_patterns: vec!["tests/**/*.rs".to_string()],
             inline_tests: false,
+            build_manifests: Vec::new(),
         };
 
         let relocated = relocation_only_source_files(
             &opts,
-            &["src/source.rs".to_string(), "src/dest.rs".to_string()],
+            ChangeSet::from_edited_paths(["src/source.rs".into(), "src/dest.rs".into()]).files(),
         );
 
         assert!(
@@ -1168,144 +1122,59 @@ mod tests {
         );
     }
 
+    /// Only documentation is known not to affect tests. Source is recognized by
+    /// pattern, or by not being configuration when the component has none, and
+    /// everything else is unknown.
     #[test]
-    fn unconfigured_relevance_flags_source_but_not_docs() {
-        // #8927: with no drift patterns, the conservative fallback must treat
-        // real source as relevant (fail closed) and docs/config as irrelevant.
-        let root = Path::new("/nonexistent");
-        assert!(is_source_relevant_change_unconfigured(root, "src/lib.rs"));
-        assert!(is_source_relevant_change_unconfigured(
-            root,
-            "crates/foo/src/x.rs"
-        ));
-        assert!(is_source_relevant_change_unconfigured(
-            root,
-            "tests/thing_test.rs"
-        ));
+    fn change_effect_is_unknown_unless_a_file_is_documentation_or_source() {
+        use ChangeEffect::{Documentation, Source, Unknown};
 
-        assert!(!is_source_relevant_change_unconfigured(root, "README.md"));
-        assert!(!is_source_relevant_change_unconfigured(
-            root,
-            "docs/guide.md"
-        ));
-        assert!(!is_source_relevant_change_unconfigured(root, "Cargo.toml"));
-        assert!(!is_source_relevant_change_unconfigured(root, "Cargo.lock"));
-        assert!(!is_source_relevant_change_unconfigured(root, "LICENSE"));
-
-        // A CI workflow is not inert: it decides which suites run and against what, so a
-        // zero-test pass on a workflow change evidences nothing about the
-        // change itself. See test_harness_config_is_source_relevant.
-        assert!(is_source_relevant_change_unconfigured(
-            root,
-            ".github/workflows/ci.yml"
-        ));
-    }
-
-    #[test]
-    fn test_harness_config_is_source_relevant() {
-        // Config by extension, so no source pattern matches these; they must
-        // still count as source-relevant so a change here selects tests.
-        let root = Path::new("/nonexistent");
-        for path in [
-            ".github/workflows/homeboy.yml",
-            ".github/workflows/booking-attachment-mysql.yml",
-            "homeboy.json",
-            "phpunit.xml.dist",
-            "phpunit-booking-mysql.xml.dist",
-            "jest.config.js",
-            "vitest.config.ts",
-            ".config/nextest.toml",
-            ".cargo/config.toml",
-        ] {
-            assert!(
-                is_test_harness_config_path(root, path),
-                "expected {path} to be treated as test-harness config"
-            );
-            assert!(
-                is_source_relevant_change_unconfigured(root, path),
-                "expected {path} to be source-relevant without drift patterns"
-            );
-        }
-
-        // Ordinary docs and application config stay inert, so a docs-only
-        // change still passes with a legitimate no-test scope.
-        for path in [
-            "README.md",
-            "docs/CHANGELOG.md",
-            "composer.lock",
-            "package.json",
-            "src/config/app-settings.json",
-            ".editorconfig",
-            "Cargo.toml",
-            "config/nextest.toml",
-        ] {
-            assert!(
-                !is_test_harness_config_path(root, path),
-                "expected {path} not to be treated as test-harness config"
-            );
-        }
-    }
-
-    /// The runner comes from the component's own Cargo config, in every shape
-    /// Cargo accepts, so no script name is known to the engine.
-    #[test]
-    fn declared_cargo_runner_is_test_harness_config() {
-        for (config, is_harness) in [
-            (Some("[target.'cfg(unix)']\nrunner = 'ci/wrap.sh'"), true),
-            (
-                Some("[target.'cfg(unix)']\nrunner = './ci/wrap.sh --flag'"),
-                true,
-            ),
-            (
-                Some("[target.x86_64-unknown-linux-gnu]\nrunner = ['ci/wrap.sh', '--flag']"),
-                true,
-            ),
-            // Every declared target counts, not only the first.
-            (
-                Some("[target.a]\nrunner = 'qemu'\n[target.b]\nrunner = 'ci/wrap.sh'"),
-                true,
-            ),
-            // A bare name is a PATH lookup, and only the first word is the program.
-            (Some("[target.a]\nrunner = 'wrap.sh'"), false),
-            (Some("[target.a]\nrunner = 'qemu ci/wrap.sh'"), false),
-            (Some("[target.a]\nlinker = 'ci/wrap.sh'"), false),
-            (Some("[target.a]\nrunner = []"), false),
-            (Some("[target.a\nrunner = 'ci/wrap.sh'"), false),
-            (None, false),
-        ] {
-            let root = tempfile::tempdir().expect("component root");
-            if let Some(config) = config {
-                std::fs::create_dir(root.path().join(".cargo")).expect("cargo config directory");
-                std::fs::write(root.path().join(".cargo/config.toml"), config)
-                    .expect("cargo config");
-            }
-            assert_eq!(
-                is_test_harness_config_path(root.path(), "ci/wrap.sh"),
-                is_harness,
-                "{config:?}"
-            );
-            assert!(!is_test_harness_config_path(root.path(), "wrap.sh"));
-        }
-    }
-
-    #[test]
-    fn harness_config_is_relevant_even_with_source_patterns_configured() {
-        // The configured path matches against source/test globs, which a .yml
-        // or .xml.dist file never satisfies. Without the harness check a
-        // workflow-only change is invisible to the zero-test gate.
-        let opts = DriftOptions {
-            root: PathBuf::from("/tmp"),
+        let options = |source: &[&str], tests: &[&str]| DriftOptions {
+            root: PathBuf::from("/nonexistent"),
             since: "HEAD".to_string(),
-            source_patterns: vec!["**/*.php".to_string()],
-            test_patterns: vec!["tests/**/*Test.php".to_string()],
+            source_patterns: source.iter().map(|glob| glob.to_string()).collect(),
+            test_patterns: tests.iter().map(|glob| glob.to_string()).collect(),
             inline_tests: false,
+            build_manifests: vec!["Package.swift".to_string()],
         };
-        assert!(is_source_relevant_change(
-            &opts,
-            ".github/workflows/homeboy.yml"
-        ));
-        assert!(is_source_relevant_change(&opts, "phpunit-managed.xml.dist"));
-        assert!(!is_source_relevant_change(&opts, "README.md"));
+        let configured = options(&["**/*.php", "**/*.swift"], &["tests/**/*Test.php"]);
+        let unconfigured = options(&[], &[]);
+
+        for (path, with_patterns, without_patterns) in [
+            ("README.md", Documentation, Documentation),
+            ("readme.txt", Documentation, Documentation),
+            ("LICENSE", Documentation, Documentation),
+            ("docs/guide.md", Documentation, Documentation),
+            ("docs/diagram.svg", Documentation, Documentation),
+            ("inc/thing.php", Source, Source),
+            ("tests/ThingTest.php", Source, Source),
+            ("web/thing.test.ts", Source, Source),
+            // Without patterns a script may be the component's source.
+            ("scripts/run.sh", Unknown, Source),
+            ("docs/generate.py", Unknown, Source),
+            ("requirements.txt", Unknown, Source),
+            ("assets/logo.svg", Unknown, Source),
+            ("tests/fixtures/expected.md", Unknown, Source),
+            ("crates/a/src/system.prompt.md", Unknown, Source),
+            ("tests/fixtures/other.json", Unknown, Unknown),
+            ("docs/samples/example.json", Unknown, Unknown),
+            ("Cargo.toml", Unknown, Unknown),
+            ("package-lock.json", Unknown, Unknown),
+            ("homeboy.json", Unknown, Unknown),
+            (".github/workflows/ci.yml", Unknown, Unknown),
+            ("tests/phpunit.xml.dist", Unknown, Unknown),
+            // Suite-wide configuration that looks like source.
+            ("web/jest.config.js", Unknown, Unknown),
+            ("vitest.config.ts", Unknown, Unknown),
+            ("App/Package.swift", Unknown, Unknown),
+        ] {
+            assert_eq!(configured.change_effect(path), with_patterns, "{path}");
+            assert_eq!(
+                unconfigured.change_effect(path),
+                without_patterns,
+                "{path} without patterns"
+            );
+        }
     }
 
     fn change(change_type: ChangeType, old: &str, new: Option<&str>) -> ProductionChange {
@@ -1609,8 +1478,8 @@ mod workspace_layout_tests {
         );
     }
 
-    /// Workspace member sources and the root package are source; docs stay
-    /// non-source so documentation-only PRs are not forced to select tests.
+    /// Workspace member sources and the root package are source, so tests
+    /// selected for them stay narrow.
     #[test]
     fn rust_source_relevance_covers_workspace_members_and_root_package() {
         let opts = rust_extension_options_at(Path::new("/repo"));
@@ -1626,10 +1495,13 @@ mod workspace_layout_tests {
             ),
             ("src/lib.rs", true),
             ("src/bin/bench-audit-self.rs", true),
-            ("README.md", false),
-            ("docs/commands/test.md", false),
+            ("scripts/tool.rs", false),
         ] {
-            assert_eq!(is_source_relevant_change(&opts, path), expected, "{path}");
+            assert_eq!(
+                opts.change_effect(path) == ChangeEffect::Source,
+                expected,
+                "{path}"
+            );
         }
     }
 }

@@ -72,11 +72,7 @@ jobs:
             echo "run=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: actions/checkout@v6
-        if: steps.select.outputs.run == 'true'
-        with:
-          fetch-depth: 0
-
+      # Before checkout: the release push uses the credentials checkout persists.
       - name: Generate app token
         if: steps.select.outputs.run == 'true'
         id: app-token
@@ -85,6 +81,12 @@ jobs:
         with:
           app-id: ${{ secrets.HOMEBOY_APP_ID }}
           private-key: ${{ secrets.HOMEBOY_APP_PRIVATE_KEY }}
+
+      - uses: actions/checkout@v6
+        if: steps.select.outputs.run == 'true'
+        with:
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token || github.token }}
 
       - uses: Extra-Chill/homeboy-action@v2
         if: steps.select.outputs.run == 'true'

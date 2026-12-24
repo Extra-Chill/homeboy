@@ -3,6 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 EXTENSION_PATH="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+export HOMEBOY_CORE_DIR="${HOMEBOY_CORE_DIR:-$(cd "${EXTENSION_PATH}/../.." && pwd)}"
 TMPDIR="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR"' EXIT
 
@@ -462,7 +463,119 @@ fi
 assert_contains "${TMPDIR}/standalone-failure.out" "PHP_SMOKE_FAIL:tests/failing-smoke.php:exit=3"
 jq -e '.total == 1 and .passed == 0 and .failed == 1 and .skipped == 0 and .source == "changed-scope-host-php"' "${TMPDIR}/standalone-failure.out.results.json" >/dev/null
 # The failure is attributed to its inventory member ID (the relative path).
-jq -se 'length == 1 and .[0].test_id == "tests/failing-smoke.php" and .[0].test_file == "tests/failing-smoke.php" and .[0].message == "standalone PHP smoke exited 3"' "${TMPDIR}/standalone-failure.out.failures.jsonl" >/dev/null
+jq -se 'length == 1 and .[0].test_id == "tests/failing-smoke.php" and .[0].test_file == "tests/failing-smoke.php" and .[0].message == "standalone PHP smoke exited 3" and .[0].stderr_excerpt == "failing smoke"' "${TMPDIR}/standalone-failure.out.failures.jsonl" >/dev/null
+
+# A PHP fatal and an assertion are named in the message and kept in the
+# excerpts. The log parser derives the same message and fingerprint. A passing
+# smoke in the same run records nothing.
+cat > "${component}/tests/fatal-smoke.php" <<'PHP'
+<?php
+ini_set( 'display_errors', '1' );
+ini_set( 'log_errors', '0' );
+echo str_repeat( "padding line\n", 10000 ) . "about to fail\n";
+fwrite( STDERR, "stderr \xff context\n" );
+require __DIR__ . '/missing-vendor/autoload.php';
+PHP
+cat > "${component}/tests/assertion-smoke.php" <<'PHP'
+<?php
+echo "ok - first\n";
+fwrite( STDERR, "FAIL: second check\nFAIL: third check" );
+exit( 1 );
+PHP
+fatal_status=0
+CHANGED_SCOPE_SETTINGS="$failing_test_settings" run_changed_scope "${TMPDIR}/fatal.out" $'tests/import-agent-ability-smoke.php\ntests/assertion-smoke.php\ntests/fatal-smoke.php' || fatal_status=$?
+[ "$fatal_status" -eq 255 ] || { echo "Expected the fatal's exit status 255, got ${fatal_status}" >&2; exit 1; }
+assert_contains "${TMPDIR}/fatal.out" "about to fail"
+assert_contains "${TMPDIR}/fatal.out" "PHP_SMOKE_OK:tests/import-agent-ability-smoke.php"
+assert_contains "${TMPDIR}/fatal.out" "PHP_SMOKE_FAIL:tests/fatal-smoke.php:exit=255"
+jq -se '
+    (map(.test_id) == ["tests/assertion-smoke.php", "tests/fatal-smoke.php"])
+    and .[0].message == "standalone PHP smoke exited 1: FAIL: second check"
+    and (.[0].stdout_excerpt | contains("ok - first"))
+    and (.[0].stderr_excerpt | contains("FAIL: third check"))
+    and (.[1].message | test("^standalone PHP smoke exited 255: (PHP )?Fatal error: .*missing-vendor/autoload.php"))
+    and (.[1].stdout_excerpt | contains("about to fail") and contains("Fatal error") and length < 5000)
+    and (.[1].stderr_excerpt | contains("context"))
+' "${TMPDIR}/fatal.out.failures.jsonl" >/dev/null || { jq . "${TMPDIR}/fatal.out.failures.jsonl" >&2; exit 1; }
+HOMEBOY_TEST_FAILURES_FILE="${TMPDIR}/fatal.parsed.json" \
+    bash "${SCRIPT_DIR}/parse-test-failures.sh" "${TMPDIR}/fatal.out" "$component"
+jq -e --slurpfile recorded "${TMPDIR}/fatal.out.failures.jsonl" '
+    def identity: map({test_id, message, fingerprint});
+    (.failures | identity) == ($recorded | identity)
+    and (.failures[1].stdout_excerpt | contains("Fatal error") and endswith("PHP_SMOKE_FAIL:tests/fatal-smoke.php:exit=255"))
+' "${TMPDIR}/fatal.parsed.json" >/dev/null || { jq .failures "${TMPDIR}/fatal.parsed.json" >&2; exit 1; }
+rm "${component}/tests/fatal-smoke.php" "${component}/tests/assertion-smoke.php"
+
+# A declared sibling without Composer dependencies gets them for the run, at the
+# checkout path a smoke may address directly. The checkout is left as it was.
+monorepo="${TMPDIR}/monorepo"
+mkdir -p "${monorepo}/app/tests" "${monorepo}/sibling" "${TMPDIR}/hydration-bin"
+printf '%s\n' '<?php' '/* Plugin Name: Sibling */' > "${monorepo}/sibling/sibling.php"
+printf '%s\n' '{"name":"fixture/sibling"}' > "${monorepo}/sibling/composer.json"
+cat > "${monorepo}/app/tests/sibling-smoke.php" <<'PHP'
+<?php
+require dirname( __DIR__, 2 ) . '/sibling/vendor/autoload.php';
+require getenv( 'SIBLING_PATH' ) . '/vendor/autoload.php';
+PHP
+cat > "${TMPDIR}/hydration-bin/composer" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$COMPOSER_LOG"
+if [ "${COMPOSER_FAILS:-0}" = 1 ]; then
+    echo "Your lock file does not contain a compatible set of packages." >&2
+    exit 2
+fi
+for arg in "$@"; do
+    case "$arg" in --working-dir=*) root="${arg#--working-dir=}" ;; esac
+done
+mkdir -p "${root}/vendor"
+echo '<?php echo "sibling autoloaded\n";' > "${root}/vendor/autoload.php"
+SH
+chmod +x "${TMPDIR}/hydration-bin/composer"
+export COMPOSER_LOG="${TMPDIR}/composer.log"
+
+run_sibling_smoke() {
+    : > "$COMPOSER_LOG"
+    env -u HOMEBOY_RUNTIME_VALIDATION_DEPENDENCIES \
+        PATH="${TMPDIR}/hydration-bin:${PATH}" \
+        HOMEBOY_WP_CODEBOX_PREPARED_DEPENDENCY_CACHE_DIR="$2" \
+        HOMEBOY_EXTENSION_PATH="$EXTENSION_PATH" \
+        HOMEBOY_COMPONENT_ID="app" \
+        HOMEBOY_COMPONENT_PATH="${monorepo}/app" \
+        HOMEBOY_COMPONENT_SHAPE="plugin" \
+        HOMEBOY_SETTINGS_JSON='{"validation_dependencies":["../sibling"]}' \
+        bash "${EXTENSION_PATH}/scripts/test/test-runner.sh" --file tests/sibling-smoke.php > "$1" 2>&1
+}
+assert_sibling_entries() {
+    local entries
+    entries="$(cd "${monorepo}/sibling" && find . -mindepth 1 | LC_ALL=C sort | tr '\n' ' ')"
+    [ "$entries" = "$1" ] || { echo "Unexpected sibling contents: ${entries}" >&2; exit 1; }
+}
+
+# An unusable vendor directory counts as unhydrated, and comes back afterwards.
+mkdir "${monorepo}/sibling/vendor"
+touch "${monorepo}/sibling/vendor/partial"
+run_sibling_smoke "${TMPDIR}/hydrated.out" "${TMPDIR}/prepared" || { cat "${TMPDIR}/hydrated.out" >&2; exit 1; }
+[ "$(grep -c '^install ' "$COMPOSER_LOG")" -eq 1 ]
+[ "$(grep -Fxc 'sibling autoloaded' "${TMPDIR}/hydrated.out")" -eq 2 ]
+assert_contains "${TMPDIR}/hydrated.out" "PHP_SMOKE_OK:tests/sibling-smoke.php"
+assert_sibling_entries './composer.json ./sibling.php ./vendor ./vendor/partial '
+rm -r "${monorepo}/sibling/vendor"
+
+if COMPOSER_FAILS=1 run_sibling_smoke "${TMPDIR}/hydration-failed.out" "${TMPDIR}/prepared-empty"; then
+    echo "Expected a failed dependency hydration to stop the standalone smokes" >&2
+    exit 1
+fi
+assert_contains "${TMPDIR}/hydration-failed.out" "Error: WordPress validation dependency hydration failed for 'sibling' at '${monorepo}/sibling'."
+assert_contains "${TMPDIR}/hydration-failed.out" "Your lock file does not contain a compatible set of packages."
+assert_not_contains "${TMPDIR}/hydration-failed.out" "PHP_SMOKE_BEGIN:"
+assert_sibling_entries './composer.json ./sibling.php '
+
+mkdir "${monorepo}/sibling/vendor"
+echo '<?php echo "existing autoloader\n";' > "${monorepo}/sibling/vendor/autoload.php"
+run_sibling_smoke "${TMPDIR}/already-hydrated.out" "${TMPDIR}/prepared-empty" || { cat "${TMPDIR}/already-hydrated.out" >&2; exit 1; }
+assert_contains "${TMPDIR}/already-hydrated.out" "existing autoloader"
+[ ! -s "$COMPOSER_LOG" ] || { echo "Expected no Composer run for a hydrated sibling" >&2; exit 1; }
+assert_sibling_entries './composer.json ./sibling.php ./vendor ./vendor/autoload.php '
 
 mixed_failure_status=0
 CHANGED_SCOPE_SETTINGS="$failing_test_settings" run_changed_scope "${TMPDIR}/mixed-failure.out" $'tests/Unit/ImportAgentAbilityTest.php\ntests/failing-smoke.php' || mixed_failure_status=$?

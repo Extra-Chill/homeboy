@@ -403,10 +403,9 @@ pub(super) fn workflow_cook_progress(cook_id: &str) -> Option<Value> {
             .phase
             .as_ref()
             .map(|phase| json!(phase))
-            .or_else(|| record.metadata.get("current_phase").cloned())
             .unwrap_or_else(|| json!(state)),
         "updated_at": record.updated_at,
-        "provider": record.provider_handles.last().map(|handle| &handle.backend),
+        "provider": record.provider_handles().last().map(|handle| &handle.backend),
         // The named pre-provider wait, so status and the stall watchdog name
         // what a quiet Cook is blocked on (#20164).
         "wait": super::cook_pre_provider_wait::cook_pre_provider_wait(&record),
@@ -568,8 +567,7 @@ fn settle_missing_launch_index(
         Some(
             agent_task_lifecycle::AgentTaskTransition::EndDetachedHandoff {
                 handoff,
-                metadata: serde_json::Map::from_iter([(
-                    "cook_controller_failure".to_string(),
+                failure: Some(agent_task_lifecycle::CookControllerFailure::new(
                     homeboy_core::redaction::redact_json(&json!({
                         "code": diagnostic.code.as_str(),
                         "message": diagnostic.message,
@@ -579,7 +577,7 @@ fn settle_missing_launch_index(
                         "step_key": exit.key,
                         "phase": "step_terminal_missing_cook_index",
                     })),
-                )]),
+                )),
             },
         )
     })?;
@@ -663,7 +661,7 @@ mod tests {
                 homeboy_lifecycle_contract::RunExecutionState::Cancelled
             );
             assert_eq!(after.revision, before.revision);
-            assert!(after.metadata.get("cook_controller_failure").is_none());
+            assert!(after.controller_failure().is_none());
         });
     }
 

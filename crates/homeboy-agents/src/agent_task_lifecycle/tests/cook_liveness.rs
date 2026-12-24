@@ -270,7 +270,7 @@ fn admission_queue_time_never_spends_the_continuation_deadline() {
         record.promotion_progress()
     );
     assert!(cook_continuation_stall_at(&record, chrono::Utc::now()).is_none());
-    assert!(record.metadata.get("cook_controller_failure").is_none());
+    assert!(record.controller_failure().is_none());
 
     // The same wall time spent executing is past the deadline.
     let mut executing = record.clone();
@@ -492,7 +492,7 @@ fn settle(
             record.revision,
             AgentTaskTransition::Terminate {
                 outcome,
-                metadata: serde_json::Map::new(),
+                metadata: Vec::new(),
             },
         )
         .expect("settle the run");

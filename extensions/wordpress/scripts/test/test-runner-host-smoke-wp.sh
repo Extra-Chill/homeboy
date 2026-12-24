@@ -110,11 +110,8 @@ homeboy_wordpress_smoke_recipe_inputs() {
             # Prepare once per invocation, before any smoke runs. Preserve the
             # resolved slug: cache paths need not have the plugin's basename.
             dep_source="$dep_path"
-            if type homeboy_prepare_validation_dependency_for_wp_codebox_runtime >/dev/null 2>&1; then
-                if ! dep_source="$(homeboy_prepare_validation_dependency_for_wp_codebox_runtime "$dep_path" "$DEPENDENCY_ARTIFACTS_DIR")" || [ ! -d "$dep_source" ]; then
-                    echo "Error: WordPress validation dependency hydration failed for '${dep_slug}' at '${dep_path}'." >&2
-                    return 1
-                fi
+            if type homeboy_hydrate_validation_dependency_for_smoke >/dev/null 2>&1; then
+                dep_source="$(homeboy_hydrate_validation_dependency_for_smoke "$dep_path" "$dep_slug" "$DEPENDENCY_ARTIFACTS_DIR")" || return 1
             fi
             dep_source="$(homeboy_wp_codebox_resolve_mount_path "$dep_source")"
             dep_target="/wordpress/wp-content/plugins/${dep_slug}"

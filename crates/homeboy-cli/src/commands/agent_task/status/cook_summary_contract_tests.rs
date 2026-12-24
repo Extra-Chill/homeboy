@@ -12,41 +12,44 @@ fn record(state: &str, metadata: Value) -> AgentTaskRunRecord {
         "state": state, "submitted_at": "2026-01-01T00:00:00Z", "plan_path": "/plan",
     }))
     .expect("record");
-    record.metadata = metadata;
+    *record.metadata_for_test() = metadata;
     record
 }
 
 fn gate_failed_record() -> AgentTaskRunRecord {
-    let metadata = homeboy::agents::agent_task_service::cook_delivery_metadata_for_test(json!({
-        "promotion": {
-            "schema": "homeboy/agent-task-promotion-report/v1",
-            "status": "gate_failed",
-            "task_id": "task-1",
-            "source": { "kind": "aggregate", "task_id": "task-1", "run_id": "run-1" },
-            "to_worktree": "homeboy@cook",
-            "target": { "worktree": "homeboy@cook", "path": "/work/homeboy", "branch": "cook/fix", "head": "abc123" },
-            "candidate": { "base_sha": "base", "candidate_sha": "patch-1", "tree_sha": "tree-1" },
-            "changed_files": ["src/lib.rs"],
-            "verified_base": { "base": "origin/main", "sha": "base-sha" },
-            "deterministic_gates": [{
-                "id": "cargo-test",
-                "status": "failed",
-                "command": ["cargo", "test"],
-                "exit_code": 101,
-                "failure_evidence": {
-                    "summary": "1 test failed", "command": "cargo test", "exit_code": 101,
-                    "agent_feedback": "",
-                    "failed_tests": [{ "id": "suite::case" }]
+    let mut failed = record("candidate_recoverable", Value::Null);
+    *failed.cook_delivery_for_test() = homeboy::agents::agent_task_service::cook_delivery_for_test(
+        json!({
+            "promotion": {
+                "schema": "homeboy/agent-task-promotion-report/v1",
+                "status": "gate_failed",
+                "task_id": "task-1",
+                "source": { "kind": "aggregate", "task_id": "task-1", "run_id": "run-1" },
+                "to_worktree": "homeboy@cook",
+                "target": { "worktree": "homeboy@cook", "path": "/work/homeboy", "branch": "cook/fix", "head": "abc123" },
+                "candidate": { "base_sha": "base", "candidate_sha": "patch-1", "tree_sha": "tree-1" },
+                "changed_files": ["src/lib.rs"],
+                "verified_base": { "base": "origin/main", "sha": "base-sha" },
+                "deterministic_gates": [{
+                    "id": "cargo-test",
+                    "status": "failed",
+                    "command": ["cargo", "test"],
+                    "exit_code": 101,
+                    "failure_evidence": {
+                        "summary": "1 test failed", "command": "cargo test", "exit_code": 101,
+                        "agent_feedback": "",
+                        "failed_tests": [{ "id": "suite::case" }]
+                    }
+                }],
+                "provenance": {
+                    "post_apply": true,
+                    "worktree_path": "/work/homeboy",
+                    "candidate": { "kind": "git", "fingerprint": { "sha256": "fp", "head": "abc123" } }
                 }
-            }],
-            "provenance": {
-                "post_apply": true,
-                "worktree_path": "/work/homeboy",
-                "candidate": { "kind": "git", "fingerprint": { "sha256": "fp", "head": "abc123" } }
             }
-        }
-    }));
-    record("candidate_recoverable", metadata)
+        }),
+    );
+    failed
 }
 
 fn assert_contract(surface: &str, value: &Value) -> CookSummary {

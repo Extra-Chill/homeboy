@@ -5,23 +5,27 @@ use serde_json::Value;
 
 use super::*;
 
-/// Test builder: record `edit`'s artifacts in `metadata`'s `cook_delivery`
-/// record, with the facts the single writer would project from them.
+/// Test builder: record `edit`'s artifacts in a run's `cook_delivery`
+/// field, with the facts the single writer would project from them.
 pub fn edit_cook_delivery_for_test(
-    metadata: &mut Value,
+    record: &mut CookDeliveryRecord,
     edit: impl FnOnce(&mut CookDeliveryArtifacts),
 ) {
-    let mut artifacts = CookDeliveryArtifacts::from_run_metadata(metadata);
+    let mut artifacts = record.artifacts().clone();
     edit(&mut artifacts);
-    let recorded = CookDelivery::from_run_metadata(metadata);
+    let recorded = record.delivery();
     let delivery = CookDelivery::project(&artifacts, recorded.as_ref());
-    CookDelivery::store(metadata, delivery.as_ref(), &artifacts);
+    record.store(delivery.as_ref(), &artifacts);
 }
 
 /// Test builder: set the artifact at `pointer` (a JSON pointer into
 /// [`CookDeliveryArtifacts`], e.g. `/promotion/status`) and reproject.
-pub fn set_cook_delivery_artifact_for_test(metadata: &mut Value, pointer: &str, value: Value) {
-    edit_cook_delivery_for_test(metadata, |artifacts| {
+pub fn set_cook_delivery_artifact_for_test(
+    record: &mut CookDeliveryRecord,
+    pointer: &str,
+    value: Value,
+) {
+    edit_cook_delivery_for_test(record, |artifacts| {
         let mut json = serde_json::to_value(&*artifacts).expect("Cook delivery artifacts");
         let slot =
             pointer
@@ -39,13 +43,13 @@ pub fn set_cook_delivery_artifact_for_test(metadata: &mut Value, pointer: &str, 
 /// Test builder: record `blocker` on the run's delivery, as
 /// `record_cook_delivery_blocker_in_store` does.
 pub fn record_cook_delivery_blocker_for_test(
-    metadata: &mut Value,
+    record: &mut CookDeliveryRecord,
     code: CookDeliveryBlockerCode,
     message: &str,
     next_action: Option<&str>,
 ) {
-    let artifacts = CookDeliveryArtifacts::from_run_metadata(metadata);
-    let recorded = CookDelivery::from_run_metadata(metadata);
+    let artifacts = record.artifacts().clone();
+    let recorded = record.delivery();
     let mut delivery = CookDelivery::project(&artifacts, recorded.as_ref())
         .or(recorded)
         .unwrap_or(CookDelivery {
@@ -67,15 +71,15 @@ pub fn record_cook_delivery_blocker_for_test(
         target_move: None,
         output: None,
     });
-    CookDelivery::store(metadata, Some(&delivery), &artifacts);
+    record.store(Some(&delivery), &artifacts);
 }
 
-/// Test builder: run metadata holding only a `cook_delivery` record of
-/// `artifacts` (a JSON [`CookDeliveryArtifacts`]).
-pub fn cook_delivery_metadata_for_test(artifacts: Value) -> Value {
-    let mut metadata = Value::Object(Default::default());
-    edit_cook_delivery_for_test(&mut metadata, |recorded| {
+/// Test builder: a `cook_delivery` field of `artifacts` (a JSON
+/// [`CookDeliveryArtifacts`]).
+pub fn cook_delivery_for_test(artifacts: Value) -> CookDeliveryRecord {
+    let mut record = CookDeliveryRecord::default();
+    edit_cook_delivery_for_test(&mut record, |recorded| {
         *recorded = serde_json::from_value(artifacts).expect("Cook delivery artifacts");
     });
-    metadata
+    record
 }

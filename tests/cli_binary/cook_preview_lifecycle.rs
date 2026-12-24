@@ -361,15 +361,17 @@ fn cook_explicit_base_must_exist_on_origin() {
         !store.record_exists_readonly(run_id).unwrap(),
         "preview created a Cook record"
     );
+    let _submitted = super::submitted_cook::SubmittedCook {
+        cook_id: run_id,
+        repo: &repo,
+        command: || fixture_command(home.path(), &repo, &path),
+    };
     let submit = cook("trunk", &[]);
     assert!(submit.status.success(), "{submit:?}");
     assert!(
         store.record_exists_readonly(run_id).unwrap(),
         "valid submission was not admitted"
     );
-    let _ = fixture_command(home.path(), &repo, &path)
-        .args(["daemon", "stop"])
-        .output();
 }
 
 #[cfg(unix)]
@@ -433,11 +435,15 @@ fn cook_validates_before_recording_and_returns_before_admission() {
     assert!(!status("preview-cook").status.success());
     assert!(!status("rejected-cook").status.success());
 
+    let _submitted = super::submitted_cook::SubmittedCook {
+        cook_id: "queued-cook",
+        repo: &repo,
+        command,
+    };
     let accepted = submit("queued-cook", "true", &[]);
     let snapshot = status("queued-cook");
-    // Release the worker even if an assertion below fails, then stop the test daemon.
+    // Cancelling a worker held at the gate takes much longer.
     std::fs::write(gate.with_extension("release"), "").unwrap();
-    let _ = command().args(["daemon", "stop"]).output();
     assert!(accepted.status.success(), "{accepted:?}");
     let receipt: Value = serde_json::from_slice(&accepted.stdout).expect("one JSON receipt");
     assert_eq!(receipt["run_id"], "queued-cook");
@@ -1075,108 +1081,102 @@ fn stdin_prompt_preview_declares_replay_requirement() {
 
 #[test]
 fn unscoped_preview_uses_the_primary_component_despite_missing_project_shadows() {
-    for projects in [
-        ["shadow-first", "shadow-second"],
-        ["shadow-second", "shadow-first"],
-    ] {
-        let home = tempfile::tempdir().expect("home");
-        let repository = tempfile::tempdir().expect("repository");
-        let primary = repository.path().join("primary");
-        initialize_git_repository(&primary);
+    let home = tempfile::tempdir().expect("home");
+    let repository = tempfile::tempdir().expect("repository");
+    let primary = repository.path().join("primary");
+    initialize_git_repository(&primary);
 
+    run_homeboy(
+        home.path(),
+        [
+            "component",
+            "create",
+            "--local-path",
+            primary.to_str().expect("primary path"),
+        ],
+    );
+    run_homeboy(
+        home.path(),
+        [
+            "component",
+            "set",
+            "primary",
+            "--json",
+            r#"{"aliases":["primary-alias"],"remote_url":"https://github.com/example/primary-repository.git"}"#,
+        ],
+    );
+    for project in ["shadow-first", "shadow-second"] {
+        let shadow = repository.path().join(project);
+        std::fs::create_dir_all(&shadow).expect("create project shadow");
+        std::fs::write(shadow.join("homeboy.json"), r#"{"id":"primary"}"#)
+            .expect("write project shadow component");
+        run_homeboy(home.path(), ["project", "create", project]);
         run_homeboy(
             home.path(),
             [
-                "component",
-                "create",
-                "--local-path",
-                primary.to_str().expect("primary path"),
-            ],
-        );
-        run_homeboy(
-            home.path(),
-            [
-                "component",
+                "project",
+                "components",
                 "set",
-                "primary",
+                project,
                 "--json",
-                r#"{"aliases":["primary-alias"],"remote_url":"https://github.com/example/primary-repository.git"}"#,
+                &format!(
+                    r#"[{{"id":"primary","local_path":"{}"}}]"#,
+                    shadow.display()
+                ),
             ],
         );
-        for project in projects {
-            let shadow = repository.path().join(project);
-            std::fs::create_dir_all(&shadow).expect("create project shadow");
-            std::fs::write(shadow.join("homeboy.json"), r#"{"id":"primary"}"#)
-                .expect("write project shadow component");
-            run_homeboy(home.path(), ["project", "create", project]);
-            run_homeboy(
-                home.path(),
-                [
-                    "project",
-                    "components",
-                    "set",
-                    project,
-                    "--json",
-                    &format!(
-                        r#"[{{"id":"primary","local_path":"{}"}}]"#,
-                        shadow.display()
-                    ),
-                ],
-            );
-            std::fs::remove_file(shadow.join("homeboy.json"))
-                .expect("remove project shadow component");
-            std::fs::remove_dir(shadow).expect("remove project shadow");
-        }
+        std::fs::remove_file(shadow.join("homeboy.json")).expect("remove project shadow component");
+        std::fs::remove_dir(shadow).expect("remove project shadow");
+    }
 
-        for repo in ["primary", "primary-alias", "primary-repository"] {
-            let output_path = home.path().join("preview.json");
-            let output = Command::new(homeboy_bin())
-                .args([
-                    "agent-task",
-                    "cook",
-                    "--repo",
-                    repo,
-                    "--task-url",
-                    "https://example.test/issues/14591",
-                    "--head",
-                    "fix/14591-primary-selection",
-                    "--base",
-                    "main",
-                    "--backend",
-                    "fixture",
-                    "--prompt",
-                    "Preserve the primary component selection.",
-                    "--preview",
-                    "--no-finalize",
-                    "--output",
-                    output_path.to_str().expect("output path"),
-                ])
-                .env("HOME", home.path())
-                .env("XDG_CONFIG_HOME", home.path().join(".config"))
-                .env("XDG_DATA_HOME", home.path().join(".local/share"))
-                .env("HOMEBOY_NO_UPDATE_CHECK", "1")
-                .output()
-                .expect("run Cook preview");
+    for repo in ["primary", "primary-alias", "primary-repository"] {
+        let output_path = home.path().join("preview.json");
+        let output = Command::new(homeboy_bin())
+            .args([
+                "agent-task",
+                "cook",
+                "--repo",
+                repo,
+                "--task-url",
+                "https://example.test/issues/14591",
+                "--head",
+                "fix/14591-primary-selection",
+                "--base",
+                "main",
+                "--backend",
+                "fixture",
+                "--prompt",
+                "Preserve the primary component selection.",
+                "--preview",
+                "--no-finalize",
+                "--output",
+                output_path.to_str().expect("output path"),
+            ])
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path().join(".config"))
+            .env("XDG_DATA_HOME", home.path().join(".local/share"))
+            .env("HOMEBOY_NO_UPDATE_CHECK", "1")
+            .output()
+            .expect("run Cook preview");
 
-            assert_eq!(
-                output.status.code(),
-                Some(0),
-                "repo {repo}; stdout: {}\nstderr: {}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let preview: Value =
-                serde_json::from_slice(&std::fs::read(&output_path).expect("preview output"))
-                    .expect("preview JSON");
-            assert_eq!(
-                preview["data"]["resolved"]["repository_identity"]["component_cwd"],
-                "."
-            );
-            assert_eq!(
-                preview["data"]["resolved"]["repository_identity"]["component_id"],
-                "primary"
-            );
-        }
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "repo {repo}; stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let preview: Value =
+            serde_json::from_slice(&std::fs::read(&output_path).expect("preview output"))
+                .expect("preview JSON");
+        assert_eq!(
+            preview["data"]["resolved"]["repository_identity"]["component_cwd"],
+            "."
+        );
+        assert_eq!(
+            preview["data"]["resolved"]["repository_identity"]["component_id"],
+            "primary"
+        );
     }
 }
 

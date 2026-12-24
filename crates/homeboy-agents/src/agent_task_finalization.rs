@@ -615,15 +615,14 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
                 published_sha = commit;
                 changed_files = replayed_files;
                 intent.changed_files.clone_from(&changed_files);
-                let move_kind = match options
-                    .reverification_skip
-                    .as_ref()
-                    .expect("explicit skip authorization")
-                {
-                    PublicationReverificationSkip::OperatorEvidence(_) => {
+                let move_kind = match &options.reverification_skip {
+                    Some(PublicationReverificationSkip::OperatorEvidence(_)) => {
                         PublicationBaseMove::SkippedWithOperatorEvidence
                     }
-                    PublicationReverificationSkip::PrCi => PublicationBaseMove::SkippedForPrCi,
+                    Some(PublicationReverificationSkip::PrCi) => {
+                        PublicationBaseMove::SkippedForPrCi
+                    }
+                    None => PublicationBaseMove::NotReverified,
                 };
                 Some(move_kind)
             }
@@ -844,7 +843,7 @@ fn validate_manual_finalization_policy(
         Err(error) if error.message.contains("agent-task run record not found") => return Ok(None),
         Err(error) => return Err(error),
     };
-    if record.metadata.get("acceptance_requirement").is_some() || record.acceptance.is_some() {
+    if record.candidate_acceptance().requirement.is_some() || record.acceptance().is_some() {
         return Err(Error::validation_invalid_argument(
             "acceptance",
             "awaiting_acceptance: manual finalization cannot replace a required durable acceptance decision; record acceptance for the corrected candidate first",
@@ -868,8 +867,8 @@ fn validate_durable_acceptance(
         Err(error) if error.message.contains("agent-task run record not found") => return Ok(None),
         Err(error) => return Err(error),
     };
-    let Some(acceptance) = record.acceptance else {
-        if record.metadata.get("acceptance_requirement").is_some() {
+    let Some(acceptance) = record.acceptance() else {
+        if record.candidate_acceptance().requirement.is_some() {
             return Err(Error::validation_invalid_argument(
                 "acceptance",
                 "awaiting_acceptance: finalization requires a durable acceptance record after applied promotion",
@@ -928,7 +927,7 @@ fn validate_durable_acceptance(
         token: String::new(),
     };
     crate::agent_task_lifecycle::revalidate_durable_attestation(&request, attestation)?;
-    Ok(Some(acceptance))
+    Ok(Some(acceptance.clone()))
 }
 
 /// Keep the candidate publishable, but make misplaced per-task notes visible

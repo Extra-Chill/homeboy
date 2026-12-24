@@ -75,7 +75,7 @@ fn readiness_jobs_are_admitted_while_full_gate_capacity_and_cpu_pressure_are_exh
     crate::test_support::with_isolated_home(|home| {
         std::env::set_var(
             crate::lab_capacity::GATE_HOST_SAMPLE_ENV,
-            r#"{"cpus":32,"load_average_1m":4.0}"#,
+            r#"{"cpus":32,"cpu_demand":4.0}"#,
         );
         std::env::set_var(crate::runner_pressure::SAMPLE_ENV, "{}");
         let store = JobStore::open_without_reconciliation(

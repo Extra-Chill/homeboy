@@ -9,6 +9,8 @@
 # Inputs (env vars):
 #   GITHUB_EVENT_NAME  — pull_request, schedule, workflow_dispatch, push
 #   BASE_SHA           — PR base commit (from github.event.pull_request.base.sha)
+#   PUSH_BEFORE_SHA    — commit before a push (github.event.before)
+#   HOMEBOY_DIFFERENTIAL_GATING — true when pushes need a baseline ref
 #   PR_HEAD_REPO       — full_name of PR head repo (fork detection)
 #   PR_HEAD_SHA        — PR head commit used for lint's committed file scope
 #   GITHUB_REPOSITORY  — full_name of the base repo
@@ -19,7 +21,8 @@
 #
 # Outputs (GITHUB_ENV + GITHUB_OUTPUT):
 #   SCOPE_CONTEXT      — pr | push | cron | manual
-#   SCOPE_BASE_REF     — PR merge base (also for full scope)
+#   SCOPE_BASE_REF     — PR merge base (also for full scope), or the
+#                        commit before a push under differential gating
 #   SCOPE_MODE         — changed | full
 #   SCOPE_IS_FORK      — true | false
 
@@ -136,6 +139,23 @@ elif [ "${SCOPE_CONTEXT}" = "pr" ] || [ "${SCOPE_INPUT}" = "changed" ]; then
 else
   # Non-PR auto scope uses full scope.
   SCOPE_MODE="full"
+fi
+
+# A differentially gated push compares against the commit it replaced. This only
+# names the baseline: SCOPE_MODE, and so the candidate's scope, is untouched.
+# Release invocations never check out another commit.
+if [ "${SCOPE_CONTEXT}" = "push" ] && [ "${HOMEBOY_DIFFERENTIAL_GATING:-false}" = "true" ] &&
+  [ -z "${SCOPE_BASE_REF}" ] && [[ "${PUSH_BEFORE_SHA:-}" =~ [^0] ]] &&
+  [ "${OPERATIONS_ONLY}" != "true" ] && [ "${HOMEBOY_PREPARE_ONLY:-false}" != "true" ] &&
+  [ "${COMMANDS_INPUT:-}" != "none" ] && ! commands_include_release "${COMMANDS_INPUT:-}"; then
+  # Fetch only a missing commit: a depth-limited fetch can shallow a full clone.
+  if git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null ||
+    { git fetch --no-tags --depth=1 origin "${PUSH_BEFORE_SHA}" 2>/dev/null &&
+      git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; }; then
+    SCOPE_BASE_REF="${PUSH_BEFORE_SHA}"
+  else
+    echo "::warning::Could not fetch pre-push commit ${PUSH_BEFORE_SHA:0:8} — running without a differential baseline"
+  fi
 fi
 
 # ── Step 4: Write outputs ──

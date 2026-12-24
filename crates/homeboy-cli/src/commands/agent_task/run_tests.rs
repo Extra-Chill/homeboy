@@ -1127,9 +1127,12 @@ fn cook_continue_reports_runner_capacity_without_offering_a_duplicate_dispatch()
             |record| {
                 record.set_runner_binding_for_test(Some("fixture-lab"), None);
                 record.set_runner_status_for_test(homeboy_core::api_jobs::JobStatus::Queued);
-                record.metadata = serde_json::json!({
-                    "runner_queue": { "state": "waiting_for_capacity" },
-                });
+                *record.metadata_for_test() = serde_json::json!({});
+                record.provider_execution_for_test().runner_queue =
+                    Some(homeboy::agents::agent_task_lifecycle::RunnerQueue {
+                        state: homeboy::agents::agent_task_lifecycle::RunnerQueueState::WaitingForCapacity,
+                        owner_runner_id: None,
+                    });
             },
         )
         .expect("record accepted queue ownership");
@@ -1220,9 +1223,7 @@ fn cook_continue_reports_active_runner_work_with_a_watch_command() {
             |record| {
                 record.set_runner_binding_for_test(Some("fixture-lab"), None);
                 record.set_runner_status_for_test(homeboy_core::api_jobs::JobStatus::Running);
-                record.metadata = serde_json::json!({
-                    "provider_run_ids": ["fixture-provider-run-1"],
-                });
+                *record.metadata_for_test() = serde_json::json!({});
                 record.runner_phase_for_test().phase = Some("provider_execution".into());
             },
         )

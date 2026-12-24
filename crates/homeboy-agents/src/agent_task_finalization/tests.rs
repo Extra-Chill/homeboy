@@ -1640,7 +1640,8 @@ fn finalization_stores_one_proof_and_renders_reverified_gates() {
 
         let record = store.read_record(run_id).unwrap();
         let stored =
-            crate::agent_task_service::recorded_finalization_receipt(&record.metadata).unwrap();
+            crate::agent_task_service::recorded_finalization_receipt(record.cook_delivery())
+                .unwrap();
         let json = stored.to_string();
         assert_eq!(json.matches(&proof_id).count(), 1);
         // Each gate's evidence, including its output, is stored once: the
@@ -2999,38 +3000,43 @@ fn changed_files_mismatch_error_reports_a_bounded_path_diff() {
 /// the runtime the record derives.
 #[test]
 fn executed_model_is_stored_once_and_named_by_status_and_finalization() {
+    use crate::agent_task_lifecycle::{
+        ProviderExecutionEntry,
+        ProviderExecutionState::{Failed, Succeeded},
+    };
     struct Case {
         name: &'static str,
         requested: Option<&'static str>,
-        executions: serde_json::Value,
+        executions: Vec<ProviderExecutionEntry>,
         /// The model each stored execution names after the aggregate lands.
         stored_models: [Option<&'static str>; 2],
     }
     let executed = "openai/gpt-5.6-terra";
+    let execution = |attempt, state, model: Option<&str>| ProviderExecutionEntry {
+        backend: "pi".to_string(),
+        model: model.map(str::to_string),
+        ..ProviderExecutionEntry::for_test("executed-model-run", "task", attempt, state)
+    };
     let cases = [
         Case {
             name: "aggregate reroutes the requested model",
             requested: Some("openai/gpt-5.6-sol"),
-            executions: json!([{ "key": "task:1", "task_id": "task", "attempt": 1,
-                "backend": "pi", "state": "succeeded", "model": "openai/gpt-5.6-sol" }]),
+            executions: vec![execution(1, Succeeded, Some("openai/gpt-5.6-sol"))],
             stored_models: [Some(executed), None],
         },
         Case {
             name: "no model was requested",
             requested: None,
-            executions: json!([{ "key": "task:1", "task_id": "task", "attempt": 1,
-                "backend": "pi", "state": "succeeded", "model": null }]),
+            executions: vec![execution(1, Succeeded, None)],
             stored_models: [Some(executed), None],
         },
         Case {
             name: "a failed attempt keeps its own model",
             requested: Some("openai/gpt-5.6-sol"),
-            executions: json!([
-                { "key": "task:1", "task_id": "task", "attempt": 1,
-                  "backend": "pi", "state": "failed", "model": "openai/failed-attempt" },
-                { "key": "task:2", "task_id": "task", "attempt": 2,
-                  "backend": "pi", "state": "succeeded", "model": null },
-            ]),
+            executions: vec![
+                execution(1, Failed, Some("openai/failed-attempt")),
+                execution(2, Succeeded, None),
+            ],
             stored_models: [Some("openai/failed-attempt"), Some(executed)],
         },
     ];
@@ -3069,12 +3075,10 @@ fn executed_model_is_stored_once_and_named_by_status_and_finalization() {
                 .submit_plan_with_runtime_admission(&plan, run_id, |_| Ok(json!({})))
                 .unwrap();
             let mut running = store
-                .mutate_record(run_id, |record| {
+                .rewrite_record_for_test(run_id, |record| {
                     crate::agent_task_lifecycle::set_run_state(record, RunExecutionState::Running);
-                    record.metadata["provider_executions"] = case.executions.clone();
-                    true
+                    *record.provider_executions_for_test() = case.executions.clone();
                 })
-                .unwrap()
                 .unwrap();
             crate::agent_task_lifecycle::record_aggregate_in_store(
                 &store,
@@ -3096,9 +3100,7 @@ fn executed_model_is_stored_once_and_named_by_status_and_finalization() {
                 .get("model")
                 .is_none());
             assert!(stored["lifecycle"].get("provider_runtime").is_none());
-            let executions = stored["metadata"]["provider_executions"]
-                .as_array()
-                .unwrap();
+            let executions = stored["provider_executions"]["entries"].as_array().unwrap();
             for (index, model) in case.stored_models.iter().enumerate() {
                 assert_eq!(
                     executions.get(index).and_then(|e| e["model"].as_str()),

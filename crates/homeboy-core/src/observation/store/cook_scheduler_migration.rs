@@ -41,6 +41,7 @@ impl ObservationStore {
         {
             return Ok(());
         }
+        super::schema::check_dev_migration(&self.path, "repair rows")?;
         self.migrate_cook_schedulers()?;
         self.migrate_run_payloads()
     }

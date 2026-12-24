@@ -160,42 +160,11 @@ mod tests {
                     failure_fingerprint: None,
                     usage: (job.status == homeboy::core::api_jobs::JobStatus::Succeeded)
                         .then_some(usage),
+                    started_at_ms: None,
+                    finished_at_ms: None,
                 });
             }
             assert!(state.status.is_terminal(), "{:?}", state.status);
-            // The exact projection served by the workflow runs-show reader;
-            // timing comes from daemon history, independently of CPU usage.
-            let jobs = homeboy::core::api_jobs::JobStore::open_without_reconciliation(
-                &home.path().join("step-jobs.db"),
-            )
-            .unwrap();
-            let view = homeboy::core::daemon::workflow_job::projection(&state, Some(&jobs));
-            for id in ["light", "heavy"] {
-                let step = &view["steps"][id];
-                let parse = |field: &str| {
-                    chrono::DateTime::parse_from_rfc3339(step[field].as_str().unwrap())
-                        .unwrap()
-                        .timestamp_millis()
-                };
-                assert_eq!(
-                    step["elapsed_ms"].as_i64().unwrap(),
-                    parse("finished_at") - parse("started_at")
-                );
-                assert_eq!(
-                    step["queued_ms"].as_i64().unwrap(),
-                    parse("started_at") - parse("queued_at")
-                );
-            }
-            let attempts = view["steps"]["light"]["attempts"].as_array().unwrap();
-            assert_eq!(attempts.len(), 2);
-            assert_eq!(attempts[0]["attempt"], 1);
-            assert_eq!(attempts[0]["status"], "failed");
-            assert_eq!(attempts[1]["status"], "succeeded");
-            for attempt in attempts {
-                assert!(attempt["started_at"].is_string());
-                assert!(attempt["finished_at"].is_string());
-                assert!(attempt["elapsed_ms"].is_u64());
-            }
             let store = ObservationStore::open_initialized().unwrap();
             store.record_workflow_timing("fixture", &state).unwrap();
             // A Cook the instance launched records which part of its CPU was

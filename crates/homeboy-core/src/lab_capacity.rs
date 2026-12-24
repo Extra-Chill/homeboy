@@ -3,11 +3,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+pub mod cpu_share;
 pub mod gate_weight;
 
 /// Configured slot capacity, defaulting to one slot per logical CPU.
-/// Load is diagnostic only: jobs already occupy slots, and host overload is
-/// handled separately by the runner's PSI pressure verdict.
+/// CPU demand does not change it: jobs already occupy slots, and host overload
+/// is handled separately by the runner's PSI pressure verdict.
 pub fn admission_budget(cpus: usize, limit: Option<usize>) -> usize {
     limit.unwrap_or(cpus)
 }
@@ -15,7 +16,8 @@ pub fn admission_budget(cpus: usize, limit: Option<usize>) -> usize {
 #[derive(Debug, Clone, Serialize)]
 pub struct LabCapacity {
     pub cpus: usize,
-    pub load_average_1m: Option<f64>,
+    /// [`crate::host_load::cpu_demand`], the reading gate admission judges.
+    pub cpu_demand: Option<f64>,
     pub concurrency_limit: Option<usize>,
     pub effective_budget: usize,
     /// Local gates on this host (Cooks run with `--placement local`) holding
@@ -28,13 +30,12 @@ pub fn observe(limit: Option<usize>) -> LabCapacity {
     let cpus = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(1);
-    let load_average_1m =
-        homeboy_engine_primitives::host_telemetry::load_average().map(|load| load.one);
+    let cpu_demand = crate::host_load::cpu_demand();
     let local_gate_holders = crate::local_gate_admission::counted_holders();
     let runners = runner_job_holders();
     LabCapacity {
         cpus,
-        load_average_1m,
+        cpu_demand,
         concurrency_limit: limit,
         effective_budget: admission_budget(cpus, limit),
         local_gate_holders,
@@ -190,13 +191,13 @@ pub fn gate_cpu_weight(declared: Option<&str>, cpus: usize) -> usize {
     })
 }
 
-/// The runner's CPU capacity and measured one-minute load, as weighted gate
+/// The runner's CPU capacity and measured CPU demand, as weighted gate
 /// admission judges them.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 pub struct GateHost {
     pub cpus: usize,
     #[serde(default)]
-    pub load_average_1m: Option<f64>,
+    pub cpu_demand: Option<f64>,
 }
 
 /// Optional fixed JSON [`GateHost`] for controlled daemon environments, like
@@ -214,10 +215,10 @@ impl GateHost {
         Self {
             cpus: allowed_cpus().len().max(1),
             // Unit tests own their host observation, as for runner pressure.
-            load_average_1m: if cfg!(test) {
+            cpu_demand: if cfg!(test) {
                 None
             } else {
-                homeboy_engine_primitives::host_telemetry::load_average().map(|load| load.one)
+                crate::host_load::cpu_demand()
             },
         }
     }
@@ -227,8 +228,8 @@ impl GateHost {
 /// `admitted_weight` is what gates already running on the runner reserve;
 /// `waiter_ahead` is whether a gate ranked before this one still waits, so
 /// held gates start in priority, then arrival order. Admission holds while the
-/// reservations would exceed the runner's CPUs or its measured load already
-/// does, except that an idle gate lane always admits one gate so work makes
+/// reservations would exceed the runner's CPUs or the CPUs its jobs ask for
+/// already do, except that an idle gate lane always admits one gate so work makes
 /// progress.
 pub fn weighted_gate_admission_reason(
     host: &GateHost,
@@ -243,7 +244,7 @@ pub fn weighted_gate_admission_reason(
     } else if admitted_weight + weight > host.cpus {
         Some(GATE_CPU_WEIGHT_REASON)
     } else if host
-        .load_average_1m
+        .cpu_demand
         .is_some_and(|load| load_exceeds_cpus(load, host.cpus))
     {
         Some(GATE_LOAD_REASON)
@@ -252,10 +253,10 @@ pub fn weighted_gate_admission_reason(
     }
 }
 
-/// Load per logical CPU above which a Lab holds new gate work.
+/// CPU demand per logical CPU above which a Lab holds new gate work.
 pub const LOAD_PER_CPU_LIMIT: f64 = 1.0;
 
-/// Whether a measured one-minute `load` exceeds [`LOAD_PER_CPU_LIMIT`] on a
+/// Whether a measured CPU demand `load` exceeds [`LOAD_PER_CPU_LIMIT`] on a
 /// `cpus`-CPU host: the load gate admission and admission waits both read.
 pub fn load_exceeds_cpus(load: f64, cpus: usize) -> bool {
     load > cpus as f64 * LOAD_PER_CPU_LIMIT
@@ -265,7 +266,7 @@ pub fn load_exceeds_cpus(load: f64, cpus: usize) -> bool {
 pub const GATE_QUEUE_REASON: &str = "gate_queue";
 /// Admitting the gate would reserve more CPU weight than the runner has.
 pub const GATE_CPU_WEIGHT_REASON: &str = "gate_cpu_weight";
-/// The runner's measured one-minute load already exceeds its CPUs.
+/// The runner's jobs already ask for more CPUs than it has.
 pub const GATE_LOAD_REASON: &str = "gate_load";
 
 /// Whether `reason` is a weighted gate admission wait.
@@ -910,7 +911,7 @@ pub fn heartbeat_remote_waiter(beat: &RemoteWaiterHeartbeat) -> serde_json::Valu
         "effective_budget": budget,
         "owner_slot_cap": cap,
         "cpus": observation.cpus,
-        "load_average_1m": observation.load_average_1m,
+        "cpu_demand": observation.cpu_demand,
         "holders": holders_json(&holders, homeboy_engine_primitives::clock::now_ms()),
         "ttl_seconds": REMOTE_WAITER_TTL.as_secs(),
         "eta_kind": "upper_bound_from_declared_budgets",
@@ -1160,10 +1161,17 @@ fn acquire_step_with_observation(
 /// The CPUs this process may run on, in order.
 #[cfg(target_os = "linux")]
 pub fn allowed_cpus() -> Vec<usize> {
+    process_cpus(0)
+}
+
+/// The CPUs process `pid` may run on, in order; `0` is this process. Empty
+/// when it is gone.
+#[cfg(target_os = "linux")]
+pub(crate) fn process_cpus(pid: i32) -> Vec<usize> {
     // SAFETY: `set` is a plain bitmask owned by this frame and sized for the call.
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
-        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
+        if libc::sched_getaffinity(pid, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
             return Vec::new();
         }
         (0..libc::CPU_SETSIZE as usize)
@@ -1225,7 +1233,7 @@ mod tests {
             fn observation(limit: Option<usize>) -> LabCapacity {
                 LabCapacity {
                     cpus: 2,
-                    load_average_1m: Some(0.0),
+                    cpu_demand: Some(0.0),
                     concurrency_limit: limit,
                     effective_budget: 2,
                     local_gate_holders: 0,
@@ -1838,7 +1846,7 @@ mod tests {
         crate::test_support::with_isolated_home(|_| {
             let observation = |limit| LabCapacity {
                 cpus: 32,
-                load_average_1m: Some(80.0),
+                cpu_demand: Some(80.0),
                 concurrency_limit: limit,
                 effective_budget: admission_budget(32, limit),
                 local_gate_holders: 0,

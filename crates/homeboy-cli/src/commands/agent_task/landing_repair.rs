@@ -46,8 +46,14 @@ impl Repair {
     }
 
     /// A failed check, with the evidence the Cook needs to start from: the
-    /// check name, its run URL and a bounded excerpt of its failing log.
-    pub(super) fn check(repo: &str, check: &Value, run: Option<&Value>, lead: &str) -> Self {
+    /// check name, its run URL and a bounded excerpt of its failing log. Fails
+    /// only when GitHub is unreachable, so an outage never costs the evidence.
+    pub(super) fn check(
+        repo: &str,
+        check: &Value,
+        run: Option<&Value>,
+        lead: &str,
+    ) -> Result<Self> {
         let name = super::check_name(check);
         let url = run
             .and_then(|run| run["details_url"].as_str().or(run["html_url"].as_str()))
@@ -60,7 +66,7 @@ impl Repair {
             url.unwrap_or("(no run URL recorded)")
         ));
         let excerpt = match run {
-            Some(run) => failing_log_excerpt(repo, run),
+            Some(run) => failing_log_excerpt(repo, run)?,
             None => check["description"]
                 .as_str()
                 .filter(|text| !text.trim().is_empty())
@@ -76,22 +82,22 @@ impl Repair {
             }
         }
         feedback.push_str("\nRepair this same PR.");
-        Self {
+        Ok(Self {
             key: format!("check:{name}"),
             feedback,
-        }
+        })
     }
 }
 
 /// The failing steps of an Actions job, else the check run's own output.
-fn failing_log_excerpt(repo: &str, run: &Value) -> std::result::Result<String, String> {
+fn failing_log_excerpt(repo: &str, run: &Value) -> Result<std::result::Result<String, String>> {
     let actions_job = run["id"].as_u64().filter(|_| {
         run["details_url"]
             .as_str()
             .is_some_and(|url| url.contains("/actions/runs/"))
     });
     let log = match actions_job {
-        Some(job) => gh(&[
+        Some(job) => match gh(&[
             "run",
             "view",
             "--job",
@@ -99,8 +105,10 @@ fn failing_log_excerpt(repo: &str, run: &Value) -> std::result::Result<String, S
             "--log-failed",
             "--repo",
             repo,
-        ])
-        .map_err(|error| error.message.trim().to_string()),
+        ]) {
+            Err(error) if super::is_transient(&error) => return Err(error),
+            log => log.map_err(|error| error.message.trim().to_string()),
+        },
         None => Err("the check is not a GitHub Actions job".into()),
     };
     let log = log.and_then(|log| {
@@ -112,11 +120,11 @@ fn failing_log_excerpt(repo: &str, run: &Value) -> std::result::Result<String, S
         .into_iter()
         .find_map(|field| run["output"][field].as_str())
         .filter(|text| !text.trim().is_empty());
-    match (log, output) {
+    Ok(match (log, output) {
         (Ok(log), _) => Ok(bounded_tail(&log)),
         (Err(_), Some(output)) => Ok(bounded_tail(output)),
         (Err(reason), None) => Err(reason),
-    }
+    })
 }
 
 fn bounded_tail(text: &str) -> String {
@@ -316,6 +324,7 @@ case "$1 $2" in
   'pr diff') echo src/lib.php ;;
   'run view') [ "$4" = 77 ] && printf 'php\ttest\tok 1 parses\nphp\ttest\tthe worst step grew the heap by 14.24 x the source bytes, above the 12.5 x bound\n' ;;
   'api repos/o/r/compare/main...'*) printf '{"base_commit":{"sha":"base"},"behind_by":%s}' "$(cat behind)" ;;
+  'api repos/o/r/actions/runs?head_sha='*) printf '{"total_count":0,"workflow_runs":[]}' ;;
   'api repos/o/r/commits/main/check-runs?per_page=100') printf '{"total_count":0,"check_runs":[]}' ;;
   'api repos/o/r/commits/'*'/check-runs?per_page=100') printf '{"total_count":1,"check_runs":[{"id":77,"name":"php","details_url":"https://github.com/o/r/actions/runs/55/job/77"}]}' ;;
   'api repos/o/r/commits/pub') printf '{"commit":{"tree":{"sha":"pub-tree"}},"parents":[{"sha":"p0"}]}' ;;
@@ -415,10 +424,10 @@ esac
             let url = "https://github.com/o/r/pull/1";
             lifecycle::rewrite_record_for_test("run-1", |record| {
                 let mut delivery = gated_cook(json!({"publication_sha": "pub"}));
-                delivery["cook_delivery"]["delivery"]["publication"] = json!({
+                delivery["delivery"]["publication"] = json!({
                     "status": "published", "published": true, "draft": false, "pr_url": url,
                 });
-                record.metadata["cook_delivery"] = delivery["cook_delivery"].take();
+                record.set_cook_delivery_for_test(delivery);
                 record.set_cook_id_for_test("cook");
             })
             .unwrap();
@@ -557,8 +566,7 @@ esac
             attempt(&store, 1, "run-1");
             published_candidate(&store, "run-1");
             lifecycle::rewrite_record_for_test("run-1", |record| {
-                record.metadata["cook_delivery"] =
-                    gated_cook(json!({"publication_sha": "pub"}))["cook_delivery"].take();
+                record.set_cook_delivery_for_test(gated_cook(json!({"publication_sha": "pub"})));
             })
             .unwrap();
             let mut child = Child {
@@ -601,10 +609,10 @@ esac
 
             lifecycle::rewrite_record_for_test("run-2", |record| {
                 let mut delivery = gated_cook(json!({"publication_sha": "repaired"}));
-                delivery["cook_delivery"]["delivery"]["publication"] = json!({
+                delivery["delivery"]["publication"] = json!({
                     "status": "published", "published": true, "draft": false, "pr_url": url,
                 });
-                record.metadata["cook_delivery"] = delivery["cook_delivery"].take();
+                record.set_cook_delivery_for_test(delivery);
             })
             .unwrap();
             // GitHub can still show the old SHA while the Cook is in flight.
@@ -634,8 +642,7 @@ esac
             let store = lifecycle::AgentTaskLifecycleStore::from_environment().unwrap();
             attempt(&store, 1, "run-1");
             lifecycle::rewrite_record_for_test("run-1", |record| {
-                record.metadata["cook_delivery"] =
-                    gated_cook(json!({"publication_sha": "pub"}))["cook_delivery"].clone();
+                record.set_cook_delivery_for_test(gated_cook(json!({"publication_sha": "pub"})));
             })
             .unwrap();
             published_candidate(&store, "run-1");

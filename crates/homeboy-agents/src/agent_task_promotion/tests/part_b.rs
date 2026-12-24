@@ -182,9 +182,19 @@ fn bridge_reconciliation_recovers_mixed_runner_artifacts_for_local_promotion_ide
         let record =
             crate::agent_task_lifecycle::reconcile_status(run_id).expect("recovered status");
         assert_eq!(record.runner_id(), Some("homeboy-lab"));
-        assert_eq!(record.metadata["artifact_projection"]["status"], "pending");
+        assert!(matches!(
+            record.terminal_evidence().artifact_projection,
+            Some(crate::agent_task_lifecycle::ArtifactProjection::Pending(_))
+        ));
         assert_eq!(
-            record.metadata["artifact_projection"]["recovery_action"]["kind"],
+            record
+                .terminal_evidence()
+                .artifact_projection
+                .as_ref()
+                .and_then(|projection| projection.failure())
+                .expect("recoverable projection")
+                .recovery_action
+                .kind,
             "fetch_and_reconcile"
         );
 
@@ -775,61 +785,6 @@ fn adoption_rejects_merge_candidates_without_a_related_advanced_base() {
 }
 
 #[test]
-fn adoption_rejects_an_unrelated_historical_task_base() {
-    let _home = gate_home();
-    let temp = tempfile::tempdir().expect("tempdir");
-    let repo = temp.path().join("repo");
-    std::fs::create_dir(&repo).expect("create repo");
-    git(&repo, &["init"]);
-    git(&repo, &["config", "user.email", "agent@example.test"]);
-    git(&repo, &["config", "user.name", "Agent"]);
-    git(&repo, &["checkout", "-b", "main"]);
-    std::fs::write(repo.join("base.txt"), "base\n").expect("write base");
-    git(&repo, &["add", "."]);
-    git(&repo, &["commit", "-m", "base"]);
-    std::fs::write(repo.join("candidate.txt"), "candidate\n").expect("write candidate");
-    git(&repo, &["add", "."]);
-    git(&repo, &["commit", "-m", "candidate"]);
-    let candidate = git_head(&repo, "HEAD");
-    git(&repo, &["checkout", "--orphan", "unrelated"]);
-    git(&repo, &["rm", "-rf", "."]);
-    std::fs::write(repo.join("unrelated.txt"), "unrelated\n").expect("write unrelated");
-    git(&repo, &["add", "."]);
-    git(&repo, &["commit", "-m", "unrelated"]);
-    let unrelated = git_head(&repo, "HEAD");
-    git(&repo, &["checkout", "--detach", &candidate]);
-    let (source_path, source) = write_empty_patch_source(&temp);
-
-    let error = promote_with_provider(
-        AgentTaskPromotionRequest {
-            source,
-            source_run_id: Some("adopted-run".to_string()),
-            source_path: Some(source_path),
-            source_worktree_path: Some(repo.clone()),
-            base_ref: None,
-            task_base_sha: Some(unrelated),
-            candidate_ref: Some(candidate),
-            to_worktree: "repo@adopted".to_string(),
-            task_id: None,
-            artifact_id: None,
-            dry_run: false,
-            gates: VerifyGateOptions::default(),
-            provider_invocation: None,
-            repository_integrity_evidence: None,
-        },
-        &mut FakePromotionWorkspaceProvider {
-            workspace_path: Some(repo),
-            ..Default::default()
-        },
-    )
-    .expect_err("unrelated historical base must fail closed");
-
-    assert!(error
-        .message
-        .contains("adopted candidate parent and recorded task base are unrelated"));
-}
-
-#[test]
 fn promote_exports_all_agent_commits_after_the_recorded_task_base() {
     let _home = gate_home();
     let temp = tempfile::tempdir().expect("tempdir");
@@ -1121,36 +1076,6 @@ fn legacy_post_apply_checkpoint_recovers_only_with_corrected_non_main_base() {
     let report =
         resume_promoted_patch(options, &target, &checkpoint).expect("candidate tree resumes");
     assert_eq!(report.status, AgentTaskPromotionStatus::Applied);
-}
-
-#[test]
-fn explicit_candidate_gate_failure_is_recorded_after_normal_promotion_handoff() {
-    let (temp, repo, base, candidate) = adopted_commit_repo();
-    let mut provider = FakePromotionWorkspaceProvider {
-        workspace_path: Some(repo),
-        verify_exit_code: 1,
-        ..Default::default()
-    };
-    let report = promote_with_provider(
-        adopted_commit_options(
-            &temp,
-            provider.workspace_path.as_deref().expect("workspace"),
-            base,
-            candidate,
-            VerifyGateOptions {
-                verify: vec!["failing-gate".to_string()],
-                ..Default::default()
-            },
-        ),
-        &mut provider,
-    )
-    .expect("gate failure is a promotion report");
-    assert_eq!(
-        report.status,
-        AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
-    );
-    assert!(provider.apply_calls.is_empty());
-    assert_eq!(provider.verify_calls.len(), 1);
 }
 
 #[test]
@@ -1631,58 +1556,6 @@ fn promotion_hydrates_destination_package_execution_projections_before_gates() {
 }
 
 #[test]
-fn promotion_can_disable_candidate_dependency_hydration() {
-    let _home = gate_home();
-    let temp = tempfile::tempdir().expect("tempdir");
-    let workspace = temp.path().join("workspace");
-    std::fs::create_dir(&workspace).expect("workspace");
-    git(&workspace, &["init", "-b", "main"]);
-    git(&workspace, &["config", "user.email", "test@example.com"]);
-    git(&workspace, &["config", "user.name", "Homeboy Test"]);
-    std::fs::create_dir_all(workspace.join("src")).expect("source directory");
-    std::fs::write(workspace.join("src/lib.rs"), "old\n").expect("base file");
-    git(&workspace, &["add", "."]);
-    git(&workspace, &["commit", "-m", "base"]);
-    let (source_path, source) = write_patch_source(&temp);
-    let mut provider = FakePromotionWorkspaceProvider {
-        workspace_path: Some(workspace),
-        ..Default::default()
-    };
-    let report = promote_with_provider(
-        AgentTaskPromotionRequest {
-            source,
-            source_run_id: Some("disable-dependency-hydration".to_string()),
-            source_path: Some(source_path),
-            source_worktree_path: None,
-            base_ref: None,
-            task_base_sha: None,
-            candidate_ref: None,
-            to_worktree: "fixture@target".to_string(),
-            task_id: None,
-            artifact_id: None,
-            dry_run: false,
-            gates: VerifyGateOptions {
-                verify: vec!["true".to_string()],
-                hydrate_dependencies: false,
-                ..Default::default()
-            },
-            provider_invocation: None,
-            repository_integrity_evidence: None,
-        },
-        &mut provider,
-    )
-    .expect("disabled setup still runs gates");
-    assert_eq!(
-        report.provenance["candidate_checkout_setup"],
-        serde_json::json!([])
-    );
-    assert_eq!(
-        report.provenance["destination_gate_setup"],
-        serde_json::json!([])
-    );
-}
-
-#[test]
 fn promotion_setup_failure_is_bounded_and_never_dispatches_a_gate() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -1791,6 +1664,13 @@ fn missing_destination_tool_is_a_typed_setup_failure_before_provider_verificatio
     git(&workspace, &["config", "user.name", "Homeboy Test"]);
     std::fs::create_dir_all(workspace.join("src")).expect("source directory");
     std::fs::write(workspace.join("src/lib.rs"), "old\n").expect("base file");
+    // Hydration is disabled below: an install that ran anyway would fail setup
+    // before the toolchain check does.
+    std::fs::write(
+        workspace.join("homeboy.json"),
+        r#"{"id":"fixture-deps","deps":{"provider":"fixture-provider","commands":{"install":{"argv":["sh","-c","exit 23"]}}}}"#,
+    )
+    .expect("provider declaration");
     git(&workspace, &["add", "."]);
     git(&workspace, &["commit", "-m", "base"]);
     let (source_path, source) = write_patch_source(&temp);

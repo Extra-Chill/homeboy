@@ -89,9 +89,8 @@ fn exhausted_observation_deadline_is_retryable_not_an_ownership_blocker() {
     }
 
     // A daemon endpoint that refuses connections is not a slow observation.
-    let refused = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
-    session.local_url = Some(format!("http://{}", refused.local_addr().expect("address")));
-    drop(refused);
+    let refused = crate::test_support::RefusedEndpoint::reserve();
+    session.local_url = Some(refused.url());
     let error = describe_direct_runner_until(
         "homeboy-lab",
         &session,
@@ -225,13 +224,6 @@ pub(super) fn sample_active_job(
         updated_at_ms: 0,
         elapsed_ms: 0,
         heartbeat_age_ms: 0,
-        claim: JobClaimMetadata {
-            claim_id: None,
-            claimed_by_runner_id: Some("homeboy-lab".to_string()),
-            claimed_at_ms: None,
-            claim_expires_at_ms: None,
-        },
-        claim_expires_in_ms: None,
         lifecycle: None,
         durable_run_id: durable_run_id.map(str::to_string),
         stale_reason: None,
@@ -268,7 +260,6 @@ pub(super) fn remote_daemon_status_for_test_with_reason(
             lease_id: Some(lease_id.to_string()),
             version: Some("0.284.0".into()),
             build_identity: Some("homeboy 0.284.0+test".into()),
-            inspected_freshness: None,
             service_managed: true,
         }),
         stale_reason: (!fresh).then(|| "daemon is stale".to_string()),

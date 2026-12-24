@@ -26,23 +26,35 @@ Cook before the provider starts.
 
 Local Cook provider attempts and gates (including batch members and recovery
 regates) share one durable admission queue across processes using the same
-Homeboy data root. `HOMEBOY_LOCAL_GATE_SLOTS` sets the positive total slot limit
-(default: one slot per four available CPUs, rounded down, with a minimum of one
-and a maximum of four). Set the same value in all controller processes.
-A Cook releases its provider slot before its gates request their own slots.
-`HOMEBOY_LOCAL_GATE_MAX_LOAD` sets a positive one-minute load threshold (default:
-available CPUs). Heavy work waits while every slot is held, or while host load
-is at the threshold and another heavy request already holds a slot.
-Each gate also reserves its CPU weight, the same measured, declared, or default
-weight that Lab admission uses (see [Lab capacity](lab-capacity.md#weighted-gate-admission)).
-A gate waits (`cpu_weight`) while the weight of the running gates plus its own
-would exceed the host's CPUs. Light gates (measured weight 1, p90 wall time
-under 60 s) bypass load and the heavy queue but still consume global slots.
+Homeboy data root. Agents (provider attempts) and gates have separate slot
+limits, both positive integers:
+
+| Work | Override | Default |
+| --- | --- | --- |
+| Agents | `HOMEBOY_LOCAL_AGENT_SLOTS` | one slot per four available CPUs, at least one |
+| Gates | `HOMEBOY_LOCAL_GATE_SLOTS` | one slot per four available CPUs, at least one and at most four |
+
+Set the same values in all controller processes. An agent never takes a gate
+slot, a gate never takes an agent slot, and a waiter of one kind does not hold
+back the other. The gate limit also sizes each heavy gate's CPU slice; an agent
+gets a [CPU share](lab-capacity.md#cpu-demand-and-cpu-shares) instead. A Cook
+releases its agent slot before its gates request theirs.
+`HOMEBOY_LOCAL_GATE_MAX_LOAD` sets a positive threshold for the host's
+[CPU demand](lab-capacity.md#cpu-demand-and-cpu-shares) (default: the host's
+CPUs). Agents and heavy gates wait while every slot of their own kind is held
+(`agent_slots`, `gate_slots`), or while CPU demand is at the threshold and
+another agent or heavy gate is running (`pressure`).
+Each agent reserves one CPU. Each gate reserves its CPU weight, the same
+measured, declared, or default weight that Lab admission uses
+(see [Lab capacity](lab-capacity.md#weighted-gate-admission)).
+An agent or heavy gate waits (`cpu_weight`) while the weight of the running
+agents and heavy gates plus its own would exceed the host's CPUs. Light gates
+(measured weight 1, p90 wall time under 60 s) bypass CPU demand and the heavy queue but still consume gate slots.
 `HOMEBOY_GATE_LIGHT_SLOTS` (default 2) also bounds the light lane. `agent-task capacity` reports
 `reserved_cpu_weight`, `light_lane`, and each holder's and waiter's
 `cpu_weight`, `weight_source`, `light`, and current `hold`.
-Hosts without load telemetry still enforce slots; capacity reports the missing
-load. Waiters rank like the Lab step queue: `HOMEBOY_LAB_PRIORITY` lane, then the
+Hosts without CPU demand or load telemetry still enforce slots; capacity reports
+the missing value. Waiters rank like the Lab step queue: `HOMEBOY_LAB_PRIORITY` lane, then the
 least-occupied owner (the `HOMEBOY_WORKFLOW_INSTANCE` when set, else the Cook),
 then arrival, with the `HOMEBOY_LAB_OWNER_MAX_SHARE` cap while another owner
 waits. `HOMEBOY_LAB_BUDGET_SECONDS` feeds the upper-bound ETA.
@@ -52,23 +64,26 @@ execution and no-progress budgets. A Cook cancelled while queued records a
 `cancelled` non-execution gate, never candidate blame. Dead processes release
 their slots through OS file locks, reaped on the next admission or capacity read.
 
-On a Lab host, the daemon charges local gate holders against both of its
-admission pools. Step admission counts local gates as occupied slots against
+On a Lab host, the daemon charges local holders, agents and gates alike, against
+both of its admission pools. Step admission counts them as occupied slots against
 `HOMEBOY_LAB_CONCURRENCY_LIMIT` (or one per CPU); the reported effective budget
 stays unchanged. Runner-child capacity retains its existing local-holder
 accounting. Load does not reduce the step budget. A Cook the daemon already
 supervises (a workflow step or runner
-child) holds a daemon slot, so its gates queue for host slots but are not charged
-again. Runner-admitted Lab gates keep the daemon gate lane and never enter the
+child) holds a daemon slot, so its agents and gates queue for host slots but are
+not charged again. Runner-admitted Lab gates keep the daemon gate lane and never enter the
 local queue. Charging requires the daemon and the local Cooks to share one
 Homeboy data root.
 
-`agent-task capacity` reports `local_capacity` without daemon transport: slots,
-holders (Cook, gate index, elapsed), pressure, `lab_charged_holders`, and ranked
-`waiting` entries with `queue_position`, `priority`, `waited_seconds` and
+`agent-task capacity` reports `local_capacity` without daemon transport:
+`agents` and `gates`, each with `active_slots`, `free_slots`, `slot_limit`,
+`admissible`, `hold` and `owner_slot_cap`; holders (Cook, `kind`, gate index,
+elapsed), pressure, `lab_charged_holders`, and ranked `waiting` entries with
+`kind`, `queue_position` within that kind and lane, `priority`, `waited_seconds` and
 `eta_seconds`. Cook summaries, `status`, and `diagnose` use the same queue
-view to name the binding constraint, holders and their elapsed times, position,
-and the estimate from declared budgets. Estimates assume no higher-ranked work
+view to name the binding constraint, the holders of that constraint and their
+elapsed times, position, both `slot_limits`, and the estimate from those
+holders' declared budgets. Estimates assume no higher-ranked work
 arrives; missing or exhausted budgets can prevent an estimate. Private command text is never
 published in these views.
 

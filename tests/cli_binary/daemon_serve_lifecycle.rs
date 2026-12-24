@@ -3,8 +3,10 @@
 //! lease-bound stop must work against one that records no startup token.
 
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 use std::time::{Duration, Instant};
+
+use homeboy_core::test_support::wait_until_daemon_serves;
 
 fn homeboy_bin() -> PathBuf {
     PathBuf::from(std::env::var_os("CARGO_BIN_EXE_homeboy").expect("CARGO_BIN_EXE_homeboy"))
@@ -18,21 +20,6 @@ fn homeboy(home: &Path) -> Command {
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOMEBOY_NO_UPDATE_CHECK", "1");
     command
-}
-
-fn daemon_status(home: &Path) -> serde_json::Value {
-    let output_path = home.join("status.json");
-    let _ = std::fs::remove_file(&output_path);
-    let _ = homeboy(home)
-        .args(["daemon", "status", "--output"])
-        .arg(&output_path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    std::fs::read(&output_path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or(serde_json::Value::Null)
 }
 
 fn serve(home: &Path) -> (Child, String) {
@@ -57,25 +44,16 @@ fn cli_launched_shape_serve(home: &Path) -> (Child, String) {
 }
 
 fn serve_with(home: &Path, command: &mut Command) -> (Child, String) {
-    let child = command
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+    let log = home.join("serve.log");
+    let output = std::fs::File::create(&log).expect("create serve log");
+    let mut child = command
+        .stdout(output.try_clone().expect("share serve log"))
+        .stderr(output)
         .spawn()
         .expect("spawn daemon serve");
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        let status = daemon_status(home);
-        if status["data"]["running"] == true {
-            if let Some(lease) = status["data"]["daemon"]["lease_id"].as_str() {
-                return (child, lease.to_string());
-            }
-        }
-        assert!(
-            Instant::now() < deadline,
-            "daemon serve did not come up: {status}"
-        );
-        std::thread::sleep(Duration::from_millis(250));
-    }
+    let health = wait_until_daemon_serves(&mut child, &home.join(".config/homeboy/daemon"), &log);
+    let lease = health["lease"]["lease_id"].as_str().expect("serving lease");
+    (child, lease.to_string())
 }
 
 fn wait_exit(child: &mut Child, bound: Duration) -> Option<std::process::ExitStatus> {

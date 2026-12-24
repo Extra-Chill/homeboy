@@ -24,7 +24,9 @@ pub(super) use crate::agent_task_cook_loop::{
 pub(super) use crate::agent_task_dispatch_plan::validate_single_cook_prompt_source;
 pub(super) use crate::agent_task_dispatch_service::{self, AgentTaskDispatchCommand};
 pub(super) use crate::agent_task_gate::VerifyGateOptions;
-pub(super) use crate::agent_task_lifecycle::{self, AgentTaskLifecycleStore};
+pub(super) use crate::agent_task_lifecycle::{
+    self, AgentTaskLifecycleStore, ProviderExecutionEntry,
+};
 pub(super) use crate::agent_task_promotion::{
     candidate_fingerprint, AgentTaskPromotionCandidate, AgentTaskPromotionReport,
     AgentTaskPromotionStatus,
@@ -363,12 +365,13 @@ fn publish_cook_progress(
         event.detail,
         activity_record,
     )?;
-    let progress = &record.metadata["cook_progress"];
-    event.elapsed_ms = progress["elapsed_ms"].as_u64().unwrap_or_default();
-    event.wait_owner = progress["wait_owner"]
-        .as_str()
-        .unwrap_or("cook_controller")
-        .to_string();
+    let progress = record.cook_progress();
+    event.elapsed_ms = progress
+        .and_then(|progress| progress.elapsed_ms)
+        .unwrap_or_default();
+    event.wait_owner = progress
+        .and_then(|progress| progress.wait_owner.clone())
+        .unwrap_or_else(|| "cook_controller".to_string());
     let run_id = event.run_id;
     let phase = event.phase;
     if let Some(observer) = observer {
@@ -800,6 +803,64 @@ pub(crate) fn review_form_from_aggregate(
     crate::agent_task_review_dossier::AiFilledReviewForm::from_outcome_outputs(&outcome.outputs)
 }
 
+/// Why this attempt's candidate may be half-finished: its agent was stopped at
+/// the deadline and never confirmed the diff by supplying its review form.
+/// Passing gates do not settle it, because a deliberate break left behind by a
+/// mutation check can pass them (#21118).
+pub(super) fn unconfirmed_timeout_candidate(
+    aggregate: &crate::agent_task_schedule::AgentTaskAggregate,
+) -> Option<String> {
+    let outcome = aggregate
+        .selected_outcome()
+        .or(match &aggregate.outcomes[..] {
+            [only] => Some(only),
+            _ => None,
+        })?;
+    if outcome.metadata["timeout_recovery"]["incomplete"] != true
+        || !matches!(review_form_from_aggregate(aggregate), Ok(None))
+    {
+        return None;
+    }
+    Some(
+        outcome
+            .diagnostics
+            .iter()
+            .find(|item| item.class == crate::agent_task_provider::TOOL_CALL_IN_FLIGHT)
+            .map_or_else(
+                || "stopped between tool calls".to_string(),
+                |item| item.message.clone(),
+            ),
+    )
+}
+
+/// Refuse to publish a candidate [`unconfirmed_timeout_candidate`] names.
+pub(super) fn refuse_unconfirmed_timeout_candidate(
+    lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    cook_id: &str,
+    run_id: &str,
+) -> Result<()> {
+    let Some(stopped) = lifecycle_store
+        .read_aggregate(run_id)
+        .ok()
+        .as_ref()
+        .and_then(unconfirmed_timeout_candidate)
+    else {
+        return Ok(());
+    };
+    let publish =
+        format!("homeboy agent-task recover {cook_id} --title \"<type>(<scope>): <subject>\"");
+    let mut error = Error::validation_invalid_argument(
+        "candidate",
+        format!(
+            "review_missing: the agent ran out of time and never confirmed its diff ({stopped}). The gates passed, but the candidate may hold a deliberate break or a half-applied edit. Read the diff, then publish it with `{publish}`"
+        ),
+        Some(run_id.to_string()),
+        None,
+    );
+    error.details["next_action"] = Value::from(publish);
+    Err(super::cook_delivery::CookDeliveryBlockerCode::ReviewMissing.mark(error))
+}
+
 /// The latest attempt's complete review form exactly as the agent authored
 /// it, read from the persisted outcome: `outputs.review_form`, else the same
 /// field in the outcome's `json` typed artifact (the runtime result). Never
@@ -1037,27 +1098,6 @@ pub struct CookFinalization {
     pub title: String,
     pub commit_message: String,
     pub protected_branches: Vec<String>,
-}
-
-pub(super) const COOK_CONTINUE_ROUTE_SCHEMA: &str = "homeboy/agent-task-cook-continue-route/v1";
-
-/// Record that the Cook continuation lifecycle route (`agent-task recover`) selected this exact attempt.
-/// This is durable route authority, not caller-controlled plan metadata.
-pub(super) fn authorize_cook_continue_route(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    cook_id: &str,
-    run_id: &str,
-) -> Result<()> {
-    agent_task_lifecycle::exact_record_in_store(lifecycle_store, run_id)?;
-    lifecycle_store.record_metadata_value(
-        run_id,
-        "cook_continue_route",
-        serde_json::json!({
-            "schema": COOK_CONTINUE_ROUTE_SCHEMA,
-            "cook_id": cook_id,
-            "run_id": run_id,
-        }),
-    )
 }
 
 /// A Cook outcome.
@@ -1312,9 +1352,10 @@ pub fn preflight_cook_continuation_admission_for_observation(
     }
     let mut options = options.clone();
     canonicalize_native_cook_workspace(&mut options)?;
-    let verification_pending_continuation =
-        super::CookDelivery::from_run_metadata(&record.metadata)
-            .is_some_and(|delivery| delivery.awaits_verification());
+    let verification_pending_continuation = record
+        .cook_delivery()
+        .delivery()
+        .is_some_and(|delivery| delivery.awaits_verification());
     // Attempts that can bypass provider execution need durable model evidence
     // before they can reach promotion or finalization. A retryable
     // pre-execution failure has no executed model yet by definition.
@@ -1344,18 +1385,10 @@ pub fn live_owner_continuation_denial(
     let phase = record
         .promotion_progress()
         .map(|progress| progress.phase.as_str())
+        .or_else(|| record.cook_progress_phase())
         .or_else(|| {
             record
-                .metadata
-                .pointer("/cook_progress/phase")
-                .and_then(Value::as_str)
-        })
-        .or_else(|| {
-            record.metadata["provider_executions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|execution| execution["state"] == "running")
+                .running_provider_execution()
                 .map(|_| "provider_execution")
         })
         .unwrap_or("post_provider_work");
@@ -1467,12 +1500,7 @@ pub fn cook_continuation_owner_denial(
     let phase = record
         .promotion_progress()
         .map(|progress| progress.phase.as_str())
-        .or_else(|| {
-            record
-                .metadata
-                .pointer("/cook_progress/phase")
-                .and_then(Value::as_str)
-        })
+        .or_else(|| record.cook_progress_phase())
         .unwrap_or("cook_driver");
     let mut error = Error::validation_invalid_argument(
         "cook_continuation",
@@ -1522,34 +1550,6 @@ pub fn preflight_cook_materialization_capacity(
         homeboy_core::capacity::CapacityReserve::configured(),
     ))
 }
-
-/// Record an advisory-only disk-pressure observation alongside the orchestration
-/// state, naming the reclaim routes an operator can run before the next
-/// capacity reserve refuses admission.
-pub(super) fn record_cook_disk_pressure_advisory(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    run_id: &str,
-    preflight: &homeboy_core::capacity::CapacityPreflight,
-) -> Result<()> {
-    let advisory = serde_json::json!({
-        "schema": "homeboy/cook-disk-pressure-advisory/v1",
-        "subject": preflight.subject,
-        "status": preflight.status,
-        "available_bytes": preflight.available_bytes,
-        "available_inodes": preflight.available_inodes,
-        "reserve_bytes": preflight.reserve_bytes,
-        "reserve_inodes": preflight.reserve_inodes,
-        "warning": preflight.warning,
-        "reclaim_actions": [
-            "homeboy worktree reclaim --apply",
-            "homeboy cleanup --apply",
-        ],
-    });
-    lifecycle_store.record_metadata_value(run_id, "cook_workspace_disk_pressure_advisory", advisory)
-}
-
-/// Typed execution intent. Continuation authorization is no longer encoded by
-/// selecting a different public runner.
 
 /// Reviewers re-run a Cook's visible gates, so at least one `--verify` gate
 /// must yield a reviewer-safe command. The rule is static on the gate text:
@@ -1924,7 +1924,7 @@ mod cook_deadline_tests {
             }))
             .expect("record");
         super::super::set_cook_delivery_artifact_for_test(
-            &mut record.metadata,
+            record.cook_delivery_for_test(),
             "/promotion",
             serde_json::json!({ "status": "verification_pending" }),
         );
@@ -1947,7 +1947,8 @@ mod cook_deadline_tests {
 
         assert!(live_owner_continuation_denial(&record).is_none());
 
-        record.metadata["provider_executions"] = serde_json::json!([{ "state": "running" }]);
+        record
+            .set_provider_execution_for_test(agent_task_lifecycle::ProviderExecutionState::Running);
         record.set_run_owner_for_test(agent_task_lifecycle::StoredRunOwner::for_test(
             agent_task_lifecycle::RunOwnerRole::Provider,
             std::process::id(),

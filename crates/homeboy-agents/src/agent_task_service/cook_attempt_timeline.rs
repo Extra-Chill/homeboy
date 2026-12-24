@@ -189,7 +189,7 @@ pub fn cook_attempt_timeline_in_store(
             let spans = observation.phase_spans(&attempt.run_id)?.spans;
             let record = store.read_record_bounded(&attempt.run_id).ok();
             let promotion = record.as_ref().and_then(|record| {
-                super::recorded_promotion_report(&record.metadata)
+                super::recorded_promotion_report(record.cook_delivery())
                     .ok()
                     .flatten()
             });
@@ -243,14 +243,12 @@ fn running_provider_ms(
     if record.state().is_terminal() {
         return 0;
     }
-    record.metadata["provider_executions"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|execution| execution["state"] == "running")
-        .filter_map(|execution| {
-            let started = execution["started_at"].as_str()?;
-            let started = chrono::DateTime::parse_from_rfc3339(started).ok()?;
+    record
+        .provider_executions()
+        .iter()
+        .filter(|entry| entry.is_running())
+        .filter_map(|entry| {
+            let started = chrono::DateTime::parse_from_rfc3339(&entry.started_at).ok()?;
             u64::try_from((now - started.with_timezone(&chrono::Utc)).num_milliseconds()).ok()
         })
         .sum()
@@ -561,13 +559,10 @@ mod tests {
             store.controller_plan_path(&run_id).display().to_string(),
             "2026-11-21T00:00:00Z".to_string(),
         );
-        record.metadata = json!({
-            "cook_id": cook_id,
-            "cook_delivery": {
-                "schema": super::super::cook_delivery::COOK_DELIVERY_SCHEMA,
-                "artifacts": {"promotion": {"deterministic_gates": gates}},
-            },
-        });
+        *record.metadata_for_test() = json!({ "cook_id": cook_id });
+        record.set_cook_delivery_for_test(
+            json!({"artifacts": {"promotion": {"deterministic_gates": gates}}}),
+        );
         record.set_state_for_test(RunExecutionState::Succeeded);
         store.write_record(&record).expect("write attempt record");
         store
@@ -759,12 +754,11 @@ mod tests {
             );
             let now = chrono::Utc::now();
             let started = now - chrono::Duration::minutes(25);
-            record.metadata = json!({
-                "cook_id": cook,
-                "provider_executions": [
-                    {"key": "task:1", "state": "running", "started_at": started.to_rfc3339()},
-                ],
-            });
+            *record.metadata_for_test() = json!({ "cook_id": cook });
+            record.set_provider_execution_for_test(
+                crate::agent_task_lifecycle::ProviderExecutionState::Running,
+            );
+            record.provider_executions_for_test()[0].started_at = started.to_rfc3339();
             record.set_state_for_test(RunExecutionState::Running);
             store.write_record(&record).expect("write running attempt");
             store
@@ -796,12 +790,12 @@ mod tests {
             let run_id = format!("{cook}-attempt-1");
             let started = chrono::Utc::now() - chrono::Duration::hours(147);
             store
-                .mutate_record(&run_id, |record| {
-                    record.metadata["provider_executions"] = json!([
-                        {"key": "task:1", "state": "running", "started_at": started.to_rfc3339()},
-                    ]);
+                .rewrite_record_for_test(&run_id, |record| {
+                    record.set_provider_execution_for_test(
+                        crate::agent_task_lifecycle::ProviderExecutionState::Running,
+                    );
+                    record.provider_executions_for_test()[0].started_at = started.to_rfc3339();
                     record.set_state_for_test(RunExecutionState::CandidateRecoverable);
-                    true
                 })
                 .expect("stop attempt");
 

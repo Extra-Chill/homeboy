@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -809,6 +809,58 @@ impl Drop for HermeticDaemonGuard<'_> {
                 eprintln!("hermetic daemon teardown failed with {status}");
             }
         }
+    }
+}
+
+/// Generous for a loaded CI host: it bounds a stuck daemon, not a slow one.
+const DAEMON_SERVING_BUDGET: Duration = Duration::from_secs(60);
+
+/// Wait until `child`, a `daemon serve` over `state_dir`, answers `/health`,
+/// and return that answer. `log` is the file that receives the child's output.
+///
+/// The lease only names the address to ask. `serve` publishes it, with its
+/// socket already bound, before startup recovery, so neither the lease nor an
+/// open connection proves that the daemon is serving.
+pub fn wait_until_daemon_serves(
+    child: &mut Child,
+    state_dir: &Path,
+    log: &Path,
+) -> serde_json::Value {
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("daemon health client");
+    let output = || fs::read_to_string(log).unwrap_or_default();
+    let deadline = Instant::now() + DAEMON_SERVING_BUDGET;
+    loop {
+        if let Some(status) = child.try_wait().expect("poll daemon serve") {
+            panic!(
+                "daemon serve exited before serving ({status}): {}",
+                output()
+            );
+        }
+        let health = fs::read(state_dir.join("state.json"))
+            .ok()
+            .and_then(|lease| serde_json::from_slice::<serde_json::Value>(&lease).ok())
+            .filter(|lease| lease["pid"] == child.id())
+            .and_then(|lease| {
+                client
+                    .get(format!("http://{}/health", lease["address"].as_str()?))
+                    .timeout(deadline.saturating_duration_since(Instant::now()))
+                    .send()
+                    .ok()?
+                    .json::<serde_json::Value>()
+                    .ok()
+            });
+        if let Some(health) = health.filter(|health| health["data"]["pid"] == child.id()) {
+            return health["data"].clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon serve did not answer /health within {DAEMON_SERVING_BUDGET:?}: {}",
+            output()
+        );
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 

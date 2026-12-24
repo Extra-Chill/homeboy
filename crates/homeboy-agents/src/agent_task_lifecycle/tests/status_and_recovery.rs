@@ -87,7 +87,7 @@ fn cook_alias_status_projects_active_adoption_from_earlier_attempt() {
         projected.adoption_run_id.as_deref(),
         Some(earlier.run_id.as_str())
     );
-    let adoption = projected.candidate_adoption.expect("projected adoption");
+    let adoption = projected.candidate_adoption().expect("projected adoption");
     assert_eq!(adoption.state, "verification_running");
     assert_eq!(
         adoption.candidate_sha,
@@ -122,7 +122,7 @@ fn cook_alias_status_has_no_adoption_projection_without_indexed_adoption() {
     .record;
     assert_eq!(projected.run_id, latest.run_id);
     assert!(projected.adoption_run_id.is_none());
-    assert!(projected.candidate_adoption.is_none());
+    assert!(projected.candidate_adoption().is_none());
 }
 
 #[test]
@@ -177,7 +177,7 @@ fn cook_alias_status_selects_latest_terminal_adoption_then_index_order() {
             );
             rewrite_record_for_test(&run.run_id, |record| {
                 record
-                    .candidate_adoption
+                    .candidate_adoption_for_test()
                     .as_mut()
                     .expect("terminal adoption")
                     .updated_at = timestamp.to_string();
@@ -199,7 +199,7 @@ fn cook_alias_status_selects_latest_terminal_adoption_then_index_order() {
         projected.adoption_run_id.as_deref(),
         Some(runs[2].run_id.as_str())
     );
-    let adoption = projected.candidate_adoption.expect("terminal projection");
+    let adoption = projected.candidate_adoption().expect("terminal projection");
     assert_eq!(adoption.state, "failed");
     assert_eq!(adoption.candidate_sha, format!("{:040}", 3));
 }
@@ -243,7 +243,7 @@ fn exact_run_id_status_keeps_its_own_adoption_without_alias_projection() {
     assert!(exact_earlier.adoption_run_id.is_none());
     assert_eq!(
         exact_earlier
-            .candidate_adoption
+            .candidate_adoption()
             .expect("own adoption")
             .candidate_sha,
         "2222222222222222222222222222222222222222"
@@ -259,7 +259,7 @@ fn exact_run_id_status_keeps_its_own_adoption_without_alias_projection() {
     .record;
     assert_eq!(exact_latest.run_id, latest.run_id);
     assert!(exact_latest.adoption_run_id.is_none());
-    assert!(exact_latest.candidate_adoption.is_none());
+    assert!(exact_latest.candidate_adoption().is_none());
 }
 
 #[test]
@@ -291,7 +291,7 @@ fn candidate_adoption_status_persists_running_stale_resume_and_completion() {
     .expect("status exposes active adoption")
     .record;
     let adoption = running
-        .candidate_adoption
+        .candidate_adoption()
         .expect("durable adoption attempt");
     assert_eq!(adoption.state, "verification_running");
     assert_eq!(adoption.candidate_sha, candidate);
@@ -332,7 +332,7 @@ fn candidate_adoption_status_persists_running_stale_resume_and_completion() {
     .expect("status reconciles stale owner")
     .record;
     assert_eq!(
-        interrupted.candidate_adoption.expect("attempt").state,
+        interrupted.candidate_adoption().expect("attempt").state,
         "interrupted"
     );
 
@@ -381,7 +381,7 @@ fn candidate_adoption_status_persists_running_stale_resume_and_completion() {
     )
     .expect("finalization status")
     .record;
-    let adoption = finalizing.candidate_adoption.expect("attempt");
+    let adoption = finalizing.candidate_adoption().expect("attempt");
     assert_eq!(adoption.phase, "finalization");
     assert_eq!(adoption.active_gate, "finalize pull request");
     finish_candidate_adoption_in_store(&lifecycle_store, &record.run_id, None, false)
@@ -399,7 +399,7 @@ fn candidate_adoption_status_persists_running_stale_resume_and_completion() {
         .run_owner(RunOwnerRole::CandidateAdoption)
         .is_none());
     let adoption = completed
-        .candidate_adoption
+        .candidate_adoption()
         .expect("terminal attempt retained");
     assert_eq!(adoption.state, "completed");
     assert_eq!(adoption.resume_count, 1);
@@ -472,7 +472,7 @@ fn candidate_adoption_start_reconciles_dead_owner_without_status_poll() {
         false,
     )
     .expect("same adoption resumes without a status poll");
-    let adoption = resumed.candidate_adoption.expect("adoption");
+    let adoption = resumed.candidate_adoption().expect("adoption");
     assert_eq!(adoption.state, "verification_running");
     assert_eq!(adoption.phase, "verification");
     assert_eq!(adoption.resume_count, 1);
@@ -542,17 +542,13 @@ fn interrupted_candidate_adoption_can_be_explicitly_replaced_with_audit_history(
     )
     .expect("explicitly replace interrupted adoption");
 
-    let current = replaced.candidate_adoption.expect("replacement adoption");
+    let replacements = &replaced.candidate_acceptance().adoption_replacements;
+    let current = replaced.candidate_adoption().expect("replacement adoption");
     assert_eq!(current.candidate_sha, replacement);
     assert_eq!(current.ai_model, "openai/gpt-5.6-sol");
-    assert_eq!(
-        replaced.metadata["candidate_adoption_replacements"][0]["candidate_sha"],
-        original
-    );
-    assert_eq!(
-        replaced.metadata["candidate_adoption_replacements"][0]["state"],
-        "interrupted"
-    );
+    assert_eq!(replacements.len(), 1);
+    assert_eq!(replacements[0].candidate_sha, original);
+    assert_eq!(replacements[0].state, "interrupted");
 }
 
 #[test]
@@ -615,7 +611,7 @@ fn public_candidate_adoption_gate_progress_is_durable() {
     )
     .expect("read running adoption")
     .record;
-    let adoption = running.candidate_adoption.expect("active adoption");
+    let adoption = running.candidate_adoption().expect("active adoption");
     assert_eq!(adoption.phase, "gate_running");
     assert_eq!(adoption.gate_process_group, Some(u32::MAX));
     assert_eq!(adoption.gate_timeout_seconds, Some(1800));
@@ -624,6 +620,7 @@ fn public_candidate_adoption_gate_progress_is_durable() {
     assert_eq!(
         adoption
             .gate_progress
+            .as_ref()
             .expect("public progress")
             .current
             .as_deref(),
@@ -694,7 +691,8 @@ fn private_candidate_adoption_gate_progress_is_redacted_before_persistence() {
     )
     .expect("read running adoption")
     .record
-    .candidate_adoption
+    .candidate_adoption()
+    .cloned()
     .expect("active adoption");
     assert_eq!(adoption.gate_output_tail, "private gate output withheld");
     assert!(adoption.gate_last_progress_ms_ago.is_none());
@@ -751,7 +749,7 @@ fn cook_alias_status_projects_active_adoption_remediation() {
     .expect("Cook alias status")
     .record;
     assert_eq!(projected.adoption_run_id.as_deref(), Some(source_run_id));
-    let adoption = projected.candidate_adoption.expect("projected adoption");
+    let adoption = projected.candidate_adoption().expect("projected adoption");
     assert_eq!(adoption.state, "verification_running");
     assert_eq!(adoption.phase, "provider_remediation");
     assert_eq!(
@@ -803,9 +801,8 @@ fn candidate_adoption_reconciles_and_cancels_an_orphaned_gate_group() {
     // Keep the fixture rooted in its own store. Waiting for the global
     // environment lock can outlive the fake gate under parallel test load.
     lifecycle_store
-        .mutate_record(&record.run_id, |record| {
+        .rewrite_record_for_test(&record.run_id, |record| {
             record.release_run_owner(&SealedWrite::for_test(), RunOwnerRole::CandidateAdoption);
-            true
         })
         .expect("simulate controller interruption");
 
@@ -818,7 +815,7 @@ fn candidate_adoption_reconciles_and_cancels_an_orphaned_gate_group() {
     .expect("reconcile orphaned gate")
     .record;
     assert_eq!(
-        interrupted.candidate_adoption.expect("adoption").phase,
+        interrupted.candidate_adoption().expect("adoption").phase,
         "gate_orphaned"
     );
     assert!(start_candidate_adoption_with_policy_in_store(
@@ -838,7 +835,7 @@ fn candidate_adoption_reconciles_and_cancels_an_orphaned_gate_group() {
     )
     .expect("cancel orphaned gate");
     assert_eq!(
-        cancelled.candidate_adoption.expect("adoption").state,
+        cancelled.candidate_adoption().expect("adoption").state,
         "cancelled"
     );
     assert!(
@@ -883,11 +880,9 @@ fn candidate_adoption_cancellation_persists_request_before_group_termination() {
 
     let cancelled = cancel_run_in_store(&lifecycle_store, &record.run_id, Some("operator cancel"))
         .expect("cancelled");
-    assert!(cancelled.metadata["candidate_adoption_cancel_requested_at"].is_string());
-    assert_eq!(
-        cancelled.candidate_adoption.expect("adoption").state,
-        "cancelled"
-    );
+    let adoption = cancelled.candidate_adoption().expect("adoption");
+    assert!(adoption.cancel_requested_at.is_some());
+    assert_eq!(adoption.state, "cancelled");
     reaper
         .join()
         .expect("join gate reaper")
@@ -1118,55 +1113,6 @@ fn terminal_lab_record_persists_from_inside_a_config_lock_section() {
             "the nested write must still persist terminal workspace authority, not skip it"
         );
     });
-}
-
-#[test]
-fn terminal_lab_artifact_attachment_refuses_runner_provenance_mismatch() {
-    let context = homeboy_core::test_support::HermeticTestContext::new();
-    let lifecycle_store =
-        crate::agent_task_lifecycle::AgentTaskLifecycleStore::new(context.path_roots());
-    let command = vec!["homeboy".to_string(), "agent-task".to_string()];
-    record_detached_lab_run_in_store(
-        &lifecycle_store,
-        DetachedLabRunRecord {
-            run_id: "agent-task-late-artifact-mismatch",
-            runner_id: "homeboy-lab",
-            runner_job_id: "job-original",
-            remote_workspace: "/home/lab/agent-task-runs/agent-task-late-artifact-mismatch",
-            remote_command: &command,
-        },
-    )
-    .expect("running proxy");
-    let mut record = reconcile_status_in_store(
-        &lifecycle_store,
-        "agent-task-late-artifact-mismatch",
-        AgentTaskStatusOptions::default(),
-        false,
-    )
-    .expect("status")
-    .record;
-    apply_runner_job_terminal_state(
-        &mut record,
-        homeboy_core::api_jobs::JobStatus::Succeeded,
-        &[],
-    );
-    lifecycle_store
-        .write_record(&record)
-        .expect("terminal record");
-
-    let error = record_detached_lab_run_in_store(
-        &lifecycle_store,
-        DetachedLabRunRecord {
-            run_id: "agent-task-late-artifact-mismatch",
-            runner_id: "different-lab",
-            runner_job_id: "job-artifact-attach",
-            remote_workspace: "/home/lab/agent-task-runs/agent-task-late-artifact-mismatch",
-            remote_command: &command,
-        },
-    )
-    .expect_err("artifact provenance must retain its original runner");
-    assert_eq!(error.code, ErrorCode::ValidationInvalidArgument);
-    assert_eq!(error.details["field"], "lab_handoff");
 }
 
 #[test]
@@ -1468,10 +1414,13 @@ fn terminal_executor_artifacts_are_projected_under_logical_ids() {
         )
         .expect("terminal record")
         .record;
-        assert_eq!(
-            record.metadata["artifact_projection"]["status"], "complete",
+        assert!(
+            matches!(
+                record.terminal_evidence().artifact_projection,
+                Some(crate::agent_task_lifecycle::ArtifactProjection::Complete)
+            ),
             "{:#}",
-            record.metadata
+            record.metadata()
         );
 
         let store = homeboy_core::observation::ObservationStore::open_initialized_in_roots(
@@ -1623,10 +1572,16 @@ fn terminal_executor_artifact_projection_rejects_mismatched_bytes() {
     )
     .expect("terminal record")
     .record;
-    assert_eq!(record.metadata["artifact_projection"]["status"], "failed");
-    assert!(record.metadata["artifact_projection"]["error"]
-        .as_str()
-        .is_some_and(|error| error.contains("does not match")));
+    assert!(matches!(
+        record.terminal_evidence().artifact_projection,
+        Some(crate::agent_task_lifecycle::ArtifactProjection::Failed(_))
+    ));
+    assert!(record
+        .terminal_evidence()
+        .artifact_projection
+        .as_ref()
+        .and_then(|projection| projection.failure())
+        .is_some_and(|failure| failure.error.contains("does not match")));
     let store = homeboy_core::observation::ObservationStore::open_initialized_in_roots(
         &context.path_roots(),
     )
@@ -1684,12 +1639,25 @@ fn controller_leaves_runner_artifact_projection_pending_when_it_cannot_mirror_by
         record_run_aggregate(&submitted.run_id, &plan, &aggregate).expect("controller projection");
 
         let record = reconcile_status(&submitted.run_id).expect("status");
-        assert_eq!(record.metadata["artifact_projection"]["status"], "pending");
-        assert!(record.metadata["artifact_projection"]["error"]
-            .as_str()
-            .is_some_and(|error| !error.is_empty()));
+        assert!(matches!(
+            record.terminal_evidence().artifact_projection,
+            Some(crate::agent_task_lifecycle::ArtifactProjection::Pending(_))
+        ));
+        assert!(record
+            .terminal_evidence()
+            .artifact_projection
+            .as_ref()
+            .and_then(|projection| projection.failure())
+            .is_some_and(|failure| !failure.error.is_empty()));
         assert_eq!(
-            record.metadata["artifact_projection"]["recovery_action"]["command"],
+            record
+                .terminal_evidence()
+                .artifact_projection
+                .as_ref()
+                .and_then(|projection| projection.failure())
+                .expect("recoverable projection")
+                .recovery_action
+                .command,
             format!("homeboy agent-task status {}", submitted.run_id)
         );
         assert!(
@@ -1765,10 +1733,16 @@ fn duplicate_runner_artifact_ids_fail_closed_before_projection() {
         record_run_aggregate(&submitted.run_id, &plan, &aggregate).expect("record aggregate");
 
         let record = reconcile_status(&submitted.run_id).expect("terminal record");
-        assert_eq!(record.metadata["artifact_projection"]["status"], "failed");
-        assert!(record.metadata["artifact_projection"]["error"]
-            .as_str()
-            .is_some_and(|error| error.contains("reuses artifact id 'patch'")));
+        assert!(matches!(
+            record.terminal_evidence().artifact_projection,
+            Some(crate::agent_task_lifecycle::ArtifactProjection::Failed(_))
+        ));
+        assert!(record
+            .terminal_evidence()
+            .artifact_projection
+            .as_ref()
+            .and_then(|projection| projection.failure())
+            .is_some_and(|failure| failure.error.contains("reuses artifact id 'patch'")));
         assert!(
             run_owes_candidate_follow_up_in_store(&test_lifecycle_store(), &submitted.run_id)
                 .expect("duplicate identity retains the runner workspace")
@@ -1833,9 +1807,15 @@ fn corrected_promotion_replaces_gate_failed_latest_proof() {
     let updated = record_promotion_in_store(&lifecycle_store, run_id, corrected.clone())
         .expect("correction recorded");
 
-    let latest: crate::agent_task_promotion::AgentTaskPromotionReport =
-        serde_json::from_value(updated.metadata["cook_delivery"]["artifacts"]["promotion"].clone())
-            .expect("latest promotion is finalization proof");
+    let latest: crate::agent_task_promotion::AgentTaskPromotionReport = serde_json::from_value(
+        updated
+            .cook_delivery()
+            .artifacts()
+            .promotion
+            .clone()
+            .unwrap(),
+    )
+    .expect("latest promotion is finalization proof");
     assert_eq!(
         latest.status,
         crate::agent_task_promotion::AgentTaskPromotionStatus::Applied
@@ -1844,13 +1824,7 @@ fn corrected_promotion_replaces_gate_failed_latest_proof() {
         latest.candidate.as_ref().unwrap().candidate_sha,
         "corrected.patch"
     );
-    assert_eq!(
-        updated.metadata["cook_delivery"]["artifacts"]["promotions"]
-            .as_array()
-            .expect("history")
-            .len(),
-        2
-    );
+    assert_eq!(updated.cook_delivery().artifacts().promotions.len(), 2);
     assert_eq!(updated.state(), RunExecutionState::CandidateRecoverable);
 }
 
@@ -2025,7 +1999,7 @@ fn retry_submits_new_run_from_existing_plan() {
         .submit_plan_with_runtime_admission(&plan, "run-original", |_| Ok(json!({})))
         .expect("submitted");
     let mut source = lifecycle_store.read_record("run-original").expect("source");
-    source.metadata["notification_route"] = json!({
+    source.metadata_for_test()["notification_route"] = json!({
         "transport": "extension",
         "route": "opaque-origin"
     });
@@ -2048,7 +2022,7 @@ fn retry_submits_new_run_from_existing_plan() {
     assert_eq!(record.state(), RunExecutionState::Queued);
     assert_eq!(record.retry_of(), Some("run-original"));
     assert_eq!(
-        record.metadata["notification_route"]["route"],
+        record.metadata()["notification_route"]["route"],
         "opaque-origin"
     );
     assert_eq!(loaded_plan.plan_id, "plan-a");
@@ -2067,7 +2041,7 @@ fn mark_running_reclaims_stale_running_record() {
         .read_record("run-stale-dead-owner")
         .expect("record");
     record.set_state_for_test(RunExecutionState::Running);
-    record.metadata = json!({});
+    *record.metadata_for_test() = json!({});
     record.set_runner_pid_for_test(u32::MAX);
     lifecycle_store
         .write_record(&record)
@@ -2077,7 +2051,7 @@ fn mark_running_reclaims_stale_running_record() {
         mark_running_in_store(&lifecycle_store, "run-stale-dead-owner").expect("reclaimed");
 
     assert_eq!(running.state(), RunExecutionState::Running);
-    assert_eq!(running.metadata["reclaimed_stale_running"], json!(true));
+    assert!(running.runner_phase().reclaimed_stale_running);
     assert_eq!(
         running
             .run_owner(crate::agent_task_lifecycle::RunOwnerRole::Runner)
@@ -2156,58 +2130,6 @@ fn cancel_run_signals_live_running_record() {
     assert!(!homeboy_engine_primitives::command::process_is_running(
         descendant_pid
     ));
-}
-
-/// Older record schemas and malformed typed fields are not migrated: health
-/// reports them as malformed and typed reads exclude them (#15742).
-#[test]
-fn record_health_reports_unsupported_and_malformed_records_as_malformed() {
-    with_isolated_home(|_| {
-        submit_plan(&test_plan(), Some("older-schema-record")).expect("submitted");
-        submit_plan(&test_plan(), Some("malformed-typed-pending")).expect("submitted");
-        // The validated writer refuses a malformed typed handoff, so both
-        // corruptions are planted through the raw injector (#11446).
-        let validation_error = rewrite_record_for_test("malformed-typed-pending", |record| {
-            record.set_lab_handoff(
-                &crate::agent_task_lifecycle::SealedWrite::for_test(),
-                Some(AgentTaskLabHandoff {
-                    state: AgentTaskLabHandoffState::Pending,
-                    runner_id: "homeboy-lab".to_string(),
-                    submission_key: None,
-                    payload_fingerprint: None,
-                    runner_job_id: None,
-                    submitted_at: Some("invalid".to_string()),
-                    acceptance_deadline_at: None,
-                    accepted_at: None,
-                    expired_at: None,
-                }),
-            );
-        })
-        .expect_err("validated test rewrite rejects malformed typed handoff");
-        assert_eq!(validation_error.code, ErrorCode::InternalJsonError);
-
-        inject_raw_record_metadata_for_corruption_test("older-schema-record", |value| {
-            value["agent_task_run"]["schema"] = json!("homeboy/agent-task-run/v0");
-        })
-        .expect("older schema stored");
-        inject_raw_record_metadata_for_corruption_test("malformed-typed-pending", |metadata| {
-            metadata["agent_task_run"]["lab_handoff"] = json!({
-                "state": "pending",
-                "runner_id": "homeboy-lab",
-                "submitted_at": "invalid"
-            });
-        })
-        .expect("raw corruption fixture stored");
-
-        let health = list_records_with_health_in_store(&test_lifecycle_store())
-            .expect("health report")
-            .1;
-        assert_eq!(health.malformed, 2);
-        assert!(health
-            .samples
-            .iter()
-            .all(|sample| sample.reason == AgentTaskRecordHealthReason::MalformedMetadata));
-    });
 }
 
 /// A run that finished with a recoverable candidate is terminal, so
@@ -2457,16 +2379,13 @@ fn live_verification_pending_promotion_heartbeat_is_visible_to_logs_and_status()
             rewrite_record_for_test(run_id, |record| {
                 set_run_state(record, RunExecutionState::Running);
                 crate::agent_task_service::set_cook_delivery_artifact_for_test(
-                    &mut record.metadata,
+                    record.cook_delivery_for_test(),
                     "/promotion",
                     json!({
                         "status": "verification_pending"
                     }),
                 );
-                record.metadata["provider_executions"] = json!([{
-                    "state": "succeeded",
-                    "task_id": "task-a"
-                }]);
+                record.set_provider_execution_for_test(ProviderExecutionState::Succeeded);
                 record.set_runner_pid_for_test(std::process::id());
             })
         }

@@ -29,7 +29,7 @@ pub(super) fn await_dispatch_acceptance_receipt(
     run_id: &str,
     operation_key: &str,
     timeout: std::time::Duration,
-) -> Result<Option<Value>> {
+) -> Result<Option<agent_task_lifecycle::DispatchAcceptanceReceipt>> {
     let _wait = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
         .into_guard("stage.lab.wait_for_acceptance");
     let deadline = std::time::Instant::now() + timeout;
@@ -141,7 +141,7 @@ pub(super) fn durable_transient_pre_execution_failure(
                     }))
         })
         && super::cook_recipe::has_unambiguous_zero_execution(record)
-        && !record.metadata["lab_pre_execution_circuit"].is_object()
+        && record.runner_phase().lab_pre_execution_circuit.is_none()
         // An operator-authorized placement transition already decided how
         // this attempt continues; it is not an automatic replacement.
         && record.execution_placement_transition().is_none()
@@ -285,16 +285,9 @@ pub(super) fn pre_artifact_interruption_phase(
     if runner_reported_success(record) {
         return PreArtifactInterruptionPhase::RunnerResultNotProjected;
     }
-    let executions = record.metadata["provider_executions"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    if executions.is_empty() {
+    if record.provider_executions().is_empty() {
         PreArtifactInterruptionPhase::BeforeProviderStart
-    } else if executions
-        .iter()
-        .any(|execution| execution["state"] == "running")
-    {
+    } else if record.running_provider_execution().is_some() {
         PreArtifactInterruptionPhase::DuringProviderExecution
     } else {
         PreArtifactInterruptionPhase::AfterProviderReturn
@@ -319,15 +312,13 @@ pub(crate) fn intentional_no_change_from_aggregate(
             .flatten()
     })?;
     (outcome.status == crate::agent_task::AgentTaskOutcomeStatus::Succeeded).then_some(())?;
-    (outcome.metadata["intentional_no_change_verified"] == Value::Bool(true)).then_some(())?;
-    let declaration = outcome
-        .outputs
-        .get("provider_run_result")?
-        .get("intentional_no_change")?
-        .clone();
-    serde_json::from_value::<AgentTaskIntentionalNoChange>(declaration)
-        .ok()
-        .filter(|declaration| declaration.schema == "homeboy/intentional-no-change/v1")
+    serde_json::from_value(
+        outcome
+            .metadata
+            .get(crate::agent_task_cook_loop::INTENTIONAL_NO_CHANGE_KEY)?
+            .clone(),
+    )
+    .ok()
 }
 
 pub(super) fn no_change_requires_substantive_candidate(
@@ -346,10 +337,11 @@ pub(super) fn no_change_requires_substantive_candidate(
 pub(super) fn pre_artifact_execution_count(
     record: &agent_task_lifecycle::AgentTaskRunRecord,
 ) -> u32 {
-    record.metadata["provider_executions"]
-        .as_array()
-        .map(|executions| executions.len().try_into().unwrap_or(u32::MAX))
-        .unwrap_or_default()
+    record
+        .provider_executions()
+        .len()
+        .try_into()
+        .unwrap_or(u32::MAX)
 }
 
 pub(super) fn pre_artifact_interruption_report(
@@ -634,10 +626,6 @@ mod tests {
                 daemon_lease_id: None,
                 target_runner_id: None,
                 target_project_id: None,
-                claim_id: None,
-                claimed_by_runner_id: None,
-                claimed_at_ms: None,
-                claim_expires_at_ms: None,
                 artifacts: Vec::new(),
                 runner_job_projection: None,
             },

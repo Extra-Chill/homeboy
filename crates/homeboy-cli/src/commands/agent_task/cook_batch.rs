@@ -1241,12 +1241,10 @@ pub(crate) fn child_run(cook_id: &str) -> Option<Vec<(&'static str, Value)>> {
     let record = child_record(&store, cook_id)?;
     let run = homeboy::agents::agent_task_service::control_plane_run(&record.run_id).ok()?;
     let verdict = crate::commands::cook_verdict::cook_verdict(&run);
-    let delivery =
-        homeboy::agents::agent_task_service::CookDelivery::from_run_metadata(&record.metadata);
+    let delivery = record.cook_delivery().delivery();
     let pr_url = delivery.as_ref().and_then(|delivery| delivery.pr_url());
     let candidate = record
-        .candidate
-        .as_ref()
+        .candidate()
         .map(|candidate| json!(candidate))
         .or_else(|| verdict.candidate.as_ref().map(|state| json!(state)))
         .unwrap_or(Value::Null);
@@ -1352,6 +1350,8 @@ mod tests {
                 run_id: None,
                 failure_fingerprint: None,
                 usage: None,
+                started_at_ms: None,
+                finished_at_ms: None,
             }),
             1,
         );
@@ -1512,6 +1512,8 @@ mod tests {
                     run_id: None,
                     failure_fingerprint: None,
                     usage: None,
+                    started_at_ms: None,
+                    finished_at_ms: None,
                 }),
                 2,
             );
@@ -1699,6 +1701,8 @@ mod tests {
                     run_id: None,
                     failure_fingerprint: None,
                     usage: None,
+                    started_at_ms: None,
+                    finished_at_ms: None,
                 }),
                 2,
             );
@@ -2008,6 +2012,8 @@ mod tests {
                 run_id: None,
                 failure_fingerprint: None,
                 usage: None,
+                started_at_ms: None,
+                finished_at_ms: None,
             }),
             2,
         );
@@ -2129,6 +2135,8 @@ mod tests {
                     run_id: None,
                     failure_fingerprint: None,
                     usage: None,
+                    started_at_ms: None,
+                    finished_at_ms: None,
                 }),
                 1,
             );
@@ -2232,6 +2240,8 @@ mod tests {
                         run_id: Some(cook),
                         failure_fingerprint: None,
                         usage: None,
+                        started_at_ms: None,
+                        finished_at_ms: None,
                     }),
                     1,
                 );

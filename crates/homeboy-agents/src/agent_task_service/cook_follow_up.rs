@@ -64,7 +64,7 @@ pub(super) fn cook_remediation_same_provider(
     promotion: &AgentTaskPromotionReport,
     aggregate: &crate::agent_task_schedule::AgentTaskAggregate,
     plan: &AgentTaskPlan,
-    durable_provider_executions: Option<&Value>,
+    durable_provider_executions: &[ProviderExecutionEntry],
     follow_up: &crate::agent_task::AgentTaskExecutor,
 ) -> Option<bool> {
     // A gate result authenticates the durable candidate and identifies this as
@@ -94,7 +94,7 @@ pub(crate) fn no_change_rotation_route(
     promotion: &AgentTaskPromotionReport,
     plan: &AgentTaskPlan,
     aggregate: &crate::agent_task_schedule::AgentTaskAggregate,
-    durable_provider_executions: Option<&Value>,
+    durable_provider_executions: &[ProviderExecutionEntry],
 ) -> Option<(AgentTaskProviderRotationPolicy, usize)> {
     let source = plan.tasks.first()?;
     let policy =
@@ -373,18 +373,9 @@ pub(crate) fn dispatch_cook_follow_up(
         let durable_provider_executions = lifecycle_store
             .read_record(source_run_id)
             .ok()
-            .and_then(|record| record.metadata.get("provider_executions").cloned())
-            .filter(|executions| {
-                executions
-                    .as_array()
-                    .is_some_and(|executions| !executions.is_empty())
-            });
-        no_change_rotation_route(
-            promotion,
-            plan,
-            aggregate,
-            durable_provider_executions.as_ref(),
-        )
+            .map(|record| record.provider_executions().to_vec())
+            .unwrap_or_default();
+        no_change_rotation_route(promotion, plan, aggregate, &durable_provider_executions)
     })
     .flatten();
     if let Some((policy, entry_index)) = no_change_rotation.as_ref() {
@@ -532,12 +523,8 @@ pub(crate) fn dispatch_cook_follow_up(
     let durable_provider_executions = lifecycle_store
         .read_record(source_run_id)
         .ok()
-        .and_then(|record| record.metadata.get("provider_executions").cloned())
-        .filter(|executions| {
-            executions
-                .as_array()
-                .is_some_and(|executions| !executions.is_empty())
-        });
+        .map(|record| record.provider_executions().to_vec())
+        .unwrap_or_default();
     let mut reserved_no_change_rotation = None;
     let same_provider = if no_change_rotation.is_some() {
         // When the rotation budget is spent, restore the unrotated request and
@@ -555,7 +542,7 @@ pub(crate) fn dispatch_cook_follow_up(
                     promotion,
                     aggregate,
                     plan,
-                    durable_provider_executions.as_ref(),
+                    &durable_provider_executions,
                     &follow_up_request.executor,
                 )
             }
@@ -580,7 +567,7 @@ pub(crate) fn dispatch_cook_follow_up(
                     promotion,
                     aggregate,
                     plan,
-                    durable_provider_executions.as_ref(),
+                    &durable_provider_executions,
                     &follow_up_request.executor,
                 )
             })
@@ -735,17 +722,14 @@ pub(super) fn dispatch_bound_cook_follow_up(
             .get("worktree_path")
             .and_then(Value::as_str)
             .map(std::path::PathBuf::from);
-        let gate_guided_evidence = match gate_guided_workspace {
-            Some(workspace) => {
-                super::cook_attempt_workspace::prepare_gate_guided_attempt_workspace(
-                    &recipe,
-                    &follow_up_plan.tasks[0],
-                    &workspace,
-                    &next_run_id,
-                )?
-            }
-            None => None,
-        };
+        if let Some(workspace) = gate_guided_workspace {
+            super::cook_attempt_workspace::prepare_gate_guided_attempt_workspace(
+                &recipe,
+                &follow_up_plan.tasks[0],
+                &workspace,
+                &next_run_id,
+            )?;
+        }
         let baseline = materialize_follow_up_baseline_in_root(
             promotion,
             &lifecycle_store.artifact_root(),
@@ -761,12 +745,6 @@ pub(super) fn dispatch_bound_cook_follow_up(
         bind_dispatch_workspace_attestations(&mut follow_up_plan)?;
         ensure_cook_attempt_admitted(lifecycle_store, cook_id)?;
         lifecycle_store.submit_plan_with_current_runtime(&follow_up_plan, &next_run_id)?;
-        if let Some(evidence) = gate_guided_evidence {
-            let _ = lifecycle_store.mutate_record(&next_run_id, |record| {
-                record.metadata["gate_guided_attempt_workspace"] = evidence.clone();
-                true
-            });
-        }
         lifecycle_store.record_cook_attempt(cook_id, next_attempt, &next_run_id)?;
         if budget_scope == CookFollowUpBudgetScope::CandidateAdoptionReview {
             lifecycle_store
@@ -924,7 +902,7 @@ pub(super) fn adopted_attempt_is_ready_for_cook_continuation(
     else {
         return Ok(None);
     };
-    let Some(adoption) = record.candidate_adoption.as_ref() else {
+    let Some(adoption) = record.candidate_adoption() else {
         return Ok(None);
     };
     if adoption.state != "completed" {

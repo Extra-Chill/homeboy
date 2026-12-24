@@ -11,6 +11,7 @@ pub(crate) mod work;
 use behind::BehindLanding;
 use clap::Args;
 use homeboy::agents::agent_task_lifecycle::{CookRunPhase, CookRunState};
+use homeboy::agents::agent_task_service::CookDeliveryRecord;
 use homeboy::core::{Error, Result};
 use observations::{base_check_passed, observation_failures};
 use repair::{repair, Repair};
@@ -98,15 +99,13 @@ fn invalid_child(message: &str) -> Error {
 }
 
 fn gh(args: &[&str]) -> Result<String> {
-    let output = homeboy_core::git::GhClient::for_host("github.com")
-        .output(args)
-        .map_err(|e| Error::internal_io(e.to_string(), None))?;
-    if !output.status.success() {
-        return Err(Error::internal_unexpected(
-            String::from_utf8_lossy(&output.stderr).into_owned(),
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    let args = args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+    homeboy_core::git::GhClient::for_host("github.com").run(&args)
+}
+/// Whether a later identical attempt can succeed: the failure says nothing
+/// about the PR. The GitHub client classifies its own errors.
+fn is_transient(error: &Error) -> bool {
+    error.retryable == Some(true)
 }
 fn gh_json(args: &[&str]) -> Result<Value> {
     serde_json::from_str(&gh(args)?).map_err(|e| Error::internal_unexpected(e.to_string()))
@@ -132,12 +131,58 @@ struct Child {
 }
 impl Child {
     fn count(&self, action: &str) -> usize {
-        self.events.iter().filter(|e| e["action"] == action).count()
+        self.taken(action).len()
+    }
+    /// The recorded `action` events, without those later marked `unconfirmed`.
+    fn taken(&self, action: &str) -> Vec<&Value> {
+        let mut taken = Vec::new();
+        for event in &self.events {
+            if event["action"] == action {
+                taken.push(event);
+            } else if event["action"] == "unconfirmed" && event["detail"]["action"] == action {
+                taken.pop();
+            }
+        }
+        taken
+    }
+    /// Record an action, then write it to GitHub. When GitHub becomes
+    /// unreachable the write may or may not have landed, so the action is
+    /// marked `unconfirmed`: it spends no budget, and the next poll decides
+    /// again from the PR's state.
+    fn perform(
+        &mut self,
+        action: &str,
+        detail: Value,
+        write: impl FnOnce(&Self) -> Result<()>,
+    ) -> Result<()> {
+        self.record(action, detail)?;
+        let result = write(self);
+        if let Some(error) = result.as_ref().err().filter(|e| is_transient(e)) {
+            self.record(
+                "unconfirmed",
+                json!({"action": action, "reason": error.message}),
+            )?;
+        }
+        result
     }
     /// Attempts to give the PR a new head: ship's base updates and repair
     /// retries that ended without publishing. Both spend `--max-updates`.
     fn updates_spent(&self) -> usize {
         self.count("update") + self.count("retry_failed")
+    }
+    /// Whether the last base update already tried to fix the failing check
+    /// `name`, and `sha` is a head published since. An `unconfirmed` update
+    /// counts here: the new head shows that it landed.
+    fn failed_before_update(&self, name: &str, sha: &str) -> bool {
+        self.events
+            .iter()
+            .rfind(|e| e["action"] == "update")
+            .is_some_and(|e| {
+                e["detail"]["sha"] != sha
+                    && e["detail"]["checks"]
+                        .as_array()
+                        .is_some_and(|checks| checks.iter().any(|check| check == name))
+            })
     }
     /// Whether the bound run is a repair retry this child rebound onto.
     fn bound_to_retry(&self) -> bool {
@@ -225,7 +270,19 @@ fn observed_state(event: &Value) -> (&'static str, String) {
     }
 }
 
+/// The child whose turn it is in an ordered queue.
+fn queue_front(children: &[Child]) -> Option<usize> {
+    children
+        .iter()
+        .position(|c| !c.merged && c.reason.is_none())
+}
+
 pub(crate) fn land(args: ShipArgs) -> CmdResult<Value> {
+    land_with(args, std::thread::sleep)
+}
+
+/// Land with `wait` holding ship between two observations of GitHub.
+fn land_with(args: ShipArgs, mut wait: impl FnMut(Duration)) -> CmdResult<Value> {
     let inputs = match &args.batch {
         Some(instance) => {
             let client = homeboy::core::daemon::LocalControllerJobClient::connect()?;
@@ -250,7 +307,7 @@ pub(crate) fn land(args: ShipArgs) -> CmdResult<Value> {
         }
         let record = homeboy::agents::agent_task_lifecycle::exact_record(&selection.run_id)?;
         let events: Vec<Value> = record
-            .landing_events
+            .landing_events()
             .iter()
             .map(|e| &e.event)
             .filter(|e| e["pr"] == url)
@@ -284,9 +341,7 @@ pub(crate) fn land(args: ShipArgs) -> CmdResult<Value> {
         // Fix the rank for this whole sweep. Once that PR merges, give every
         // remaining child a chance to observe the new base before promoting
         // another child on the next sweep.
-        let first = children
-            .iter()
-            .position(|c| !c.merged && c.reason.is_none());
+        let first = queue_front(&children);
         for (index, child) in children.iter_mut().enumerate() {
             if Instant::now() >= deadline {
                 break;
@@ -303,12 +358,12 @@ pub(crate) fn land(args: ShipArgs) -> CmdResult<Value> {
                 }
             }
             let (state, reason) = child.state();
-            let wait = (state == "waiting").then(|| reason.unwrap_or_default().to_string());
-            if wait != announced[index] {
-                if let Some(reason) = &wait {
+            let waiting = (state == "waiting").then(|| reason.unwrap_or_default().to_string());
+            if waiting != announced[index] {
+                if let Some(reason) = &waiting {
                     eprintln!("ship: {} waiting: {reason}", child.url);
                 }
-                announced[index] = wait;
+                announced[index] = waiting;
             }
         }
         if children.iter().all(|c| c.merged || c.reason.is_some()) {
@@ -324,7 +379,13 @@ pub(crate) fn land(args: ShipArgs) -> CmdResult<Value> {
             }
             break;
         }
-        std::thread::sleep(
+        // The first child was read back as merged, or was skipped as blocked, so
+        // the next child's turn starts now, with its own fresh reads. A merge
+        // that was only requested leaves the queue as it was and waits below.
+        if args.ordered && queue_front(&children) != first {
+            continue;
+        }
+        wait(
             Duration::from_secs(args.poll_seconds.max(1))
                 .min(deadline.saturating_duration_since(Instant::now())),
         );
@@ -408,7 +469,18 @@ fn batch_result(children: &[Child], flakes: Vec<Value>) -> Value {
         "flake_ledger": flakes, "failure": failure})
 }
 
+/// Observe the PR once and take its next step. An error is a real block; a
+/// transient failure is a wait that the next poll retries.
 fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usize) -> Result<()> {
+    match step(child, args, may_merge, max_updates) {
+        Err(error) if is_transient(&error) => {
+            child.record("waiting", json!({"reason": error.message}))
+        }
+        result => result,
+    }
+}
+
+fn step(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usize) -> Result<()> {
     let pr = gh_json(&[
         "pr",
         "view",
@@ -453,7 +525,7 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
             };
         }
     }
-    let pushed = pushed_publication_sha(&record.metadata);
+    let pushed = pushed_publication_sha(record.cook_delivery());
     if pushed != Some(sha) {
         let state = CookRunState::of(&record);
         // Provider execution can finish before its live controller publishes.
@@ -466,7 +538,7 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
     }
     let publication = pushed
         .map(str::to_string)
-        .or_else(|| gated_candidate_sha(&record.metadata))
+        .or_else(|| gated_candidate_sha(record.cook_delivery()))
         .ok_or_else(|| {
             Error::internal_unexpected(
                 "Cook has no verified pushed publication SHA or gated candidate",
@@ -490,22 +562,42 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
     if pr["mergeStateStatus"] == "DIRTY" {
         return repair(child, args, sha, Repair::conflicts("Landing found merge conflicts. Rebase onto the PR base, repair conflicts, rerun gates and update this same PR."));
     }
-    let checks = pr["statusCheckRollup"]
+    let mut checks = pr["statusCheckRollup"]
         .as_array()
         .map(|rollup| homeboy_core::git::latest_checks(rollup))
         .ok_or_else(|| Error::internal_unexpected("missing check rollup"))?;
+    // GitHub lists a job with `needs:` only once the jobs before it finish, so
+    // finished checks can belong to a workflow that has more jobs to come. Ask
+    // for its runs only when the listed checks alone would let ship act.
+    let listed_checks_decide = if checks.iter().any(pending) {
+        false
+    } else if checks.iter().all(green) {
+        may_merge && checks_green(&checks, &args.required_checks)
+    } else {
+        behind || missing_checks(&checks, &args.required_checks).is_empty()
+    };
+    if listed_checks_decide {
+        checks.extend(unfinished_runs(&child.repo, sha)?);
+    }
+    // The base may hold the fix for a failed check, so a behind head gets one
+    // update per failing check. A check that fails again after it is repaired
+    // like one on an up-to-date head: the repair attempt starts from the live
+    // PR head, so it keeps the base merge however far the base moved since.
+    let to_repair = checks
+        .iter()
+        .filter(|c| !green(c) && (!behind || child.failed_before_update(check_name(c), sha)))
+        .collect::<Vec<_>>();
     // Replacing a head restarts its CI, so a behind head is left alone (`None`)
     // until its checks finish, and while a green one waits for its turn; the
-    // waits below name the reason. A failed head updates, since the base may
-    // hold the fix. A green head whose turn it is may merge behind its base
-    // only when protection allows it, the merge is clean and the base touched
-    // none of its files.
+    // waits below name the reason. A green head whose turn it is may merge
+    // behind its base only when protection allows it, the merge is clean and
+    // the base touched none of its files.
     let decision = if !behind || checks.iter().any(pending) {
         None
     } else if !checks.iter().all(green) {
-        Some(BehindLanding::Update(
-            "a check failed and the head is behind its base".into(),
-        ))
+        to_repair
+            .is_empty()
+            .then(|| BehindLanding::Update("a check failed and the head is behind its base".into()))
     } else if may_merge && checks_green(&checks, &args.required_checks) {
         let branch = pr["baseRefName"].as_str().unwrap_or_default();
         Some(behind::decide(
@@ -519,11 +611,11 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
         return repair(child, args, sha, Repair::conflicts("Landing found merge conflicts with the moved base. Rebase onto the PR base, repair conflicts, rerun gates and update this same PR."));
     }
     if let Some(BehindLanding::Update(reason)) = decision {
-        if child.events.iter().any(|event| {
-            event["action"] == "update"
-                && event["detail"]["sha"] == sha
-                && event["detail"]["base"] == base
-        }) {
+        if child
+            .taken("update")
+            .iter()
+            .any(|event| event["detail"]["sha"] == sha && event["detail"]["base"] == base)
+        {
             return child.record(
                 "waiting",
                 json!({"reason": "base update requested; awaiting new head", "sha": sha}),
@@ -534,12 +626,12 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
                 "stale_base: head {sha} is behind base {base} and the base update budget is exhausted"
             )));
         }
-        child.record(
+        return child.perform(
             "update",
-            json!({"sha": sha, "base": base, "reason": reason}),
-        )?;
-        gh(&["pr", "update-branch", &child.url])?;
-        return Ok(());
+            json!({"sha": sha, "base": base, "reason": reason,
+                "checks": sorted_names(checks.iter().filter(|c| !green(c)))}),
+            |child| gh(&["pr", "update-branch", &child.url]).map(drop),
+        );
     }
     if checks.is_empty() || checks.iter().any(pending) {
         let names = sorted_names(checks.iter().filter(|c| pending(c)));
@@ -553,13 +645,7 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
             json!({"reason": reason, "checks": names, "sha": sha}),
         );
     }
-    let missing = args
-        .required_checks
-        .iter()
-        .filter(|required| !checks.iter().any(|c| check_name(c) == *required))
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(", ");
+    let missing = missing_checks(&checks, &args.required_checks).join(", ");
     if !missing.is_empty() {
         return child.record(
             "waiting",
@@ -571,26 +657,29 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
             return child.record("waiting", json!({"reason": "checks green; awaiting earlier children in the ordered queue", "sha": sha}));
         }
         if pr["isDraft"] == true {
-            child.record("ready", json!({"sha": sha}))?;
-            gh(&["pr", "ready", &child.url])?;
+            child.perform("ready", json!({"sha": sha}), |child| {
+                gh(&["pr", "ready", &child.url]).map(drop)
+            })?;
         }
-        child.record(
+        child.perform(
             "merge",
             json!({"sha": sha, "method": args.method, "admin": args.admin, "behind_base": behind.then_some(base)}),
+            |child| {
+                let method = format!("--{}", args.method);
+                let mut flags = vec![
+                    "pr",
+                    "merge",
+                    &child.url,
+                    &method,
+                    "--match-head-commit",
+                    sha,
+                ];
+                if args.admin {
+                    flags.push("--admin");
+                }
+                gh(&flags).map(drop)
+            },
         )?;
-        let method = format!("--{}", args.method);
-        let mut flags = vec![
-            "pr",
-            "merge",
-            &child.url,
-            &method,
-            "--match-head-commit",
-            sha,
-        ];
-        if args.admin {
-            flags.push("--admin");
-        }
-        gh(&flags)?;
         // `gh --delete-branch` also deletes the local branch and fails when a
         // worktree holds it, after the merge already happened. Delete only the
         // remote head; the next poll reads the merged state from GitHub.
@@ -614,7 +703,7 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
         .ok_or_else(|| Error::internal_unexpected("PR has no base branch"))?;
     let base = gh_json(&["api", &base_check_runs_endpoint(&child.repo, base_branch)])?;
     let mut failures = Vec::new();
-    for check in checks.iter().filter(|c| !green(c)) {
+    for check in to_repair {
         let run = runs["check_runs"]
             .as_array()
             .into_iter()
@@ -622,13 +711,13 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
             .find(|r| is_run_of(r, check));
         let check_repair = |lead: &str| Repair::check(&child.repo, check, run, lead);
         let Some(run) = run else {
-            let repair_request = check_repair("Landing check failed. Diagnose and repair it.");
+            let repair_request = check_repair("Landing check failed. Diagnose and repair it.")?;
             return repair(child, args, sha, repair_request);
         };
         if !base_check_passed(&base, check_name(check)) {
             let repair_request = check_repair(&format!(
                 "Landing check failed and has no successful baseline on {base_branch}."
-            ));
+            ))?;
             return repair(child, args, sha, repair_request);
         }
         let run_id = run["details_url"]
@@ -638,7 +727,7 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
             .filter(|s| s.parse::<u64>().is_ok());
         let Some(run_id) = run_id else {
             let repair_request =
-                check_repair("Failed check cannot be rerun automatically; diagnose and repair.");
+                check_repair("Failed check cannot be rerun automatically; diagnose and repair.")?;
             return repair(child, args, sha, repair_request);
         };
         let evidence = observation_failures(&child.repo, run_id, sha, check_name(check), &changed);
@@ -646,10 +735,11 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
             Ok(tests) if !tests.is_empty() => {
                 failures.extend(tests.into_iter().map(|test| (test, run_id.to_string())));
             }
+            Err(error) if is_transient(&error) => return Err(error),
             other => {
                 let repair_request = check_repair(&format!(
                     "Landing failed check lacks untouched-test evidence: {other:?}."
-                ));
+                ))?;
                 return repair(child, args, sha, repair_request);
             }
         }
@@ -657,8 +747,9 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
     // A failed run is acted on once per observed check set, not once per poll.
     let fingerprint = serde_json::to_string(&checks).unwrap_or_default();
     if child
-        .events
-        .iter()
+        .taken("rerun")
+        .into_iter()
+        .chain(child.taken("flake"))
         .any(|e| e["detail"]["fingerprint"] == fingerprint)
     {
         let names = sorted_names(checks.iter().filter(|c| !green(c)));
@@ -672,22 +763,28 @@ fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usi
         );
     }
     let failures = failures.into_iter().collect::<BTreeSet<_>>();
+    let may_rerun = child.count("rerun") < args.max_reruns;
+    if may_rerun {
+        let runs = failures.iter().map(|(_, run)| run).collect::<BTreeSet<_>>();
+        child.perform(
+            "rerun",
+            json!({"sha": sha, "fingerprint": fingerprint}),
+            |child| {
+                runs.into_iter().try_for_each(|run| {
+                    gh(&["run", "rerun", run, "--failed", "--repo", &child.repo]).map(drop)
+                })
+            },
+        )?;
+    }
+    // Recorded after the rerun, so a rerun GitHub never confirmed leaves this
+    // check set open for the next poll.
     for (test, _) in &failures {
         child.record(
             "flake",
             json!({"test": test, "sha": sha, "fingerprint": fingerprint}),
         )?;
     }
-    if child.count("rerun") < args.max_reruns {
-        child.record("rerun", json!({"sha": sha, "fingerprint": fingerprint}))?;
-        for run in failures
-            .into_iter()
-            .map(|(_, run)| run)
-            .collect::<BTreeSet<_>>()
-        {
-            gh(&["run", "rerun", &run, "--failed", "--repo", &child.repo])?;
-        }
-    } else {
+    if !may_rerun {
         let tests = failures
             .into_iter()
             .map(|(test, _)| test)
@@ -727,8 +824,8 @@ fn compare_base(repo: &str, pr: &Value, head: &str) -> Result<(String, bool)> {
 }
 
 /// The explicit post-push identity (older receipts retain the remote read-back).
-fn pushed_publication_sha(metadata: &Value) -> Option<&str> {
-    let proof = &metadata["cook_delivery"]["artifacts"]["finalization"]["publication_proof"];
+fn pushed_publication_sha(delivery: &CookDeliveryRecord) -> Option<&str> {
+    let proof = &delivery.artifacts().finalization.as_ref()?["publication_proof"];
     [
         "/publication_sha",
         "/git_tracking/verified_remote_sha",
@@ -745,8 +842,9 @@ fn pushed_publication_sha(metadata: &Value) -> Option<&str> {
 
 /// An operator-published Cook has no push proof; once settled, its gated
 /// candidate is the publication identity.
-fn gated_candidate_sha(metadata: &Value) -> Option<String> {
-    homeboy::agents::agent_task_service::CookDelivery::from_run_metadata(metadata)?
+fn gated_candidate_sha(delivery: &CookDeliveryRecord) -> Option<String> {
+    delivery
+        .delivery()?
         .gated_candidate_sha()
         .map(str::to_string)
 }
@@ -828,11 +926,33 @@ fn validate_head_with(
 
 /// Every check is green and every required check is present.
 fn checks_green(checks: &[Value], required: &[String]) -> bool {
-    !checks.is_empty()
-        && checks.iter().all(green)
-        && required
-            .iter()
-            .all(|name| checks.iter().any(|c| check_name(c) == name))
+    !checks.is_empty() && checks.iter().all(green) && missing_checks(checks, required).is_empty()
+}
+/// Required checks the head does not list.
+fn missing_checks<'a>(checks: &[Value], required: &'a [String]) -> Vec<&'a str> {
+    required
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !checks.iter().any(|c| check_name(c) == *name))
+        .collect()
+}
+/// The head's unfinished workflow runs, each as a pending check. An idle check
+/// suite is not a workflow run, so an app that never reports holds nothing.
+fn unfinished_runs(repo: &str, sha: &str) -> Result<Vec<Value>> {
+    let runs = gh_json(&[
+        "api",
+        &format!("repos/{repo}/actions/runs?head_sha={sha}&per_page=100"),
+    ])?;
+    Ok(runs["workflow_runs"]
+        .as_array()
+        .ok_or_else(|| Error::internal_unexpected("missing workflow runs"))?
+        .iter()
+        .filter(|run| run["status"] != "completed")
+        .map(|run| {
+            let workflow = run["name"].as_str().unwrap_or("run");
+            json!({"name": format!("workflow {workflow}"), "status": "IN_PROGRESS"})
+        })
+        .collect())
 }
 fn check_name(c: &Value) -> &str {
     c["name"]
@@ -940,11 +1060,11 @@ esac
                 lifecycle::record_cook_attempt_in_store(&store, "cook", attempt, run).unwrap();
                 lifecycle::rewrite_record_for_test(run, |record| {
                     let mut delivery = gated_cook(json!({"publication_sha": sha}));
-                    delivery["cook_delivery"]["delivery"]["publication"] = json!({
+                    delivery["delivery"]["publication"] = json!({
                         "status": "published", "published": true, "draft": false,
                         "pr_url": "https://github.com/o/r/pull/1",
                     });
-                    record.metadata["cook_delivery"] = delivery["cook_delivery"].take();
+                    record.set_cook_delivery_for_test(delivery);
                 })
                 .unwrap();
             }
@@ -974,8 +1094,8 @@ esac
                 if allowed {
                     result.unwrap();
                     assert_eq!(child.run, "new-run");
-                    let event =
-                        &lifecycle::exact_record("new-run").unwrap().landing_events[0].event;
+                    let record = lifecycle::exact_record("new-run").unwrap();
+                    let event = &record.landing_events()[0].event;
                     assert_eq!(event["action"], "rebound");
                     assert_eq!(
                         event["detail"],
@@ -1076,8 +1196,7 @@ esac
 
     /// A Cook's delivery record whose gates passed on candidate `cand`.
     pub(super) fn gated_cook(proof: Value) -> Value {
-        json!({"cook_delivery": {
-            "schema": homeboy::agents::agent_task_service::COOK_DELIVERY_SCHEMA,
+        json!({
             "delivery": {
                 "state": "verified",
                 "candidate": {
@@ -1088,14 +1207,16 @@ esac
                 "gates": [{"state": "succeeded"}]
             },
             "artifacts": {"finalization": {"publication_proof": proof}}
-        }})
+        })
     }
 
     #[test]
     fn pr_head_must_be_the_cook_publication_or_its_gated_candidate() {
+        let recorded =
+            |proof| -> CookDeliveryRecord { serde_json::from_value(gated_cook(proof)).unwrap() };
         let pushed =
-            gated_cook(json!({"binding": {"candidate_sha": "cand", "remote_sha": "pushed"}}));
-        let operator_published = gated_cook(Value::Null);
+            recorded(json!({"binding": {"candidate_sha": "cand", "remote_sha": "pushed"}}));
+        let operator_published = recorded(Value::Null);
         assert_eq!(pushed_publication_sha(&pushed), Some("pushed"));
         assert_eq!(pushed_publication_sha(&operator_published), None);
         assert_eq!(

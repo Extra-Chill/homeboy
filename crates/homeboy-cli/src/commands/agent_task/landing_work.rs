@@ -107,7 +107,7 @@ fn bind(request: &Value, record: &lifecycle::AgentTaskRunRecord) -> Result<Child
     let inputs = [pr.to_string()];
     let (_, _, repo) = parse_children(&inputs)?.remove(0);
     let events: Vec<_> = record
-        .landing_events
+        .landing_events()
         .iter()
         .filter(|e| e.event["pr"] == pr)
         .map(|e| e.event.clone())
@@ -159,14 +159,14 @@ fn poll(checkpoint: Value) -> Result<WorkJobStep> {
         let prior = lifecycle::exact_record(&attempt.run_id)?;
         history.extend(
             prior
-                .landing_events
-                .into_iter()
-                .map(|entry| entry.event)
+                .landing_events()
+                .iter()
+                .map(|entry| entry.event.clone())
                 .filter(|event| {
                     event["pr"] == child.url
                         && matches!(
                             event["action"].as_str(),
-                            Some("repair" | "update" | "rerun" | "retry_failed")
+                            Some("repair" | "update" | "rerun" | "retry_failed" | "unconfirmed")
                         )
                 }),
         );
@@ -251,10 +251,8 @@ fn notify(
     state: &str,
     reason: Option<&str>,
 ) -> Value {
-    use homeboy::core::{
-        notification_route::NotificationRoute, notify::NotifyEvent, notify_outbox,
-    };
-    let route = NotificationRoute::from_metadata(&record.metadata);
+    use homeboy::core::{notify::NotifyEvent, notify_outbox};
+    let route = record.notification_route();
     let mut event = NotifyEvent::run_completed_with_route(
         child.ship_intent.as_deref().unwrap_or(&record.run_id),
         state,

@@ -93,14 +93,18 @@ fn resolve_cook_admission(
         .read_record(&options.identity.initial_run_id)
         .ok()
         .is_some_and(|record| {
-            super::CookDelivery::from_run_metadata(&record.metadata)
+            record
+                .cook_delivery()
+                .delivery()
                 .is_some_and(|delivery| delivery.awaits_verification())
         });
     let persisted_finalization = lifecycle_store
         .read_record(&options.identity.initial_run_id)
         .ok()
         .is_some_and(|record| {
-            super::CookDelivery::from_run_metadata(&record.metadata)
+            record
+                .cook_delivery()
+                .delivery()
                 .is_some_and(|delivery| delivery.has_publication_receipt())
         });
     // The durable reconstruction boundary must exist before an external provider
@@ -515,31 +519,19 @@ fn admit_cook_spine(
             error.details["cook_materialized_by_invocation"] = materialized_by_invocation.into();
             error
         })?;
-        if let Some(workspace_base) = workspace_base {
-            match workspace_base {
-                CookWorkspaceBaseValidation::Snapshot(snapshot) => {
-                    lifecycle_store.advance_cook_workspace(
-                        &options.identity.initial_run_id,
-                        |binding| {
-                            binding.base_snapshot = Some(snapshot.clone());
-                        },
-                    )?;
-                }
-                CookWorkspaceBaseValidation::Convergence(evidence) => {
-                    record_cook_workspace_base_convergence(
-                        lifecycle_store,
-                        &options.identity.initial_run_id,
-                        evidence,
-                    )?;
-                }
-            }
+        if let Some(snapshot) = workspace_base {
+            lifecycle_store.advance_cook_workspace(
+                &options.identity.initial_run_id,
+                |binding| {
+                    binding.base_snapshot = Some(snapshot.clone());
+                },
+            )?;
         }
     }
     validate_cook_candidate_group(&options.identity.initial_plan)?;
     // Surface disk pressure in orchestration terms BEFORE the byte reserve:
-    // an advisory below the reserve is recorded on the run, and an exhausted
-    // filesystem refuses admission here with measured, attributed evidence
-    // rather than leaving an unrelated build to fail opaque on the reserve.
+    // an exhausted filesystem refuses admission here with measured, attributed
+    // evidence rather than leaving an unrelated build to fail opaque on it.
     let disk_pressure = run_cook_startup_phase(
         lifecycle_store,
         durable_observer,
@@ -548,14 +540,7 @@ fn admit_cook_spine(
         "workspace_disk_pressure",
         || preflight_cook_materialization_capacity(lifecycle_store),
     )?;
-    if !disk_pressure.is_exhausted() {
-        record_cook_disk_pressure_advisory(
-            lifecycle_store,
-            &options.identity.initial_run_id,
-            &disk_pressure,
-        )?;
-    } else if let Some(error) = disk_pressure.error() {
-        let mut error = error;
+    if let Some(mut error) = disk_pressure.error() {
         error.details["cook_disk_pressure_preflight"] = serde_json::json!({
             "subject": disk_pressure.subject,
             "path": disk_pressure.path,
@@ -641,11 +626,7 @@ fn admit_cook_spine(
                             let phase = lookup_lifecycle_store
                                 .read_record(&lookup_run_id)
                                 .ok()
-                                .and_then(|record| {
-                                    record.metadata["cook_progress"]["phase"]
-                                        .as_str()
-                                        .map(str::to_string)
-                                })
+                                .and_then(|record| record.cook_progress_phase().map(str::to_string))
                                 .filter(|phase| {
                                     matches!(
                                         phase.as_str(),
@@ -761,13 +742,15 @@ fn admit_cook_spine(
             )));
         }
     }
-    record_active_cook_worktree_warning(lifecycle_store, &options)?;
     if let Some(warning) = options.gates.lint_overlap_warning() {
-        lifecycle_store.record_metadata_value(
-            &options.identity.initial_run_id,
-            "cook_gate_overlap_warning",
-            serde_json::json!({"policy": "warn", "message": warning}),
-        )?;
+        lifecycle_store.mutate_record(&options.identity.initial_run_id, |record| {
+            record.annotate(
+                agent_task_lifecycle::RunAnnotation::CookGateOverlapWarning,
+                serde_json::json!({"policy": "warn", "message": warning}),
+            );
+            record.updated_at = Some(agent_task_lifecycle::now_timestamp());
+            true
+        })?;
         eprintln!("Cook gate admission warning: {warning}");
     }
     // Admission through the first dispatch observes each runner identity once.
@@ -1360,7 +1343,7 @@ pub(super) fn run_cook_spine(
                 let repair_snapshot =
                     super::cook_attempt_workspace::delivery_repair_snapshot(&record, &plan)?;
                 let workspace_base = if let Some(snapshot) = repair_snapshot {
-                    Some(CookWorkspaceBaseValidation::Snapshot(snapshot))
+                    Some(snapshot)
                 } else if options.provider_transport.attempt_dispatcher.is_none()
                     || options.workspace.source_worktree_path.is_some()
                 {
@@ -1374,15 +1357,7 @@ pub(super) fn run_cook_spine(
                 } else {
                     None
                 };
-                let base_snapshot = match workspace_base {
-                    Some(CookWorkspaceBaseValidation::Snapshot(snapshot)) => Some(snapshot),
-                    Some(CookWorkspaceBaseValidation::Convergence(evidence)) => {
-                        record_cook_workspace_base_convergence(lifecycle_store, &run_id, evidence)?;
-                        None
-                    }
-                    None => None,
-                }
-                .or_else(|| {
+                let base_snapshot = workspace_base.or_else(|| {
                     record
                         .cook_workspace_binding()
                         .and_then(|binding| binding.base_snapshot.clone())
@@ -1542,11 +1517,7 @@ pub(super) fn run_cook_spine(
                 failed_dispatch_plan = Some(dispatch_plan.clone());
                 drop(preparation);
                 if let Some(dispatcher) = &options.provider_transport.attempt_dispatcher {
-                    admit_explicit_cook_workspace_before_provider(
-                        lifecycle_store,
-                        &options,
-                        &run_id,
-                    )?;
+                    admit_explicit_cook_workspace_before_provider(lifecycle_store, &options)?;
                     let dispatched = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
                         .time("cook.dispatch_provider", || {
                             super::cook_task_pr::recheck_cook_task_pr(&dispatch_plan)?;
@@ -1580,11 +1551,7 @@ pub(super) fn run_cook_spine(
                     }
                     dispatched
                 } else {
-                    admit_explicit_cook_workspace_before_provider(
-                        lifecycle_store,
-                        &options,
-                        &run_id,
-                    )?;
+                    admit_explicit_cook_workspace_before_provider(lifecycle_store, &options)?;
                     // Host-level admission for this local attempt only. The
                     // slot is held while the provider runs and released when
                     // this dispatch scope ends.
@@ -2396,7 +2363,7 @@ fn observe_cook_attempt(
         )));
     };
     validate_cook_candidate_group(&plan)?;
-    if let Some(finalization) = super::recorded_finalization_receipt(&record.metadata)
+    if let Some(finalization) = super::recorded_finalization_receipt(record.cook_delivery())
         .filter(|finalization| !finalization.is_null())
         .cloned()
     {
@@ -2509,7 +2476,9 @@ fn observe_cook_attempt(
             )));
         }
     }
-    let persisted_terminal_promotion = if super::CookDelivery::from_run_metadata(&record.metadata)
+    let persisted_terminal_promotion = if record
+        .cook_delivery()
+        .delivery()
         .is_some_and(|delivery| delivery.awaits_verification())
     {
         None
@@ -2817,7 +2786,7 @@ fn decide_cook_attempt(
         .find_map(crate::agent_task::AgentTaskOutcome::committed_harvest_git_failure)
         .filter(|_| {
             record.state() != homeboy_lifecycle_contract::RunExecutionState::Cancelled
-                && record.candidate_adoption.is_none()
+                && record.candidate_adoption().is_none()
         })
     {
         let pre_provider = record.provider_executions_consumed() == 0;
@@ -2919,16 +2888,21 @@ fn decide_cook_attempt(
     // A verification-pending marker is not a promotion report: its
     // operation owner must finish before Cook inspects candidate proof.
     let verification_pending = record
-        .metadata
-        .pointer("/cook_delivery/artifacts/promotion/status")
-        .and_then(Value::as_str)
+        .cook_delivery()
+        .artifacts()
+        .promotion
+        .as_ref()
+        .and_then(|promotion| promotion["status"].as_str())
         == Some("verification_pending");
     let review_form_unavailable = !verification_pending
         && persisted_promotion_for_attempt_in_store(lifecycle_store, &run_id)?
             .is_some_and(|promotion| promotion.applied_with_passing_verdict())
         && !matches!(review_form_from_aggregate(&aggregate), Ok(Some(form)) if form.validate(crate::agent_task_review_dossier::PrTitlePolicy::from_plan(&options.identity.initial_plan)).is_ok());
-    let recorded_status =
-        super::CookOutcome::from_run_metadata(&record.metadata).and_then(|outcome| outcome.status);
+    let recorded_status = record
+        .cook_delivery()
+        .outcome()
+        .cloned()
+        .and_then(|outcome| outcome.status);
     if let Some(status @ (CookStatus::IntentionalNoChange | CookStatus::NoCandidate)) =
         recorded_status
     {
@@ -2974,7 +2948,7 @@ fn decide_cook_attempt(
     use agent_task_lifecycle::CookRunPhase::{Continuing, Succeeded};
     let state = agent_task_lifecycle::CookRunState::of(&record);
     if !(state.recoverable || matches!(state.phase, Succeeded | Continuing))
-        && (adopted_continuation.is_none() || record.candidate_adoption.is_none())
+        && (adopted_continuation.is_none() || record.candidate_adoption().is_none())
         && !review_form_unavailable
     {
         attempts.push(AgentTaskCookAttemptReport {
@@ -3284,8 +3258,10 @@ fn decide_cook_attempt(
             .and_then(super::cook_summary::bounded_attempt_reason)
         {
             let _ = lifecycle_store.mutate_record(&run_id, |record| {
-                record.metadata[super::cook_summary::NO_CHANGE_REASON_KEY] =
-                    Value::String(reason.clone());
+                record.annotate(
+                    agent_task_lifecycle::RunAnnotation::AgentNoChangeReason,
+                    Value::String(reason.clone()),
+                );
                 true
             });
         }

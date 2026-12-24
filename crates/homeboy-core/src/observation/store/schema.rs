@@ -7,13 +7,14 @@ use std::time::{Duration, Instant};
 use fs4::fs_std::FileExt;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 
-use super::{sqlite_error, ObservationDbStatus};
+use super::{declared_triggers, sqlite_error, ObservationDbStatus};
 use crate::{paths, Result};
 
 /// The current observation-store schema. Only v32 has an in-place upgrade;
 /// keep its filename so the existing ledger (including daemon jobs) is found.
 pub(crate) const SCHEMA_VERSION: i64 = 33;
 const PREVIOUS_SCHEMA_VERSION: i64 = 32;
+const UPGRADE_V32: &str = "migrate schema 32 to 33";
 
 /// The observation-store baseline, with the event table defined separately
 /// so the in-place upgrade and fresh stores share the same DDL.
@@ -427,6 +428,9 @@ CREATE INDEX idx_control_plane_event_appends_run_durable
     ON control_plane_event_appends(run_id, sequence) WHERE durable = 1;
 "#;
 
+/// The schema of a fresh store, in the order it is created.
+pub(super) const BASELINE: [&str; 3] = [BASELINE_SCHEMA, EVENT_LEDGER_TABLE, EVENT_LEDGER_INDEXES];
+
 const COPY_LEGACY_EVENTS: &str = r#"
 INSERT INTO control_plane_event_appends (
     rowid, run_id, idempotency_digest, request_digest, event_id, sequence,
@@ -496,7 +500,8 @@ pub fn status() -> Result<ObservationDbStatus> {
 }
 
 /// Create the baseline schema in an empty store, or accept a store already at
-/// [`SCHEMA_VERSION`], upgrading v32 in place in one transaction.
+/// [`SCHEMA_VERSION`], upgrading v32 in place in one transaction. Either way the
+/// store is left without triggers this version does not declare.
 pub(crate) fn ensure_schema(connection: &Connection, path: &Path) -> Result<()> {
     let _guard = SCHEMA_LOCK
         .get_or_init(|| Mutex::new(()))
@@ -504,7 +509,7 @@ pub(crate) fn ensure_schema(connection: &Connection, path: &Path) -> Result<()> 
         .map_err(|_| crate::Error::internal_unexpected("observation schema lock poisoned"))?;
 
     if check_schema_initialization(connection, path)? == StoreState::Current {
-        return Ok(());
+        return declared_triggers::drop_undeclared(connection, path);
     }
 
     let tx = Transaction::new_unchecked(connection, TransactionBehavior::Immediate)
@@ -512,21 +517,22 @@ pub(crate) fn ensure_schema(connection: &Connection, path: &Path) -> Result<()> 
     match store_state(&tx)? {
         StoreState::Current => {}
         StoreState::Empty => {
-            tx.execute_batch(BASELINE_SCHEMA)
-                .and_then(|_| tx.execute_batch(EVENT_LEDGER_TABLE))
-                .and_then(|_| tx.execute_batch(EVENT_LEDGER_INDEXES))
-                .map_err(sqlite_error("create observation store baseline schema"))?;
+            for ddl in BASELINE {
+                tx.execute_batch(ddl)
+                    .map_err(sqlite_error("create observation store baseline schema"))?;
+            }
             record_schema_version(&tx)?;
             super::cook_scheduler_migration::mark_repaired(&tx)?;
         }
         StoreState::UpgradeV32 => {
-            check_dev_migration(path)?;
+            check_dev_migration(path, UPGRADE_V32)?;
             upgrade_v32(&tx)?;
         }
         StoreState::Unsupported(found) => return Err(unsupported_store_error(path, found)),
     }
     tx.commit()
-        .map_err(sqlite_error("commit observation schema initialization"))
+        .map_err(sqlite_error("commit observation schema initialization"))?;
+    declared_triggers::drop_undeclared(connection, path)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -563,33 +569,51 @@ fn check_schema_initialization(connection: &Connection, path: &Path) -> Result<S
     let state = store_state(connection)?;
     match state {
         StoreState::Unsupported(found) => return Err(unsupported_store_error(path, found)),
-        StoreState::UpgradeV32 => check_dev_migration(path)?,
+        StoreState::UpgradeV32 => check_dev_migration(path, UPGRADE_V32)?,
         _ => {}
     }
     Ok(state)
 }
 
-fn check_dev_migration(path: &Path) -> Result<()> {
-    const ALLOW_MIGRATION: &str = "HOMEBOY_ALLOW_DEV_STORE_MIGRATION";
+const ALLOW_DEV_MIGRATION_ENV: &str = "HOMEBOY_ALLOW_DEV_STORE_MIGRATION";
+
+/// Whether this is a development build opening the operator's own store, whose
+/// schema and rows only an installed release may change.
+///
+/// Inside a Cook the default data root is the attempt's private home, while
+/// `HOMEBOY_DATA_DIR` still points at the operator's root, so that root is also
+/// recognized by the variable that names it to the attempt (#21233).
+pub(super) fn is_guarded_from_dev_build(path: &Path) -> Result<bool> {
     if homeboy_product_identity::is_release_build()
-        || std::env::var(ALLOW_MIGRATION).as_deref() == Ok("1")
+        || std::env::var(ALLOW_DEV_MIGRATION_ENV).as_deref() == Ok("1")
     {
+        return Ok(false);
+    }
+    let path = canonical_database_path(path)?;
+    let cook_root = std::env::var_os(paths::COOK_OPERATOR_DATA_ROOT_ENV).map(PathBuf::from);
+    for root in std::iter::once(paths::default_homeboy_data()?).chain(cook_root) {
+        let store = paths::observation_db_in_root(&root);
+        if store.exists() && path == canonical_database_path(&store)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Refuse to make `change` in the operator's store from a development build.
+pub(super) fn check_dev_migration(path: &Path, change: &str) -> Result<()> {
+    if !is_guarded_from_dev_build(path)? {
         return Ok(());
     }
-    let default = paths::observation_db_in_root(&paths::default_homeboy_data()?);
-    if default.exists() && canonical_database_path(path)? == canonical_database_path(&default)? {
-        return Err(crate::Error::new(
-            crate::ErrorCode::ConfigInvalidValue,
-            format!("Development build refused to migrate the default observation store {} in place from schema {PREVIOUS_SCHEMA_VERSION} to {SCHEMA_VERSION}", path.display()),
-            serde_json::json!({ "path": path, "found_schema_version": PREVIOUS_SCHEMA_VERSION,
-                "required_schema_version": SCHEMA_VERSION }),
-        )
-        .with_hint(format!(
-            "Use {} to point this build at an isolated data directory. To deliberately migrate the default store with a dev build, set {ALLOW_MIGRATION}=1.",
-            paths::HOMEBOY_DATA_DIR_ENV
-        )));
-    }
-    Ok(())
+    Err(crate::Error::new(
+        crate::ErrorCode::ConfigInvalidValue,
+        format!("Development build refused to {change} in the operator's observation store {}", path.display()),
+        serde_json::json!({ "path": path, "required_schema_version": SCHEMA_VERSION }),
+    )
+    .with_hint(format!(
+        "Use {} to point this build at an isolated data directory. To deliberately migrate the operator's store with a dev build, set {ALLOW_DEV_MIGRATION_ENV}=1.",
+        paths::HOMEBOY_DATA_DIR_ENV
+    )))
 }
 
 /// Refuse a read-only store recorded at a schema newer than this build.
@@ -1050,7 +1074,7 @@ pub(super) fn read_store_error(
     sqlite_error(format!("{operation} {}", path.display()))(error)
 }
 
-fn current_schema_version(connection: &Connection) -> Result<i64> {
+pub(super) fn current_schema_version(connection: &Connection) -> Result<i64> {
     read_schema_version(connection).map_err(sqlite_error("read current schema version"))
 }
 
@@ -1342,25 +1366,47 @@ mod tests {
             let _app_data = crate::test_support::EnvVarGuard::set("LOCALAPPDATA", home.path());
             let default_dir = paths::default_homeboy_data().unwrap();
             assert!(default_dir.starts_with(home.path()));
-            std::fs::create_dir_all(&default_dir).unwrap();
-            let path = paths::observation_db_in_root(&default_dir);
-            let connection = Connection::open(&path).unwrap();
-            seed_schema_version(&connection, PREVIOUS_SCHEMA_VERSION);
-            drop(connection);
-            let before = std::fs::read(&path).unwrap();
+            // A Cook attempt's default root is private; the operator's is named.
+            let operator_dir = home.path().join("operator");
+            let _operator = crate::test_support::EnvVarGuard::set(
+                paths::COOK_OPERATOR_DATA_ROOT_ENV,
+                &operator_dir,
+            );
+            for root in [&default_dir, &operator_dir] {
+                std::fs::create_dir_all(root).unwrap();
+                let path = paths::observation_db_in_root(root);
+                let connection = Connection::open(&path).unwrap();
+                seed_schema_version(&connection, PREVIOUS_SCHEMA_VERSION);
+                drop(connection);
+                let before = std::fs::read(&path).unwrap();
 
-            let error = open_initialized_connection(&path).unwrap_err();
-            assert!(error.message.contains("refused to migrate"));
-            assert!(error.hints[0].message.contains("HOMEBOY_DATA_DIR"));
-            assert!(error.hints[0]
-                .message
-                .contains("HOMEBOY_ALLOW_DEV_STORE_MIGRATION=1"));
-            assert_eq!(std::fs::read(&path).unwrap(), before);
+                let error = open_initialized_connection(&path).unwrap_err();
+                assert!(error.message.contains("refused to migrate"));
+                assert!(error.hints[0].message.contains("HOMEBOY_DATA_DIR"));
+                assert!(error.hints[0]
+                    .message
+                    .contains("HOMEBOY_ALLOW_DEV_STORE_MIGRATION=1"));
+                assert_eq!(std::fs::read(&path).unwrap(), before);
 
-            let _allow =
-                crate::test_support::EnvVarGuard::set("HOMEBOY_ALLOW_DEV_STORE_MIGRATION", "1");
-            let migrated = open_initialized_connection(&path).unwrap();
-            assert_eq!(current_schema_version(&migrated).unwrap(), SCHEMA_VERSION);
+                let allow =
+                    crate::test_support::EnvVarGuard::set("HOMEBOY_ALLOW_DEV_STORE_MIGRATION", "1");
+                let migrated = open_initialized_connection(&path).unwrap();
+                assert_eq!(current_schema_version(&migrated).unwrap(), SCHEMA_VERSION);
+                drop(allow);
+
+                // At the current schema it opens, but still changes neither
+                // triggers nor rows that wait for a data repair.
+                let foreign =
+                    "CREATE TRIGGER foreign_trigger BEFORE UPDATE ON runs BEGIN SELECT 1; END;";
+                migrated.execute_batch(foreign).unwrap();
+                let before = store_fingerprint(&path);
+                ensure_schema(&migrated, &path).unwrap();
+                let error = crate::observation::ObservationStore::open_initialized_at(&path)
+                    .err()
+                    .expect("a pending data repair is refused");
+                assert!(error.message.contains("refused to repair rows"));
+                assert_eq!(store_fingerprint(&path), before);
+            }
         });
     }
 
@@ -1476,6 +1522,127 @@ mod tests {
 
         assert_eq!(status.schema_version, SCHEMA_VERSION);
         assert_eq!(status.migration_count, 1);
+        assert_eq!(store_fingerprint(&path), before);
+    }
+
+    /// #21233: a trigger from a build that was never released refused finished
+    /// Cooks until someone dropped it by hand.
+    #[test]
+    fn opening_a_store_leaves_exactly_the_declared_triggers() {
+        use super::super::run_payload_migration::REPAIRED_VERSION;
+        use crate::observation::ObservationStore;
+
+        let root = tempfile::tempdir().unwrap();
+        // A process verifies each path once, so a moved store is opened the way
+        // the next process opens it.
+        let moves = std::cell::Cell::new(0);
+        let relocate = |path: &Path| {
+            moves.set(moves.get() + 1);
+            let directory = root.path().join(format!("process-{}", moves.get()));
+            std::fs::rename(path.parent().unwrap(), &directory).unwrap();
+            directory.join("observations.sqlite")
+        };
+        let triggers = |connection: &Connection| {
+            query_rows(
+                connection,
+                "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name",
+                None,
+            )
+        };
+
+        // A store that has been through the row repairs and the job store has
+        // every trigger any module declares.
+        std::fs::create_dir(root.path().join("created")).unwrap();
+        let path = root.path().join("created/observations.sqlite");
+        let store = ObservationStore::open_initialized_at(&path).unwrap();
+        drop(store);
+        let raw = Connection::open(&path).unwrap();
+        raw.pragma_update(None, "user_version", 5).unwrap();
+        drop(ObservationStore::open_initialized_at(&path).unwrap());
+        drop(crate::api_jobs::JobStore::open(&path).unwrap());
+        let declared = triggers(&raw);
+        for prefix in ["runs_mission_", "runs_keep_", "daemon_terminal_"] {
+            assert!(declared
+                .iter()
+                .any(|trigger| trigger["name"].as_str().unwrap().starts_with(prefix)));
+        }
+
+        raw.execute_batch(
+            "CREATE TRIGGER runs_metadata_cap_insert BEFORE INSERT ON runs
+             WHEN octet_length(NEW.metadata_json) > 262144
+             BEGIN SELECT RAISE(ABORT, 'run_metadata_too_large:$'); END;
+             CREATE TRIGGER runs_metadata_cap_update BEFORE UPDATE OF metadata_json ON runs
+             WHEN octet_length(NEW.metadata_json) > 262144
+             BEGIN SELECT RAISE(ABORT, 'run_metadata_too_large:$'); END;
+             CREATE TABLE operator_notes (body TEXT);
+             CREATE TRIGGER operator_notes_kept AFTER INSERT ON operator_notes
+             BEGIN SELECT 1; END;
+             INSERT INTO runs(id, kind, started_at, status)
+             VALUES ('cook', 'agent-task', '2026-01-01T00:00:00Z', 'pass');",
+        )
+        .unwrap();
+        // The document fits the cap until a keep-trigger adds a typed field.
+        let mut document = serde_json::json!({"agent_task_run": {
+            "run_id": "cook", "metadata": {"cook_id": "cook", "cook_attempt": 1}, "fill": ""}});
+        let room = super::super::metadata_payloads::RUN_METADATA_CAP - document.to_string().len();
+        document["agent_task_run"]["fill"] = "x".repeat(room).into();
+        let write = |connection: &Connection| {
+            connection.execute(
+                "UPDATE runs SET metadata_json = ?1 WHERE id = 'cook'",
+                [document.to_string()],
+            )
+        };
+        let refused = write(&raw).unwrap_err().to_string();
+        assert!(refused.contains("run_metadata_too_large:$"), "{refused}");
+        drop(raw);
+
+        let path = relocate(&path);
+        let store = ObservationStore::open_initialized_at(&path).unwrap();
+        drop(store);
+        let raw = Connection::open(&path).unwrap();
+        write(&raw).expect("the leftover cap no longer refuses the write");
+        let mut expected = declared.clone();
+        expected.push(serde_json::json!({
+            "name": "operator_notes_kept",
+            "sql": "CREATE TRIGGER operator_notes_kept AFTER INSERT ON operator_notes\n             BEGIN SELECT 1; END",
+        }));
+        expected.sort_by_key(|trigger| trigger["name"].to_string());
+        assert_eq!(triggers(&raw), expected);
+        drop(raw);
+
+        // With nothing to repair, opening does not wait for another writer.
+        let path = relocate(&path);
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        drop(open_initialized_connection(&path).unwrap());
+        writer.execute_batch("ROLLBACK").unwrap();
+
+        // A newer Homeboy's triggers are its own, whether it moved the data
+        // repair level or the schema version.
+        writer
+            .execute_batch("CREATE TRIGGER newer_release AFTER INSERT ON runs BEGIN SELECT 1; END;")
+            .unwrap();
+        writer
+            .pragma_update(None, "user_version", REPAIRED_VERSION + 1)
+            .unwrap();
+        drop(writer);
+        let path = relocate(&path);
+        let before = store_fingerprint(&path);
+        drop(open_initialized_connection(&path).unwrap());
+        assert_eq!(store_fingerprint(&path), before);
+        let raw = Connection::open(&path).unwrap();
+        raw.pragma_update(None, "user_version", REPAIRED_VERSION)
+            .unwrap();
+        raw.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES (?1, 'newer')",
+            [SCHEMA_VERSION + 1],
+        )
+        .unwrap();
+        drop(raw);
+        let path = relocate(&path);
+        let before = store_fingerprint(&path);
+        let error = open_initialized_connection(&path).unwrap_err();
+        assert_eq!(error.code, crate::ErrorCode::ObservationStoreNewerSchema);
         assert_eq!(store_fingerprint(&path), before);
     }
 

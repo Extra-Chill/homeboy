@@ -710,6 +710,7 @@ fn create_uses_registered_local_path_regardless_of_caller_cwd() {
             serde_json::json!({ "remote_path": snapshot }).to_string(),
         );
 
+        let mut first = None;
         for cwd in [&neutral, &source, &clone, &snapshot] {
             let _cwd = CurrentDirGuard::set(cwd);
             let created = create(options.clone())
@@ -720,6 +721,10 @@ fn create_uses_registered_local_path_regardless_of_caller_cwd() {
                 "create from {} must use the registered local_path",
                 cwd.display()
             );
+            // Every later create returns the first one's worktree unchanged.
+            assert!(created.reconciliation.is_none(), "{}", cwd.display());
+            let first = first.get_or_insert_with(|| created.record.clone());
+            assert_eq!(created.record, *first, "{}", cwd.display());
         }
     });
 }
@@ -1436,30 +1441,6 @@ fi
 }
 
 #[test]
-fn create_restores_missing_active_record_from_an_unclaimed_existing_branch() {
-    crate::test_support::with_isolated_home(|home| {
-        let (source, options) = registered_create_fixture(home.path(), "restore-fixture");
-        let created = create(options.clone()).expect("create task worktree");
-        let path = PathBuf::from(&created.record.worktree_path);
-        run_git(&source, &["worktree", "remove", &path.to_string_lossy()]);
-
-        let restored = create(options).expect("restore task worktree");
-
-        let reconciliation = restored.reconciliation.expect("restore evidence");
-        assert_eq!(reconciliation.action, WorktreeCreateAction::Restored);
-        assert_eq!(reconciliation.previous.git_registration, "missing");
-        assert_eq!(reconciliation.current.git_registration, "registered");
-        assert!(path.exists());
-        assert_eq!(
-            git::run_git(&path, &["branch", "--show-current"], "git branch")
-                .unwrap()
-                .trim(),
-            "fix/restore"
-        );
-    });
-}
-
-#[test]
 fn create_recreates_missing_recorded_branch_from_recorded_base() {
     crate::test_support::with_isolated_home(|home| {
         let (source, mut options) = registered_create_fixture(home.path(), "missing-branch");
@@ -1503,19 +1484,6 @@ fn create_recreates_missing_recorded_branch_from_surviving_remote_head() {
             git::run_git(&path, &["rev-parse", "HEAD"], "head").unwrap(),
             head
         );
-    });
-}
-
-#[test]
-fn create_returns_existing_matching_task_worktree_idempotently() {
-    crate::test_support::with_isolated_home(|home| {
-        let (_, options) = registered_create_fixture(home.path(), "existing-fixture");
-        let created = create(options.clone()).expect("create task worktree");
-        let existing = create(options).expect("reuse task worktree");
-
-        assert_eq!(existing.record, created.record);
-        assert!(created.reconciliation.is_none());
-        assert!(existing.reconciliation.is_none());
     });
 }
 
@@ -2122,23 +2090,6 @@ fn create_prunes_a_stale_claimant_whose_path_is_missing() {
     });
 }
 
-#[test]
-fn create_prunes_only_a_proven_prunable_registration_before_restoring() {
-    crate::test_support::with_isolated_home(|home| {
-        let (_, options) = registered_create_fixture(home.path(), "prunable-fixture");
-        let created = create(options.clone()).expect("create task worktree");
-        let path = PathBuf::from(&created.record.worktree_path);
-        fs::remove_dir_all(&path).expect("remove path but retain git registration");
-
-        let restored = create(options).expect("prune and restore task worktree");
-
-        let reconciliation = restored.reconciliation.expect("restore evidence");
-        assert_eq!(reconciliation.action, WorktreeCreateAction::Restored);
-        assert_eq!(reconciliation.previous.git_registration, "missing");
-        assert!(path.exists());
-    });
-}
-
 /// A component rename leaves the rework branch checked out at the old-id path
 /// (#20224). The next create reclaims a finished claimant (terminal
 /// disposition, no live owner): a clean pushed one is removed outright, one
@@ -2236,10 +2187,10 @@ fn create_exact_stale_relative_cleanup_preserves_foreign_registration() {
         )
         .expect("worktree registrations");
 
-        assert_eq!(
-            restored.reconciliation.expect("restore evidence").action,
-            WorktreeCreateAction::Restored
-        );
+        let reconciliation = restored.reconciliation.expect("restore evidence");
+        assert_eq!(reconciliation.action, WorktreeCreateAction::Restored);
+        assert_eq!(reconciliation.previous.git_registration, "missing");
+        assert!(path.exists());
         assert!(porcelain.contains(&format!("worktree {}", foreign.display())));
         assert!(porcelain.contains("prunable"));
     });
@@ -2262,9 +2213,15 @@ fn create_restoration_preserves_dirty_source_and_unpushed_branch_commit() {
 
         let restored = create(options).expect("restore without discarding local state");
 
+        let reconciliation = restored.reconciliation.expect("restore evidence");
+        assert_eq!(reconciliation.action, WorktreeCreateAction::Restored);
+        assert_eq!(reconciliation.previous.git_registration, "missing");
+        assert_eq!(reconciliation.current.git_registration, "registered");
         assert_eq!(
-            restored.reconciliation.expect("restore evidence").action,
-            WorktreeCreateAction::Restored
+            git::run_git(&path, &["branch", "--show-current"], "git branch")
+                .unwrap()
+                .trim(),
+            "fix/restore"
         );
         assert!(source.join("source-dirty.txt").exists());
         assert_eq!(
@@ -2676,92 +2633,6 @@ fn cleanup_and_remove_refuse_durable_live_workspace_owners_even_with_force() {
 }
 
 #[test]
-fn cleanup_offers_missing_active_records_as_metadata_reconciliation_candidates() {
-    let dir = tempfile::tempdir().unwrap();
-    let source = git_repo();
-    let store = dir.path().join("store");
-    for index in 0..4 {
-        let mut record = fixture_record(
-            source.path(),
-            &sibling_worktree_path(source.path(), &format!("missing-{index}")),
-        );
-        rebind_handle(&mut record, format!("fixture@missing-{index}"));
-        write_record(&store, &record).unwrap();
-    }
-
-    let output = cleanup_with_store(
-        WorktreeCleanupOptions {
-            force: false,
-            dry_run: true,
-            cleanup_branches: false,
-            allow_unmerged_branches: false,
-            reaper: None,
-        },
-        &store,
-    )
-    .unwrap();
-
-    assert_eq!(output.counts.candidates, 4);
-    assert_eq!(output.counts.reconciliation_blockers, 0);
-    assert_eq!(output.counts.skipped, 0);
-    assert_eq!(output.candidates.len(), 4);
-    for candidate in &output.candidates {
-        assert!(!candidate.safety.source_checkout_missing);
-        assert!(!candidate
-            .safety
-            .reasons
-            .iter()
-            .any(|reason| reason.starts_with("source_checkout_missing:")));
-    }
-}
-
-#[test]
-fn inventory_reconciles_only_a_leased_terminal_clean_snapshot() {
-    let dir = tempfile::tempdir().unwrap();
-    let source = git_repo();
-    let store = dir.path().join("store");
-    run_git(source.path(), &["branch", "task"]);
-    let mut record = fixture_record(source.path(), &sibling_worktree_path(source.path(), "gone"));
-    record.base_ref = "HEAD".to_string();
-    write_record(&store, &record).unwrap();
-    let authority = FixedLivenessAuthority(WorktreeLivenessAuthority::Terminal {
-        claim: terminal_claim(),
-        provenance: "authoritative local terminal receipt".to_string(),
-    });
-
-    let output = inventory_with_store_and_authority(
-        WorktreeInventoryOptions {
-            limit: 10,
-            apply: true,
-            ..Default::default()
-        },
-        &store,
-        &dir.path().join("adopted"),
-        &authority,
-    )
-    .unwrap();
-
-    assert_eq!(
-        output.authorization,
-        WorktreeInventoryAuthorization::ExplicitApply
-    );
-    assert_eq!(
-        output.records[0].reconciliation.as_ref().unwrap().action,
-        WorktreeReconciliationAction::Reconciled
-    );
-    assert!(output.records[0]
-        .reconciliation
-        .as_ref()
-        .unwrap()
-        .provenance
-        .contains("leased manifest re-read"));
-    assert_eq!(
-        read_record(&store, &record.id).unwrap().state,
-        TaskWorktreeState::Removed
-    );
-}
-
-#[test]
 fn inventory_does_not_hide_a_failed_authority_release() {
     let dir = tempfile::tempdir().unwrap();
     let source = git_repo();
@@ -2905,25 +2776,72 @@ fn mixed_remote_claim_page(store: &Path, source: &Path) -> Vec<TaskWorktreeRecor
 }
 
 #[test]
-fn inventory_apply_reconciles_locally_provable_records_and_preserves_remote_claims() {
+fn inventory_reconciles_locally_provable_records_and_preserves_remote_claims() {
     let dir = tempfile::tempdir().unwrap();
     let source = git_repo();
     let store = dir.path().join("store");
-    mixed_remote_claim_page(&store, source.path());
+    let records = mixed_remote_claim_page(&store, source.path());
     let authority = RemoteClaimAuthority::new(&["fixture@remote"]);
+    let inventory = |apply| {
+        inventory_with_store_and_authority(
+            WorktreeInventoryOptions {
+                limit: 10,
+                apply,
+                ..Default::default()
+            },
+            &store,
+            &dir.path().join("adopted"),
+            &authority,
+        )
+        .unwrap()
+    };
 
-    let output = inventory_with_store_and_authority(
-        WorktreeInventoryOptions {
-            limit: 10,
-            apply: true,
-            ..Default::default()
-        },
-        &store,
-        &dir.path().join("adopted"),
-        &authority,
-    )
-    .unwrap();
+    // A preview gives each record its own reason and changes nothing.
+    let preview = inventory(false);
+    assert_eq!(
+        preview.authorization,
+        WorktreeInventoryAuthorization::Preview
+    );
+    assert!(authority.acquired.lock().unwrap().is_empty());
+    assert_eq!(
+        preview
+            .records
+            .iter()
+            .map(|item| (
+                item.record.id.as_str(),
+                item.missing_active.as_ref().unwrap().reason.clone()
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                "fixture@local-a",
+                MissingActiveWorktreeReason::RequiresAuthoritativeLiveness
+            ),
+            (
+                "fixture@local-b",
+                MissingActiveWorktreeReason::RequiresAuthoritativeLiveness
+            ),
+            (
+                "fixture@remote",
+                MissingActiveWorktreeReason::RemoteClaimReleaseUnsupported
+            ),
+        ]
+    );
+    for record in &records {
+        assert_eq!(
+            read_record(&store, &record.id).unwrap().state,
+            TaskWorktreeState::Active
+        );
+        // Cleanup's next action uses the same per-record classification.
+        assert_eq!(
+            inventory_apply_would_reconcile(record, &authority),
+            record.id != "fixture@remote",
+            "{}",
+            record.id
+        );
+    }
 
+    let output = inventory(true);
     assert_eq!(
         output.authorization,
         WorktreeInventoryAuthorization::ExplicitApply
@@ -2938,10 +2856,14 @@ fn inventory_apply_reconciles_locally_provable_records_and_preserves_remote_clai
             .iter()
             .find(|item| item.record.id == local)
             .unwrap();
+        let reconciliation = item.reconciliation.as_ref().unwrap();
         assert_eq!(
-            item.reconciliation.as_ref().unwrap().action,
+            reconciliation.action,
             WorktreeReconciliationAction::Reconciled
         );
+        assert!(reconciliation
+            .provenance
+            .contains("leased manifest re-read"));
         assert!(item.missing_active.is_none());
         assert_eq!(
             read_record(&store, local).unwrap().state,
@@ -2973,72 +2895,6 @@ fn inventory_apply_reconciles_locally_provable_records_and_preserves_remote_clai
     );
     assert_eq!(output.cross_tab.active_path_missing, 1);
     assert_eq!(output.cross_tab.removed_path_missing, 2);
-}
-
-#[test]
-fn inventory_preview_reports_per_record_remote_claim_reasons() {
-    let dir = tempfile::tempdir().unwrap();
-    let source = git_repo();
-    let store = dir.path().join("store");
-    let records = mixed_remote_claim_page(&store, source.path());
-    let authority = RemoteClaimAuthority::new(&["fixture@remote"]);
-
-    let output = inventory_with_store_and_authority(
-        WorktreeInventoryOptions {
-            limit: 10,
-            ..Default::default()
-        },
-        &store,
-        &dir.path().join("adopted"),
-        &authority,
-    )
-    .unwrap();
-
-    assert_eq!(
-        output.authorization,
-        WorktreeInventoryAuthorization::Preview
-    );
-    assert!(authority.acquired.lock().unwrap().is_empty());
-    let reasons = output
-        .records
-        .iter()
-        .map(|item| {
-            (
-                item.record.id.as_str(),
-                item.missing_active.as_ref().unwrap().reason.clone(),
-            )
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        reasons,
-        vec![
-            (
-                "fixture@local-a",
-                MissingActiveWorktreeReason::RequiresAuthoritativeLiveness
-            ),
-            (
-                "fixture@local-b",
-                MissingActiveWorktreeReason::RequiresAuthoritativeLiveness
-            ),
-            (
-                "fixture@remote",
-                MissingActiveWorktreeReason::RemoteClaimReleaseUnsupported
-            ),
-        ]
-    );
-    // Cleanup's next action uses the same per-record classification.
-    let reconcilable = records
-        .iter()
-        .filter(|record| inventory_apply_would_reconcile(record, &authority))
-        .map(|record| record.id.as_str())
-        .collect::<Vec<_>>();
-    assert_eq!(reconcilable, vec!["fixture@local-a", "fixture@local-b"]);
-    for record in &records {
-        assert_eq!(
-            read_record(&store, &record.id).unwrap().state,
-            TaskWorktreeState::Active
-        );
-    }
 }
 
 #[test]
@@ -3236,58 +3092,6 @@ fn inventory_does_not_hold_the_registry_lease_while_authority_is_slow() {
 }
 
 #[test]
-fn cleanup_deletes_merged_task_branch_when_requested() {
-    let dir = tempfile::tempdir().unwrap();
-    let source = git_repo();
-    let worktree = sibling_worktree_path(source.path(), "merged-branch-cleanup");
-    merged_task_branch_with_stale_upstream(source.path(), &worktree);
-    let store = dir.path().join("store");
-    let record = succeeded_record(source.path(), &worktree);
-    write_record(&store, &record).unwrap();
-
-    let output = cleanup_with_store(
-        WorktreeCleanupOptions {
-            force: false,
-            dry_run: false,
-            cleanup_branches: true,
-            allow_unmerged_branches: false,
-            reaper: None,
-        },
-        &store,
-    )
-    .unwrap();
-
-    assert_eq!(output.counts.branch_delete_candidates, 0);
-    assert_eq!(output.counts.branches_deleted, 0);
-    assert_eq!(output.counts.skipped, 0);
-    assert_eq!(output.counts.removed, 1);
-    assert!(std::process::Command::new("git")
-        .args(["show-ref", "--verify", "--quiet", "refs/heads/task"])
-        .current_dir(source.path())
-        .status()
-        .unwrap()
-        .code()
-        .is_some_and(|code| code == 0));
-    assert!(!worktree.exists());
-
-    let retry = cleanup_with_store(
-        WorktreeCleanupOptions {
-            force: false,
-            dry_run: false,
-            cleanup_branches: true,
-            allow_unmerged_branches: false,
-            reaper: None,
-        },
-        &store,
-    )
-    .unwrap();
-    assert_eq!(retry.counts.candidates, 0);
-    assert_eq!(retry.counts.removed, 0);
-    assert_eq!(retry.counts.branches_deleted, 0);
-    assert_eq!(retry.counts.reconciliation_blockers, 0);
-}
-
-#[test]
 fn remove_deletes_merged_branch_with_stale_upstream_when_requested() {
     let dir = tempfile::tempdir().unwrap();
     let source = git_repo();
@@ -3384,41 +3188,54 @@ fn cleanup_keeps_branch_when_worktree_removal_fails_and_continues() {
     );
 }
 
+/// Retiring the record of a missing worktree is metadata-only: its branch
+/// stays, merged or not, even when branch cleanup was requested.
 #[test]
-fn cleanup_reports_unmerged_task_branch_without_deleting_by_default() {
-    let dir = tempfile::tempdir().unwrap();
-    let source = git_repo();
-    run_git(source.path(), &["checkout", "-q", "-b", "task"]);
-    fs::write(source.path().join("task.txt"), "task\n").unwrap();
-    run_git(source.path(), &["add", "."]);
-    run_git(source.path(), &["commit", "-q", "-m", "task"]);
-    run_git(source.path(), &["checkout", "-q", "-"]);
-    let worktree = sibling_worktree_path(source.path(), "unmerged-branch-cleanup");
-    let store = dir.path().join("store");
-    let record = succeeded_record(source.path(), &worktree);
-    write_record(&store, &record).unwrap();
+fn cleanup_keeps_the_branch_of_a_missing_worktree() {
+    for merged in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = git_repo();
+        let worktree = sibling_worktree_path(source.path(), "missing-with-branch");
+        if merged {
+            merged_task_branch_with_stale_upstream(source.path(), &worktree);
+        } else {
+            run_git(source.path(), &["checkout", "-q", "-b", "task"]);
+            fs::write(source.path().join("task.txt"), "task\n").unwrap();
+            run_git(source.path(), &["add", "."]);
+            run_git(source.path(), &["commit", "-q", "-m", "task"]);
+            run_git(source.path(), &["checkout", "-q", "-"]);
+        }
+        let store = dir.path().join("store");
+        write_record(&store, &succeeded_record(source.path(), &worktree)).unwrap();
+        let cleanup = || {
+            cleanup_with_store(
+                WorktreeCleanupOptions {
+                    force: false,
+                    dry_run: false,
+                    cleanup_branches: true,
+                    allow_unmerged_branches: false,
+                    reaper: None,
+                },
+                &store,
+            )
+            .unwrap()
+            .counts
+        };
 
-    let output = cleanup_with_store(
-        WorktreeCleanupOptions {
-            force: false,
-            dry_run: false,
-            cleanup_branches: true,
-            allow_unmerged_branches: false,
-            reaper: None,
-        },
-        &store,
-    )
-    .unwrap();
+        let counts = cleanup();
+        assert_eq!((counts.removed, counts.skipped), (1, 0), "merged={merged}");
+        assert_eq!(counts.branch_delete_candidates, 0, "merged={merged}");
+        assert_eq!(counts.branches_deleted, 0, "merged={merged}");
+        assert_eq!(counts.unmerged_branches, 0, "merged={merged}");
+        assert!(
+            local_branch_present(source.path(), "task"),
+            "merged={merged}"
+        );
 
-    assert_eq!(output.counts.branch_delete_candidates, 0);
-    assert_eq!(output.counts.branches_deleted, 0);
-    assert_eq!(output.counts.unmerged_branches, 0);
-    assert_eq!(output.counts.skipped, 0);
-    assert_eq!(output.counts.removed, 1);
-    run_git(
-        source.path(),
-        &["show-ref", "--verify", "--quiet", "refs/heads/task"],
-    );
+        let retry = cleanup();
+        assert_eq!((retry.candidates, retry.removed), (0, 0), "merged={merged}");
+        assert_eq!(retry.reconciliation_blockers, 0, "merged={merged}");
+    }
 }
 
 #[test]
@@ -3487,11 +3304,18 @@ fn list_retains_valid_records_and_diagnoses_malformed_manifests() {
     let store = dir.path().join("store");
     let record = fixture_record(source.path(), &dir.path().join("fixture@task"));
     write_record(&store, &record).unwrap();
+    // Neither the source checkout nor the worktree of this record exists.
+    let mut unrecoverable = fixture_record(
+        &dir.path().join("missing-source"),
+        &dir.path().join("missing-worktree"),
+    );
+    rebind_handle(&mut unrecoverable, "missing@source");
+    write_record(&store, &unrecoverable).unwrap();
     fs::write(store.join("malformed.json"), "not json\n").unwrap();
 
     let output = list_with_store(&store).unwrap();
 
-    assert_eq!(output.worktrees, vec![record]);
+    assert_eq!(output.worktrees, vec![record, unrecoverable]);
     assert_eq!(output.diagnostics.len(), 1);
     let diagnostic = &output.diagnostics[0];
     assert_eq!(diagnostic.code, "internal.json_error");
@@ -3616,17 +3440,39 @@ fn cleanup_retires_missing_worktrees_even_when_the_source_is_gone() {
         rebind_handle(&mut removable, "fixture@cleanup-continues".to_string());
         write_record(&store, &removable).unwrap();
 
-        let output = cleanup_with_store(
-            WorktreeCleanupOptions {
-                force: false,
-                dry_run: false,
-                cleanup_branches: false,
-                allow_unmerged_branches: false,
-                reaper: None,
-            },
-            &store,
-        )
-        .unwrap();
+        let cleanup = |dry_run| {
+            cleanup_with_store(
+                WorktreeCleanupOptions {
+                    force: false,
+                    dry_run,
+                    cleanup_branches: false,
+                    allow_unmerged_branches: false,
+                    reaper: None,
+                },
+                &store,
+            )
+            .unwrap()
+        };
+        let plan = cleanup(true);
+        assert_eq!(plan.counts.candidates, 2);
+        assert_eq!(plan.counts.skipped, 0);
+        for candidate in &plan.candidates {
+            // Only the record whose source is really gone says so.
+            let source_gone = candidate.record.id == unrepairable.id;
+            let safety = &candidate.safety;
+            assert_eq!(safety.source_checkout_missing, source_gone);
+            assert_eq!(
+                safety
+                    .reasons
+                    .iter()
+                    .any(|reason| reason.starts_with("source_checkout_missing")),
+                source_gone,
+                "{:?}",
+                safety.reasons
+            );
+        }
+
+        let output = cleanup(false);
         let skipped = read_record(&store, &unrepairable.id).unwrap();
         let removed = read_record(&store, &removable.id).unwrap();
 
@@ -3640,7 +3486,7 @@ fn cleanup_retires_missing_worktrees_even_when_the_source_is_gone() {
 }
 
 #[test]
-fn cleanup_skips_dirty_worktree_without_force() {
+fn cleanup_removes_a_dirty_worktree_only_with_force() {
     let dir = tempfile::tempdir().unwrap();
     let source = git_repo();
     let worktree = sibling_worktree_path(source.path(), "dirty-cleanup-refused");
@@ -3666,17 +3512,20 @@ fn cleanup_skips_dirty_worktree_without_force() {
     write_record(&store, &dirty_record).unwrap();
     write_record(&store, &safe_record).unwrap();
 
-    let output = cleanup_with_store(
-        WorktreeCleanupOptions {
-            force: false,
-            dry_run: false,
-            cleanup_branches: false,
-            allow_unmerged_branches: false,
-            reaper: None,
-        },
-        &store,
-    )
-    .unwrap();
+    let cleanup = |force| {
+        cleanup_with_store(
+            WorktreeCleanupOptions {
+                force,
+                dry_run: false,
+                cleanup_branches: false,
+                allow_unmerged_branches: false,
+                reaper: None,
+            },
+            &store,
+        )
+        .unwrap()
+    };
+    let output = cleanup(false);
     let updated = read_record(&store, &dirty_record.id).unwrap();
 
     assert_eq!(output.counts.candidates, 1);
@@ -3690,6 +3539,17 @@ fn cleanup_skips_dirty_worktree_without_force() {
         .any(|reason| reason == "dirty worktree"));
     assert_eq!(updated.state, TaskWorktreeState::Active);
     assert!(worktree.exists());
+
+    let forced = cleanup(true);
+    assert_eq!(forced.counts.candidates, 1);
+    assert_eq!(forced.counts.removed, 1);
+    assert_eq!(forced.counts.skipped, 0);
+    assert!(forced.removed[0].safety.dirty);
+    assert_eq!(
+        read_record(&store, &dirty_record.id).unwrap().state,
+        TaskWorktreeState::Removed
+    );
+    assert!(!worktree.exists());
 }
 
 #[test]
@@ -3727,48 +3587,6 @@ fn cleanup_force_still_skips_primary_checkout_hard_gate() {
         assert_eq!(updated.state, TaskWorktreeState::Active);
         assert!(source.path().exists());
     });
-}
-
-#[test]
-fn cleanup_dry_run_reports_safe_candidate_without_removing() {
-    let dir = tempfile::tempdir().unwrap();
-    let source = git_repo();
-    let worktree = sibling_worktree_path(source.path(), "dry-run-cleanup");
-    run_git(
-        source.path(),
-        &[
-            "worktree",
-            "add",
-            "-b",
-            "dry-run-cleanup",
-            &worktree.to_string_lossy(),
-        ],
-    );
-    let store = dir.path().join("store");
-    let record = succeeded_record(source.path(), &worktree);
-    write_record(&store, &record).unwrap();
-
-    let output = cleanup_with_store(
-        WorktreeCleanupOptions {
-            force: false,
-            dry_run: true,
-            cleanup_branches: false,
-            allow_unmerged_branches: false,
-            reaper: None,
-        },
-        &store,
-    )
-    .unwrap();
-    let updated = read_record(&store, &record.id).unwrap();
-
-    assert!(output.dry_run);
-    assert_eq!(output.counts.candidates, 1);
-    assert_eq!(output.counts.removed, 0);
-    assert_eq!(output.counts.skipped, 0);
-    assert_eq!(output.candidates[0].record.id, record.id);
-    assert!(!output.candidates[0].safety.worktree_missing);
-    assert_eq!(updated.state, TaskWorktreeState::Active);
-    assert!(worktree.exists());
 }
 
 #[test]
@@ -3826,6 +3644,18 @@ fn cleanup_page_paginates_real_candidates_and_preserves_page_options_in_continua
                 .collect::<Vec<_>>(),
             vec![first.id.as_str(), second.id.as_str()]
         );
+        assert!(plan.dry_run);
+        assert_eq!((plan.counts.removed, plan.counts.skipped), (0, 0));
+        assert!(!plan.candidates[0].safety.worktree_missing);
+    }
+    for (record, path) in [(&first, &first_path), (&second, &second_path)] {
+        assert_eq!(
+            read_record(&store, &record.id).unwrap().state,
+            TaskWorktreeState::Active,
+            "a dry run must not change {}",
+            record.id
+        );
+        assert!(path.exists(), "a dry run must not remove {}", record.id);
     }
 
     let first_page = cleanup_with_store_page(
@@ -3925,48 +3755,6 @@ fn expired_cleanup_apply_keeps_the_unprocessed_candidate_active_and_replays_appl
         TaskWorktreeState::Terminal
     );
     assert!(worktree.exists());
-}
-
-#[test]
-fn cleanup_force_removes_dirty_worktree_after_homeboy_gates_pass() {
-    let dir = tempfile::tempdir().unwrap();
-    let source = git_repo();
-    let worktree = sibling_worktree_path(source.path(), "dirty-cleanup-forced");
-    run_git(
-        source.path(),
-        &[
-            "worktree",
-            "add",
-            "-b",
-            "dirty-cleanup-forced",
-            &worktree.to_string_lossy(),
-        ],
-    );
-    fs::write(worktree.join("dirty.txt"), "dirty\n").unwrap();
-    let store = dir.path().join("store");
-    let record = succeeded_record(source.path(), &worktree);
-    write_record(&store, &record).unwrap();
-
-    let output = cleanup_with_store(
-        WorktreeCleanupOptions {
-            force: true,
-            dry_run: false,
-            cleanup_branches: false,
-            allow_unmerged_branches: false,
-            reaper: None,
-        },
-        &store,
-    )
-    .unwrap();
-    let updated = read_record(&store, &record.id).unwrap();
-
-    assert_eq!(output.counts.candidates, 1);
-    assert_eq!(output.counts.removed, 1);
-    assert_eq!(output.counts.skipped, 0);
-    assert!(output.removed[0].removed);
-    assert!(output.removed[0].safety.dirty);
-    assert_eq!(updated.state, TaskWorktreeState::Removed);
-    assert!(!worktree.exists());
 }
 
 fn sibling_worktree_path(source: &Path, suffix: &str) -> PathBuf {

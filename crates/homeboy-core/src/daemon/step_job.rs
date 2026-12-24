@@ -42,6 +42,7 @@ use crate::env_materialization_plan::{EnvMaterializationPlan, EnvSecretRef};
 use crate::error::{Error, Result};
 use crate::job_cgroup::JobCgroup;
 use crate::process::ProcessStartIdentity;
+use crate::substrate_wait::CONTROLLER_SESSION_LOST;
 
 pub const STEP_JOB_TYPE: &str = "step";
 pub const STEP_JOB_VERSION: u32 = 1;
@@ -148,11 +149,30 @@ fn step_owner(request: &StepJobRequest) -> &str {
 
 /// Re-evaluate the same eligibility authority used by running steps.
 pub fn runner_wait_reason(runner: &str) -> Option<String> {
+    current_runner_eligibility().and_then(|probe| probe(runner).err())
+}
+
+fn current_runner_eligibility() -> Option<StepRunnerEligibility> {
     runner_eligibility()
         .read()
         .expect("step runner eligibility lock")
         .clone()
-        .and_then(|probe| probe(runner).err())
+        .map(|probe| eligibility_in_login_session(probe, super::login_session::own_user_resolves))
+}
+
+/// A controller that lost its login session cannot reach any runner, so its
+/// failed probes say nothing about the runner. Name the controller instead.
+pub(super) fn eligibility_in_login_session(
+    probe: StepRunnerEligibility,
+    own_user_resolves: impl Fn() -> bool + Send + Sync + 'static,
+) -> StepRunnerEligibility {
+    Arc::new(move |runner| {
+        if own_user_resolves() {
+            probe(runner)
+        } else {
+            Err(CONTROLLER_SESSION_LOST.to_string())
+        }
+    })
 }
 pub(super) const SUPERVISE_POLL: Duration = Duration::from_millis(100);
 
@@ -643,7 +663,7 @@ fn lab_wait_standing(
         "effective_budget": lab.map(|reply| reply["effective_budget"].clone()),
         "active_slots": lab.map(|reply| reply["active_slots"].clone()),
         "cpus": lab.map(|reply| reply["cpus"].clone()),
-        "load_average_1m": lab.map(|reply| reply["load_average_1m"].clone()),
+        "cpu_demand": lab.map(|reply| reply["cpu_demand"].clone()),
     })
 }
 
@@ -926,7 +946,7 @@ impl ControllerJobDriver for StepJobDriver {
             "effective_budget": progress.get("effective_budget").cloned().unwrap_or(Value::Null),
             "active_slots": progress.get("active_slots").cloned().unwrap_or(Value::Null),
             "cpus": progress.get("cpus").cloned().unwrap_or(Value::Null),
-            "load_average_1m": progress.get("load_average_1m").cloned().unwrap_or(Value::Null),
+            "cpu_demand": progress.get("cpu_demand").cloned().unwrap_or(Value::Null),
         }))
     }
 
@@ -1154,7 +1174,7 @@ fn launch_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> 
                     "active_slots": standing.active_slots,
                     "priority": standing.priority,
                     "owner_slot_cap": standing.owner_slot_cap,
-                    "load_average_1m": capacity.load_average_1m,
+                    "cpu_demand": capacity.cpu_demand,
                     "effective_budget": capacity.effective_budget,
                     "eta_seconds": standing.eta_seconds,
                     "eta_kind": "upper_bound_from_declared_budgets",
@@ -1548,10 +1568,7 @@ fn envelope_declares_no_cause(envelope: &Value) -> bool {
 /// straight to its child, which owns authorization: recovery steps exist
 /// precisely for runs that are already terminal.
 fn await_wait(request: &StepJobRequest, job: &ControllerJobHandle) -> Result<bool> {
-    let probe = runner_eligibility()
-        .read()
-        .expect("step runner eligibility lock")
-        .clone();
+    let probe = current_runner_eligibility();
     let started = Instant::now();
     await_wait_with(
         request,
@@ -1566,7 +1583,7 @@ fn await_wait(request: &StepJobRequest, job: &ControllerJobHandle) -> Result<boo
     )
 }
 
-fn await_wait_with(
+pub(super) fn await_wait_with(
     request: &StepJobRequest,
     job: &ControllerJobHandle,
     probe: Option<StepRunnerEligibility>,
@@ -1615,8 +1632,10 @@ fn await_wait_with(
         .and_then(|wait| wait["waiting_since"].as_str())
         .map(str::to_string)
         .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
-    let prior_elapsed = prior_wait
+    let mut prior_elapsed = prior_wait
         .as_ref()
+        // Time lost to the controller is never charged to the runner.
+        .filter(|wait| wait["reason"] != CONTROLLER_SESSION_LOST)
         .and_then(|wait| wait["waiting_since"].as_str())
         .and_then(|since| chrono::DateTime::parse_from_rfc3339(since).ok())
         .and_then(|since| {
@@ -1697,6 +1716,12 @@ fn await_wait_with(
                     blocked_since.get_or_insert_with(&now);
                 } else if observation.is_ok() {
                     blocked_since = None;
+                } else if observation
+                    .as_ref()
+                    .is_err_and(|reason| reason == CONTROLLER_SESSION_LOST)
+                {
+                    blocked_since = None;
+                    prior_elapsed = Duration::ZERO;
                 }
                 // A different refusal is still ineligible: don't reset backoff
                 // until eligibility itself changes.
@@ -1738,7 +1763,7 @@ fn await_wait_with(
                             "effective_budget": queue["effective_budget"],
                             "active_slots": queue["active_slots"],
                             "cpus": queue["cpus"],
-                            "load_average_1m": queue["load_average_1m"],
+                            "cpu_demand": queue["cpu_demand"],
                             "priority": step_priority(request),
                             "next_attempt_at": (chrono::Utc::now()
                                 + chrono::Duration::from_std(backoff)
@@ -2379,26 +2404,6 @@ mod tests {
         });
     }
 
-    #[test]
-    fn eligible_runner_does_not_sleep() {
-        with_isolated_home(|_| {
-            let mut request = request("true", Default::default());
-            request.wait.runner_eligible = Some("runner-a".into());
-            let harness =
-                ControllerJobHarness::new(Arc::new(StepJobDriver), to_value(&request).unwrap())
-                    .unwrap();
-            assert!(await_wait_with(
-                &request,
-                &harness.handle(),
-                Some(Arc::new(|_| Ok(()))),
-                || Duration::ZERO,
-                |_| panic!("eligible runner must spawn immediately"),
-                |_| false,
-            )
-            .unwrap());
-        });
-    }
-
     struct PrepareFailure;
     impl ControllerJobDriver for PrepareFailure {
         fn job_type(&self) -> &'static str {
@@ -2743,31 +2748,44 @@ mod tests {
 
     /// #16273: a failed step names the child's own cause, not only its status.
     #[test]
-    fn failed_step_names_the_cause_its_child_reported() {
+    fn failed_step_records_its_exit_code_and_names_the_cause_its_child_reported() {
         with_isolated_home(|home| {
             let envelope = r#"printf 'progress line\n{\n  "success": false,\n  "summary": "Invalid argument repo: not registered"\n}\n'; exit 2"#;
             // A child whose envelope carries only the generic unnamed-exit
             // fallback: the error it printed before the envelope is the cause.
             let unnamed = r#"echo 'fatal: gate rejected the candidate' >&2; printf '{\n  "success": false,\n  "summary": "agent-task execution-step exited 1 without reporting a failure cause",\n  "data": {"exit_code": 1},\n  "diagnostics": {"code": "command.failed", "message": "agent-task execution-step exited 1 without reporting a failure cause"}\n}\n'; exit 1"#;
-            for (script, expected) in [
+            for (script, exit_code, expected) in [
                 (
                     unnamed,
+                    1,
                     "step child exited with status 1: agent-task execution-step exited 1 without reporting a failure cause; last output: fatal: gate rejected the candidate",
                 ),
                 (
                     envelope,
+                    2,
                     "step child exited with status 2: Invalid argument repo: not registered",
                 ),
                 (
                     "echo first >&2; echo 'fatal: no such checkout' >&2; exit 3",
+                    3,
                     "step child exited with status 3: first | fatal: no such checkout",
                 ),
-                ("exit 4", "step child exited with status 4"),
+                ("exit 4", 4, "step child exited with status 4"),
             ] {
                 let harness = step_harness(&request(script, Default::default()), home.path());
                 harness.start_via_controller_boundary().unwrap();
                 let job = harness.wait_until_terminal().unwrap();
                 assert_eq!(job.status, crate::api_jobs::JobStatus::Failed, "{script}");
+                let job_id = job.id.to_string();
+                assert_eq!(
+                    recorded_step_exit_code(&job_id),
+                    Some(exit_code),
+                    "{script}"
+                );
+                // The wrapper records the reaped tree's CPU; it is estimated.
+                let usage = recorded_step_usage(&job_id, 5).expect("step usage");
+                assert!(usage.estimated, "{script}");
+                assert_eq!(usage.wall_ms, 5, "{script}");
                 let pending = harness.store().pending_step_terminal_deliveries().unwrap();
                 let error = pending[0].error.as_ref().expect("step error");
                 assert_eq!(error["message"].as_str(), Some(expected), "{script}");
@@ -2776,6 +2794,8 @@ mod tests {
         });
     }
 
+    /// A caller's PATH is part of that environment: it reaches the child
+    /// verbatim, never reordered or replaced by the daemon's PATH (#17679).
     #[test]
     fn child_sees_only_the_admitted_environment() {
         with_isolated_home(|home| {
@@ -2783,6 +2803,9 @@ mod tests {
             let mut env = EnvMaterializationPlan::default();
             env.public_env
                 .insert("STEP_DECLARED".to_string(), "declared".to_string());
+            let caller_path = "/caller/node/bin:/usr/local/bin:/usr/bin:/bin";
+            env.public_env
+                .insert("PATH".to_string(), caller_path.to_string());
             let request = request("env | sort", env);
             let harness = step_harness(&request, home.path());
             harness.start_via_controller_boundary().unwrap();
@@ -2799,35 +2822,24 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(
                 names,
-                vec![STEP_JOB_ID_ENV, "STEP_DECLARED", "TEMP", "TMP", "TMPDIR"],
+                vec![
+                    STEP_JOB_ID_ENV,
+                    "PATH",
+                    "STEP_DECLARED",
+                    "TEMP",
+                    "TMP",
+                    "TMPDIR"
+                ],
+                "{log}"
+            );
+            assert!(
+                log.lines()
+                    .any(|line| line == format!("PATH={caller_path}")),
                 "{log}"
             );
             assert!(log.contains("STEP_DECLARED=declared"));
             assert!(!log.contains("daemon-only"));
             assert_eq!(recorded_step_exit_code(&job.id.to_string()), Some(0));
-        });
-    }
-
-    /// #17679: a caller's PATH travels in the admitted plan and reaches the
-    /// child verbatim, never reordered or replaced by the daemon's PATH.
-    #[test]
-    fn caller_path_reaches_the_child_verbatim() {
-        with_isolated_home(|home| {
-            let caller_path = "/caller/node/bin:/usr/local/bin:/usr/bin:/bin";
-            let mut env = EnvMaterializationPlan::default();
-            env.public_env
-                .insert("PATH".to_string(), caller_path.to_string());
-            let request = request("printf 'child-path=%s\\n' \"$PATH\"", env);
-            let harness = step_harness(&request, home.path());
-            harness.start_via_controller_boundary().unwrap();
-            let job = harness.wait_until_terminal().unwrap();
-            assert_eq!(job.status, crate::api_jobs::JobStatus::Succeeded);
-            let log = job_log(&harness);
-            assert!(
-                log.lines()
-                    .any(|line| line == format!("child-path={caller_path}")),
-                "{log}"
-            );
         });
     }
 
@@ -2879,22 +2891,6 @@ mod tests {
             .inherited_allowed_env_names
             .push("PATH".to_string());
         assert!(request("true", inherited).validate().is_err());
-    }
-
-    #[test]
-    fn nonzero_exit_fails_the_job_and_records_the_code() {
-        with_isolated_home(|home| {
-            let request = request("exit 7", EnvMaterializationPlan::default());
-            let harness = step_harness(&request, home.path());
-            harness.start_via_controller_boundary().unwrap();
-            let job = harness.wait_until_terminal().unwrap();
-            assert_eq!(job.status, crate::api_jobs::JobStatus::Failed);
-            assert_eq!(recorded_step_exit_code(&job.id.to_string()), Some(7));
-            // The wrapper records the reaped tree's CPU; it is estimated.
-            let usage = recorded_step_usage(&job.id.to_string(), 5).expect("step usage");
-            assert!(usage.estimated);
-            assert_eq!(usage.wall_ms, 5);
-        });
     }
 
     #[test]

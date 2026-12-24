@@ -178,15 +178,11 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
             Err(error) => return Err(error),
         };
         let requester = record
-            .metadata
-            .pointer("/client_context/requester")
-            .and_then(|value| value.as_str())
-            .map(str::to_owned);
-        lifecycle_store.record_metadata_value(
-            run_id,
-            "publication_identity",
-            serde_json::json!(identity),
-        )?;
+            .controller_record()
+            .client
+            .as_ref()
+            .and_then(|client| client.requester.clone());
+        lifecycle_store.record_publication_identity(run_id, &identity)?;
         Ok((identity, requester))
     }
 
@@ -1136,15 +1132,6 @@ fn push_recovery_hint(
     }
 }
 
-/// Returns `true` when `remote_head` is contained in the finalization candidate
-/// (`local_head`), i.e. the candidate is a fast-forward over the live remote and
-/// Homeboy's push would not clobber any remote-only commits.
-///
-/// The remote commit may be absent from the local object database (an executor
-/// pushed it directly), so fetch it best-effort first. If it still cannot be
-/// resolved, the divergence cannot be proven safe — treat it as non-ancestor so
-/// finalization fails closed with the out-of-contract diagnostic.
-
 /// Run git and return trimmed stdout. Thin delegation to the canonical
 /// `homeboy_core::git::run_git` so the command spelling and failure handling
 /// live in one place (richer diagnostics: command, cwd, exit code, stderr).
@@ -1728,7 +1715,8 @@ mod remote_base_tests {
         #[derive(Clone, Copy, Debug, PartialEq)]
         enum Move {
             Unmoved,
-            /// `main` gains two commits touching other files.
+            /// `main` gains two commits touching other files, in a clone the
+            /// candidate's checkout never fetched (#17610).
             MainDisjoint,
             /// `main` edits the candidate's file in another hunk.
             MainOverlap,
@@ -1833,12 +1821,6 @@ mod remote_base_tests {
                 Expect::Published(Some(PublicationBaseMove::Reverified)),
             ),
             (
-                "reverified",
-                Move::MainOverlap,
-                Some(HomeboyGateStatus::Passed),
-                Expect::Published(Some(PublicationBaseMove::Reverified)),
-            ),
-            (
                 // A rewrite is never disjoint, even touching other files: its
                 // `ahead` fact sends it to re-verification (#20596).
                 "disjoint with foreign upstream",
@@ -1853,6 +1835,57 @@ mod remote_base_tests {
             (
                 "rewritten",
                 Move::MainRewritten,
+                None,
+                Expect::Refused {
+                    code: Code::Gate(GateVerdict::GateFailed),
+                    cause: Some("target_move.red"),
+                    paths: &[],
+                },
+            ),
+            // #21229: a candidate its own gates rejected runs no gate on the
+            // moved target; containment and conflict need none.
+            (
+                "red candidate, overlap",
+                Move::MainOverlap,
+                None,
+                Expect::Published(Some(PublicationBaseMove::NotReverified)),
+            ),
+            (
+                "red candidate, rewritten",
+                Move::MainRewritten,
+                None,
+                Expect::Published(Some(PublicationBaseMove::NotReverified)),
+            ),
+            (
+                "red candidate, disjoint",
+                Move::MainDisjoint,
+                None,
+                Expect::Published(Some(PublicationBaseMove::Disjoint { target_commits: 2 })),
+            ),
+            (
+                "red candidate, contained",
+                Move::HeadContains,
+                None,
+                Expect::Refused {
+                    code: Code::ResolvedExternally,
+                    cause: Some("target_move.contained"),
+                    paths: &[],
+                },
+            ),
+            (
+                "red candidate, conflict",
+                Move::MainConflict,
+                None,
+                Expect::Refused {
+                    code: Code::BaseConflict,
+                    cause: Some("target_move.conflict"),
+                    paths: &["shared.txt"],
+                },
+            ),
+            (
+                // Its gates never judged it, so it is not red: gates still run.
+                "blocked candidate, overlap",
+                Move::MainOverlap,
                 None,
                 Expect::Refused {
                     code: Code::Gate(GateVerdict::GateFailed),
@@ -2035,6 +2068,28 @@ mod remote_base_tests {
                     ..Default::default()
                 });
             }
+            let red = name.starts_with("red candidate");
+            if red || name.starts_with("blocked candidate") {
+                options.gate_failed_draft = true;
+                let gate = &mut proof.promotion.deterministic_gates[0];
+                gate.status = crate::agent_task_gate::AgentTaskGateStatus::Failed;
+                gate.exit_code = 1;
+                if !red {
+                    gate.failure_evidence = Some(
+                        serde_json::from_value(serde_json::json!({
+                            "classification": "environment", "summary": "missing tool",
+                            "command": "cargo test", "exit_code": 1, "agent_feedback": "",
+                        }))
+                        .unwrap(),
+                    );
+                }
+                proof.promotion.status =
+                    crate::agent_task_promotion::AgentTaskPromotionStatus::Gate(
+                        GateVerdict::GateFailed,
+                    );
+                proof.promotion.gate_results = proof.promotion.gate_outcome().gate_results;
+            }
+            let original_gates = proof.promotion.gate_results.clone();
             let mut backend = MockBackend::default();
             backend.real_git = true;
             backend.lifecycle = Some(successful_lifecycle("openai/gpt-5.6-terra"));
@@ -2084,7 +2139,12 @@ mod remote_base_tests {
                         report.publication_intent.target.publication_base_move, base_move,
                         "{name}"
                     );
-                    assert_eq!(report.status, CookStatus::ReviewReady, "{name}");
+                    if red {
+                        assert_eq!(report.status, CookStatus::DraftPublished, "{name}");
+                        assert_eq!(report.proof.gates, original_gates, "{name}");
+                    } else {
+                        assert_eq!(report.status, CookStatus::ReviewReady, "{name}");
+                    }
                     let published =
                         homeboy_test_support::git::output(origin.path(), &["rev-parse", "feature"]);
                     assert_eq!(
@@ -2672,49 +2732,6 @@ mod remote_base_tests {
             homeboy_test_support::git::output(&operator_path, &["rev-parse", "HEAD"]),
             commit_sha
         );
-    }
-
-    /// #17610: a base advanced on origin after the candidate was gated is
-    /// counted from the gated base, fetching the live tip it has never seen.
-    #[test]
-    fn publication_target_counts_commits_the_gated_base_lacks() {
-        let (repo, origin) = publication_repo();
-        let path = repo.path().to_str().unwrap();
-        let verified = homeboy_test_support::git::output(path, &["rev-parse", "main"]);
-        let other = tempfile::tempdir().unwrap();
-        git(
-            other.path(),
-            &["clone", origin.path().to_str().unwrap(), "."],
-        );
-        git(other.path(), &["config", "user.email", "test@example.com"]);
-        git(other.path(), &["config", "user.name", "Test"]);
-        for index in 0..2 {
-            std::fs::write(other.path().join(format!("advance{index}.txt")), "x").unwrap();
-            git(other.path(), &["add", "."]);
-            git(other.path(), &["commit", "-m", "advance"]);
-        }
-        git(other.path(), &["push", "origin", "main"]);
-
-        let mut options = super::super::tests::options();
-        options.path = path.to_string();
-        let observe = |verified: &str| {
-            super::super::target::observe_publication_target(
-                &mut RealAgentTaskPrFinalizationBackend,
-                &options,
-                "feature",
-                verified,
-            )
-            .unwrap()
-        };
-        let target = observe(&verified);
-        assert_eq!(
-            target.kind,
-            super::super::target::PublicationTargetKind::BaseBranch
-        );
-        let live = target.live_sha.expect("live base");
-        assert_ne!(live, verified);
-        assert_eq!(target.behind_by, Some(2));
-        assert_eq!(observe(&live).behind_by, Some(0));
     }
 
     /// #20405: a PR branch cut from `main` with no commits of its own, then

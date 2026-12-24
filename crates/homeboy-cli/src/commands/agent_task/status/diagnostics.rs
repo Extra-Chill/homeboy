@@ -485,7 +485,8 @@ pub(super) fn collect_nested_diagnostics(
 }
 
 pub(super) fn lab_staging_root_cause(record: &AgentTaskRunRecord) -> Option<CollectedDiagnostic> {
-    let diagnostic = record.metadata.get("lab_staging_diagnostic")?;
+    let diagnostic = record
+        .annotation(homeboy::agents::agent_task_lifecycle::RunAnnotation::LabStagingDiagnostic)?;
     if diagnostic.get("schema")?.as_str()? != "homeboy/lab-staging-diagnostic/v1"
         || diagnostic.get("cause")?.as_str()? != "json_parse"
     {
@@ -550,7 +551,7 @@ pub(super) fn provenance_build_skew_root_cause(
             ProvenanceBuildSkew::parse(&item.message)
                 .or_else(|| ProvenanceBuildSkew::parse(&item.data.to_string()))
         })
-        .or_else(|| ProvenanceBuildSkew::parse(&record.metadata.to_string()))
+        .or_else(|| ProvenanceBuildSkew::parse(&record.metadata().to_string()))
         .or_else(|| {
             serde_json::to_string(record.runner_phase())
                 .ok()
@@ -617,10 +618,10 @@ pub(super) fn runner_result_not_projected_diagnostic(
     if aggregate_projected || !agent_task_service::runner_reported_success(record) {
         return None;
     }
-    let projection = record.metadata.get("runner_result_projection");
+    let projection = &record.controller_record().result_projection;
     let reason = projection
-        .and_then(|projection| projection["reason"].as_str())
-        .unwrap_or("unrecorded");
+        .as_ref()
+        .map_or("unrecorded", |projection| projection.reason.as_str());
     let not_retained = reason == "runner_job_not_retained";
     let next_action = (!not_retained)
         .then(|| runner_job_logs_command(record))
@@ -664,27 +665,11 @@ pub(super) fn runner_job_logs_command(record: &AgentTaskRunRecord) -> Option<Str
 pub(super) fn persisted_cook_failure_diagnostic(
     record: &AgentTaskRunRecord,
 ) -> Option<CollectedDiagnostic> {
-    let terminal = record
-        .metadata
-        .get("cook_operation_claims")
-        .and_then(Value::as_array)
-        .and_then(|claims| {
-            claims.iter().rev().find(|claim| {
-                claim.get("state").and_then(Value::as_str) == Some("failed")
-                    && claim
-                        .get("operation_key")
-                        .and_then(Value::as_str)
-                        .is_some_and(|key| {
-                            key.starts_with("promote:") || key.starts_with("finalize:")
-                        })
-            })
-        })
-        .and_then(|claim| claim.get("result"));
-    if let Some(diagnostic) = terminal {
+    if let Some(diagnostic) = agent_task_service::failed_cook_operation(record) {
         let cause = diagnostic
             .get("deepest_cause")
             .filter(|value| value.is_object())
-            .unwrap_or(diagnostic);
+            .unwrap_or(&diagnostic);
         return Some(CollectedDiagnostic {
             task_id: "controller".to_string(),
             class: cause.get("code")?.as_str()?.to_string(),
@@ -697,23 +682,13 @@ pub(super) fn persisted_cook_failure_diagnostic(
             }),
         });
     }
-    if let Some(failure) = record.metadata.get("interrupted_owner") {
+    if let Some(failure) = &record.terminal_evidence().interrupted_owner {
         return Some(CollectedDiagnostic {
             task_id: "controller".to_string(),
             class: "interrupted_owner".to_string(),
-            message: failure
-                .get("stop_reason")
-                .and_then(Value::as_str)
-                .unwrap_or_else(|| {
-                    agent_task_lifecycle::interrupted_owner_stop_reason(
-                        failure["provider_executions_consumed"]
-                            .as_u64()
-                            .unwrap_or(1),
-                    )
-                })
-                .to_string(),
+            message: failure.stop_reason.clone(),
             source: "interrupted_owner".to_string(),
-            data: failure.clone(),
+            data: json!(failure),
         });
     }
     if let Some(failure) = record.execution_step_failure() {
@@ -770,7 +745,7 @@ pub(super) fn persisted_cook_failure_diagnostic(
             }),
         });
     }
-    let diagnostic = record.metadata.get("cook_controller_failure")?;
+    let diagnostic = &record.controller_failure()?.diagnostic;
     let cause = diagnostic
         .get("deepest_cause")
         .filter(|value| value.is_object())
@@ -805,7 +780,7 @@ pub(super) fn diagnostic_pre_execution_details(details: &Value) -> Value {
 pub(super) fn current_lifecycle_diagnostic(
     record: &AgentTaskRunRecord,
 ) -> Option<CollectedDiagnostic> {
-    let delivery = CookDelivery::from_run_metadata(&record.metadata)?;
+    let delivery = record.cook_delivery().delivery()?;
     let blocker = delivery.blocker?;
     let (task_id, class) = match blocker.code {
         CookDeliveryBlockerCode::Gate(GateVerdict::GateFailed) => {
@@ -825,8 +800,7 @@ pub(super) fn current_lifecycle_diagnostic(
         class,
         message: blocker.message,
         source: "current_lifecycle".to_string(),
-        data: record
-            .metadata
+        data: json!({ "cook_delivery": record.cook_delivery() })
             .pointer(&blocker.evidence)
             .cloned()
             .unwrap_or(Value::Null),
@@ -836,7 +810,7 @@ pub(super) fn current_lifecycle_diagnostic(
 /// The Cook failure status the recovery handoff admits for the current
 /// delivery blocker, if any.
 pub(super) fn current_lifecycle_status(record: &AgentTaskRunRecord) -> Option<CookStatus> {
-    let delivery = CookDelivery::from_run_metadata(&record.metadata)?;
+    let delivery = record.cook_delivery().delivery()?;
     delivery.blocker.as_ref()?;
     delivery.lifecycle().cook_status
 }
@@ -871,18 +845,12 @@ pub(super) fn runner_cancellation_diagnostic(
 /// Admission is queueing, not a stalled provider execution. Preserve the same
 /// driver-lock observation used by the recovery planner.
 pub(super) fn attach_local_dispatch_wait(value: &mut Value, record: &AgentTaskRunRecord) {
-    if record.state().is_terminal()
-        || record
-            .metadata
-            .pointer("/cook_progress/phase")
-            .and_then(Value::as_str)
-            != Some("queued_local_pressure")
-    {
+    if record.state().is_terminal() {
         return;
     }
     if let Some(wait) = record
-        .metadata
-        .pointer("/cook_progress/activity/local_dispatch_wait")
+        .cook_progress()
+        .and_then(|progress| progress.local_dispatch_wait())
     {
         value["local_dispatch_wait"] = wait.clone();
         value["blocker"] = json!({
@@ -1033,7 +1001,7 @@ pub(super) fn queued_runner_ownership_diagnostic(
     if record.state() != homeboy_lifecycle_contract::RunExecutionState::Queued {
         return None;
     }
-    let phase = record.metadata.pointer("/cook_progress/phase");
+    let phase = record.cook_progress_phase();
     if record.runner_id().is_none() {
         // Before runner selection the Cook driver is the only owner.
         return Some(CollectedDiagnostic {
@@ -1041,7 +1009,7 @@ pub(super) fn queued_runner_ownership_diagnostic(
             class: "agent_task.queued_driver_missing".to_string(),
             message: format!(
                 "The Cook is queued at {} but no live driver owns it.",
-                phase.and_then(Value::as_str).unwrap_or("admission")
+                phase.unwrap_or("admission")
             ),
             source: "controller_ownership".to_string(),
             data: json!({

@@ -17,7 +17,7 @@ use super::cook_delivery_artifacts::{recorded_finalization_receipt, recorded_pro
 use super::cook_recipe::{observe_continuation_state, CookContinuationState, CookRecipeStore};
 use super::CookDelivery;
 use crate::agent_task::AgentTaskCandidate;
-use crate::agent_task_lifecycle::{snapshot_from_run, AgentTaskLifecycleStore, AgentTaskRunRecord};
+use crate::agent_task_lifecycle::{AgentTaskLifecycleStore, AgentTaskRunRecord};
 
 /// Whether the Cook stored as `cook_id` has settled: its recipe is readable,
 /// every attempt it declares is gone from the store, it owns no live run or
@@ -51,20 +51,22 @@ impl CookRetentionProvider for CookSettlementVerdict {
 
     fn run_ended(&self, data_root: &Path, run: &RunRecord) -> bool {
         run.metadata_json.get("agent_task_run").is_none()
-            || snapshot_from_run(run).is_ok_and(|record| attempt_ended(data_root, &record))
+            || lifecycle_in_root(data_root)
+                .decode_run(run)
+                .is_ok_and(|record| attempt_ended(data_root, &record))
     }
 
     fn retains_run(&self, data_root: &Path, run: &RunRecord, walk: &mut CookRetentionWalk) -> bool {
         if run.metadata_json.get("agent_task_run").is_none() {
             return false;
         }
-        let Ok(record) = snapshot_from_run(run) else {
+        let Ok(record) = lifecycle_in_root(data_root).decode_run(run) else {
             return true;
         };
         if !attempt_ended(data_root, &record) {
             return true;
         }
-        let delivery = CookDelivery::from_run_metadata(&record.metadata);
+        let delivery = record.cook_delivery().delivery();
         let Some((delivery, pr)) = delivery
             .as_ref()
             .and_then(|delivery| Some((delivery, delivery.pr_url()?)))
@@ -109,7 +111,7 @@ fn lifecycle_in_root(data_root: &Path) -> AgentTaskLifecycleStore {
 /// its commits stay recoverable from the pull request. Anything unproven
 /// answers no.
 fn publication_carries_candidate(record: &AgentTaskRunRecord, delivery: &CookDelivery) -> bool {
-    let Ok(history) = recorded_promotion_history(&record.metadata) else {
+    let Ok(history) = recorded_promotion_history(record.cook_delivery()) else {
         return false;
     };
     let promoted: Vec<AgentTaskCandidate> = history
@@ -124,8 +126,7 @@ fn publication_carries_candidate(record: &AgentTaskRunRecord, delivery: &CookDel
         )
         .collect();
     let harvested = record
-        .candidate
-        .as_ref()
+        .candidate()
         .filter(|_| record.has_harvested_candidate());
     let Some(latest) = promoted.last().or(harvested) else {
         // Without a recorded candidate only a recoverable run claims to hold one.
@@ -136,7 +137,7 @@ fn publication_carries_candidate(record: &AgentTaskRunRecord, delivery: &CookDel
             .iter()
             .any(|candidate| candidate.candidate_sha == sha)
     };
-    let receipt = recorded_finalization_receipt(&record.metadata);
+    let receipt = recorded_finalization_receipt(record.cook_delivery());
     let published_tree = receipt
         .and_then(|receipt| receipt.pointer("/publication_proof/binding/candidate_tree"))
         .and_then(|tree| tree.as_str());
@@ -147,8 +148,7 @@ fn publication_carries_candidate(record: &AgentTaskRunRecord, delivery: &CookDel
     if harvested.is_some_and(|candidate| {
         !was_promoted(&candidate.candidate_sha) && !is_published(candidate)
     }) || record
-        .candidate_adoption
-        .as_ref()
+        .candidate_adoption()
         .is_some_and(|adoption| !was_promoted(&adoption.candidate_sha))
     {
         return false;
@@ -261,7 +261,11 @@ mod tests {
             let store = AgentTaskLifecycleStore::from_environment().unwrap();
             let mut kept = BTreeSet::new();
             let mut released = BTreeSet::new();
-            let mut seed = |id: String, state, metadata: Value, harvested: &str, keep: bool| {
+            let mut seed = |id: String,
+                            state,
+                            delivery: super::super::CookDeliveryRecord,
+                            harvested: &str,
+                            keep: bool| {
                 store
                     .submit_plan_with_runtime_admission(
                         &AgentTaskPlan::new("retention", Vec::new()),
@@ -270,11 +274,11 @@ mod tests {
                     )
                     .unwrap();
                 store
-                    .mutate_record(&id, |record| {
+                    .rewrite_record_for_test(&id, |record| {
                         record.set_state_for_test(state);
-                        record.candidate = serde_json::from_value(candidate(harvested)).ok();
-                        record.metadata["cook_delivery"] = metadata["cook_delivery"].clone();
-                        true
+                        *record.candidate_for_test() =
+                            serde_json::from_value(candidate(harvested)).ok();
+                        *record.cook_delivery_for_test() = delivery;
                     })
                     .unwrap();
                 // An unfinalized worktree record never holds an ended run.
@@ -285,7 +289,7 @@ mod tests {
                 );
                 if keep { &mut kept } else { &mut released }.insert(id);
             };
-            let metadata = super::super::cook_delivery_metadata_for_test;
+            let recorded = super::super::cook_delivery_for_test;
             let pr = |number: u8| format!("https://github.com/example/fixture/pull/{number}");
             let recoverable = RunExecutionState::CandidateRecoverable;
 
@@ -304,7 +308,7 @@ mod tests {
                     seed(
                         format!("{state:?}-{name}"),
                         state,
-                        metadata(delivery(&["a"], number.map(pr).as_deref(), "a-tree")),
+                        recorded(delivery(&["a"], number.map(pr).as_deref(), "a-tree")),
                         "a",
                         keep,
                     );
@@ -312,11 +316,11 @@ mod tests {
             }
             // Publication onto a moved target changes the published tree.
             let merged = pr(1);
-            let replayed = metadata(delivery(&["a"], Some(&merged), "replayed-tree"));
+            let replayed = recorded(delivery(&["a"], Some(&merged), "replayed-tree"));
             seed("replayed".into(), recoverable, replayed.clone(), "a", false);
             // The pull request carries `a`; the run went on to promote or
             // harvest `b`.
-            let newer = metadata(delivery(&["a", "b"], Some(&merged), "a-tree"));
+            let newer = recorded(delivery(&["a", "b"], Some(&merged), "a-tree"));
             seed("newer-promoted".into(), recoverable, newer, "a", true);
             seed("newer-harvested".into(), recoverable, replayed, "b", true);
 

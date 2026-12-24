@@ -373,7 +373,7 @@ On a terminal, or with `--human`, `agent-task status <id>` prints `id state phas
 
 `status` and `diagnose` show recorded wall time per attempt for admission, queue, materialization, base gates, agent execution, candidate gates, and publication. Unobserved phases are omitted. Gate progress separates `queued` from `ran`; a queued gate shows `ran=0s` and includes its blocker, queue position, and holders when known. If the current hold outlasts the gate's declared execution budget, `diagnose` identifies that hold as the root cause. This is diagnostic only: queue time does not spend the execution budget.
 
-While a provider is running, `status` shows its last recorded tool and worktree change count. `diagnose` reports the live phase rather than looking for a failure on a healthy run. The JSON `provider_activity` block also shows completed turns, tool calls, elapsed time by provider sub-phase, and the age of the last observed activity. File counts describe pending worktree edits, including untracked files.
+While a provider is running, `status` shows its last recorded tool and worktree change count. While a tool call is in flight, `status` names the longest-running one and how long it has run, for example `tool running 1832s: bash`; otherwise it shows the age of the last event. `diagnose` reports the live phase rather than looking for a failure on a healthy run. The JSON `provider_activity` block also shows completed turns, tool calls, elapsed time by provider sub-phase, and the age of the last observed activity. File counts describe pending worktree edits, including untracked files.
 
 `agent-task status --summary` prints `state`, `phase`, `stop_reason`, `pr_url`, and `published_sha` (`-` when absent). It is a snapshot, not a live runner check. Use `--output` to save the structured fields as JSON.
 
@@ -512,8 +512,8 @@ instance and prints its id first, so a caller timeout never loses the submission
   `candidate_recoverable` ends `recoverable`, not `failed`: its status lists
   each such child under `recoverable` with its `blocker` and the one
   `next_action` command (for example `homeboy agent-task recover <id>
-  --regate`), and `runs watch` exits 3 instead of 1. The batch groups
-  needs-attention notifications by blocker when the pass closes; children
+  --regate`), and `runs watch` exits 3 instead of 1. The batch sends
+  one needs-attention notification listing its affected children when the pass closes; children
   do not send their own terminal notifications while the batch owns them.
 
 Every child needs a deterministic gate from `--verify`, `--verify-file`,
@@ -1077,7 +1077,9 @@ Before Cook pushes a PR branch, it checks the target tip. If the tip has moved
 since the original gates ran, Cook merges the candidate onto that tip. If the
 merged tree exactly matches the gated tree, Cook reuses the passing evidence.
 It also reuses that evidence for a clean replay onto a target that only
-advanced and changed none of the candidate's paths. Otherwise Cook reruns the
+advanced and changed none of the candidate's paths. A candidate whose own gates
+failed is never re-verified: its `--publish-incomplete-draft` PR keeps the
+original red gates and reports `re-verified: no`. Otherwise Cook reruns the
 recorded gates in an isolated checkout, on the Lab runner and in the component
 environment used for verification. The merge fetches blobs a blobless workspace clone lacks from its promisor remote. A
 target that already contains the candidate settles the Cook as superseded. A
@@ -1116,7 +1118,7 @@ bounded error output when visible. The install exit code is not a gate verdict:
 the gate command did not run.
 
 When Cook promotes a patch, Homeboy records the promotion report in
-the run's versioned `metadata.cook_delivery` record. That report includes the source run id, source task id,
+the run's `cook_delivery` record. That report includes the source run id, source task id,
 patch artifact id/path, target worktree, discovered target branch/head when
 available, changed files, and an operator notification. `agent-task status
 <run-id>` surfaces the latest promotion so callers can tell whether promotion
@@ -1165,6 +1167,24 @@ gate report as `phases: [{name, elapsed_ms}]` in printed order, capped at 64.
 Malformed lines stay ordinary output; a gate without markers has no `phases`
 field. `agent-task diagnose` lists them under `gate_phases` and names the
 slowest phase in its summary.
+
+A gate command that completes and fails is run once more in the same workspace,
+because one failure under load may be a lost race. If the second run passes, the
+gate passes and the report keeps the first failure as `flaky`. A gate that has
+already confirmed its own failure can skip that second run by printing the line
+`homeboy-gate-verdict final` on stdout or stderr before it exits nonzero.
+Homeboy then records the candidate failure at once, with `verdict_final: true`
+on the gate report and a note in the failure summary and agent feedback that the
+gate was not re-run.
+
+- The marker must be a whole line (surrounding spaces are allowed) within the
+  final 64 KiB of either stream, so print it with the verdict. A wrapper that
+  captures and re-prints its child's output passes it through.
+- It applies only to the run that printed it, on local and Lab gates alike.
+  Print it only once the verdict is measured, never at the start of the gate.
+- It never changes a result. It has no effect on a run that passes, that Homeboy
+  stops or cancels, or whose failure is an environment or gate-declaration fault.
+- Homeboy removes the line from the retained output of a completed, failed run.
 
 Use `--private-verify <command>` for orchestrator-only completion gates that
 should decide completion without exposing hidden evaluator details to the next
@@ -1221,6 +1241,10 @@ executions, same-provider retries, and cross-provider rotations. Configured
 rotation is funded by default; a total cap that would remove configured
 fallbacks is rejected before dispatch.
 
+Each provider run that starts counts as one execution, including a run stopped
+at its deadline. A Cargo admission refused before the provider starts does not
+count.
+
 Explicit budget objects require `version: 1`. Other versions are rejected on
 plan admission and readback; reading a plan never upgrades or rewrites it.
 Omitting the budget in an authored plan uses the current schedule default.
@@ -1261,7 +1285,8 @@ The same submission also states the resolved wall-clock budget of one provider
 execution, e.g.
 `cook: provider timeout: 1200s per provider execution (override with --timeout-ms)`.
 It defaults to 1200000 ms (20 min) and is overridden per run with `--timeout-ms`.
-A provider still running at its deadline is cancelled. When the Pi session
+A provider still running at its deadline is stopped, then gets one short turn to
+settle its candidate. When the Pi session
 records an outstanding tool call, a timeout without a recoverable candidate
 reports `provider_timeout_tool_call_in_flight` with the command excerpt and
 elapsed time. Long tool calls remain subject to the existing attempt budget;
@@ -1450,6 +1475,8 @@ the command reports only what the capacity result contains.
     `lab_routes[]` entry carries `skew`, comparing controller and daemon
     releases (null when unverified).
   - `local_capacity` reports the controller separately, as `Local` in the summary.
+    Its `agents` and `gates` objects each carry their own slot limit; see
+    [Local host admission](../agent-task-gate-verdicts.md#local-host-admission).
   - `next_reset`: the soonest reset among exhausted accounts.
 - The summary prints one block per pool and one line per account:
 
@@ -1550,7 +1577,7 @@ remediation commands rather than claiming Lab placement is unsupported. Use
 When `--placement auto` resolves a Cook to the controller, Homeboy can still
 send an eligible heavy gate to a ready remote Lab runner with free slots. It
 checks before local admission and again while the gate is queued. Either the
-local load reaching `HOMEBOY_LOCAL_GATE_MAX_LOAD` (by default, the number of
+local CPU demand reaching `HOMEBOY_LOCAL_GATE_MAX_LOAD` (by default, the number of
 logical CPUs) or a local queue ETA above five minutes can trigger the move.
 The gate report records the runner and `environment.placement_reason`. Without
 a trigger or eligible Lab capacity the gate stays local. Explicit local
@@ -1809,9 +1836,16 @@ instead of publishing.
 
 The component's title policy is checked at publication, not before the
 gates. A provider that timed out (for example with a tool call in
-flight) is asked once more, in the same session and without tools, for
-its declared outputs after the process settles. When the review form is
-still unavailable after green gates, the Cook runs one review-only
+flight) gets one more turn of up to five minutes in the same session,
+with tools, after the process settles. It checks its diff, restores
+anything it broke on purpose, and supplies its declared outputs. If it
+supplies no review form, the candidate is unconfirmed: passing gates do
+not publish it. The Cook stops with the `review_missing` delivery
+blocker, which names the unfinished tool call. After reading the diff,
+`recover <ID> --title` publishes it.
+
+When any other session leaves the review form
+unavailable after green gates, the Cook runs one review-only
 continuation: a provider turn on the gated worktree that can read but
 not write. It uses the Cook's remaining provider-rotation budget and
 writes only the review form, including the PR title and summary. If
@@ -1877,7 +1911,7 @@ While a Cook attempt is still live, `status` and `diagnose` label the observatio
 
 A gate-passed candidate whose Cook driver is still alive but has not recorded a publication receipt or refusal is not `publication_not_attempted`: `status` and `diagnose` report it as running with `publication: queued` (or `in_progress` once finalization starts), and `recover` refuses while the driver holds the Cook. Only after the driver exits does an unpublished, gate-passed candidate read as `candidate_recoverable` with `agent_task.publication_not_attempted`.
 
-Terminal non-success status uses the current delivery/controller blocker, or, when none exists, the first non-success aggregate outcome's recorded `failure_classification` and first diagnostic. The existing `blocker.message` carries that cause and `blocker.reason` carries its matching next action (timeout/route retry, credential repair, or candidate recovery); no parallel reason record is written. Missing diagnostics are reported explicitly rather than presented as a failure cause. Status reads the record and its aggregate from the run's single SQLite row; there is no separate run-directory aggregate file.
+Terminal non-success status uses the current delivery/controller blocker, or, when none exists, the first non-success aggregate outcome's recorded `failure_classification` and first diagnostic. The existing `blocker.message` carries that cause and `blocker.reason` carries its matching next action (timeout/route retry, credential repair, or candidate recovery); no parallel reason record is written. When gates rejected the candidate, `blocker.message` names the failed gate and, once the Cook has ended, why no attempt follows; an incomplete reason from the agent's review form is kept in `blocker.details.incomplete_reason`. Missing diagnostics are reported explicitly rather than presented as a failure cause. Status reads the record and its aggregate from the run's single SQLite row; there is no separate run-directory aggregate file.
 
 A controller publication receipt proving `review_ready`, `draft_published` or `succeeded_partial` takes precedence over older terminal or promotion snapshots. Status reports success, the publication state and PR URL (number when no URL was recorded), with no stale failure blocker.
 

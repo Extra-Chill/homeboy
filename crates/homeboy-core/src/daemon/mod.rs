@@ -49,6 +49,7 @@ pub mod lifecycle_plan;
 
 mod controller_supervisor;
 mod lifetime;
+mod login_session;
 pub mod orchestration;
 mod patch_capture;
 pub mod recovery_actions;
@@ -1032,6 +1033,9 @@ pub enum DaemonStaleReasonCode {
     LabContractVersionMismatch,
     RuntimePathsDrift,
     TransportUnreachable,
+    /// The daemon outlived the macOS login session it started in, so it and
+    /// its children can no longer look up their own user (#21146).
+    LoginSessionLost,
     /// The controller's bounded observation of a connected daemon did not
     /// complete (deadline exhausted or request timed out). This says nothing
     /// about daemon ownership: it is a retryable observation outcome, never a
@@ -1370,6 +1374,14 @@ pub(super) fn read_status_for_state_path(path: PathBuf) -> Result<DaemonStatus> 
 
 /// Read daemon ownership against explicitly injected state and observation paths.
 pub fn read_status_at_paths(path: PathBuf, jobs_path: PathBuf) -> Result<DaemonStatus> {
+    read_status_with(path, jobs_path, login_session::replaceable_loss)
+}
+
+fn read_status_with(
+    path: PathBuf,
+    jobs_path: PathBuf,
+    session_lost: impl FnOnce(&DaemonState) -> bool,
+) -> Result<DaemonStatus> {
     let state_path = path.display().to_string();
     let state_identity = daemon_state_identity(&path, &jobs_path)?;
     let owner_lock = probe_daemon_owner_lock_at(&path)?;
@@ -1399,6 +1411,16 @@ pub fn read_status_at_paths(path: PathBuf, jobs_path: PathBuf) -> Result<DaemonS
                 ..validation
             }
         };
+    }
+    if validation.running && validation.fresh {
+        if let Some(state) = validation.state.take_if(|state| session_lost(state)) {
+            validation = daemon_lease::stale_lease(
+                state,
+                true,
+                DaemonStaleReasonCode::LoginSessionLost,
+                "the controller daemon outlived its login session and can no longer look up its own user",
+            );
+        }
     }
     // Every daemon of one Unix user shares this ledger (#16089). Scope it to
     // this state dir's daemon scope (#16104) and the lease it recorded, live
@@ -2125,15 +2147,28 @@ fn orchestration_tick_loop(
 /// Step terminal delivery is the inbound half of the same progress path: its
 /// consumer is what commits a crashed step's recovery successor. It therefore
 /// shares this cadence instead of the slower orchestration recovery tick,
-/// which operators may disable.
+/// which operators may disable. A job that ends in this daemon starts the next
+/// pass early; the interval covers work committed by other processes.
 const WORK_INTENT_DELIVERY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+/// How often the deliverer checks, in memory, whether a job ended.
+const ENDED_JOB_POLL: std::time::Duration = std::time::Duration::from_millis(25);
 
 fn spawn_work_intent_deliverer(
     job_store: JobStore,
     observation_db: PathBuf,
+    interval: std::time::Duration,
     shutdown: mpsc::Receiver<()>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || loop {
+        // Read before delivering, so a step that ends during this pass starts
+        // the next one at once.
+        let ended_jobs = job_store.ended_controller_jobs();
+        // Terminals go first: their consumers commit the successor intents
+        // drained below. Consumer failures keep custody with their own durable
+        // backoff.
+        isolated_tick(|| {
+            let _ = job_store.deliver_pending_step_terminals();
+        });
         isolated_tick(|| {
             #[cfg(feature = "test-support")]
             if let Err(error) =
@@ -2151,13 +2186,13 @@ fn spawn_work_intent_deliverer(
                 Err(error) => eprintln!("homeboy daemon: work intent delivery failed: {error}"),
             }
         });
-        // Consumer failures keep custody with their own durable backoff.
-        isolated_tick(|| {
-            let _ = job_store.deliver_pending_step_terminals();
-        });
-        if shutdown.recv_timeout(WORK_INTENT_DELIVERY_INTERVAL)
-            != Err(mpsc::RecvTimeoutError::Timeout)
-        {
+        let pass_ended = Instant::now();
+        while job_store.ended_controller_jobs() == ended_jobs && pass_ended.elapsed() < interval {
+            if shutdown.recv_timeout(ENDED_JOB_POLL) != Err(mpsc::RecvTimeoutError::Timeout) {
+                return;
+            }
+        }
+        if shutdown.try_recv() != Err(mpsc::TryRecvError::Empty) {
             return;
         }
     })
@@ -2536,6 +2571,7 @@ fn daemon_endpoint_identity(path: &str) -> Result<serde_json::Value> {
             "pid": state.pid,
             "build_identity": state.build_identity,
         },
+        login_session::OWN_USER_RESOLVES: login_session::own_user_resolves(),
     }))
 }
 
@@ -4637,19 +4673,37 @@ mod tests {
     /// all — so nothing observed that they disagreed. Composing the real writer
     /// with the real reader is what makes that disagreement a test failure
     /// instead of a release. (#11032)
+    ///
+    /// `LocalControllerJobClient::status` polls the read-only `GET /jobs/<id>`
+    /// route, which builds its envelope from `HttpApiResponse` rather than
+    /// [`daemon_endpoint_response`], so that second producer is read back too.
     #[test]
-    fn controller_job_reader_recovers_the_job_the_daemon_writer_produced() {
-        let routed = daemon_endpoint_response(
+    fn controller_job_reader_recovers_the_job_each_daemon_writer_produced() {
+        let created = daemon_endpoint_response(
             "controller.jobs.create",
             json!({ "job": { "id": "written-by-the-daemon" } }),
         );
-        let wire = daemon_response_envelope(routed.status_code, &routed.body);
+        let read_only = crate::http_api::HttpApiResponse {
+            status: 200,
+            endpoint: "jobs.show".to_string(),
+            body: json!({ "command": "api.jobs.show", "job": { "id": "read-only-api" } }),
+        };
+        for (status, body, id) in [
+            (created.status_code, created.body, "written-by-the-daemon"),
+            (
+                read_only.status,
+                serde_json::to_value(&read_only).expect("serialize read-only API response"),
+                "read-only-api",
+            ),
+        ] {
+            let wire = daemon_response_envelope(status, &body);
 
-        assert_eq!(wire["success"], true);
-        assert_eq!(
-            controller_job_response(&wire).expect("reader recovers the written job")["id"],
-            "written-by-the-daemon"
-        );
+            assert_eq!(wire["success"], true, "{id}");
+            assert_eq!(
+                controller_job_response(&wire).expect("reader recovers the written job")["id"],
+                id
+            );
+        }
     }
 
     #[test]
@@ -4867,26 +4921,6 @@ mod tests {
             );
             assert!(!state_path.exists());
         });
-    }
-
-    /// `LocalControllerJobClient::status` polls the read-only `GET /jobs/<id>`
-    /// route, which builds its envelope from `HttpApiResponse` rather than
-    /// [`daemon_endpoint_response`]. Two independent producers of one shape is
-    /// exactly how these drift, so pin the second one through the same reader.
-    #[test]
-    fn controller_job_reader_recovers_the_job_the_read_only_api_produced() {
-        let api = crate::http_api::HttpApiResponse {
-            status: 200,
-            endpoint: "jobs.show".to_string(),
-            body: json!({ "command": "api.jobs.show", "job": { "id": "read-only-api" } }),
-        };
-        let routed = serde_json::to_value(&api).expect("serialize read-only API response");
-        let wire = daemon_response_envelope(api.status, &routed);
-
-        assert_eq!(
-            controller_job_response(&wire).expect("reader recovers the API-written job")["id"],
-            "read-only-api"
-        );
     }
 
     /// The reader must fail closed on a shape no producer emits. A tolerant
@@ -5882,6 +5916,15 @@ mod tests {
             let token = reserved["admission_token"].as_str().expect("token");
             let lease: crate::workspace_claim::WorkspaceOwnerLease =
                 serde_json::from_value(reserved["workspace_owner_lease"].clone()).expect("lease");
+            let error = renew_admission(
+                &format!("/admissions/{job_id}/renew"),
+                Some(json!({ "admission_token": "not-the-token", "workspace_owner_lease": lease })),
+                &store,
+            )
+            .expect_err("invalid token must be rejected before authority renewal");
+            assert_eq!(error.code.as_str(), "validation.invalid_argument");
+            assert_owner_live(&lease, true);
+            // The rejected renewal left the original epoch authoritative.
             let renewed = renew_admission(
                 &format!("/admissions/{job_id}/renew"),
                 Some(json!({ "admission_token": token, "workspace_owner_lease": lease })),
@@ -5911,47 +5954,6 @@ mod tests {
             )
             .expect("release renewed admission");
             assert_owner_live(&renewed_again_lease, false);
-        });
-    }
-
-    #[test]
-    fn invalid_admission_renewal_token_does_not_advance_authority_epoch() {
-        with_isolated_home(|_| {
-            let lease_id = "lease-renew-invalid-token";
-            write_test_lease(lease_id);
-            let store = JobStore::default();
-            let reserved = reserve_admission(
-                Some(json!({
-                    "runner_id": "lab", "expected_daemon_lease_id": lease_id,
-                    "admission_lease_protocol": 1,
-                    "workspace_owner_request": {
-                        "workspace": direct_owner_workspace(), "owner_id": "invalid-token"
-                    },
-                })),
-                &store,
-            )
-            .expect("reserve admission");
-            let job_id = reserved["job"]["id"].as_str().expect("job id");
-            let lease: crate::workspace_claim::WorkspaceOwnerLease =
-                serde_json::from_value(reserved["workspace_owner_lease"].clone()).expect("lease");
-
-            let error = renew_admission(
-                &format!("/admissions/{job_id}/renew"),
-                Some(json!({ "admission_token": "not-the-token", "workspace_owner_lease": lease })),
-                &store,
-            )
-            .expect_err("invalid token must be rejected before authority renewal");
-            assert_eq!(error.code.as_str(), "validation.invalid_argument");
-            assert_owner_live(&lease, true);
-            let renewed = daemon_workspace_claim_store()
-                .expect("owner store")
-                .renew_owner(
-                    &lease,
-                    crate::workspace_claim::MAX_WORKSPACE_CLAIM_TTL_MS,
-                    workspace_claim_now_ms(),
-                )
-                .expect("the original epoch remains authoritative");
-            assert!(renewed.lifecycle_revision > lease.lifecycle_revision);
         });
     }
 
@@ -6022,51 +6024,82 @@ mod tests {
         });
     }
 
+    /// A renewal whose durable write fails releases the replacement lease and
+    /// fails the reservation. When either of those also fails, the recovery
+    /// evidence it leaves is consumed by the next restart.
     #[test]
-    fn failed_admission_renewal_releases_replacement_and_terminalizes_reservation() {
-        with_isolated_home(|_| {
-            let lease_id = "lease-renew-durable-failure";
-            write_test_lease(lease_id);
-            let store =
-                JobStore::open_without_reconciliation(paths::observation_db().expect("jobs path"))
-                    .expect("durable store");
-            let reserved = reserve_admission(
-                Some(json!({
-                    "runner_id": "lab", "expected_daemon_lease_id": lease_id,
-                    "admission_lease_protocol": 1,
-                    "workspace_owner_request": {
-                        "workspace": direct_owner_workspace(), "owner_id": "durable-failure"
-                    },
-                })),
-                &store,
-            )
-            .expect("reserve admission");
-            let job_id = reserved["job"]["id"].as_str().expect("job id");
-            let token = reserved["admission_token"].as_str().expect("token");
-            let lease: crate::workspace_claim::WorkspaceOwnerLease =
-                serde_json::from_value(reserved["workspace_owner_lease"].clone()).expect("lease");
-            store.fail_next_durable_writes(1);
+    fn failed_admission_renewal_releases_its_owner_or_leaves_recovery_evidence() {
+        // (case, failed durable writes, failed owner releases, terminalized)
+        for (case, durable_failures, release_failures, terminalized) in [
+            ("replacement write fails", 1, 0, true),
+            ("owner release also fails", 1, 1, true),
+            ("terminal write also fails", 2, 0, false),
+        ] {
+            with_isolated_home(|_| {
+                let lease_id = "lease-renew-failure";
+                write_test_lease(lease_id);
+                let store = JobStore::open_without_reconciliation(
+                    paths::observation_db().expect("jobs path"),
+                )
+                .expect("durable store");
+                let reserved = reserve_admission(
+                    Some(json!({
+                        "runner_id": "lab", "expected_daemon_lease_id": lease_id,
+                        "admission_lease_protocol": 1,
+                        "workspace_owner_request": {
+                            "workspace": direct_owner_workspace(), "owner_id": "renew-failure"
+                        },
+                    })),
+                    &store,
+                )
+                .expect("reserve admission");
+                let job_id = reserved["job"]["id"].as_str().expect("job id");
+                let token = reserved["admission_token"].as_str().expect("token");
+                let lease: crate::workspace_claim::WorkspaceOwnerLease =
+                    serde_json::from_value(reserved["workspace_owner_lease"].clone())
+                        .expect("lease");
+                let owner_store = daemon_workspace_claim_store().expect("owner store");
+                if release_failures > 0 {
+                    owner_store
+                        .fail_next_owner_releases(&lease.workspace, release_failures)
+                        .expect("inject cleanup failure");
+                }
+                store.fail_next_durable_writes(durable_failures);
 
-            let error = renew_admission(
-                &format!("/admissions/{job_id}/renew"),
-                Some(json!({ "admission_token": token, "workspace_owner_lease": lease })),
-                &store,
-            )
-            .expect_err("replacement persistence fails");
-            assert_eq!(
-                error.details["workspace_owner_lease_renewal_recovery"]["terminalized"], true,
-                "{:#?}",
-                error.details
-            );
-            assert_eq!(
-                store
+                let error = renew_admission(
+                    &format!("/admissions/{job_id}/renew"),
+                    Some(json!({ "admission_token": token, "workspace_owner_lease": lease })),
+                    &store,
+                )
+                .expect_err("replacement persistence fails");
+
+                let recovery = &error.details["workspace_owner_lease_renewal_recovery"];
+                assert_eq!(
+                    recovery["terminalized"], terminalized,
+                    "{case}: {recovery:#}"
+                );
+                let status = store
                     .get(uuid::Uuid::parse_str(job_id).expect("job UUID"))
                     .expect("reservation")
-                    .status,
-                JobStatus::Failed
-            );
-            assert_owner_live(&lease, false);
-        });
+                    .status;
+                assert_eq!(status == JobStatus::Failed, terminalized, "{case}");
+                let pending = || {
+                    owner_store
+                        .pending_owner_release_recoveries()
+                        .expect("recovery evidence")
+                        .len()
+                };
+                let clean = release_failures == 0 && terminalized;
+                assert_eq!(pending(), usize::from(!clean), "{case}: {recovery:#}");
+                reconcile_pending_workspace_owner_releases();
+                assert_eq!(pending(), 0, "{case}");
+                let replacement: crate::workspace_claim::WorkspaceOwnerLease =
+                    serde_json::from_value(recovery["replacement_lease"].clone())
+                        .expect("replacement lease");
+                assert_owner_live(&lease, false);
+                assert_owner_live(&replacement, false);
+            });
+        }
     }
 
     #[test]
@@ -6083,110 +6116,6 @@ mod tests {
                 let response = route_with_body("GET", path, None, &store);
                 assert_eq!(response.status_code, 200, "{path}: {:?}", response.body);
             }
-        });
-    }
-
-    #[test]
-    fn failed_admission_renewal_cleanup_evidence_is_consumed_on_restart() {
-        with_isolated_home(|_| {
-            let lease_id = "lease-renew-cleanup-failure";
-            write_test_lease(lease_id);
-            let store =
-                JobStore::open_without_reconciliation(paths::observation_db().expect("jobs path"))
-                    .expect("durable store");
-            let reserved = reserve_admission(
-                Some(json!({
-                    "runner_id": "lab", "expected_daemon_lease_id": lease_id,
-                    "admission_lease_protocol": 1,
-                    "workspace_owner_request": {
-                        "workspace": direct_owner_workspace(), "owner_id": "cleanup-failure"
-                    },
-                })),
-                &store,
-            )
-            .expect("reserve admission");
-            let job_id = reserved["job"]["id"].as_str().expect("job id");
-            let token = reserved["admission_token"].as_str().expect("token");
-            let lease: crate::workspace_claim::WorkspaceOwnerLease =
-                serde_json::from_value(reserved["workspace_owner_lease"].clone()).expect("lease");
-            daemon_workspace_claim_store()
-                .expect("owner store")
-                .fail_next_owner_releases(&lease.workspace, 1)
-                .expect("inject cleanup failure");
-            store.fail_next_durable_writes(1);
-
-            renew_admission(
-                &format!("/admissions/{job_id}/renew"),
-                Some(json!({ "admission_token": token, "workspace_owner_lease": lease })),
-                &store,
-            )
-            .expect_err("replacement persistence fails");
-            let owner_store = daemon_workspace_claim_store().expect("owner store");
-            assert_eq!(
-                owner_store
-                    .pending_owner_release_recoveries()
-                    .expect("recovery evidence")
-                    .len(),
-                1
-            );
-            reconcile_pending_workspace_owner_releases();
-            assert!(owner_store
-                .pending_owner_release_recoveries()
-                .expect("cleared recovery evidence")
-                .is_empty());
-        });
-    }
-
-    #[test]
-    fn failed_admission_renewal_terminal_persistence_records_recovery_evidence() {
-        with_isolated_home(|_| {
-            let lease_id = "lease-renew-terminal-persistence-failure";
-            write_test_lease(lease_id);
-            let store =
-                JobStore::open_without_reconciliation(paths::observation_db().expect("jobs path"))
-                    .expect("durable store");
-            let reserved = reserve_admission(
-                Some(json!({
-                    "runner_id": "lab", "expected_daemon_lease_id": lease_id,
-                    "admission_lease_protocol": 1,
-                    "workspace_owner_request": {
-                        "workspace": direct_owner_workspace(), "owner_id": "terminal-persistence-failure"
-                    },
-                })),
-                &store,
-            )
-            .expect("reserve admission");
-            let job_id = reserved["job"]["id"].as_str().expect("job id");
-            let token = reserved["admission_token"].as_str().expect("token");
-            let lease: crate::workspace_claim::WorkspaceOwnerLease =
-                serde_json::from_value(reserved["workspace_owner_lease"].clone()).expect("lease");
-            store.fail_next_durable_writes(2);
-
-            let error = renew_admission(
-                &format!("/admissions/{job_id}/renew"),
-                Some(json!({ "admission_token": token, "workspace_owner_lease": lease })),
-                &store,
-            )
-            .expect_err("replacement and terminal persistence fail");
-            assert_eq!(
-                error.details["workspace_owner_lease_renewal_recovery"]["terminalized"],
-                false
-            );
-            let owner_store = daemon_workspace_claim_store().expect("owner store");
-            assert_eq!(
-                owner_store
-                    .pending_owner_release_recoveries()
-                    .expect("terminal persistence evidence")
-                    .len(),
-                1,
-                "{:#?}",
-                error.details
-            );
-            reconcile_pending_workspace_owner_releases();
-            assert!(owner_store
-                .pending_owner_release_recoveries()
-                .expect("consumed evidence")
-                .is_empty());
         });
     }
 

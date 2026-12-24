@@ -19,10 +19,60 @@ fn record(store: &AgentTaskLifecycleStore, run_id: &str, marker: &str) -> AgentT
             "2026-08-13T00:00:00Z".to_string(),
         );
         record.lifecycle = RunLifecycleRecord::with_execution_state(RunExecutionState::Queued);
-        record.metadata = json!({ "store_marker": marker });
+        *record.metadata_for_test() = json!({ "store_marker": marker });
         record.set_state_for_test(RunExecutionState::Queued);
         record
     }
+}
+
+/// The metadata cap can move any large value of a row to the payload store,
+/// such as a gate log inside the typed Cook baseline. Every reader follows it.
+#[test]
+fn list_readers_decode_a_record_with_a_referenced_typed_field() {
+    use rusqlite::{params, Connection};
+    use sha2::{Digest, Sha256};
+
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let roots = context.path_roots();
+    let store = AgentTaskLifecycleStore::new(roots.clone());
+    let mut attempt = record(&store, "attempt", "referenced field");
+    attempt.set_state_for_test(RunExecutionState::Running);
+    store.write_record(&attempt).unwrap();
+
+    // `plan_path` stands in for any typed string field.
+    let payload = json!(attempt.plan_path).to_string();
+    let digest = format!("{:x}", Sha256::digest(payload.as_bytes()));
+    let payload_dir = roots.artifacts().join("metadata-payloads");
+    std::fs::create_dir_all(&payload_dir).unwrap();
+    std::fs::write(payload_dir.join(&digest), &payload).unwrap();
+    let db = Connection::open(store.observation_db_path()).unwrap();
+    db.execute(
+        "UPDATE runs SET mission_id = 'cook', metadata_json = json_set(metadata_json, '$.agent_task_run.plan_path', json(?1)) WHERE id = 'attempt'",
+        params![json!({"metadata_payload": {"sha256": digest, "bytes": payload.len()}}).to_string()],
+    )
+    .unwrap();
+
+    let expected = attempt.plan_path.as_str();
+    let (mission, _, _) = store.read_mission_record_page("cook", None, 10).unwrap();
+    assert_eq!(mission[0].plan_path, expected);
+    let (page, _, _) = store.read_record_page(None, 10).unwrap();
+    assert_eq!(page[0].plan_path, expected);
+    assert_eq!(
+        store.read_cook_status_record("attempt").unwrap().plan_path,
+        expected
+    );
+    let (listed, health) = store.read_records_with_health_bounded(10).unwrap();
+    assert_eq!((listed.len(), health.malformed), (1, 0));
+
+    // A reference whose payload is gone stays a malformed row, not a failed scan.
+    std::fs::remove_file(payload_dir.join(&digest)).unwrap();
+    db.execute(
+        "UPDATE runs SET metadata_json = json_set(metadata_json, '$.agent_task_run.plan_path', json(?1)) WHERE id = 'attempt'",
+        [json!({"metadata_payload": {"sha256": "0".repeat(64), "bytes": 1}}).to_string()],
+    )
+    .unwrap();
+    let (listed, health) = store.read_records_with_health_bounded(10).unwrap();
+    assert_eq!((listed.len(), health.malformed), (0, 1));
 }
 
 #[test]
@@ -100,7 +150,7 @@ fn status_repairs_legacy_cook_schedulers_before_strict_decode() {
         let attempt = status_in_store(&store, status).unwrap();
         assert_eq!(attempt.state(), RunExecutionState::CandidateRecoverable);
         assert_eq!(
-            attempt.metadata["store_marker"],
+            attempt.metadata()["store_marker"],
             "preserve candidate evidence"
         );
         let work = attempt.cook_continuation_work().unwrap();
@@ -237,8 +287,8 @@ fn runner_job_terminal_and_other_legacy_run_payloads_migrate_once() {
     });
     seed(
         "receipt",
-        "$.agent_task_run.metadata.cook_delivery.artifacts.finalization",
-        receipt.clone(),
+        "$.agent_task_run.metadata.cook_delivery",
+        json!({"schema": "homeboy/cook-delivery/v2", "artifacts": {"finalization": receipt}}),
     );
 
     let ids = ["runner", "evidence", "receipt", "current"];
@@ -256,7 +306,7 @@ fn runner_job_terminal_and_other_legacy_run_payloads_migrate_once() {
         runner.runner_job_terminal(),
         Some(&RunnerJobTerminal::compact_from_events(&events))
     );
-    assert!(runner.metadata.get("runner_job_events").is_none());
+    assert!(runner.metadata().get("runner_job_events").is_none());
     let blocker = crate::orchestration::runner_job_failure_blocker(&runner).unwrap();
     assert_eq!(
         blocker.message,
@@ -281,13 +331,17 @@ fn runner_job_terminal_and_other_legacy_run_payloads_migrate_once() {
         preview
     );
     let record = store.read_record("receipt").unwrap();
-    let stored = &record.metadata["cook_delivery"]["artifacts"]["finalization"];
+    let stored = record
+        .cook_delivery()
+        .artifacts()
+        .finalization
+        .as_ref()
+        .unwrap();
     assert!(stored.get("normalized_gate_results").is_none());
     assert!(stored["publication_intent"].get("proof").is_none());
     assert!(stored["publication_proof"].get("proof").is_none());
     assert_eq!(
-        review("receipt").evidence["record"]["metadata"]["cook_delivery"]["artifacts"]
-            ["finalization"],
+        review("receipt").evidence["record"]["cook_delivery"]["artifacts"]["finalization"],
         receipt
     );
 
@@ -319,7 +373,7 @@ fn annotations_use_the_current_revision_and_only_commit_when_requested() {
         let stale = store.read_record(run_id).unwrap();
         let current = store
             .mutate_record(run_id, |record| {
-                record.metadata["store_marker"] = json!("concurrent");
+                record.metadata_for_test()["store_marker"] = json!("concurrent");
                 true
             })
             .unwrap()
@@ -327,8 +381,8 @@ fn annotations_use_the_current_revision_and_only_commit_when_requested() {
         let annotate = || {
             store.mutate_record(run_id, |record| {
                 assert!(record.revision > stale.revision);
-                assert_eq!(record.metadata["store_marker"], "concurrent");
-                record.metadata["annotation"] = json!(run_id);
+                assert_eq!(record.metadata()["store_marker"], "concurrent");
+                record.metadata_for_test()["annotation"] = json!(run_id);
                 write
             })
         };
@@ -341,7 +395,7 @@ fn annotations_use_the_current_revision_and_only_commit_when_requested() {
         let stored = store.read_record(run_id).unwrap();
         if write {
             assert_eq!(committed.unwrap(), stored);
-            assert_eq!(stored.metadata["annotation"], run_id);
+            assert_eq!(stored.metadata()["annotation"], run_id);
             assert_eq!(stored.revision, current.revision + 1);
         } else {
             assert!(committed.is_none());
@@ -423,19 +477,19 @@ fn cook_workspace_execution_rejects_retired_run_evidence() {
         "cook_workspace_base_snapshot",
         "cook_repro_base",
         "cook_prior_attempt_candidate_preservation",
+        "cook_repository_identity",
+        "fanout",
+        "control_plane_submission",
     ] {
         let mut run = record(&store, key, "old-workspace");
-        run.metadata = json!({ key: {"resolved_base": "obsolete"} });
+        *run.metadata_for_test() = json!({ key: {"resolved_base": "obsolete"} });
         store.write_record(&run).unwrap();
         let stored = store.read_record(&run.run_id).unwrap();
         assert!(stored.cook_workspace_binding().is_none());
         assert!(stored.cook_baseline().is_none());
         let error =
             super::super::load_plan_for_execution_in_store(&store, &run.run_id).unwrap_err();
-        assert!(
-            error.message.contains("retired workspace evidence"),
-            "{key}"
-        );
+        assert!(error.message.contains("retired evidence"), "{key}");
     }
 }
 
@@ -458,12 +512,17 @@ fn cook_baseline_survives_record_rewrites() {
     store
         .mutate_record("baseline", |record| {
             record.set_cook_baseline_for_test(None);
-            record.metadata["update"] = json!(true);
+            true
+        })
+        .expect_err("an annotation cannot change the Cook baseline");
+    store
+        .mutate_record("baseline", |record| {
+            record.metadata_for_test()["update"] = json!(true);
             true
         })
         .unwrap();
     let stored = store.read_record("baseline").unwrap();
-    assert_eq!(stored.metadata["update"], true);
+    assert_eq!(stored.metadata()["update"], true);
     assert_eq!(
         stored.cook_baseline().unwrap().repro_base.as_ref(),
         Some(&evidence)
@@ -504,7 +563,7 @@ fn retired_plan_and_gate_feedback_baselines_fail_closed() {
         reject_retired_gate_feedback_evidence(&json!({"gate_feedback_baseline": {}}), "run"),
     ] {
         let error = error.unwrap_err();
-        assert!(error.message.contains("retired workspace evidence"));
+        assert!(error.message.contains("retired evidence"));
         assert!(format!("{error:?}").contains("homeboy agent-task recover run"));
     }
 }
@@ -537,7 +596,13 @@ fn active_scope_original_owner_survives_metadata_updates_and_cannot_be_reassigne
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let store = AgentTaskLifecycleStore::new(context.path_roots());
     let mut owned = record(&store, "owned-scope", "original");
-    owned.metadata["client_context"] = json!({"caller_context": "source-A"});
+    let caller = |name: &str| {
+        Some(crate::agent_task_lifecycle::ClientContext {
+            caller_context: Some(name.to_string()),
+            requester: None,
+        })
+    };
+    owned.controller_record_for_test().client = caller("source-A");
     owned.cook_workspace_binding_for_test().caller_workspace = Some(CallerWorkspace {
         repository: "repo-A".into(),
         working_directory: store.roots().data().join("repo-A"),
@@ -545,56 +610,23 @@ fn active_scope_original_owner_survives_metadata_updates_and_cannot_be_reassigne
     store.write_record(&owned).unwrap();
     store
         .mutate_record(&owned.run_id, |record| {
-            record.metadata = json!({"update": true});
             record.cook_workspace_binding_for_test().caller_workspace = None;
+            true
+        })
+        .expect_err("an annotation cannot change the workspace binding");
+    store
+        .mutate_record(&owned.run_id, |record| {
+            *record.metadata_for_test() = json!({"update": true});
             true
         })
         .unwrap();
     let preserved = store.read_record("owned-scope").unwrap();
-    assert_eq!(
-        preserved.metadata["client_context"]["caller_context"],
-        "source-A"
-    );
+    assert_eq!(preserved.controller_record().client, caller("source-A"));
     assert_eq!(preserved.caller_workspace().unwrap().repository, "repo-A");
-    owned.metadata["client_context"] = json!({"caller_context": "source-B"});
+    owned.controller_record_for_test().client = caller("source-B");
     assert!(store.write_record(&owned).is_err());
-    assert_eq!(
-        store.read_record("owned-scope").unwrap().metadata["client_context"]["caller_context"],
-        "source-A"
-    );
-}
-
-#[test]
-fn lifecycle_store_rejects_metadata_only_lab_acceptance() {
-    let context = homeboy_core::test_support::HermeticTestContext::new();
-    let store = AgentTaskLifecycleStore::new(context.path_roots());
-    let mut untyped = record(&store, "untyped-handoff", "unsupported");
-    store
-        .write_record(&untyped)
-        .expect("commit canonical record");
-    untyped.metadata = json!({
-        "lifecycle_store_owner": "controller",
-        "runner_id": "homeboy-lab",
-        "handoff_acceptance": {
-            "state": "pending",
-            "started_at": "2026-01-01T00:00:00+00:00",
-            "deadline_at": "2026-01-01T00:02:00+00:00"
-        }
-    });
-    for _ in 0..2 {
-        let error = store
-            .write_record(&untyped)
-            .expect_err("metadata must not manufacture typed handoff authority");
-        assert!(
-            format!("{error:?}").contains("Lab acceptance metadata has no typed handoff authority")
-        );
-        let persisted = store
-            .read_record(&untyped.run_id)
-            .expect("original record survives");
-        assert_eq!(persisted.metadata["store_marker"], "unsupported");
-        assert!(persisted.lab_handoff().is_none());
-        assert!(persisted.metadata.get("handoff_acceptance").is_none());
-    }
+    let stored = store.read_record("owned-scope").unwrap();
+    assert_eq!(stored.controller_record().client, caller("source-A"));
 }
 
 #[test]
@@ -830,9 +862,12 @@ fn lifecycle_stores_submit_identical_run_ids_without_ambient_runtime() {
     );
     assert_eq!(left_record.plan_id, "left-submission-plan");
     assert_eq!(right_record.plan_id, "right-submission-plan");
-    assert_eq!(left_record.metadata["controller_runtime"]["store"], "left");
     assert_eq!(
-        right_record.metadata["controller_runtime"]["store"],
+        left_record.metadata()["controller_runtime"]["store"],
+        "left"
+    );
+    assert_eq!(
+        right_record.metadata()["controller_runtime"]["store"],
         "right"
     );
 }
@@ -859,7 +894,10 @@ fn terminal_record_publishes_workspace_authority() {
             expired_at: None,
         }),
     );
-    terminal.set_remote_workspace("/runner/workspace");
+    terminal.set_remote_workspace(
+        &crate::agent_task_lifecycle::SealedWrite::for_test(),
+        "/runner/workspace",
+    );
 
     left.write_record(&terminal).expect("terminal record");
 

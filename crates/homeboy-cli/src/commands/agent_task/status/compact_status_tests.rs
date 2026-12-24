@@ -31,37 +31,34 @@ fn recovery_step_outcome_survives_compact_status() {
     assert_eq!(compact["blocker"]["message"], "free-space reserve");
 }
 
-/// An interrupted owner without a recorded stop reason still reports
-/// truthfully whether a provider ever started.
+/// An interrupted owner is reported with the stop reason the run recorded.
 #[test]
-fn interrupted_owner_fallback_reports_zero_execution_before_provider_start() {
+fn interrupted_owner_diagnostic_reports_the_recorded_stop_reason() {
     crate::test_support::with_isolated_home(|_| {
         use homeboy::agents::agent_task_lifecycle::{
             exact_record, rewrite_record_for_test, seed_status_purity_fixtures_for_test,
+            InterruptedCandidate, InterruptedOwner,
         };
         seed_status_purity_fixtures_for_test().unwrap();
         let run_id = "purity-queued";
-        for (consumed, expected) in [
-            (
-                0,
-                "local Cook observer was interrupted before the provider started; no work was produced",
-            ),
-            (
-                1,
-                "local Cook observer was interrupted during provider execution",
-            ),
-        ] {
-            rewrite_record_for_test(run_id, |record| {
-                record.metadata["interrupted_owner"] =
-                    json!({ "provider_executions_consumed": consumed });
-            })
-            .unwrap();
-            let diagnostic =
-                super::persisted_cook_failure_diagnostic(&exact_record(run_id).unwrap())
-                    .expect("interrupted owner diagnostic");
-            assert_eq!(diagnostic.class, "interrupted_owner");
-            assert_eq!(diagnostic.message, expected);
-        }
+        let stop_reason = "local Cook observer was interrupted during provider execution";
+        rewrite_record_for_test(run_id, |record| {
+            record.terminal_evidence_for_test().interrupted_owner = Some(InterruptedOwner {
+                schema: "homeboy/agent-task-interrupted-owner/v1".to_string(),
+                cause: "observer_interrupted_during_provider_execution".to_string(),
+                stop_reason: stop_reason.to_string(),
+                provider_executions_consumed: 1,
+                provider_budget_consumed: true,
+                in_flight_work_may_be_duplicated: true,
+                candidate_status: InterruptedCandidate::Unavailable,
+            });
+        })
+        .unwrap();
+        let diagnostic = super::persisted_cook_failure_diagnostic(&exact_record(run_id).unwrap())
+            .expect("interrupted owner diagnostic");
+        assert_eq!(diagnostic.class, "interrupted_owner");
+        assert_eq!(diagnostic.message, stop_reason);
+        assert_eq!(diagnostic.data["provider_executions_consumed"], 1);
     });
 }
 
@@ -78,12 +75,11 @@ fn cleanup_warning_survives_status_and_diagnose_projection() {
             "failed_step": "process_tree_drain_and_reap"
         });
         rewrite_record_for_test(run_id, |record| {
-            record.metadata["cook_delivery"] = json!({
-                "schema": "homeboy/cook-delivery/v2",
+            record.set_cook_delivery_for_test(json!({
                 "artifacts": {"promotion": {"deterministic_gates": [{
                     "id": "gate-1", "status": "succeeded", "cleanup_warning": warning
                 }]}}
-            });
+            }));
         })
         .unwrap();
         let record = super::bounded_exact_record(run_id).unwrap();
@@ -111,8 +107,7 @@ fn terminal_cook_status_exposes_record_outcome_by_cook_and_run_id() {
         seed_status_purity_fixtures_for_test().unwrap();
         let run_id = "purity-cook-recoverable-attempt";
         rewrite_record_for_test(run_id, |record| {
-            record.metadata["cook_delivery"] = json!({
-                "schema": "homeboy/cook-delivery/v2",
+            record.set_cook_delivery_for_test(json!({
                 "delivery": {
                     "state": "published",
                     "publication": {
@@ -121,7 +116,7 @@ fn terminal_cook_status_exposes_record_outcome_by_cook_and_run_id() {
                     }
                 },
                 "artifacts": {}
-            });
+            }));
         })
         .unwrap();
         for id in ["purity-cook-recoverable", run_id] {
@@ -343,10 +338,7 @@ fn pre_provider_wait_does_not_replace_a_more_specific_waiting_for() {
         "/plan".to_string(),
         chrono::Utc::now().to_rfc3339(),
     );
-    record.metadata = json!({"cook_progress": {
-        "phase": "gate_toolchain_preflight",
-        "phase_started_at": chrono::Utc::now().to_rfc3339(),
-    }});
+    record.cook_progress_for_test().phase = "gate_toolchain_preflight".into();
     record.set_state_for_test(RunExecutionState::Running);
     let mut value = json!({"waiting_for": "lab_admission"});
     super::attach_pre_provider_wait(&mut value, &record);

@@ -188,9 +188,10 @@ fn compact_review(value: Value, full: bool) -> Value {
     }
     let run_id = value.get("run").and_then(Value::as_str).unwrap_or_default();
     let promotion = value
-        .pointer("/evidence/record/metadata")
-        .and_then(|metadata| {
-            homeboy::agents::agent_task_service::recorded_promotion_report(metadata)
+        .pointer("/evidence/record/cook_delivery")
+        .and_then(|delivery| {
+            let delivery = serde_json::from_value(delivery.clone()).ok()?;
+            homeboy::agents::agent_task_service::recorded_promotion_report(&delivery)
                 .ok()
                 .flatten()
         });
@@ -2344,7 +2345,7 @@ mod tests {
                 "resource": { "run": "agent-task-11805", "state": "succeeded" },
                 "evidence": {
                     "record": {
-                        "metadata": homeboy::agents::agent_task_service::cook_delivery_metadata_for_test(serde_json::json!({
+                        "cook_delivery": homeboy::agents::agent_task_service::cook_delivery_for_test(serde_json::json!({
                             "promotion": {
                                 "status": "applied",
                                 "source": { "task_id": "task-1" },

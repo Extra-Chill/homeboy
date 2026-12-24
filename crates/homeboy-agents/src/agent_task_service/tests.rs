@@ -384,7 +384,7 @@ fn execution_step_failed_writer_and_sqlite_conflict_leave_no_intent_or_lifecycle
         changed.step.wait.not_before = changed.not_before.clone();
         let mut record = store.read_record("step-conflict").unwrap();
         let revision = record.revision;
-        record.metadata["must_rollback"] = serde_json::json!(true);
+        record.metadata_for_test()["must_rollback"] = serde_json::json!(true);
         record.execution_step_for_test().pending_intent = Some(changed.work_intent().unwrap());
         assert!(
             store.write_record(&record).is_err(),
@@ -392,7 +392,7 @@ fn execution_step_failed_writer_and_sqlite_conflict_leave_no_intent_or_lifecycle
         );
         let after = store.read_record("step-conflict").unwrap();
         assert_eq!(after.revision, revision);
-        assert!(after.metadata.get("must_rollback").is_none());
+        assert!(after.metadata().get("must_rollback").is_none());
         assert_eq!(
             load_execution_intent(&store, &initial.intent_id)
                 .unwrap()
@@ -586,7 +586,11 @@ fn execution_step_handed_to_lab_staging_is_not_replayed() {
         prepare_empty_admission("staging-owned");
         let intent = current_intent(&store, "staging-owned");
         let mut record = store.read_record("staging-owned").unwrap();
-        record.metadata["lab_staging_controller_job_id"] = serde_json::json!("staging-job");
+        record.controller_record_for_test().staging_job =
+            Some(crate::agent_task_lifecycle::LabStagingJob {
+                job_id: "staging-job".to_string(),
+                runner_id: "homeboy-lab".to_string(),
+            });
         store.write_record(&record).unwrap();
         // The step exits 0 once detached staging is submitted, before the
         // staging job dispatches a runner job.
@@ -686,25 +690,31 @@ fn execution_step_recovery_backoff_budget_exhaustion_and_stale_delivery() {
     });
 }
 
+/// Install a notification transport and return a route that uses it.
+fn admission_test_route() -> homeboy_core::notification_route::NotificationRoute {
+    let route = homeboy_core::notification_route::NotificationRoute::new(
+        "admission-test",
+        "request-thread",
+    )
+    .unwrap();
+    let mut manifest: homeboy_extension_contract::ExtensionManifest = serde_json::from_value(
+        serde_json::json!({
+            "name": "Test transport", "version": "1.0.0",
+            "notification_transports": [{
+                "schema": homeboy_extension_contract::notification_transport_config::NOTIFICATION_TRANSPORT_SCHEMA,
+                "id": "admission-test", "command": ["false"]
+            }]
+        }),
+    ).unwrap();
+    manifest.id = "admission-test".into();
+    homeboy_core::config::save(&manifest).unwrap();
+    route
+}
+
 #[test]
 fn execution_step_admission_failure_notifies_the_durable_route_once() {
     with_isolated_home(|_| {
-        let route = homeboy_core::notification_route::NotificationRoute::new(
-            "admission-test",
-            "request-thread",
-        )
-        .unwrap();
-        let mut manifest: homeboy_extension_contract::ExtensionManifest = serde_json::from_value(
-            serde_json::json!({
-                "name": "Test transport", "version": "1.0.0",
-                "notification_transports": [{
-                    "schema": homeboy_extension_contract::notification_transport_config::NOTIFICATION_TRANSPORT_SCHEMA,
-                    "id": "admission-test", "command": ["false"]
-                }]
-            }),
-        ).unwrap();
-        manifest.id = "admission-test".into();
-        homeboy_core::config::save(&manifest).unwrap();
+        let route = admission_test_route();
         let store = test_lifecycle_store();
         let id = "admission-terminal-route";
         homeboy_core::notification_route::with_current(Some(route), || prepare_empty_admission(id));
@@ -732,6 +742,81 @@ fn execution_step_admission_failure_notifies_the_durable_route_once() {
             payload.actions[0].command,
             format!("homeboy agent-task diagnose {id}")
         );
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn candidate_fingerprint_refusal_names_the_untracked_entry_to_the_operator() {
+    use homeboy_test_support::git::run;
+    with_isolated_home(|_| {
+        let route = admission_test_route();
+        let store = test_lifecycle_store();
+        for (kind, path) in [
+            ("symlink", "link"),
+            ("nested worktree", "_wt/other-task/"),
+            ("nested repository", "vendored/"),
+        ] {
+            let repo = tempfile::tempdir().unwrap();
+            run(repo.path(), &["init", "-q"]);
+            run(repo.path(), &["config", "user.name", "Fixture"]);
+            run(
+                repo.path(),
+                &["config", "user.email", "fixture@example.invalid"],
+            );
+            run(
+                repo.path(),
+                &["commit", "-q", "--allow-empty", "-m", "base"],
+            );
+            match kind {
+                "symlink" => std::os::unix::fs::symlink("missing", repo.path().join(path)).unwrap(),
+                "nested worktree" => {
+                    run(repo.path(), &["worktree", "add", "-q", "-b", "other", path]);
+                }
+                _ => {
+                    run(repo.path(), &["init", "-q", path]);
+                }
+            }
+            let error =
+                crate::agent_task_promotion::candidate_fingerprint(repo.path().to_str().unwrap())
+                    .expect_err(kind);
+            let named = format!("untracked {kind} `{path}`");
+
+            let id = format!("refused-{}", kind.replace(' ', "-"));
+            homeboy_core::notification_route::with_current(Some(route.clone()), || {
+                prepare_empty_admission(&id)
+            });
+            let mut delivery = terminal_delivery(&current_intent(&store, &id));
+            delivery.outcome = homeboy_core::daemon::step_job::StepTerminalOutcome::Failed;
+            delivery.error = Some(serde_json::json!({
+                "code": error.code.as_str(),
+                "message": error.message,
+                "details": error.details,
+                "retryable": false,
+            }));
+            consume_execution_terminal_in_store(&store, &delivery).unwrap();
+
+            // `diagnose` prints the recorded message; `status` its projection.
+            let record = store.read_record(&id).unwrap();
+            let recorded = record.execution_step_failure().unwrap()["message"].clone();
+            assert!(recorded.as_str().unwrap().contains(&named), "{recorded}");
+            let status = crate::orchestration::project_record(&record, None, None).unwrap();
+            let status = status.blocker.unwrap().reason.unwrap();
+            assert!(status.contains(&named), "{status}");
+            let facts: Vec<_> = homeboy_core::notify_outbox::pending_entries()
+                .into_iter()
+                .filter_map(|entry| entry.event.payload)
+                .filter(|payload| {
+                    payload
+                        .actions
+                        .iter()
+                        .any(|action| action.command.ends_with(&id))
+                })
+                .flat_map(|payload| payload.facts)
+                .map(|fact| fact.value)
+                .collect();
+            assert!(facts.iter().any(|fact| fact.contains(&named)), "{facts:?}");
+        }
     });
 }
 
@@ -926,7 +1011,7 @@ fn queued_cook_admission_survives_its_owner_exiting_and_dispatches_when_unblocke
             requeued.state(),
             RunExecutionState::Queued,
             "{:#}",
-            requeued.metadata
+            requeued.metadata()
         );
         assert!(requeued
             .run_owner(agent_task_lifecycle::RunOwnerRole::Runner)
@@ -1241,10 +1326,10 @@ fn execution_step_interrupted_materialization_retains_the_reserved_child_and_pro
         // not cause pre-publication replay. Existing interrupted-owner semantics
         // settle that child without creating a new initial admission.
         store
-            .mutate_record(child, |record| {
-                record.metadata["provider_executions"] =
-                    serde_json::json!([{ "state": "succeeded" }]);
-                true
+            .rewrite_record_for_test(child, |record| {
+                record.set_provider_execution_for_test(
+                    crate::agent_task_lifecycle::ProviderExecutionState::Succeeded,
+                );
             })
             .unwrap();
         let delivery = terminal_delivery(&current_intent(&store, parent));
@@ -1279,12 +1364,15 @@ fn execution_step_delivery_leaves_controller_staged_lab_attempt_to_its_controlle
         // A detached Lab Cook's step exits once the controller staging job owns
         // the attempt, before any runner job or accepted handoff exists.
         store
-            .mutate_record(child, |record| {
-                record.metadata["provider_executions"] =
-                    serde_json::json!([{ "state": "succeeded" }]);
-                record.metadata["lab_staging_controller_job_id"] =
-                    serde_json::json!("controller-job");
-                true
+            .rewrite_record_for_test(child, |record| {
+                record.set_provider_execution_for_test(
+                    crate::agent_task_lifecycle::ProviderExecutionState::Succeeded,
+                );
+                record.controller_record_for_test().staging_job =
+                    Some(crate::agent_task_lifecycle::LabStagingJob {
+                        job_id: "controller-job".to_string(),
+                        runner_id: "homeboy-lab".to_string(),
+                    });
             })
             .unwrap();
         let before = store.read_record(child).unwrap();
@@ -1415,7 +1503,7 @@ fn execution_step_materialized_zero_execution_requeues_and_can_be_claimed_again(
         );
         let queued = store.read_record(child).unwrap();
         assert_eq!(queued.state(), RunExecutionState::Queued);
-        assert!(queued.metadata.get("interrupted_owner").is_none());
+        assert!(queued.terminal_evidence().interrupted_owner.is_none());
         assert_eq!(queued.provider_executions_consumed(), 0);
         assert_eq!(
             queued
@@ -1470,9 +1558,12 @@ fn execution_step_materialized_remote_zero_execution_is_not_replayed() {
         let delivery = published_interrupted_delivery(&store);
         let child = "lost-materialized-attempt-1";
         store
-            .mutate_record(child, |record| {
-                record.metadata["lab_staging_controller_job_id"] = serde_json::json!("staging-job");
-                true
+            .rewrite_record_for_test(child, |record| {
+                record.controller_record_for_test().staging_job =
+                    Some(crate::agent_task_lifecycle::LabStagingJob {
+                        job_id: "staging-job".to_string(),
+                        runner_id: "homeboy-lab".to_string(),
+                    });
             })
             .unwrap();
         let before = store.read_record(child).unwrap();
@@ -1491,10 +1582,10 @@ fn execution_step_materialized_provider_progress_still_interrupts_owner() {
         let delivery = published_interrupted_delivery(&store);
         let child = "lost-materialized-attempt-1";
         store
-            .mutate_record(child, |record| {
-                record.metadata["provider_executions"] =
-                    serde_json::json!([{"state": "succeeded"}]);
-                true
+            .rewrite_record_for_test(child, |record| {
+                record.set_provider_execution_for_test(
+                    crate::agent_task_lifecycle::ProviderExecutionState::Succeeded,
+                );
             })
             .unwrap();
         assert_eq!(
@@ -1503,7 +1594,7 @@ fn execution_step_materialized_provider_progress_still_interrupts_owner() {
         );
         let record = store.read_record(child).unwrap();
         assert!(record.state().is_terminal());
-        assert!(record.metadata["interrupted_owner"].is_object());
+        assert!(record.terminal_evidence().interrupted_owner.is_some());
         assert!(
             serde_json::to_value(record.execution_scheduling()).unwrap()["runtime_deferred"]
                 .is_null()
@@ -1518,19 +1609,18 @@ fn execution_step_materialized_recovery_exhaustion_retains_interrupted_diagnosti
         let delivery = published_interrupted_delivery(&store);
         let child = "lost-materialized-attempt-1";
         store
-            .mutate_record(child, |record| {
+            .rewrite_record_for_test(child, |record| {
                 record.execution_step_for_test().scheduling =
                     Some(crate::agent_task_lifecycle::ExecutionScheduling {
                         recovery_failures: 19,
                         ..Default::default()
                     });
-                true
             })
             .unwrap();
         consume_execution_terminal_in_store(&store, &delivery).unwrap();
         let record = store.read_record(child).unwrap();
         assert_eq!(record.state(), RunExecutionState::Failed);
-        assert!(record.metadata["interrupted_owner"].is_object());
+        assert!(record.terminal_evidence().interrupted_owner.is_some());
         assert!(
             serde_json::to_value(record.execution_scheduling()).unwrap()["runtime_deferred"]
                 .is_null()
@@ -1605,6 +1695,57 @@ fn cook_usage_reads_scheduler_rotation_metadata_and_decrements_budget() {
     assert_eq!(remaining.deadline_unix_ms, budget.deadline_unix_ms);
 }
 
+/// One execution is one started attempt of a task, whatever it logged.
+#[test]
+fn cook_usage_counts_started_attempts_not_events() {
+    const RETRY: &str = "agent_task.retry_attempt";
+    const REFUSED: &str = crate::agent_task_provider::CARGO_CACHE_UNAVAILABLE;
+    for (name, running, diagnostics, executions, retries) in [
+        ("one execution", &[("a", 1)][..], &[][..], 1, 0),
+        ("deadline expired", &[("a", 1), ("a", 1)], &[], 1, 0),
+        (
+            "timed out, then retried",
+            &[("a", 1), ("a", 1), ("a", 2)],
+            &[RETRY],
+            2,
+            1,
+        ),
+        ("two tasks", &[("a", 1), ("b", 1)], &[], 2, 0),
+        ("refused Cargo admission", &[("a", 1)], &[REFUSED], 0, 0),
+        (
+            "retried, then refused",
+            &[("a", 1), ("a", 2)],
+            &[RETRY, REFUSED],
+            1,
+            1,
+        ),
+    ] {
+        let aggregate: crate::agent_task_schedule::AgentTaskAggregate =
+            serde_json::from_value(serde_json::json!({
+                "plan_id": "usage",
+                "totals": {"succeeded": 0, "failed": 1, "cancelled": 0, "skipped": 0},
+                "outcomes": [{
+                    "task_id": "a",
+                    "status": "failed",
+                    "diagnostics": diagnostics
+                        .iter()
+                        .map(|class| serde_json::json!({"class": class, "message": "fixture"}))
+                        .collect::<Vec<_>>(),
+                }],
+                "events": running
+                    .iter()
+                    .map(|(task, attempt)| {
+                        serde_json::json!({"task_id": task, "state": "running", "attempt": attempt})
+                    })
+                    .collect::<Vec<_>>(),
+            }))
+            .unwrap();
+        let usage = execution_budget_usage(&aggregate);
+        assert_eq!(usage.executions, executions, "{name}");
+        assert_eq!(usage.same_provider_retries, retries, "{name}");
+    }
+}
+
 #[test]
 fn terminal_executor_matches_the_authoritative_terminal_identity() {
     let rotated_outcome = serde_json::json!({
@@ -1621,13 +1762,17 @@ fn terminal_executor_matches_the_authoritative_terminal_identity() {
         }
     });
     let durable = |backend: &str, model: &str| {
-        serde_json::json!([{
-            "task_id": "service-task",
-            "attempt": 1,
-            "backend": backend,
-            "model": model,
-            "state": "succeeded"
-        }])
+        let state = agent_task_lifecycle::ProviderExecutionState::Succeeded;
+        vec![agent_task_lifecycle::ProviderExecutionEntry {
+            backend: backend.to_string(),
+            model: Some(model.to_string()),
+            ..agent_task_lifecycle::ProviderExecutionEntry::for_test(
+                "run",
+                "service-task",
+                1,
+                state,
+            )
+        }]
     };
     let mut plan = test_plan();
     plan.tasks[0].executor.model = Some("initial-model".to_string());
@@ -1644,60 +1789,55 @@ fn terminal_executor_matches_the_authoritative_terminal_identity() {
         (
             "durable execution stands in for an absent outcome executor",
             serde_json::json!({}),
-            Some(durable("test", "initial-model")),
+            durable("test", "initial-model"),
             &initial,
             Some(true),
         ),
         (
             "normalized outcome identity",
             normalized.clone(),
-            None,
+            Vec::new(),
             &initial,
             Some(true),
         ),
         (
             "rotated terminal identity, not the initial plan",
             rotated_outcome.clone(),
-            Some(durable("rotated", "terminal-model")),
+            durable("rotated", "terminal-model"),
             &rotated,
             Some(true),
         ),
         (
             "initial plan executor after rotation",
             rotated_outcome.clone(),
-            Some(durable("rotated", "terminal-model")),
+            durable("rotated", "terminal-model"),
             &initial,
             Some(false),
         ),
         (
             "durable execution conflicts with the outcome",
             rotated_outcome,
-            Some(durable("other", "terminal-model")),
+            durable("other", "terminal-model"),
             &initial,
             None,
         ),
         (
             "durable execution conflicts with a normalized outcome",
             normalized,
-            Some(durable("other", "initial-model")),
+            durable("other", "initial-model"),
             &initial,
             None,
         ),
         (
             "no authority at all",
             serde_json::json!({}),
-            None,
+            Vec::new(),
             &initial,
             None,
         ),
     ] {
         assert_eq!(
-            terminal_executor_matches(
-                &aggregate_with_outcome(outcome),
-                &plan,
-                durable.as_ref(),
-                follow_up
-            ),
+            terminal_executor_matches(&aggregate_with_outcome(outcome), &plan, &durable, follow_up),
             expected,
             "{case}"
         );
@@ -1890,15 +2030,15 @@ fn provider_execution_reservation_is_exactly_once_and_terminal() {
             "provider-reservation",
             &task.task_id,
             1,
-            "cancelled",
+            agent_task_lifecycle::ProviderExecutionState::Cancelled,
         )
         .expect("terminal cancellation recorded");
 
         let record = lifecycle_status("provider-reservation").expect("durable record");
         assert_eq!(record.provider_executions_consumed(), 1);
         assert_eq!(
-            record.metadata["provider_executions"][0]["state"],
-            "cancelled"
+            record.provider_executions()[0].state,
+            crate::agent_task_lifecycle::ProviderExecutionState::Cancelled
         );
     });
 }
@@ -1923,9 +2063,7 @@ fn local_reservation_advances_heartbeat_to_execution_start() {
         .expect("reservation acquired");
 
         let record = lifecycle_status("local-heartbeat").expect("durable record");
-        let started_at = record.metadata["provider_executions"][0]["started_at"]
-            .as_str()
-            .expect("running execution start recorded");
+        let started_at = record.provider_executions()[0].started_at.as_str();
         assert_eq!(
             record.updated_at.as_deref(),
             Some(started_at),
@@ -1942,12 +2080,13 @@ fn local_reservation_advances_heartbeat_to_execution_start() {
             "local-heartbeat",
             &task.task_id,
             1,
-            "runtime_output",
+            agent_task_lifecycle::ProviderHeartbeatSource::RuntimeOutput,
         )
         .expect("progress recorded");
         let record = lifecycle_status("local-heartbeat").expect("durable record");
-        let heartbeat = record.metadata["provider_executions"][0]["heartbeat_at"]
-            .as_str()
+        let heartbeat = record.provider_executions()[0]
+            .heartbeat_at
+            .as_deref()
             .expect("provider heartbeat recorded");
         assert_eq!(record.updated_at.as_deref(), Some(heartbeat));
         let progress =
@@ -2306,11 +2445,7 @@ fn submitted_run_admission_denial_never_enters_running_or_spends_budget() {
             record.runner_phase().failure()["phase"],
             "admit_plan_provider_dispatchability"
         );
-        assert!(record
-            .metadata
-            .get("provider_executions")
-            .and_then(Value::as_array)
-            .is_none_or(Vec::is_empty));
+        assert!(record.provider_executions().is_empty());
     });
 }
 
@@ -2333,8 +2468,8 @@ fn service_persists_timed_out_run_record_and_evidence_refs() {
         assert!(record.totals.is_some());
         assert_eq!(record.provider_executions_consumed(), 1);
         assert_eq!(
-            record.metadata["provider_executions"][0]["state"],
-            "timed_out"
+            record.provider_executions()[0].state,
+            crate::agent_task_lifecycle::ProviderExecutionState::TimedOut
         );
         assert_eq!(
             record.provider_runtime()[0].state,
@@ -3000,7 +3135,7 @@ fn reconcile_previews_then_cancels_a_running_record_whose_owner_is_dead() {
         agent_task_lifecycle::rewrite_record_for_test("run-dead-owner", |record| {
             agent_task_lifecycle::set_run_state(record, RunExecutionState::Running);
             record.tasks[0].set_state_for_test(ControlPlaneState::Running);
-            record.metadata = serde_json::json!({});
+            *record.metadata_for_test() = serde_json::json!({});
             record.set_runner_pid_for_test(i32::MAX as u32);
         })
         .expect("dead-owner record stored");
@@ -3055,7 +3190,7 @@ fn scoped_reconcile_applies_only_the_inspected_run_and_preserves_other_stale_rec
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
                 agent_task_lifecycle::set_run_state(record, RunExecutionState::Running);
                 record.tasks[0].set_state_for_test(ControlPlaneState::Running);
-                record.metadata = serde_json::json!({});
+                *record.metadata_for_test() = serde_json::json!({});
                 record.set_runner_pid_for_test(u32::MAX);
             })
             .expect("stale record stored");
@@ -3431,14 +3566,14 @@ fn cook_step_missing_redirected_index_settles_and_acks_after_daemon_restart() {
         assert_eq!(record.state(), RunExecutionState::Failed);
         assert_eq!(record.revision, settled_revision);
         assert_eq!(
-            record.metadata["cook_controller_failure"]["retryable"],
+            record.controller_failure().unwrap().diagnostic["retryable"],
             false
         );
         assert_eq!(
-            record.metadata["cook_controller_failure"]["phase"],
+            record.controller_failure().unwrap().diagnostic["phase"],
             "step_terminal_missing_cook_index"
         );
-        assert!(record.metadata["cook_controller_failure"]["message"]
+        assert!(record.controller_failure().unwrap().diagnostic["message"]
             .as_str()
             .unwrap()
             .contains("canonical Cook alias projection not found"));
@@ -3800,9 +3935,11 @@ fn control_plane_reconciliation_completes_its_effect_across_runner_terminal_proj
                 Some("homeboy-lab"),
                 Some(execution_context.runner_job_id()),
             );
-            record.metadata["runner_execution_context"] = execution_context
-                .evidence_record()
-                .expect("execution context evidence");
+            record.provider_execution_for_test().execution_context = Some(
+                execution_context
+                    .evidence_record()
+                    .expect("execution context evidence"),
+            );
             record.release_run_owner(
                 &crate::agent_task_lifecycle::SealedWrite::for_test(),
                 crate::agent_task_lifecycle::RunOwnerRole::Runner,
@@ -3996,10 +4133,10 @@ fn stale_record_that_a_reconciling_read_would_rewrite(
     agent_task_lifecycle::submit_plan_in_store(lifecycle_store, &discovery_plan(), Some(run_id))
         .expect("submitted");
     lifecycle_store
-        .mutate_record(run_id, |record| {
+        .rewrite_record_for_test(run_id, |record| {
             record.submitted_at = "2000-01-01T00:00:00+00:00".to_string();
             record.updated_at = None;
-            record.candidate_adoption =
+            *record.candidate_adoption_for_test() =
                 Some(serde_json::from_value(orphaned_candidate_adoption()).expect("adoption"));
             true
         })
@@ -4052,9 +4189,9 @@ fn active_reconcile_preview_writes_nothing() {
             })
             .expect("accepted Lab run");
         lifecycle_store
-            .mutate_record(run_id, |record| {
+            .rewrite_record_for_test(run_id, |record| {
                 record.set_runner_pid_for_test(u32::MAX);
-                record.candidate_adoption =
+                *record.candidate_adoption_for_test() =
                     Some(serde_json::from_value(orphaned_candidate_adoption()).expect("adoption"));
                 true
             })
@@ -4289,7 +4426,7 @@ fn scoped_reconcile_is_a_no_op_when_the_owner_becomes_live_after_preview() {
         agent_task_lifecycle::rewrite_record_for_test("run-owner-changed", |record| {
             agent_task_lifecycle::set_run_state(record, RunExecutionState::Running);
             record.tasks[0].set_state_for_test(ControlPlaneState::Running);
-            record.metadata = serde_json::json!({});
+            *record.metadata_for_test() = serde_json::json!({});
             record.set_runner_pid_for_test(u32::MAX);
         })
         .expect("stale record stored");
@@ -4302,7 +4439,7 @@ fn scoped_reconcile_is_a_no_op_when_the_owner_becomes_live_after_preview() {
             "would-reconcile"
         );
         agent_task_lifecycle::rewrite_record_for_test("run-owner-changed", |record| {
-            record.metadata = serde_json::json!({});
+            *record.metadata_for_test() = serde_json::json!({});
             record.set_runner_pid_for_test(std::process::id());
         })
         .expect("live owner stored");
@@ -4799,7 +4936,7 @@ fn upgrade_admission_ignores_terminal_records_with_stale_owner_metadata() {
             agent_task_lifecycle::submit_plan(&discovery_plan(), Some(run_id)).expect("submitted");
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
                 agent_task_lifecycle::set_run_state(record, state);
-                record.metadata = serde_json::json!({});
+                *record.metadata_for_test() = serde_json::json!({});
                 record.set_runner_pid_for_test(u32::MAX);
             })
             .expect("terminal record stored");
@@ -4982,7 +5119,7 @@ fn upgrade_admission_keeps_a_live_provider_owner_active_despite_heartbeat_lag() 
             // refreshed its durable execution ownership.
             record.updated_at = Some("2000-01-01T00:00:00+00:00".to_string());
             // A legacy persisted latch is ignored; liveness is derived.
-            record.metadata["stale_running"] = serde_json::json!(true);
+            record.metadata_for_test()["stale_running"] = serde_json::json!(true);
         })
         .expect("lagging heartbeat fixture");
 
@@ -5000,6 +5137,33 @@ fn upgrade_admission_keeps_a_live_provider_owner_active_despite_heartbeat_lag() 
             format!("homeboy --placement local agent-task status {run_id}")
         );
         assert!(!admission.blockers[0].action.contains("cancel"));
+    });
+}
+
+/// Every kind of live owner blocks as active: this process, and a queued run
+/// whose daemon step holds custody without any recorded process.
+#[test]
+fn an_active_run_blocking_an_upgrade_is_not_called_stale() {
+    with_isolated_home(|_| {
+        for run_id in ["live-local", "live-step"] {
+            agent_task_lifecycle::submit_plan(&discovery_plan(), Some(run_id)).expect("submitted");
+        }
+        agent_task_lifecycle::mark_running("live-local").expect("running");
+        agent_task_lifecycle::rewrite_record_for_test("live-step", |record| {
+            record.set_current_execution_intent_for_test("agent-task-exec:live-step:1:0");
+        })
+        .expect("step custody");
+
+        let (records, health) =
+            agent_task_lifecycle::read_all_records_with_health().expect("records");
+        let admission =
+            controller_upgrade_admission_for_records(&records, health, chrono::Utc::now());
+
+        assert_eq!(admission.blockers.len(), 2);
+        for blocker in &admission.blockers {
+            assert_eq!(blocker.liveness, "active", "{}", blocker.run_id);
+            assert_eq!(blocker.reason, "active_run", "{}", blocker.run_id);
+        }
     });
 }
 
@@ -5023,7 +5187,7 @@ fn upgrade_admission_keeps_ambiguous_controller_evidence_fail_closed_and_read_on
             // owner merely because the heartbeat is old.
             record.set_runner_pid_for_test(0);
             // A legacy persisted latch is ignored; liveness is derived.
-            record.metadata["stale_running"] = serde_json::json!(true);
+            record.metadata_for_test()["stale_running"] = serde_json::json!(true);
         })
         .expect("ambiguous owner fixture");
 
@@ -5311,7 +5475,7 @@ impl AgentTaskExecutorAdapter for LocalBoundaryExecutor {
     ) -> AgentTaskOutcome {
         let record = lifecycle_status(&self.run_id).expect("local provider record");
         *self.observed.lock().expect("provider boundary") =
-            Some(record.metadata["provider_executions"][0]["state"].clone());
+            Some(serde_json::json!(record.provider_executions()[0].state));
         SucceedingExecutor.execute(request, context)
     }
 }

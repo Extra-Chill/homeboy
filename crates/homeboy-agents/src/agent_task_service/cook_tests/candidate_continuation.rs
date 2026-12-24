@@ -31,11 +31,14 @@ fn make_multi_attempt(
     store
         .record_run_aggregate(run, &options.identity.initial_plan, &aggregate)
         .unwrap();
-    let executions = store.read_record(original).unwrap().metadata["provider_executions"].clone();
+    let executions = store
+        .read_record(original)
+        .unwrap()
+        .provider_executions()
+        .to_vec();
     store
-        .mutate_record(run, |record| {
-            record.metadata["provider_executions"] = executions.clone();
-            true
+        .rewrite_record_for_test(run, |record| {
+            *record.provider_executions_for_test() = executions;
         })
         .unwrap();
     let mut promotion = promotion.clone();
@@ -114,7 +117,10 @@ impl crate::agent_task_service::CookRecoveryPerformer for PublishCandidate {
 
 #[test]
 fn multi_attempt_candidate_recoverable_recover_publishes_candidate_sha() {
-    with_corrected_gate_candidate(|options, target, promotion| {
+    with_corrected_gate_failure(false, |options, target| {
+        let promotion = persisted_promotion_for_attempt(&options.identity.initial_run_id)
+            .unwrap()
+            .unwrap();
         let (superseded, promotion) = make_multi_attempt(&options, &promotion, &target, false, 2);
         let (options, promotion) = make_multi_attempt(&superseded, &promotion, &target, true, 3);
         // Every attempt of a Cook projects the Cook's one step, a superseded
@@ -283,7 +289,10 @@ fn publication_failure_recover_publishes_same_candidate_without_provider_executi
 
 #[test]
 fn multi_attempt_substantive_adopt_uses_terminal_execution_lineage() {
-    with_corrected_gate_candidate(|options, target, promotion| {
+    with_corrected_gate_failure(false, |options, target| {
+        let promotion = persisted_promotion_for_attempt(&options.identity.initial_run_id)
+            .unwrap()
+            .unwrap();
         let (options, promotion) = make_multi_attempt(&options, &promotion, &target, true, 2);
         let sha = promotion.provenance["candidate_commit"]["candidate_sha"]
             .as_str()
@@ -387,24 +396,12 @@ fn adoption_supersedes_deferred_and_pending_status_with_passing_candidate_proof(
 
 #[test]
 fn replacement_gates_recover_attaches_proof_to_candidate_sha_without_artifacts() {
-    with_corrected_gate_candidate(|options, target, promotion| {
-        let (options, mut promotion) = make_multi_attempt(&options, &promotion, &target, false, 2);
-        let candidate = promotion.provenance["candidate_commit"].clone();
-        promotion
-            .provenance
-            .as_object_mut()
+    with_corrected_gate_failure(false, |options, target| {
+        let promotion = persisted_promotion_for_attempt(&options.identity.initial_run_id)
             .unwrap()
-            .remove("replacement_gate_proof");
-        promotion.deterministic_gates[0].exit_code = 1;
-        promotion.deterministic_gates[0].status =
-            crate::agent_task_gate::AgentTaskGateStatus::Failed;
-        promotion.normalize_gate_outcome();
-        test_lifecycle_store()
-            .record_promotion(
-                &options.identity.initial_run_id,
-                serde_json::to_value(promotion).unwrap(),
-            )
             .unwrap();
+        let (options, promotion) = make_multi_attempt(&options, &promotion, &target, false, 2);
+        let candidate = promotion.provenance["candidate_commit"].clone();
         let (report, exit) = crate::agent_task_service::recover_cook(
             &options.identity.cook_id,
             crate::agent_task_service::CookRecoveryRequest {
@@ -439,14 +436,27 @@ fn replacement_gates_recover_attaches_proof_to_candidate_sha_without_artifacts()
 /// fingerprint, with no operator replacement proof. The provider runtime
 /// failed but recorded its concrete model.
 pub(super) fn with_own_green_gates(test: impl FnOnce(CookRequest, std::path::PathBuf)) {
-    with_corrected_gate_candidate(|options, target, replacement| {
-        let mut own = replacement;
-        own.provenance
-            .as_object_mut()
-            .unwrap()
-            .remove("replacement_gate_proof");
+    with_corrected_gate_failure(false, |options, target| {
         let store = test_lifecycle_store();
         let run_id = &options.identity.initial_run_id;
+        let mut own = persisted_promotion_for_attempt(run_id).unwrap().unwrap();
+        let candidate = own.candidate.as_ref().unwrap();
+        let checkout = serde_json::json!({
+            "schema": "homeboy/agent-task-gate-candidate-checkout/v1",
+            "commit": candidate.candidate_sha,
+            "tree": candidate.tree_sha,
+        });
+        let mut gate = crate::agent_task_gate::run_gate_command(
+            &target,
+            0,
+            "test \"$(cat tracked.txt)\" = promoted",
+        )
+        .unwrap();
+        gate.candidate_checkout = Some(serde_json::from_value(checkout.clone()).unwrap());
+        own.provenance["candidate_checkout"] = checkout;
+        own.deterministic_gates = vec![gate];
+        own.normalize_gate_outcome();
+        assert_eq!(own.status, AgentTaskPromotionStatus::Applied);
         store
             .record_promotion(run_id, serde_json::to_value(&own).unwrap())
             .unwrap();
@@ -533,10 +543,7 @@ fn live_continuation_is_visible_and_recovery_leaves_its_claim_untouched() {
         );
         let after = store.read_record(run).unwrap();
         assert_eq!(before.cook_continuation(), after.cook_continuation());
-        assert_eq!(
-            before.metadata["cook_delivery"],
-            after.metadata["cook_delivery"]
-        );
+        assert_eq!(before.cook_delivery(), after.cook_delivery());
         assert!(!performer.0.lock().unwrap().created);
     });
 }
@@ -682,7 +689,7 @@ fn live_owner_past_the_continuation_deadline_is_fenced_and_settles_recoverable()
         })
         .unwrap();
         let before = store.read_record(run).unwrap();
-        assert!(before.candidate.is_some());
+        assert!(before.candidate().is_some());
         let verdict = agent_task_lifecycle::cook_continuation_stall(&before).expect("verdict");
         assert_eq!(
             verdict.reason,
@@ -694,9 +701,9 @@ fn live_owner_past_the_continuation_deadline_is_fenced_and_settles_recoverable()
         let _ = live_owner.wait();
 
         let record = store.read_record(run).unwrap();
-        assert_eq!(record.candidate, before.candidate, "candidate retained");
+        assert_eq!(record.candidate(), before.candidate(), "candidate retained");
         assert!(!record.promotion_progress().unwrap().active);
-        let failure = &record.metadata["cook_controller_failure"];
+        let failure = &record.controller_failure().unwrap().diagnostic;
         assert_eq!(failure["error_code"], "deadline_exceeded", "{failure}");
         assert_eq!(failure["next_action"], verdict.next_action.as_str());
         assert_eq!(failure["candidate_retained"], true);
@@ -732,7 +739,12 @@ fn terminal_continuation_reverifies_same_tree_without_regating() {
         let (cook, run) = (&options.identity.cook_id, &options.identity.initial_run_id);
         let store = test_lifecycle_store();
         let history = || {
-            store.read_record(run).unwrap().metadata["cook_delivery"]["artifacts"]["promotions"]
+            store
+                .read_record(run)
+                .unwrap()
+                .cook_delivery()
+                .artifacts()
+                .promotions
                 .clone()
         };
         let before = history();
@@ -802,14 +814,17 @@ fn refused_publication_ends_the_terminal_continuation_without_regating() {
         // proof cannot publish.
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
             record.tasks.clear();
-            record.provider_handles.clear();
-            if let Some(metadata) = record.metadata.as_object_mut() {
-                metadata.remove("provider_executions");
-            }
+            record.provider_handles_for_test().clear();
+            record.provider_executions_for_test().clear();
         })
         .unwrap();
         let promotions = || {
-            store.read_record(run_id).unwrap().metadata["cook_delivery"]["artifacts"]["promotions"]
+            store
+                .read_record(run_id)
+                .unwrap()
+                .cook_delivery()
+                .artifacts()
+                .promotions
                 .clone()
         };
         let before = promotions();
@@ -851,7 +866,9 @@ fn refused_publication_ends_the_terminal_continuation_without_regating() {
                 && diagnostic.contains("publication refused:"),
             "{diagnostic}"
         );
-        let blocker = crate::agent_task_service::CookDelivery::from_run_metadata(&record.metadata)
+        let blocker = record
+            .cook_delivery()
+            .delivery()
             .and_then(|delivery| delivery.blocker)
             .unwrap();
         assert_eq!(
@@ -952,7 +969,7 @@ fn wedge(case: WedgedCook, options: &CookRequest) {
             wedge(WedgedCook::DeferredGateBeforePublish, options);
             agent_task_lifecycle::rewrite_record_for_test(run, |record| {
                 crate::agent_task_service::set_cook_delivery_artifact_for_test(
-                    &mut record.metadata,
+                    record.cook_delivery_for_test(),
                     "/finalization",
                     serde_json::json!({
                         "status": "review_ready",
@@ -977,12 +994,12 @@ fn wedge(case: WedgedCook, options: &CookRequest) {
         WedgedCook::ContinuationNotScheduled => {
             agent_task_lifecycle::rewrite_record_for_test(run, |record| {
                 crate::agent_task_service::set_cook_delivery_artifact_for_test(
-                    &mut record.metadata,
+                    record.cook_delivery_for_test(),
                     "/promotion",
                     Value::Null,
                 );
                 crate::agent_task_service::set_cook_delivery_artifact_for_test(
-                    &mut record.metadata,
+                    record.cook_delivery_for_test(),
                     "/promotions",
                     serde_json::json!([]),
                 );
@@ -1003,13 +1020,11 @@ fn every_wedged_cook_state_has_one_progressing_recovery_step() {
         WedgedCook::ContinuationNotScheduled,
         WedgedCook::WedgedTerminalDriver,
     ] {
-        // A deferred gate never produced replacement proof; every other state
-        // starts from the candidate the corrected gates verified.
+        // Only the terminal driver's candidate was verified; every other
+        // state replaces or erases the recorded gate verdict.
         let fixture = |test: &dyn Fn(CookRequest)| match case {
-            WedgedCook::DeferredGateBeforePublish | WedgedCook::PublishedAfterDeferredGate => {
-                with_corrected_gate_failure(false, |options, _| test(options))
-            }
-            _ => with_corrected_gate_candidate(|options, _, _| test(options)),
+            WedgedCook::WedgedTerminalDriver => with_own_green_gates(|options, _| test(options)),
+            _ => with_corrected_gate_failure(false, |options, _| test(options)),
         };
         fixture(&|options| {
             wedge(case, &options);
@@ -1134,12 +1149,13 @@ fn applied_candidate_gate_verdicts_select_a_completing_recovery_step() {
         AgentTaskGateFailureClassification, AgentTaskGateFailureEvidence, AgentTaskGateStatus,
     };
     use crate::agent_task_service::CookRecoveryStep;
-    for second in [AgentTaskGateStatus::Failed, AgentTaskGateStatus::Succeeded] {
-        with_own_green_gates(|options, target| {
-            let cook = &options.identity.cook_id;
-            let run = &options.identity.initial_run_id;
-            let store = test_lifecycle_store();
-            let mut promotion = persisted_promotion_for_attempt(run).unwrap().unwrap();
+    with_own_green_gates(|options, target| {
+        let cook = &options.identity.cook_id;
+        let run = &options.identity.initial_run_id;
+        let own = persisted_promotion_for_attempt(run).unwrap().unwrap();
+        // Record the verified gate plus a second one with the given verdict.
+        let record_second = |second: AgentTaskGateStatus| {
+            let mut promotion = own.clone();
             let mut gate = promotion.deterministic_gates[0].clone();
             gate.id = format!("{}-second", gate.id);
             gate.status = second;
@@ -1160,66 +1176,63 @@ fn applied_candidate_gate_verdicts_select_a_completing_recovery_step() {
             promotion.deterministic_gates.push(gate);
             promotion.status = AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed);
             promotion.normalize_gate_outcome();
-            store
+            test_lifecycle_store()
                 .record_promotion(run, serde_json::to_value(&promotion).unwrap())
                 .unwrap();
-            let plan = crate::agent_task_service::plan_cook_recovery(cook).unwrap();
-            if second != AgentTaskGateStatus::Succeeded {
-                // A failed or baseline-red gate never selects publication; a regate with
-                // operator gates is admitted for it.
-                assert_ne!(plan.step, CookRecoveryStep::Publish, "{second:?}: {plan:?}");
-                let (report, exit) = crate::agent_task_service::recover_cook(
-                    cook,
-                    crate::agent_task_service::CookRecoveryRequest {
-                        regate: true,
-                        regate_inputs: crate::agent_task_service::CookRegateInputs {
-                            gates: Some(VerifyGateOptions {
-                                verify: vec!["test \"$(cat tracked.txt)\" = promoted".into()],
-                                ..Default::default()
-                            }),
-                            ..Default::default()
-                        },
+            promotion
+        };
+
+        // A failed or baseline-red gate never selects publication; a regate
+        // with operator gates is admitted for it.
+        record_second(AgentTaskGateStatus::Failed);
+        let plan = crate::agent_task_service::plan_cook_recovery(cook).unwrap();
+        assert_ne!(plan.step, CookRecoveryStep::Publish, "failed: {plan:?}");
+        let (report, exit) = crate::agent_task_service::recover_cook(
+            cook,
+            crate::agent_task_service::CookRecoveryRequest {
+                preflight: true,
+                regate: true,
+                regate_inputs: crate::agent_task_service::CookRegateInputs {
+                    gates: Some(VerifyGateOptions {
+                        verify: vec!["test \"$(cat tracked.txt)\" = promoted".into()],
                         ..Default::default()
-                    },
-                    &ReplacementOnlyRecoveryPerformer,
-                )
-                .unwrap();
-                assert_eq!(exit, 0, "{second:?}: {report:#?}");
-                assert_eq!(report.step, CookRecoveryStep::Regate, "{second:?}");
-                assert_eq!(
-                    report.result.unwrap()["status"],
-                    "review_ready",
-                    "{second:?}"
-                );
-                return;
-            }
-            assert_eq!(plan.step, CookRecoveryStep::Publish, "{second:?}: {plan:?}");
-            let origin = publication_origin(&target);
-            let performer = PublishCandidate(std::sync::Mutex::new(CaptureBackend {
-                hydrate_run_id: Some(run.clone()),
-                commit_real: true,
-                push_real: true,
+                    }),
+                    ..Default::default()
+                },
                 ..Default::default()
-            }));
-            let (report, exit) =
-                crate::agent_task_service::recover_cook(cook, Default::default(), &performer)
-                    .unwrap();
-            assert_eq!(exit, 0, "{second:?}: {report:#?}");
-            assert_eq!(report.step, CookRecoveryStep::Publish, "{second:?}");
-            assert_eq!(
-                report.result.unwrap()["status"],
-                "draft_published",
-                "{second:?}"
-            );
-            let backend = performer.0.lock().unwrap();
-            assert!(backend.created, "{second:?}");
-            assert!(backend.draft, "no verified repro: {second:?}");
-            assert_published_candidate(&target, origin.path(), &backend, &promotion);
-            // The inherited failure stays recorded as evidence, not erased.
-            let stored = persisted_promotion_for_attempt(run).unwrap().unwrap();
-            assert_eq!(stored.deterministic_gates[1].status, second);
-        });
-    }
+            },
+            &ReplacementOnlyRecoveryPerformer,
+        )
+        .unwrap();
+        assert_eq!(exit, 0, "failed: {report:#?}");
+        assert_eq!(report.step, CookRecoveryStep::Regate, "failed");
+
+        let promotion = record_second(AgentTaskGateStatus::Succeeded);
+        let plan = crate::agent_task_service::plan_cook_recovery(cook).unwrap();
+        assert_eq!(plan.step, CookRecoveryStep::Publish, "green: {plan:?}");
+        let origin = publication_origin(&target);
+        let performer = PublishCandidate(std::sync::Mutex::new(CaptureBackend {
+            hydrate_run_id: Some(run.clone()),
+            commit_real: true,
+            push_real: true,
+            ..Default::default()
+        }));
+        let (report, exit) =
+            crate::agent_task_service::recover_cook(cook, Default::default(), &performer).unwrap();
+        assert_eq!(exit, 0, "green: {report:#?}");
+        assert_eq!(report.step, CookRecoveryStep::Publish);
+        assert_eq!(report.result.unwrap()["status"], "draft_published");
+        let backend = performer.0.lock().unwrap();
+        assert!(backend.created);
+        assert!(backend.draft, "no verified repro");
+        assert_published_candidate(&target, origin.path(), &backend, &promotion);
+        // Every gate's verdict stays recorded as evidence.
+        let stored = persisted_promotion_for_attempt(run).unwrap().unwrap();
+        assert_eq!(
+            stored.deterministic_gates[1].status,
+            AgentTaskGateStatus::Succeeded
+        );
+    });
 }
 
 /// Retries the way the retry handler does when nothing can be reserved: it

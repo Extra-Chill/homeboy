@@ -146,10 +146,6 @@ pub struct CleanupPolicyOverrides {
     pub runtime_run_max_bytes: Option<u64>,
     /// Operator `--run-max-count` for retained failed runtime-run directories.
     pub runtime_run_max_count: Option<usize>,
-    /// Operator `--release-max-count` for retained release versions per repo.
-    pub release_artifact_max_count: Option<usize>,
-    /// Operator `--release-max-bytes` for retained release bytes per repo.
-    pub release_artifact_max_bytes: Option<u64>,
 }
 
 /// The effective retention policy for one cleanup invocation.
@@ -196,12 +192,6 @@ impl CleanupPolicy {
         usize::try_from(self.limit).unwrap_or(0)
     }
 
-    /// Age floor for runtime temp entries.
-    #[must_use]
-    pub fn runtime_tmp_min_age(self) -> Duration {
-        Duration::from_secs(self.runtime_tmp_days.saturating_mul(SECONDS_PER_DAY))
-    }
-
     /// Age floor for shared Cargo target stores.
     #[must_use]
     pub fn shared_store_min_age(self) -> Duration {
@@ -231,12 +221,6 @@ impl CleanupPolicy {
             self.release_artifact_min_age_hours
                 .saturating_mul(SECONDS_PER_HOUR),
         )
-    }
-
-    /// Age floor for runner-side workspaces and managed binary slots.
-    #[must_use]
-    pub fn runner_min_age(self) -> Duration {
-        Duration::from_secs(self.runner_min_age_hours.saturating_mul(SECONDS_PER_HOUR))
     }
 
     /// Age floor for abandoned isolated test homes.
@@ -332,12 +316,8 @@ pub fn cleanup_policy_from_retention(
         shared_store_reserve_bytes: retention.shared_store_reserve_bytes,
         shared_store_reserve_inodes: retention.shared_store_reserve_inodes,
         controller_scratch_recovery_days: retention.controller_scratch_recovery_days,
-        release_artifact_max_count: overrides
-            .release_artifact_max_count
-            .unwrap_or(retention.release_artifact_max_count),
-        release_artifact_max_bytes: overrides
-            .release_artifact_max_bytes
-            .unwrap_or(retention.release_artifact_max_bytes),
+        release_artifact_max_count: retention.release_artifact_max_count,
+        release_artifact_max_bytes: retention.release_artifact_max_bytes,
         release_artifact_min_age_hours: RELEASE_ARTIFACT_MIN_AGE_HOURS,
         runner_min_age_hours: RUNNER_MIN_AGE_HOURS,
         runner_workspace_page_limit: RUNNER_WORKSPACE_PAGE_LIMIT,
@@ -410,8 +390,6 @@ mod tests {
         let configured = RetentionConfig {
             terminal_run_days: 90,
             runtime_tmp_days: 30,
-            release_artifact_max_count: 3,
-            release_artifact_max_bytes: 4096,
             limit: 7,
             ..retention()
         };
@@ -422,8 +400,6 @@ mod tests {
                 terminal_run_days: Some(1),
                 limit: Some(2),
                 runtime_tmp_days: Some(3),
-                release_artifact_max_count: Some(1),
-                release_artifact_max_bytes: Some(2048),
                 ..CleanupPolicyOverrides::default()
             },
         )
@@ -432,8 +408,6 @@ mod tests {
         assert_eq!(policy.terminal_run_days, 1);
         assert_eq!(policy.limit, 2);
         assert_eq!(policy.runtime_tmp_days, 3);
-        assert_eq!(policy.release_artifact_max_count, 1);
-        assert_eq!(policy.release_artifact_max_bytes, 2048);
     }
 
     /// The *effective* value is validated, so a corrupt configuration is
@@ -497,7 +471,6 @@ mod tests {
     #[test]
     fn derived_windows_match_configured_days() {
         let configured = RetentionConfig {
-            runtime_tmp_days: 3,
             shared_store_days: 4,
             controller_scratch_recovery_days: 6,
             shared_store_lease_seconds: 61,
@@ -506,10 +479,6 @@ mod tests {
         let policy = cleanup_policy_from_retention(&configured, CleanupPolicyOverrides::default())
             .expect("resolve policy");
 
-        assert_eq!(
-            policy.runtime_tmp_min_age(),
-            Duration::from_secs(3 * SECONDS_PER_DAY)
-        );
         assert_eq!(
             policy.shared_store_min_age(),
             Duration::from_secs(4 * SECONDS_PER_DAY)

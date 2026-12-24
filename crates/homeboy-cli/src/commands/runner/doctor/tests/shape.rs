@@ -2,6 +2,37 @@ use super::super::*;
 use std::collections::BTreeMap;
 use types::{RunnerDoctorStatus, RunnerRepairAction};
 
+/// A healthy local report without checks, for tests of the projection. They set
+/// the fields they project, so none of them probes the host.
+fn healthy_report() -> types::RunnerDoctorOutput {
+    types::RunnerDoctorOutput {
+        variant: "doctor",
+        command: "runner.doctor",
+        runner_id: "local".to_string(),
+        runner: types::RunnerTargetSummary {
+            target_type: "local",
+            registry: Some(types::RunnerRegistrySummary {
+                id: "local".to_string(),
+                kind: RunnerKind::Local,
+                concurrency_limit: None,
+            }),
+            server: None,
+        },
+        status: RunnerDoctorStatus::Ok,
+        failure: None,
+        capabilities: Default::default(),
+        resources: Default::default(),
+        checks: Vec::new(),
+        secret_env_migration: None,
+        diagnostics: None,
+        daemon_recovery: None,
+        admission_summary: None,
+        provider_readiness: None,
+        pressure: None,
+        repairs: Vec::new(),
+    }
+}
+
 #[test]
 fn local_alias_report_has_stable_top_level_shape() {
     let (report, exit_code) = run("local").expect("local doctor report");
@@ -28,7 +59,7 @@ fn runner_health_verdict_doctor_renders_one_line_for_compact_and_full_reports() 
             (true, Some(24)),
             (false, None),
         ] {
-            let (mut report, _) = run("local").expect("doctor fixture");
+            let mut report = healthy_report();
             report.runner_id = "homeboy-lab".to_string();
             report.runner.target_type = "ssh";
             report.failure = None;
@@ -59,7 +90,6 @@ fn runner_health_verdict_doctor_renders_one_line_for_compact_and_full_reports() 
                 active_job_state: homeboy::runner::runners::RunnerActiveJobState::Available,
                 active_job_source: None,
                 active_job_error: None,
-                active_job_recovery_evidence: None,
                 recent_observation_failure: None,
                 session_path: String::new(),
             };
@@ -142,7 +172,7 @@ fn bare_repair_deterministically_selects_the_lab_offload_scope() {
 
 #[test]
 fn compact_doctor_projection_bounds_evidence_and_renders_action() {
-    let (mut report, _) = run("local").expect("local doctor report");
+    let mut report = healthy_report();
     report.checks = (0..(COMPACT_CHECK_LIMIT + 5))
         .map(|index| types::RunnerCheck {
             id: format!("check-{index}"),
@@ -187,7 +217,7 @@ fn compact_doctor_projection_bounds_evidence_and_renders_action() {
 
 #[test]
 fn compact_doctor_projection_leaves_inode_accounting_in_full_output() {
-    let (mut report, _) = run("local").expect("local doctor report");
+    let mut report = healthy_report();
     let filesystem = serde_json::json!({
         "path": "/fixture",
         "total_bytes": 11_000, "used_bytes": 1_000, "free_bytes": 10_000,
@@ -226,7 +256,7 @@ fn compact_doctor_projection_leaves_inode_accounting_in_full_output() {
 #[test]
 fn doctor_projection_retains_provider_readiness_in_compact_and_full_modes() {
     for full in [false, true] {
-        let (mut report, _) = run("local").expect("local doctor report");
+        let mut report = healthy_report();
         report.provider_readiness = Some(types::RunnerDoctorProviderReadiness {
             ready_for: vec!["ready.provider".to_string()],
             blocked_for: vec!["blocked.provider".to_string()],
@@ -262,7 +292,7 @@ fn doctor_projection_retains_provider_readiness_in_compact_and_full_modes() {
 
 #[test]
 fn compact_doctor_puts_blockers_and_remediation_before_informational_checks() {
-    let (mut report, _) = run("local").expect("local doctor report");
+    let mut report = healthy_report();
     report.checks = (0..COMPACT_CHECK_LIMIT)
         .map(|index| types::RunnerCheck {
             id: format!("ok-{index}"),
@@ -293,7 +323,7 @@ fn compact_doctor_puts_blockers_and_remediation_before_informational_checks() {
 
 #[test]
 fn compact_doctor_retains_safe_typed_runner_convergence_action() {
-    let (mut report, _) = run("local").expect("local doctor report");
+    let mut report = healthy_report();
     report.checks = vec![types::RunnerCheck {
         id: "homeboy.daemon_command".to_string(),
         status: RunnerDoctorStatus::Warning,
@@ -324,7 +354,7 @@ fn compact_doctor_retains_safe_typed_runner_convergence_action() {
 
 #[test]
 fn doctor_emits_refresh_next_action_for_version_skew() {
-    let (mut report, _) = run("local").expect("local doctor report");
+    let mut report = healthy_report();
     report.status = RunnerDoctorStatus::Error;
     report.failure = None;
     report.checks = vec![types::RunnerCheck {
@@ -363,7 +393,7 @@ fn doctor_emits_refresh_next_action_for_version_skew() {
 
 #[test]
 fn compact_doctor_retains_failed_repair_cause_and_remediation() {
-    let (mut report, _) = run("local").expect("local doctor report");
+    let mut report = healthy_report();
     report.repairs.push(types::RunnerRepair {
         transport_failure: None,
         id: "repair.daemon".to_string(),
@@ -414,7 +444,7 @@ fn doctor_failure_projection_lifts_actionable_root_causes_in_compact_and_full_mo
         ),
     ] {
         for full in [false, true] {
-            let (mut report, _) = run("local").expect("local doctor report");
+            let mut report = healthy_report();
             report.status = RunnerDoctorStatus::Error;
             report.checks = vec![types::RunnerCheck {
                 id: check_id.to_string(),
@@ -459,7 +489,7 @@ fn doctor_failure_projection_lifts_actionable_root_causes_in_compact_and_full_mo
 
 #[test]
 fn doctor_failure_projection_names_an_invariant_violation_without_failed_checks() {
-    let (mut report, _) = run("local").expect("local doctor report");
+    let mut report = healthy_report();
     report.status = RunnerDoctorStatus::Error;
     report.checks.clear();
 
@@ -477,7 +507,7 @@ fn doctor_failure_does_not_promote_prose_or_unredacted_secret_details() {
     let secret = "ghp_abcdefghijklmnopqrstuvwxyz1234567890";
 
     for full in [false, true] {
-        let (mut report, _) = run("local").expect("local doctor report");
+        let mut report = healthy_report();
         report.status = RunnerDoctorStatus::Error;
         report.checks = vec![types::RunnerCheck {
             id: "tool.required.example".to_string(),
@@ -502,7 +532,7 @@ fn doctor_failure_does_not_promote_prose_or_unredacted_secret_details() {
 
 #[test]
 fn compact_doctor_hard_bounds_oversized_identity_and_command_metadata() {
-    let (mut report, _) = run("local").expect("local doctor report");
+    let mut report = healthy_report();
     report.runner_id = "runner-".repeat(10_000);
     report.runner.registry.as_mut().expect("registry").id = "registry-".repeat(10_000);
     report.runner.server = Some(types::RunnerServerSummary {
@@ -541,7 +571,7 @@ fn compact_doctor_hard_bounds_oversized_identity_and_command_metadata() {
 
 #[test]
 fn compact_doctor_falls_back_when_escaped_untrusted_fields_exceed_the_wire_budget() {
-    let (mut report, _) = run("local").expect("local doctor report");
+    let mut report = healthy_report();
     let escaped = "\"\\\n".repeat(10_000);
     report.checks = (0..COMPACT_CHECK_LIMIT)
         .map(|index| types::RunnerCheck {
@@ -565,7 +595,7 @@ fn compact_doctor_falls_back_when_escaped_untrusted_fields_exceed_the_wire_budge
 
 #[test]
 fn compact_doctor_size_fallback_retains_failed_repair() {
-    let (mut report, _) = run("local").expect("local doctor report");
+    let mut report = healthy_report();
     let escaped = "\"\\\n".repeat(10_000);
     report.checks = (0..COMPACT_CHECK_LIMIT)
         .map(|_| types::RunnerCheck {
@@ -598,7 +628,7 @@ fn compact_doctor_size_fallback_retains_failed_repair() {
 
 #[test]
 fn compact_doctor_uses_pretty_stdout_bytes_at_the_boundary() {
-    let (mut report, _) = run("local").expect("local doctor report");
+    let mut report = healthy_report();
     let length = (1..=COMPACT_TEXT_LIMIT)
         .find(|length| {
             report.checks = (0..COMPACT_CHECK_LIMIT)
@@ -663,7 +693,7 @@ fn human_summary_lists_blocking_checks_and_uses_first_error_remediation() {
             { "id": "lab_capacity", "status": "ok", "message": "Current Lab admission capacity" },
         ],
         "lab_capacity": { "runner_id": "homeboy-lab", "observation": { "capacity": {
-            "cpus": 16, "load_average_1m": 82.7, "concurrency_limit": 4, "effective_budget": 1,
+            "cpus": 16, "cpu_demand": 82.7, "concurrency_limit": 4, "effective_budget": 1,
             "active_slots_by_owner": { "cook-a": 1 },
         } } },
     });
@@ -680,13 +710,14 @@ fn human_summary_lists_blocking_checks_and_uses_first_error_remediation() {
     );
     assert!(!rendered.contains("lab_capacity:"), "{rendered}");
     assert!(
-        rendered
-            .contains("Pressure: cpu load over budget (load 82.7 vs 16 CPU(s), 1/1 slot(s) held)"),
+        rendered.contains(
+            "Pressure: CPU demand over budget (CPU demand 82.7 vs 16 CPU(s), 1/1 slot(s) held)"
+        ),
         "{rendered}"
     );
     assert!(rendered.contains("  Holders: cook-a (1)"), "{rendered}");
     assert!(
-        rendered.contains("  Clears when: 1m load falls below 15 or a holder releases its slot"),
+        rendered.contains("  Clears when: CPU demand falls to 16 or a holder releases its slot"),
         "{rendered}"
     );
     assert!(

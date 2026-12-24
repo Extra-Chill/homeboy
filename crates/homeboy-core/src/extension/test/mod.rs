@@ -12,9 +12,9 @@ pub mod run;
 
 use crate::extension::invoke::ExtensionRunner;
 use crate::extension::resolve::ExtensionExecutionContext;
-use crate::extension::test::drift::DriftOptions;
+use crate::extension::test::drift::{ChangeEffect, DriftOptions};
 use homeboy_core::component::Component;
-use homeboy_core::git;
+use homeboy_core::git::{self, ChangeSet, ChangedFile, ChangedFileState};
 use homeboy_extension_contract::manifest_toolchain_config::{
     TestChangedFileExclusiveEnv, TestChangedFileRouting, TestChangedFileRoutingStrategy,
 };
@@ -1449,17 +1449,22 @@ fn component_source_path(component: &Component) -> PathBuf {
 /// Resolve drift detection options from the component's linked test extension.
 ///
 /// `test.drift` is the manifest contract for extension-owned drift behavior.
+/// Build manifests are the union of every linked extension's
+/// `test.build_manifests`.
 pub fn resolve_drift_options(
     component: &Component,
     since: &str,
 ) -> homeboy_core::error::Result<DriftOptions> {
     let source_path = component_source_path(component);
+    let mut declared = None;
+    let mut build_manifests = Vec::new();
 
     if let Some(extensions) = &component.extensions {
         for extension_id in extensions.keys() {
             let manifest = crate::extension::catalog::load_extension(extension_id)?;
-            if let Some(config) = manifest.test_drift() {
-                return Ok(DriftOptions::from_config(
+            build_manifests.extend_from_slice(manifest.test_build_manifests());
+            if let (None, Some(config)) = (&declared, manifest.test_drift()) {
+                declared = Some(DriftOptions::from_config(
                     &source_path,
                     since,
                     &config,
@@ -1469,99 +1474,81 @@ pub fn resolve_drift_options(
         }
     }
 
-    Ok(DriftOptions::from_config(
-        &source_path,
-        since,
-        &homeboy_core::defaults::extension_provided_test_drift_config(),
-        &[],
-    ))
-}
-
-/// Compute which test files are impacted by changes since a git ref.
-///
-/// Combines two sources: (1) changed files that are test paths, and
-/// (2) test files flagged by drift detection as needing re-runs. Also
-/// includes changed inline tests and Rust support files that Cargo can route.
-/// This is the single source of truth — used by test scope, refactor
-/// planning, and verification smoke tests.
-pub fn compute_changed_test_files(
-    component: &Component,
-    git_ref: &str,
-) -> homeboy_core::error::Result<Vec<String>> {
-    let source_path = component_source_path(component);
-
-    let changed_files = git::get_files_changed_since(&source_path.to_string_lossy(), git_ref)?;
-
-    compute_changed_test_files_for_files(component, git_ref, &changed_files)
-}
-
-pub fn compute_changed_test_files_for_files(
-    component: &Component,
-    git_ref: &str,
-    changed_files: &[String],
-) -> homeboy_core::error::Result<Vec<String>> {
-    let opts = resolve_drift_options(component, git_ref)?;
-
-    let changed_files = component_relative_changed_files(component, changed_files);
-    compute_changed_test_files_with_drift_options(component, &changed_files, &opts)
+    let mut opts = declared.unwrap_or_else(|| {
+        DriftOptions::from_config(
+            &source_path,
+            since,
+            &homeboy_core::defaults::extension_provided_test_drift_config(),
+            &[],
+        )
+    });
+    opts.build_manifests = build_manifests;
+    Ok(opts)
 }
 
 /// Git reports paths relative to the repository root, while extension test
 /// contracts operate relative to the component root. Restrict a nested
 /// component's changed scope to its subtree and remove that shared prefix.
-fn component_relative_changed_files(component: &Component, files: &[String]) -> Vec<String> {
+fn component_relative_changed_files(
+    component: &Component,
+    changes: &ChangeSet,
+) -> Vec<ChangedFile> {
     let prefix = git::get_component_path_prefix(&component.local_path)
         .map(|prefix| prefix.replace('\\', "/").trim_matches('/').to_string());
 
-    files
+    changes
+        .files()
         .iter()
         .filter_map(|file| {
-            let file = file.replace('\\', "/");
-            match prefix.as_deref() {
+            let path = file.path.replace('\\', "/");
+            let path = match prefix.as_deref() {
                 // The separator check avoids treating sibling paths such as
                 // `wordpress-tools/**` as belonging to `wordpress/**`.
-                Some(prefix) => file
+                Some(prefix) => path
                     .strip_prefix(prefix)
-                    .and_then(|path| path.strip_prefix('/'))
-                    .map(str::to_string),
-                None => Some(file),
-            }
+                    .and_then(|path| path.strip_prefix('/'))?
+                    .to_string(),
+                None => path,
+            };
+            Some(ChangedFile {
+                path,
+                state: file.state,
+            })
         })
         .collect()
 }
 
-/// Return the subset of `changed_files` that are production or test source per
-/// the component's drift source/test patterns.
-///
-/// If any such file changed but the computed scope is empty, run the full
-/// suite rather than treating missing mappings as a no-test change.
-pub fn source_relevant_changed_files(opts: &DriftOptions, changed_files: &[String]) -> Vec<String> {
-    changed_files
-        .iter()
-        .filter(|file| drift::is_source_relevant_change(opts, file))
-        .cloned()
-        .collect()
-}
-
+/// Select the test files a change impacts: changed test paths, test files that
+/// drift detection flags as needing a re-run, changed inline tests, and Rust
+/// support files that Cargo can route.
 fn compute_changed_test_files_with_drift_options(
     component: &Component,
-    changed_files: &[String],
+    changes: &[ChangedFile],
     opts: &DriftOptions,
 ) -> homeboy_core::error::Result<Vec<String>> {
-    let report = drift::detect_drift_for_changed_files(&component.id, opts, changed_files)?;
+    // A deleted file still selects the tests that name what it defined.
+    let all_paths: Vec<String> = changes.iter().map(|file| file.path.clone()).collect();
+    let report = drift::detect_drift_for_changed_files(&component.id, opts, &all_paths)?;
+    // Only a file that is still there can itself be a test to run.
+    let changed_files: Vec<String> = changes
+        .iter()
+        .filter(|file| file.state != ChangedFileState::Removed)
+        .map(|file| file.path.clone())
+        .collect();
     let mut selected: BTreeSet<String> = BTreeSet::new();
 
-    for file in changed_files {
-        if let Some(test_file) = changed_test_file_for_path(file) {
-            selected.insert(test_file);
-        }
-    }
+    selected.extend(
+        changed_files
+            .iter()
+            .filter(|file| is_direct_changed_test_path(file))
+            .cloned(),
+    );
 
     for drifted in &report.drifted_tests {
         selected.insert(drifted.test_file.clone());
     }
 
-    selected.extend(inline_test_sources(opts, changed_files));
+    selected.extend(inline_test_sources(opts, &changed_files));
     // Cargo routing can select the owning crate even when drift finds no
     // symbol references and the changed fixture declares no tests of its own.
     let rust_support_files = changed_files.iter().filter(|file| {
@@ -1609,60 +1596,43 @@ fn inline_test_sources(opts: &DriftOptions, changed_files: &[String]) -> Vec<Str
         .collect()
 }
 
+/// Compute the changed test scope for an already resolved change set.
 pub fn compute_changed_test_scope_for_files(
     component: &Component,
     git_ref: &str,
-    changed_files: &[String],
+    changes: &ChangeSet,
 ) -> homeboy_core::error::Result<TestScopeOutput> {
     let opts = resolve_drift_options(component, git_ref)?;
-    let changed_files = component_relative_changed_files(component, changed_files);
+    let changed_files = component_relative_changed_files(component, changes);
     let selected_files =
         compute_changed_test_files_with_drift_options(component, &changed_files, &opts)?;
-    // The selected tests cannot evidence a harness change, so it is recorded
-    // whether or not anything else in the change selected tests.
-    let is_harness = |file: &String| drift::is_test_harness_config_path(&opts.root, file);
-    let source_changes_without_tests = if selected_files.is_empty() {
-        // A relocation refactor (symbol moved between files, unchanged name and
-        // behavior) is coverage-neutral: it introduces no new untested surface,
-        // so it must not trigger the full-suite fallback. Exclude files whose
-        // entire source change is a pure cross-file relocation. (#8927)
-        let relocation_only = drift::relocation_only_source_files(&opts, &changed_files);
-
-        // Guard against silently-disabled source relevance. If the component's
-        // drift config resolves no source/test glob patterns (e.g. a language
-        // extension that declares no file extensions), pattern-based relevance
-        // could skip real source changes. Warn and use a conservative
-        // docs/config heuristic so unmapped source still runs the full suite.
-        // (#8927)
-        let relevant: Vec<String> = if opts.has_usable_patterns() {
-            source_relevant_changed_files(&opts, &changed_files)
-        } else {
-            homeboy_core::log_status!(
-                "drift",
-                "component '{}' resolved no source/test drift patterns; \
-                 falling back to conservative source-relevance for the \
-                 changed-scope test gate. Configure a language extension with \
-                 file_extensions to restore precise scoping.",
-                component.id
-            );
-            changed_files
-                .iter()
-                .filter(|file| drift::is_source_relevant_change_unconfigured(&opts.root, file))
-                .cloned()
-                .collect()
-        };
-
-        relevant
-            .into_iter()
-            .filter(|file| is_harness(file) || !relocation_only.contains(file))
-            .collect()
+    if selected_files.is_empty() && !opts.has_usable_patterns() {
+        homeboy_core::log_status!(
+            "drift",
+            "component '{}' resolved no source/test drift patterns; every changed \
+             file except documentation runs the full suite. Configure a language \
+             extension with file_extensions to restore precise scoping.",
+            component.id
+        );
+    }
+    // A relocation refactor (symbol moved between files, unchanged name and
+    // behavior) is coverage-neutral: it introduces no new untested surface, so
+    // it must not trigger the full-suite fallback. (#8927)
+    let relocation_only = if selected_files.is_empty() {
+        drift::relocation_only_source_files(&opts, &changed_files)
     } else {
-        changed_files
-            .iter()
-            .filter(|file| is_harness(file))
-            .cloned()
-            .collect()
+        BTreeSet::new()
     };
+    let source_changes_without_tests = changed_files
+        .iter()
+        .map(|file| &file.path)
+        .filter(|path| match opts.change_effect(path) {
+            ChangeEffect::Documentation => false,
+            ChangeEffect::Source => selected_files.is_empty() && !relocation_only.contains(*path),
+            ChangeEffect::Unknown => true,
+        })
+        .cloned()
+        .collect();
 
     Ok(TestScopeOutput {
         mode: "changed".to_string(),
@@ -1678,46 +1648,37 @@ pub fn compute_changed_test_scope_for_files(
 
 /// Compute changed test scope with metadata for command-layer output.
 ///
-/// Wraps [`compute_changed_test_files`] with the `TestScopeOutput` envelope
-/// that the test command uses for JSON output.
+/// Reads the change set that `review` hands to
+/// [`compute_changed_test_scope_for_files`], so both entry points agree.
 pub fn compute_changed_test_scope(
     component: &Component,
     git_ref: &str,
 ) -> homeboy_core::error::Result<TestScopeOutput> {
     let source_path = component_source_path(component);
-    let changed_files = git::get_files_changed_since(&source_path.to_string_lossy(), git_ref)?;
+    let changes = git::get_changes_since(&source_path.to_string_lossy(), git_ref)?;
 
-    compute_changed_test_scope_for_files(component, git_ref, &changed_files)
+    compute_changed_test_scope_for_files(component, git_ref, &changes)
 }
 
-fn changed_test_file_for_path(file: &str) -> Option<String> {
-    if file.starts_with("tests/fixtures/output_contracts/errors/") {
-        return Some("tests/output_errors.rs".to_string());
-    }
-
-    if file.starts_with("tests/fixtures/golden_json_contracts/") {
-        return Some("src/command_contract/public_variants.rs".to_string());
-    }
-
-    if is_direct_changed_test_path(file) && !file.starts_with("tests/fixtures/") {
-        return Some(file.to_string());
-    }
-
-    None
-}
-
+/// True when a changed file is itself a test to select. Shared fixtures are
+/// not: which tests read them is unknown.
 fn is_direct_changed_test_path(file: &str) -> bool {
+    if file.starts_with("tests/fixtures/") {
+        return false;
+    }
+
     let path_lower = file.to_lowercase();
-    if path_lower.starts_with("tests/")
+    path_lower.starts_with("tests/")
         || path_lower.starts_with("test/")
         || path_lower.starts_with("__tests__/")
         || path_lower.contains("/tests/")
         || path_lower.contains("/test/")
         || path_lower.contains("/__tests__/")
-    {
-        return true;
-    }
+        || is_test_file_name(file)
+}
 
+/// True when the file name alone marks a test, wherever the file lives.
+fn is_test_file_name(file: &str) -> bool {
     let file_name = file.rsplit('/').next().unwrap_or(file);
     homeboy_core::defaults::extension_provided_direct_test_file_suffixes()
         .iter()
@@ -1882,37 +1843,15 @@ mod tests {
     }
 
     #[test]
-    fn changed_scope_maps_contract_fixtures_to_regression_tests() {
-        assert_eq!(
-            changed_test_file_for_path(
-                "tests/fixtures/output_contracts/errors/runner-unsupported.json"
-            ),
-            Some("tests/output_errors.rs".to_string())
-        );
-        assert_eq!(
-            changed_test_file_for_path("tests/fixtures/golden_json_contracts/runs_contract.json"),
-            Some("src/command_contract/public_variants.rs".to_string())
-        );
-        assert_eq!(
-            changed_test_file_for_path("tests/fixtures/other.json"),
-            None
-        );
-        assert_eq!(
-            changed_test_file_for_path("src/core/extension/test/mod.rs"),
-            Some("src/core/extension/test/mod.rs".to_string())
-        );
-        assert_eq!(
-            changed_test_file_for_path("src/core/audit_test.rs"),
-            Some("src/core/audit_test.rs".to_string())
-        );
-        assert_eq!(
-            changed_test_file_for_path("crates/homeboy-core/src/extension/test/report.rs"),
-            Some("crates/homeboy-core/src/extension/test/report.rs".to_string())
-        );
-        assert_eq!(
-            changed_test_file_for_path("crates/homeboy-core/src/extension/test/run.rs"),
-            Some("crates/homeboy-core/src/extension/test/run.rs".to_string())
-        );
+    fn changed_test_files_select_themselves_but_shared_fixtures_do_not() {
+        for (file, selected) in [
+            ("tests/fixtures/other.json", false),
+            ("src/core/extension/test/mod.rs", true),
+            ("src/core/audit_test.rs", true),
+            ("crates/homeboy-core/src/extension/test/report.rs", true),
+        ] {
+            assert_eq!(is_direct_changed_test_path(file), selected, "{file}");
+        }
     }
 
     #[test]
@@ -2473,13 +2412,13 @@ mod tests {
         assert_eq!(
             component_relative_changed_files(
                 &nested_component,
-                &[
+                &ChangeSet::from_edited_paths([
                     "wordpress\\tests\\selected-smoke.mjs".to_string(),
                     "wordpress-tools\\tests\\sibling-smoke.mjs".to_string(),
                     "outside\\tests\\outside-smoke.mjs".to_string(),
-                ],
+                ]),
             ),
-            vec!["tests/selected-smoke.mjs"]
+            ChangeSet::from_edited_paths(["tests/selected-smoke.mjs".to_string()]).files()
         );
 
         let root_component = Component::new(
@@ -2491,9 +2430,9 @@ mod tests {
         assert_eq!(
             component_relative_changed_files(
                 &root_component,
-                &["tests\\root-smoke.mjs".to_string()],
+                &ChangeSet::from_edited_paths(["tests\\root-smoke.mjs".to_string()]),
             ),
-            vec!["tests/root-smoke.mjs"]
+            ChangeSet::from_edited_paths(["tests/root-smoke.mjs".to_string()]).files()
         );
     }
 
@@ -2550,24 +2489,30 @@ mod tests {
         );
     }
 
+    /// Link `component` to an installed extension that selects tests the way the
+    /// shipped Rust extension does.
+    fn link_rust_scope_extension(home: &Path, component: &mut Component) {
+        let extension = home.join(".config/homeboy/extensions/scope-rust");
+        fs::create_dir_all(&extension).unwrap();
+        fs::write(
+            extension.join("scope-rust.json"),
+            r#"{"name":"Rust scope fixture","version":"1.0.0","test":{"extension_script":"test.sh","changed_file_routing":{"strategy":"rust_cargo"},"drift":{"source_dirs":["src"],"test_dirs":["tests"],"file_extensions":["rs"],"inline_tests":true}}}"#,
+        )
+        .unwrap();
+        fs::write(extension.join("test.sh"), "#!/bin/sh\n").unwrap();
+        component.extensions = Some(std::collections::HashMap::from([(
+            "scope-rust".into(),
+            Default::default(),
+        )]));
+    }
+
     #[test]
     fn rust_test_support_only_change_routes_to_owning_crate() {
         homeboy_core::test_support::with_isolated_home(|home| {
             let dir = TempDir::new().unwrap();
             let root = dir.path();
             let mut component = init_scope_repo(root);
-            let extension = home.path().join(".config/homeboy/extensions/scope-rust");
-            fs::create_dir_all(&extension).unwrap();
-            fs::write(
-                extension.join("scope-rust.json"),
-                r#"{"name":"Rust scope fixture","version":"1.0.0","test":{"extension_script":"test.sh","changed_file_routing":{"strategy":"rust_cargo"},"drift":{"source_dirs":["src"],"test_dirs":["tests"],"file_extensions":["rs"],"inline_tests":true}}}"#,
-            )
-            .unwrap();
-            fs::write(extension.join("test.sh"), "#!/bin/sh\n").unwrap();
-            component.extensions = Some(std::collections::HashMap::from([(
-                "scope-rust".into(),
-                Default::default(),
-            )]));
+            link_rust_scope_extension(home.path(), &mut component);
 
             let support = "crates/homeboy-deploy/src/test_support.rs";
             commit_changes(root, &[
@@ -2598,37 +2543,162 @@ mod tests {
         });
     }
 
+    /// A change passes with zero tests only when it is documentation (#21195).
+    /// Unmapped source needs the full suite when nothing was selected (#8340); a
+    /// file that is neither source nor documentation needs it whatever was
+    /// selected. A deleted file and both sides of a rename follow the same rule,
+    /// and a deleted test is never selected to run.
     #[test]
-    fn zero_selection_flags_source_changes_but_not_docs_changes() {
-        // #8340: a production source change that maps to no tests must record
-        // the impacted files so the gate can run the full suite. A docs-only
-        // change legitimately selects zero tests and must not be flagged.
-        for (rel, contents, flagged) in [
-            ("src/lib.rs", "pub fn thing() {}\npub fn added() {}\n", true),
-            ("README.md", "# scope-test\n\nmore docs\n", false),
-        ] {
-            let dir = TempDir::new().expect("temp dir");
-            let root = dir.path();
-            let component = init_scope_repo(root);
-            commit_changes(root, &[(rel, contents)]);
-
-            let output = compute_changed_test_scope(&component, "HEAD~1")
-                .expect("scope computation should succeed");
-
-            assert_eq!(
-                output.selected_count, 0,
-                "{rel}: no test should be selected"
-            );
-            assert_eq!(
-                output
-                    .source_changes_without_tests
-                    .iter()
-                    .any(|f| f.ends_with(rel)),
-                flagged,
-                "{rel}: {:?}",
-                output.source_changes_without_tests
-            );
+    fn changed_scope_flags_every_file_that_no_selected_test_covers() {
+        #[derive(Clone, Copy, Debug)]
+        enum Change {
+            Write(&'static str, &'static str),
+            Delete(&'static str),
+            Rename(&'static str, &'static str),
         }
+        use Change::{Delete, Rename, Write};
+
+        const BASE: &[(&str, &str)] = &[
+            ("scripts/old.sh", "#!/bin/sh\necho old\n"),
+            ("src/old.rs", "pub fn nothing_names_this() {}\n"),
+            ("src/used.rs", "pub fn used_by_a_test() {}\n"),
+            ("src/test_support.rs", "pub fn fixture() {}\n"),
+            ("tests/used_test.rs", "fn check() { used_by_a_test(); }\n"),
+            ("tests/old_test.rs", "#[test]\nfn old() {}\n"),
+            ("docs/old.md", "# Old\n"),
+        ];
+        const DOCS: Change = Write("README.md", "# scope-test\n\nmore docs\n");
+        const SCRIPT: Change = Write("scripts/check.sh", "#!/bin/sh\n");
+        const SOURCE: Change = Write("src/lib.rs", "pub fn thing() {}\npub fn added() {}\n");
+        const TEST: Change = Write("tests/lib_test.rs", "#[test]\nfn smoke() {}\n");
+        let test = "tests/lib_test.rs";
+        let script = "scripts/check.sh";
+        let source = "src/lib.rs";
+
+        homeboy_core::test_support::with_isolated_home(|home| {
+            // (changed, (selected, flagged) with an extension, and without one)
+            type Expected<'a> = (&'a [&'a str], &'a [&'a str]);
+            let cases: &[(&[Change], Expected, Expected)] = &[
+                (&[DOCS], (&[], &[]), (&[], &[])),
+                (&[SCRIPT], (&[], &[script]), (&[], &[script])),
+                (&[DOCS, SCRIPT], (&[], &[script]), (&[], &[script])),
+                (&[SOURCE], (&[], &[source]), (&[], &[source])),
+                (&[DOCS, SOURCE, TEST], (&[test], &[]), (&[test], &[])),
+                // Without an extension a script may be the component's source, so
+                // the tests changed beside it keep their scope.
+                (
+                    &[SCRIPT, SOURCE, TEST],
+                    (&[test], &[script]),
+                    (&[test], &[]),
+                ),
+                (
+                    &[Delete("scripts/old.sh")],
+                    (&[], &["scripts/old.sh"]),
+                    (&[], &["scripts/old.sh"]),
+                ),
+                (
+                    &[Delete("src/old.rs")],
+                    (&[], &["src/old.rs"]),
+                    (&[], &["src/old.rs"]),
+                ),
+                // A test that names what deleted source defined is selected.
+                (
+                    &[Delete("src/used.rs")],
+                    (&["tests/used_test.rs"], &[]),
+                    (&[], &["src/used.rs"]),
+                ),
+                (
+                    &[Delete("tests/old_test.rs")],
+                    (&[], &["tests/old_test.rs"]),
+                    (&[], &["tests/old_test.rs"]),
+                ),
+                (
+                    &[Delete("src/test_support.rs")],
+                    (&[], &["src/test_support.rs"]),
+                    (&[], &["src/test_support.rs"]),
+                ),
+                (&[Delete("docs/old.md")], (&[], &[]), (&[], &[])),
+                // A renamed file is not a relocation: its old path is gone.
+                (
+                    &[Rename("src/old.rs", "src/new.rs")],
+                    (&[], &["src/new.rs", "src/old.rs"]),
+                    (&[], &["src/new.rs", "src/old.rs"]),
+                ),
+                (
+                    &[Rename("scripts/old.sh", "scripts/new.sh")],
+                    (&[], &["scripts/new.sh", "scripts/old.sh"]),
+                    (&[], &["scripts/new.sh", "scripts/old.sh"]),
+                ),
+                (
+                    &[Rename("tests/old_test.rs", "tests/new_test.rs")],
+                    (&["tests/new_test.rs"], &[]),
+                    (&["tests/new_test.rs"], &[]),
+                ),
+                (
+                    &[Rename("docs/old.md", "docs/new.md")],
+                    (&[], &[]),
+                    (&[], &[]),
+                ),
+                // Beside selected tests, deleted source keeps the narrow scope as
+                // edited source does, and a deleted script does not.
+                (
+                    &[Delete("src/old.rs"), SOURCE, TEST],
+                    (&[test], &[]),
+                    (&[test], &[]),
+                ),
+                (
+                    &[Delete("scripts/old.sh"), SOURCE, TEST],
+                    (&[test], &["scripts/old.sh"]),
+                    (&[test], &[]),
+                ),
+            ];
+            for (changed, with_extension, without_extension) in cases {
+                let dir = TempDir::new().expect("temp dir");
+                let root = dir.path();
+                let unlinked = init_scope_repo(root);
+                let mut linked = unlinked.clone();
+                link_rust_scope_extension(home.path(), &mut linked);
+                commit_changes(root, BASE);
+                for change in *changed {
+                    match change {
+                        Write(path, contents) => {
+                            fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+                            fs::write(root.join(path), contents).unwrap();
+                        }
+                        Delete(path) => fs::remove_file(root.join(path)).unwrap(),
+                        Rename(from, to) => {
+                            fs::rename(root.join(from), root.join(to)).unwrap();
+                        }
+                    }
+                }
+
+                let check = |since: &str, changes: Option<&ChangeSet>| {
+                    for (component, (selected, flagged)) in
+                        [(&linked, with_extension), (&unlinked, without_extension)]
+                    {
+                        let scope = match changes {
+                            Some(changes) => {
+                                compute_changed_test_scope_for_files(component, since, changes)
+                            }
+                            None => compute_changed_test_scope(component, since),
+                        }
+                        .expect("scope computation should succeed");
+                        let context =
+                            format!("{changed:?} since {since} with {:?}", component.extensions);
+                        assert_eq!(scope.selected_files, *selected, "{context}");
+                        assert_eq!(scope.source_changes_without_tests, *flagged, "{context}");
+                    }
+                };
+                // Uncommitted, then committed, then as a gate hands it over.
+                check("HEAD", None);
+                commit_changes(root, &[]);
+                check("HEAD~1", None);
+                let committed =
+                    git::get_committed_changes_between(&unlinked.local_path, "HEAD~1", "HEAD")
+                        .expect("committed changes");
+                check("HEAD~1", Some(&committed));
+            }
+        });
     }
 
     fn commit_changes(root: &Path, files: &[(&str, &str)]) {

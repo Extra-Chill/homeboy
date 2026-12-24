@@ -90,7 +90,7 @@ fn explicit_retry_of_an_unmaterialized_cook_is_not_refused_toward_itself() {
                 store.read_record(cook_id).unwrap().revision,
                 homeboy::agents::agent_task_lifecycle::AgentTaskTransition::Terminate {
                     outcome: RunExecutionState::Failed,
-                    metadata: serde_json::Map::new(),
+                    metadata: Vec::new(),
                 },
             )
             .unwrap();
@@ -557,7 +557,7 @@ fn cancelled_lab_json_failure_is_compactly_visible_in_status_and_diagnose() {
         let run_id = "run-cli-cancelled-lab-json-error";
         agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).expect("submit plan");
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.metadata["lab_staging_diagnostic"] = json!({
+            record.metadata_for_test()["lab_staging_diagnostic"] = json!({
                 "schema": "homeboy/lab-staging-diagnostic/v1",
                 "phase": "loading_recipe",
                 "cause": "json_parse",
@@ -750,7 +750,9 @@ fn continuation_policy_failure_diagnoses_declared_cause_and_dead_end() {
         });
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
             record.set_cook_id_for_test("cook-policy-failure");
-            record.metadata["cook_controller_failure"] = diagnostic.clone();
+            record.controller_record_for_test().failure = Some(
+                agent_task_lifecycle::CookControllerFailure::new(diagnostic.clone()),
+            );
         })
         .expect("record continuation failure");
 
@@ -805,10 +807,11 @@ fn unclassified_root_cause_is_reported_as_unclassified() {
         let run_id = "run-cli-unclassified-root-cause";
         agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).expect("submit plan");
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.metadata["cook_controller_failure"] = json!({
-                "code": "internal.unexpected",
-                "message": "terminal Cook continuation exited with status 1",
-            });
+            record.controller_record_for_test().failure =
+                Some(agent_task_lifecycle::CookControllerFailure::new(json!({
+                    "code": "internal.unexpected",
+                    "message": "terminal Cook continuation exited with status 1",
+                })));
         })
         .expect("record continuation failure");
 
@@ -993,7 +996,6 @@ fn status_projects_detached_staging_phase_and_failure_cause() {
             run_id,
             "homeboy-lab",
             "materializing",
-            None,
             None,
             None,
             Some(&plan),
@@ -1314,7 +1316,7 @@ fn lab_preacceptance_io_is_structured_in_diagnose_and_durable_evidence() {
         assert!(record.lab_handoff().is_none());
         assert!(record.runner_job_id().is_none());
         assert_eq!(record.runner_id(), Some("homeboy-lab"));
-        assert!(record.provider_handles.is_empty());
+        assert!(record.provider_handles().is_empty());
         assert_eq!(record.provider_executions_consumed(), 0);
         assert_eq!(
             record.runner_phase().failure()["details"]["lab_transport_attempt_receipt"]
@@ -1585,13 +1587,12 @@ fn finalized_existing_candidate_status_reads_one_durable_scope() {
                 task_id: "task-a".to_string(),
                 status: AgentTaskOutcomeStatus::Succeeded,
                 summary: Some("existing candidate already satisfies the task".to_string()),
-                outputs: json!({
-                    "provider_run_result": { "intentional_no_change": {
-                        "schema": "homeboy/agent-task-intentional-no-change/v1",
+                metadata: json!({
+                    "intentional_no_change": {
+                        "schema": "homeboy/intentional-no-change/v1",
                         "verdict": "already_satisfied",
-                        "inspected_revision": "candidate",
-                        "source_evidence": ["fixture"]
-                    }}
+                        "inspected_revision": "candidate"
+                    }
                 }),
                 ..Default::default()
             }],
@@ -2041,7 +2042,7 @@ fn canonical_status_omits_unrelated_high_cardinality_cleanup_inventory() {
             .map(|index| format!("/workspace/unrelated-{index}"))
             .collect::<Vec<_>>();
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.metadata["automatic_artifact_retention"] = json!({
+            record.metadata_for_test()["automatic_artifact_retention"] = json!({
                 "status": "completed",
                 "worktree_count": worktrees.len(),
                 "worktrees": worktrees,
@@ -2066,7 +2067,7 @@ fn canonical_status_omits_unrelated_high_cardinality_cleanup_inventory() {
         let persisted = agent_task_lifecycle::reconcile_status(run_id).expect("persisted record");
         let retention =
             homeboy::core::observation::store::metadata_payloads::resolve_metadata_payload(
-                &persisted.metadata["automatic_artifact_retention"],
+                &persisted.metadata()["automatic_artifact_retention"],
                 &homeboy::core::paths::artifact_root().expect("artifact root"),
             )
             .expect("resolve retention inventory");
@@ -2849,14 +2850,12 @@ fn assert_cook_rearm_queue_ownership(block_capacity: bool) {
         assert_eq!(executions.load(Ordering::SeqCst), 1, "{queued:#?}");
         assert_eq!(completed.provider_executions_consumed(), 1);
         assert!(
-            completed.metadata["cook_delivery"]["artifacts"]["promotion"]["deterministic_gates"]
+            json!(completed.cook_delivery())["artifacts"]["promotion"]["deterministic_gates"]
                 .is_array(),
             "Cook promotion and gates must run instead of the generic plan runner: {completed:#?}"
         );
         assert_eq!(
-            homeboy::agents::agent_task_service::CookOutcome::from_run_metadata(
-                &completed.metadata
-            )
+            completed.cook_delivery().outcome().cloned()
             .and_then(|outcome| outcome.status),
             Some(homeboy::core::cook_status::CookStatus::GreenNoFinalize),
             "the Cook-owned no-finalize finalization decision must close the lifecycle: {completed:#?}"
@@ -2978,7 +2977,7 @@ fn status_diagnose_and_the_deadline_enforcer_share_one_verdict() {
         );
         let record = test_lifecycle_store().read_record(run).unwrap();
         assert_eq!(
-            record.metadata["cook_controller_failure"]["error_code"],
+            record.controller_failure().unwrap().diagnostic["error_code"],
             "deadline_exceeded"
         );
         assert!(read_status()["continuation_stall"].is_null());
@@ -4486,13 +4485,11 @@ fn continuation_preflight_rejects_legacy_patch_only_terminal_candidate() {
             .lock_exclusive()
             .expect("hold the live child Cook driver lock");
         test_lifecycle_store()
-            .mutate_record(run_id, |record| {
-                record.metadata["provider_executions"] = json!([{
-                    "state": "succeeded",
-                    "task_id": "provider"
-                }]);
+            .rewrite_record_for_test(run_id, |record| {
+                record.set_provider_execution_for_test(
+                    agent_task_lifecycle::ProviderExecutionState::Succeeded,
+                );
                 record.set_runner_pid_for_test(std::process::id());
-                true
             })
             .expect("persist live Cook owner");
         let (live_report, live_exit_code) =
@@ -4792,7 +4789,7 @@ fn cook_retry_run_recovers_a_historical_transport_recipe_after_zero_provider_exe
         // synthesize a provider result or replay the old runtime.
         assert_eq!(exit_code, 1, "{retried:#?}");
         assert!(
-            retried["metadata"]["cook_controller_failure"]["message"]
+            retried["controller_record"]["failure"]["message"]
                 .as_str()
                 .unwrap()
                 .contains("has no aggregate artifact yet"),
@@ -4812,14 +4809,32 @@ fn cook_retry_run_recovers_a_historical_transport_recipe_after_zero_provider_exe
         assert_eq!(recovered.retry_of(), Some(run_id));
         assert_eq!(recovered.provider_executions_consumed(), 0);
         assert!(recovered
-            .metadata
+            .metadata()
             .get("controller_runtime_recovery")
             .is_none());
         assert_eq!(
-            recovered.metadata["controller_identity"],
+            recovered
+                .submission()
+                .expect("submission")
+                .controller_identity,
             homeboy::core::build_identity::current().display
         );
     });
+}
+
+/// Claim the promotion of `run_id` as its Cook does, and record its failure.
+fn fail_promotion(run_id: &str, failure: Value) {
+    let claim = test_lifecycle_store()
+        .claim_cook_operation(
+            run_id,
+            &format!("promote:{run_id}"),
+            std::time::Duration::from_secs(60),
+        )
+        .expect("claim promotion");
+    let agent_task_lifecycle::ClaimOutcome::Acquired(lease) = claim else {
+        panic!("promotion is unclaimed: {claim:?}");
+    };
+    lease.fail(failure).expect("record promotion failure");
 }
 
 #[test]
@@ -4828,27 +4843,23 @@ fn diagnose_full_preserves_durable_promotion_io_details() {
         let run_id = "run-cli-diagnose-promotion-io";
         agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id))
             .expect("persist promotion attempt");
-        agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.metadata["cook_operation_claims"] = json!([{
-                "operation_key": format!("promote:{run_id}"),
-                "state": "failed",
-                "result": {
-                    "status": "failed",
+        fail_promotion(
+            run_id,
+            json!({
+                "status": "failed",
+                "code": "internal.io_error",
+                "message": "IO error",
+                "details": {
+                    "context": "hydrate Rust gate cache",
+                    "path": "/tmp/promotion-verification/gate-1",
+                    "source_error": "rustup proxy must live under CARGO_HOME"
+                },
+                "deepest_cause": {
                     "code": "internal.io_error",
-                    "message": "IO error",
-                    "details": {
-                        "context": "hydrate Rust gate cache",
-                        "path": "/tmp/promotion-verification/gate-1",
-                        "source_error": "rustup proxy must live under CARGO_HOME"
-                    },
-                    "deepest_cause": {
-                        "code": "internal.io_error",
-                        "message": "IO error"
-                    }
+                    "message": "IO error"
                 }
-            }]);
-        })
-        .expect("persist promotion I/O failure");
+            }),
+        );
 
         let (diagnosis, exit_code) = diagnose(DiagnoseArgs {
             run_id: run_id.to_string(),
@@ -4918,10 +4929,11 @@ fn diagnose_prioritizes_the_current_gate_denial_after_a_repaired_controller_fail
         )
         .expect("record Cook attempt");
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.metadata["cook_controller_failure"] = json!({
-                "code": "provider.to_worktree_failed",
-                "message": "the original provider could not resolve the worktree"
-            });
+            record.controller_record_for_test().failure =
+                Some(agent_task_lifecycle::CookControllerFailure::new(json!({
+                    "code": "provider.to_worktree_failed",
+                    "message": "the original provider could not resolve the worktree"
+                })));
         })
         .expect("persist original controller failure");
 
@@ -5027,10 +5039,11 @@ fn diagnose_reads_no_change_gate_results_as_the_current_denial() {
         let run_id = "run-cli-diagnose-no-change-gate";
         agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).expect("persist attempt");
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.metadata["cook_controller_failure"] = json!({
-                "code": "provider.stale_failure",
-                "message": "resolved controller failure"
-            });
+            record.controller_record_for_test().failure =
+                Some(agent_task_lifecycle::CookControllerFailure::new(json!({
+                    "code": "provider.stale_failure",
+                    "message": "resolved controller failure"
+                })));
         })
         .expect("persist stale controller failure");
         agent_task_lifecycle::record_promotion(
@@ -5286,17 +5299,18 @@ fn diagnose_prioritizes_current_finalization_failure_over_controller_history() {
         let run_id = "run-cli-diagnose-finalization-failure";
         agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).expect("persist attempt");
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.metadata["cook_controller_failure"] = json!({
-                "code": "provider.to_worktree_failed",
-                "message": "resolved controller failure"
-            });
+            record.controller_record_for_test().failure =
+                Some(agent_task_lifecycle::CookControllerFailure::new(json!({
+                    "code": "provider.to_worktree_failed",
+                    "message": "resolved controller failure"
+                })));
             homeboy_agents::agent_task_service::set_cook_delivery_artifact_for_test(
-                &mut record.metadata,
+                record.cook_delivery_for_test(),
                 "/promotion",
                 json!({ "status": "applied" }),
             );
             homeboy_agents::agent_task_service::set_cook_delivery_artifact_for_test(
-                &mut record.metadata,
+                record.cook_delivery_for_test(),
                 "/finalization",
                 json!({
                     "status": "failed",
@@ -5334,7 +5348,7 @@ fn moving_base_blocker_is_the_reported_reason_without_a_finalization() {
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
             record.set_state_for_test(RunExecutionState::CandidateRecoverable);
             homeboy_agents::agent_task_service::set_cook_delivery_artifact_for_test(
-                &mut record.metadata,
+                record.cook_delivery_for_test(),
                 "/promotion",
                 json!({
                     "status": "applied",
@@ -5343,7 +5357,7 @@ fn moving_base_blocker_is_the_reported_reason_without_a_finalization() {
                 }),
             );
             homeboy_agents::agent_task_service::record_cook_delivery_blocker_for_test(
-                &mut record.metadata,
+                record.cook_delivery_for_test(),
                 homeboy_agents::agent_task_service::CookDeliveryBlockerCode::BaseConflict,
                 "origin/main moved and src/lib.rs no longer applies cleanly",
                 Some("homeboy agent-task recover run-cli-moving-base-blocker"),
@@ -5512,10 +5526,15 @@ fn queued_diagnosis_and_recovery_agree_on_driver_ownership() {
                         blocker: Some("runner at capacity".to_string()),
                         owner: None,
                     }));
-                    record.metadata["cook_progress"] = json!({"phase": "provider_start"});
-                } else {
-                    record.metadata["cook_progress"] = json!({"phase": "durable_identity"});
                 }
+                let progress = record.cook_progress_for_test();
+                progress.phase = if lab {
+                    "provider_start"
+                } else {
+                    "durable_identity"
+                }
+                .into();
+                progress.updated_at = "2020-01-01T00:00:00Z".into();
             })
             .unwrap();
             let (diagnosis, _) = diagnose(DiagnoseArgs {
@@ -5661,7 +5680,7 @@ fn diagnose_keeps_running_runner_ownership_as_observation_not_root_cause() {
             record.set_state_for_test(RunExecutionState::Running);
             record.updated_at = Some(chrono::Utc::now().to_rfc3339());
             record.set_runner_binding_for_test(Some("homeboy-lab"), None);
-            record.metadata["cook_progress"] = json!({ "phase": "provider_start" });
+            record.cook_progress_for_test().phase = "provider_start".into();
             record.runner_phase_for_test().phase = Some("provider_execution".into());
             record.provider_activity = Some(
                 serde_json::from_value(json!({
@@ -5711,6 +5730,42 @@ fn diagnose_keeps_running_runner_ownership_as_observation_not_root_cause() {
             human.contains("last tool: edit src/foo.php · 2 files changed"),
             "{human}"
         );
+        assert!(human.contains(" · tool started "), "{human}");
+
+        // Another call finished last, but one has run silently since before it.
+        let now = chrono::Utc::now();
+        agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
+            let activity = record.provider_activity.as_mut().unwrap();
+            activity.last_activity = "tool finished".into();
+            activity.last_activity_at = Some(now - chrono::Duration::seconds(1800));
+            activity.tool_in_flight = Some(
+                serde_json::from_value(json!({
+                    "call": "bash",
+                    "started_at": now - chrono::Duration::seconds(1832),
+                }))
+                .unwrap(),
+            );
+        })
+        .expect("persist call in flight");
+        let (status, _) = super::support::status(StatusArgs {
+            run_id: run_id.into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let running_ms = status["provider_activity"]["tool_in_flight"]["running_ms"]
+            .as_u64()
+            .expect("running time");
+        assert!(running_ms >= 1_832_000, "{running_ms}");
+        let human = crate::commands::agent_task_summary::render_agent_task_summary(
+            crate::commands::agent_task_summary::AgentTaskSummaryKind::StatusLine,
+            &status,
+        )
+        .unwrap();
+        assert!(
+            human.contains(&format!("tool running {}s: bash", running_ms / 1000)),
+            "{human}"
+        );
+        assert!(!human.contains("tool finished"), "{human}");
         assert!(diagnosis["root_cause"].is_null());
         assert_eq!(diagnosis["runner_diagnostic_probe"]["performed"], false);
         assert_eq!(
@@ -5735,11 +5790,10 @@ fn status_reports_the_running_gate_phase_instead_of_a_stale_provider_start() {
             record.submitted_at = at(20);
             record.updated_at = Some(at(15));
             record.set_runner_binding_for_test(Some("homeboy-lab"), None);
-            record.metadata["cook_progress"] = json!({
-                "phase": "provider_start",
-                "phase_started_at": at(15),
-                "updated_at": at(15),
-            });
+            let progress = record.cook_progress_for_test();
+            progress.phase = "provider_start".into();
+            progress.phase_started_at = Some(at(15));
+            progress.updated_at = at(15);
         })
         .expect("persist provider_start record");
         // The runner moved on: its materialization finished, then its gate
@@ -6613,23 +6667,19 @@ fn diagnose_recorded_destination_owner_failure_outranks_hydrated_process_stream(
         let message = format!(
             "destination_owner: branch fix/issue-6145-blocks-engine-2 is owned by Cook {owner_cook}"
         );
-        agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.metadata["cook_operation_claims"] = json!([{
-                "operation_key": format!("promote:{run_id}"),
-                "state": "failed",
-                "result": {
+        fail_promotion(
+            run_id,
+            json!({
+                "code": "validation.invalid_argument",
+                "message": message,
+                "details": { "field": "destination_owner" },
+                "deepest_cause": {
                     "code": "validation.invalid_argument",
-                    "message": message,
-                    "details": { "field": "destination_owner" },
-                    "deepest_cause": {
-                        "code": "validation.invalid_argument",
-                        "field": "destination_owner",
-                        "message": message
-                    }
+                    "field": "destination_owner",
+                    "message": message
                 }
-            }]);
-        })
-        .expect("persist destination owner failure");
+            }),
+        );
 
         let (value, exit_code) = diagnose(DiagnoseArgs {
             run_id: run_id.to_string(),
@@ -7081,14 +7131,13 @@ fn diagnose_interrupted_local_owner_names_budget_and_duplication_instead_of_gene
             .spawn()
             .expect("start cook observer");
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.metadata["provider_executions"] = json!([{
-                "key": "task-a:1",
-                "task_id": "task-a",
-                "attempt": 1,
-                "backend": "test",
-                "state": "running",
-                "owner_identity": format!("{run_id}:task-a:1"),
-            }]);
+            *record.provider_executions_for_test() =
+                vec![agent_task_lifecycle::ProviderExecutionEntry::for_test(
+                    run_id,
+                    "task-a",
+                    1,
+                    agent_task_lifecycle::ProviderExecutionState::Running,
+                )];
             record.set_run_owner_for_test(agent_task_lifecycle::StoredRunOwner::for_test(
                 agent_task_lifecycle::RunOwnerRole::Provider,
                 owner.id(),
@@ -7104,7 +7153,12 @@ fn diagnose_interrupted_local_owner_names_budget_and_duplication_instead_of_gene
         let record = lifecycle_status(run_id).expect("reconcile interrupted owner");
         assert_eq!(record.state(), RunExecutionState::Failed);
         assert_eq!(
-            record.metadata["stop_reason"],
+            record
+                .terminal_evidence()
+                .interrupted_owner
+                .as_ref()
+                .expect("interrupted owner")
+                .stop_reason,
             "local Cook observer was interrupted during provider execution"
         );
 
@@ -7932,7 +7986,9 @@ fn cancel_command_reports_a_deferred_cancellation_without_claiming_the_run_is_ca
         agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).expect("submitted");
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
             record.set_state_for_test(RunExecutionState::Running);
-            record.metadata["provider_executions"] = json!([{ "state": "succeeded" }]);
+            record.set_provider_execution_for_test(
+                homeboy::agents::agent_task_lifecycle::ProviderExecutionState::Succeeded,
+            );
         })
         .expect("persist a terminal provider reservation");
 
@@ -8264,7 +8320,7 @@ fn resume_from_a_different_build_executes_in_process_and_returns_replayable_ackn
     with_temp_home(|| {
         agent_task_lifecycle::submit_plan(&test_plan(), Some("run-resume-cli")).expect("submitted");
         agent_task_lifecycle::rewrite_record_for_test("run-resume-cli", |record| {
-            record.metadata["controller_runtime"]["originating"] = json!({
+            record.metadata_for_test()["controller_runtime"]["originating"] = json!({
                 "build_identity": "homeboy previous-build",
                 "pinned_executable": "/missing/previous-build/homeboy",
                 "sha256": "unavailable"
@@ -8307,7 +8363,7 @@ fn resume_from_a_different_build_executes_in_process_and_returns_replayable_ackn
             acknowledgement.resource.state,
             homeboy_control_plane_contract::ControlPlaneState::Succeeded
         );
-        assert!(observed.metadata["resume_requested_at"].is_string());
+        assert_eq!(observed.state(), RunExecutionState::Running);
         assert_eq!(completed.state(), RunExecutionState::Succeeded);
 
         let replay_executor = Arc::new(CapturingExecutor::default());
@@ -8746,7 +8802,7 @@ fn every_cook_read_surface_reports_the_same_canonical_verdict() {
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
                 record.set_state_for_test(RunExecutionState::CandidateRecoverable);
                 homeboy_agents::agent_task_service::set_cook_delivery_artifact_for_test(
-                    &mut record.metadata,
+                    record.cook_delivery_for_test(),
                     "/promotion",
                     json!({
                         "status": "verification_pending",
@@ -8869,12 +8925,13 @@ fn cook_status_follows_recovery_attempt_instead_of_historical_candidate() {
         }
         for (run, sha) in [(first, "a".repeat(40)), (second, "b".repeat(40))] {
             agent_task_lifecycle::rewrite_record_for_test(run, |record| {
-                record.candidate = Some(homeboy::agents::agent_task::AgentTaskCandidate {
-                    excluded_dependency_paths: 0,
-                    base_sha: "c".repeat(40),
-                    candidate_sha: sha.clone(),
-                    tree_sha: "d".repeat(40),
-                });
+                *record.candidate_for_test() =
+                    Some(homeboy::agents::agent_task::AgentTaskCandidate {
+                        excluded_dependency_paths: 0,
+                        base_sha: "c".repeat(40),
+                        candidate_sha: sha.clone(),
+                        tree_sha: "d".repeat(40),
+                    });
             })
             .unwrap();
         }
@@ -9635,7 +9692,7 @@ fn succeeded_attempt_without_declared_gate_evidence_names_it_in_status_and_diagn
             .unwrap();
         agent_task_lifecycle::rewrite_record_for_test(run, |record| {
             record.set_state_for_test(RunExecutionState::Succeeded);
-            record.candidate = Some(homeboy::agents::agent_task::AgentTaskCandidate {
+            *record.candidate_for_test() = Some(homeboy::agents::agent_task::AgentTaskCandidate {
                 excluded_dependency_paths: 0,
                 base_sha: "c".repeat(40),
                 candidate_sha: "a".repeat(40),

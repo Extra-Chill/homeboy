@@ -1151,6 +1151,10 @@ pub struct AgentTaskGateReport {
     /// one re-run: durable flake evidence, not a refusal (#18300).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flaky: Option<AgentTaskGateFailureEvidence>,
+    /// The command declared this failure its final verdict on the candidate
+    /// ([`phases::GATE_FINAL_VERDICT_MARKER`]), so it is not re-run (#21228).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verdict_final: bool,
     /// Cook test failures classified against the immutable base.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cook_test_delta: Option<test_delta::CookTestDelta>,
@@ -1967,6 +1971,7 @@ impl AgentTaskGateReport {
             workspace_mutation: None,
             label: None,
             flaky: None,
+            verdict_final: false,
             cook_test_delta: None,
             supervision_regate: None,
             bench_compare: None,
@@ -2042,6 +2047,7 @@ impl AgentTaskGateReport {
             workspace_mutation: None,
             label: None,
             flaky: None,
+            verdict_final: false,
             cook_test_delta: None,
             supervision_regate: None,
             bench_compare: None,
@@ -2168,6 +2174,12 @@ impl AgentTaskGateReport {
             })
     }
 
+    /// Whether the gate ran and rejected the candidate, as opposed to passing,
+    /// being skipped, or never reaching a verdict.
+    pub(crate) fn rejected_candidate(&self) -> bool {
+        self.status == AgentTaskGateStatus::Failed && !self.environment_unavailable()
+    }
+
     /// Whether the gate produced no verdict because storage ran out, either
     /// before the command started or while it ran.
     pub(crate) fn storage_unavailable(&self) -> bool {
@@ -2200,9 +2212,11 @@ impl AgentTaskGateReport {
 
     /// Whether a failure is the command's own verdict on the candidate, which
     /// one re-run may overturn. Budget stops, declarations, empty selections,
-    /// and environment failures are not re-run.
+    /// environment failures, and a verdict the command declared final are not
+    /// re-run.
     fn reruns_on_failure(&self) -> bool {
-        self.status == AgentTaskGateStatus::Failed
+        !self.verdict_final
+            && self.status == AgentTaskGateStatus::Failed
             && self.termination == AgentTaskGateTermination::Completed
             && self.failure_evidence.as_ref().is_none_or(|evidence| {
                 evidence.classification == AgentTaskGateFailureClassification::CandidateCode

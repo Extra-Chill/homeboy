@@ -249,10 +249,6 @@ pub(super) fn terminal_child_snapshot(
             daemon_lease_id: None,
             target_runner_id: None,
             target_project_id: None,
-            claim_id: None,
-            claimed_by_runner_id: None,
-            claimed_at_ms: None,
-            claim_expires_at_ms: None,
             artifacts: Vec::new(),
             runner_job_projection: None,
         },
@@ -349,17 +345,23 @@ pub(super) fn succeeded_aggregate(plan: &AgentTaskPlan) -> AgentTaskAggregate {
 }
 
 mod aggregate_status;
+mod candidate_acceptance;
 mod continuation_boundary;
+mod controller_record;
 mod cook_delivery_writer;
 mod cook_effects;
 mod cook_handoff_events;
 mod cook_liveness;
+mod cook_progress;
 mod cook_settlement;
 mod durable_progress;
 mod handoff_and_proxy;
 mod lifecycle_store;
+mod materialization;
 mod non_terminal_transitions;
 mod private_attachment;
+mod provider_execution;
+mod provider_ledger;
 mod read_projection_guard;
 mod run_id_prefix;
 mod runner_exec;
@@ -369,4 +371,5 @@ mod status_purity;
 mod submit_and_persist;
 mod task_state;
 mod terminal_and_reconcile;
+mod terminal_evidence;
 mod terminal_transitions;

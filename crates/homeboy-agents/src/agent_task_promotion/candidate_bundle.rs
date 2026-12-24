@@ -567,7 +567,7 @@ mod tests {
                 ),
                 f.candidate.candidate_sha
             );
-            assert_eq!(record.candidate, Some(f.candidate.clone()));
+            assert_eq!(record.candidate(), Some(&f.candidate));
             if promote {
                 let mut provider = super::super::tests::FakePromotionWorkspaceProvider::default();
                 provider.workspace_path = Some(f.controller.clone());

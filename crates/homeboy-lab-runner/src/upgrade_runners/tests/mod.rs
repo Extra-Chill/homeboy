@@ -55,7 +55,6 @@ pub(super) fn runner_status(runner_id: &str) -> Result<RunnerStatusReport> {
         active_job_state: RunnerActiveJobState::NotQueried,
         active_job_source: None,
         active_job_error: None,
-        active_job_recovery_evidence: None,
         recent_observation_failure: None,
         session_path: "/tmp/homeboy-runner-session.json".to_string(),
     })

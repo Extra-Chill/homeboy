@@ -476,13 +476,6 @@ fn direct_runner_status_commands_include_lifecycle_operations() {
             updated_at_ms: 1500,
             elapsed_ms: 500,
             heartbeat_age_ms: 0,
-            claim: homeboy::core::api_jobs::JobClaimMetadata {
-                claim_id: Some("claim-123".to_string()),
-                claimed_by_runner_id: Some("homeboy-lab".to_string()),
-                claimed_at_ms: Some(1000),
-                claim_expires_at_ms: Some(31_000),
-            },
-            claim_expires_in_ms: Some(29_500),
             lifecycle: None,
             durable_run_id: Some("run-123".to_string()),
             stale_reason: None,
@@ -504,13 +497,6 @@ fn direct_runner_status_commands_include_lifecycle_operations() {
             updated_at_ms: Some(1500),
             elapsed_ms: Some(500),
             heartbeat_age_ms: Some(0),
-            claim: homeboy::core::api_jobs::JobClaimMetadata {
-                claim_id: Some("claim-123".to_string()),
-                claimed_by_runner_id: Some("homeboy-lab".to_string()),
-                claimed_at_ms: Some(1000),
-                claim_expires_at_ms: Some(31_000),
-            },
-            claim_expires_in_ms: Some(29_500),
             durable_run_id: Some("run-123".to_string()),
             stale_reason: None,
             artifact_refs: Vec::new(),
@@ -521,7 +507,6 @@ fn direct_runner_status_commands_include_lifecycle_operations() {
         active_job_state: RunnerActiveJobState::Available,
         active_job_source: Some(RunnerActiveJobSource::DirectDaemon),
         active_job_error: None,
-        active_job_recovery_evidence: None,
         recent_observation_failure: None,
         session_path: "/tmp/session.json".to_string(),
     };
@@ -597,7 +582,6 @@ fn direct_runner_status_exposes_the_explicit_session_reconcile_command() {
         active_job_state: RunnerActiveJobState::Available,
         active_job_source: RunnerActiveJobSource::DirectDaemon.into(),
         active_job_error: None,
-        active_job_recovery_evidence: None,
         recent_observation_failure: None,
         session_path: "test".to_string(),
     };
@@ -670,7 +654,6 @@ fn disconnected_split_view_status_exposes_bounded_reconciliation_command() {
             code: "active_job_view_inconsistent".to_string(),
             message: "freshness has one job while /jobs has none".to_string(),
         }),
-        active_job_recovery_evidence: None,
         recent_observation_failure: None,
         session_path: "/tmp/session.json".to_string(),
     };
@@ -717,8 +700,6 @@ fn unknown_owner_has_reconcile_guidance_but_no_logs_or_cancel_command() {
         updated_at_ms: 0,
         elapsed_ms: 0,
         heartbeat_age_ms: 0,
-        claim: Default::default(),
-        claim_expires_in_ms: None,
         lifecycle: None,
         durable_run_id: None,
         stale_reason: Some("daemon_freshness_count_exceeds_typed_jobs".to_string()),
@@ -961,7 +942,6 @@ fn runner_status_artifact_diagnostics_surface_controller_runner_checks_and_drift
         active_job_state: RunnerActiveJobState::Available,
         active_job_source: Some(RunnerActiveJobSource::DirectDaemon),
         active_job_error: None,
-        active_job_recovery_evidence: None,
         recent_observation_failure: None,
         session_path: "/tmp/session.json".to_string(),
     };
@@ -1027,7 +1007,6 @@ fn runner_homeboy_status_distinguishes_daemon_and_job_binary_roles() {
         active_job_state: RunnerActiveJobState::Available,
         active_job_source: Some(RunnerActiveJobSource::DirectDaemon),
         active_job_error: None,
-        active_job_recovery_evidence: None,
         recent_observation_failure: None,
         session_path: "/tmp/session.json".to_string(),
     };
@@ -1307,7 +1286,6 @@ fn connected_report() -> RunnerStatusReport {
         active_job_state: RunnerActiveJobState::Available,
         active_job_source: None,
         active_job_error: None,
-        active_job_recovery_evidence: None,
         recent_observation_failure: None,
         session_path: "test".to_string(),
     }

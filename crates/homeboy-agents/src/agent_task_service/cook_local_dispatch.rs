@@ -1,4 +1,5 @@
-//! Local Cook provider attempts share admission with deterministic gates.
+//! Local Cook provider attempts queue beside deterministic gates, on their
+//! own slot limit.
 
 use super::cook::*;
 use crate::agent_task_gate::{lab_admission_owner, lab_parent_job_id};
@@ -6,13 +7,13 @@ use homeboy_core::lab_capacity::{
     gate_weight::GateWeight, LabPriority, LAB_BUDGET_ENV, LAB_PRIORITY_ENV,
 };
 use homeboy_core::local_gate_admission::{
-    LocalGateClaim, LocalGatePermit, LocalGateQueueObservation, Registry,
+    LocalGateClaim, LocalGatePermit, LocalGateQueueObservation, LocalWorkKind, Registry,
 };
 
 /// Durable progress phase for a Cook waiting for local capacity.
 pub const LOCAL_DISPATCH_QUEUED_PHASE: &str = "queued_local_pressure";
 
-/// Hold a host slot only for the provider attempt, never across its gates.
+/// Hold an agent slot only for the provider attempt, never across its gates.
 /// Every attempt admitted here runs on this host, so a host that denies local
 /// placement refuses it before the provider starts, whichever command or
 /// recovery step dispatched it (#20972).
@@ -40,6 +41,7 @@ pub(super) fn admit_local_provider_attempt(
                 owner: lab_admission_owner(cook_id),
                 cook_id: cook_id.into(),
                 run_id: Some(run_id.into()),
+                kind: LocalWorkKind::Agent,
                 gate: "provider".into(),
                 priority: LabPriority::from_env_value(
                     std::env::var(LAB_PRIORITY_ENV).ok().as_deref(),

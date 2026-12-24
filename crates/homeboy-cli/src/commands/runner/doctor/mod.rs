@@ -902,7 +902,7 @@ fn render_pressure(payload: &serde_json::Value) -> Vec<String> {
     if let Some(capacity) = payload.pointer("/lab_capacity/observation/capacity") {
         let cpus = capacity.get("cpus").and_then(serde_json::Value::as_u64);
         let load = capacity
-            .get("load_average_1m")
+            .get("cpu_demand")
             .and_then(serde_json::Value::as_f64);
         let budget = capacity
             .get("effective_budget")
@@ -926,18 +926,20 @@ fn render_pressure(payload: &serde_json::Value) -> Vec<String> {
                 .and_then(serde_json::Value::as_u64)
                 .map_or_else(String::new, |limit| format!(", limit {limit}"));
             lines.push(format!(
-                "Capacity: admission budget {budget}{limit}; {held} slot(s) held; cpu load 1m {load_text} on {cpus} CPU(s)"
+                "Capacity: admission budget {budget}{limit}; {held} slot(s) held; CPU demand {load_text} on {cpus} CPU(s)"
             ));
             let saturated = held >= budget;
-            let load_bound = load.is_some_and(|load| load > cpus.saturating_sub(1) as f64);
+            let load_bound = load.is_some_and(|load| {
+                homeboy::core::lab_capacity::load_exceeds_cpus(load, cpus as usize)
+            });
             if load_bound || saturated {
                 let resource = if load_bound {
-                    "cpu load"
+                    "CPU demand"
                 } else {
                     "admission slots"
                 };
                 lines.push(format!(
-                    "Pressure: {resource} over budget (load {load_text} vs {cpus} CPU(s), {held}/{budget} slot(s) held)"
+                    "Pressure: {resource} over budget (CPU demand {load_text} vs {cpus} CPU(s), {held}/{budget} slot(s) held)"
                 ));
                 lines.push(format!(
                     "  Holders: {}",
@@ -953,10 +955,7 @@ fn render_pressure(payload: &serde_json::Value) -> Vec<String> {
                 ));
                 let mut clears = Vec::new();
                 if load_bound {
-                    clears.push(format!(
-                        "1m load falls below {}",
-                        cpus.saturating_sub(1).max(1)
-                    ));
+                    clears.push(format!("CPU demand falls to {cpus}"));
                 }
                 if saturated && held > 0 {
                     clears.push("a holder releases its slot".to_string());

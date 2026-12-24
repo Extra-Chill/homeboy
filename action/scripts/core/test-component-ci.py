@@ -77,6 +77,39 @@ with tempfile.TemporaryDirectory() as directory:
         args = json.loads((tmp / 'args.json').read_text())
         assert args[3] == (base_tip if event == 'push' else branch_point)
         assert args[5] == head
+    # Direct-only narrows pull requests alone; shared paths are still forwarded.
+    for direct_only in ('true', 'false'):
+        env['PULL_REQUEST_DIRECT_ONLY'] = direct_only
+        for event in ('pull_request', 'pull_request_target', 'push', 'merge_group'):
+            env['GITHUB_EVENT_NAME'] = event
+            plan(matrix)
+            args = json.loads((tmp / 'args.json').read_text())
+            assert ('--direct-only' in args) == (
+                direct_only == 'true' and event.startswith('pull_request')), (event, args)
+            assert args.count('--shared-path') == 2
+    # A detector that, like the CLI, lets a shared path outrank --direct-only.
+    recording_stub = stub.read_text()
+    stub.write_text('''#!/usr/bin/env python3
+import fnmatch, json, subprocess, sys
+args = sys.argv[1:]
+value = lambda flag: args[args.index(flag) + 1]
+shared = [args[i + 1] for i, arg in enumerate(args) if arg == '--shared-path']
+changed = subprocess.check_output(['git', 'diff', '--name-only', value('--base'), value('--head')], text=True).split()
+rows = [{'component': 'plugin-id', 'path': 'plugins/example'}, {'component': 'network', 'path': '.'}]
+everything = '--direct-only' not in args or any(fnmatch.fnmatch(c, s) for c in changed for s in shared)
+print(json.dumps({'include': rows if everything else rows[:1]}))
+''')
+    env.update(PULL_REQUEST_DIRECT_ONLY='true', GITHUB_EVENT_NAME='pull_request')
+    git('checkout', '-q', '--detach', branch_point)
+    for changed_path, expected in [('plugins/example/plugin.php', matrix['include'][:1]),
+                                   ('tooling/lint.json', matrix['include'])]:
+        (tmp / changed_path).parent.mkdir(exist_ok=True)
+        (tmp / changed_path).write_text('changed')
+        git('add', changed_path)
+        git('commit', '-q', '-m', changed_path)
+        env.update(BASE_SHA=git('rev-parse', 'HEAD^'), HEAD_SHA=git('rev-parse', 'HEAD'))
+        assert json.loads(plan(None)['matrix'])['include'] == expected
+    stub.write_text(recording_stub)
     env['GITHUB_EVENT_NAME'] = 'pull_request'
     env['BASE_SHA'] = 'missing-base'
     plan(matrix, False)
@@ -125,10 +158,13 @@ for name in ['commands', 'extension', 'auto-setup', 'php-version', 'node-version
              'differential-gating', 'baseline-commands', 'source', 'version']:
     assert step['with'][name] == '${{ inputs.' + name + ' }}'
 assert step['with']['pr-policy-merge'] == 'false'
-assert '0.436.4' in str(jobs['detect-components'])
+assert '0.565.9' in str(jobs['detect-components'])
+direct_only_input = workflow.get('on', workflow.get(True))['workflow_call']['inputs']['pull-request-direct-only']
+assert (direct_only_input['type'], direct_only_input['default']) == ('boolean', False)
 detect = next(step for step in jobs['detect-components']['steps'] if step.get('id') == 'detect')
 assert detect['env']['BASE_SHA'] == '${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}'
 assert detect['env']['HEAD_SHA'] == '${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}'
+assert detect['env']['PULL_REQUEST_DIRECT_ONLY'] == '${{ inputs.pull-request-direct-only }}'
 checkout = jobs['detect-components']['steps'][0]
 assert checkout['with']['fetch-depth'] == 0
 assert checkout['with']['ref'] == '${{ github.event.pull_request.head.sha || github.sha }}'

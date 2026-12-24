@@ -153,6 +153,10 @@ pub(crate) fn store_generation_at_path(path: &Path) -> Result<Option<i64>> {
         .map_err(|error| store_error(path, "read daemon job store generation", error))
 }
 
+/// Schema the job store adds to the observation store when it first opens it.
+pub(crate) const JOB_RETENTION_SCHEMA: &str = include_str!("job_retention.sql");
+pub(crate) const TERMINAL_TOTALS_SCHEMA: &str = include_str!("terminal_totals.sql");
+
 /// Open the SQL store for writing, creating its state row the first time.
 pub(super) fn open_sql_store(path: &Path) -> Result<Connection> {
     let mut connection = open_ledger(path)?;
@@ -168,7 +172,7 @@ pub(super) fn open_sql_store(path: &Path) -> Result<Connection> {
             .map_err(|error| store_error(path, "initialize daemon job store", error))?;
     }
     connection
-        .execute_batch(include_str!("job_retention.sql"))
+        .execute_batch(JOB_RETENTION_SCHEMA)
         .map_err(|error| store_error(path, "initialize daemon maintenance indexes", error))?;
     // Install and backfill atomically so a peer writer cannot leave the totals
     // out of sync between the initial count and trigger creation.
@@ -183,7 +187,7 @@ pub(super) fn open_sql_store(path: &Path) -> Result<Connection> {
         let tx = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| store_error(path, "begin terminal totals backfill", error))?;
-        tx.execute_batch(include_str!("terminal_totals.sql"))
+        tx.execute_batch(TERMINAL_TOTALS_SCHEMA)
             .map_err(|error| store_error(path, "initialize terminal totals", error))?;
         tx.commit()
             .map_err(|error| store_error(path, "commit terminal totals backfill", error))?;
@@ -1089,8 +1093,8 @@ fn read_job_bodies<P: rusqlite::Params>(
     Ok(jobs)
 }
 
-/// One read-only batch of job records and their event histories.
-pub(super) fn read_jobs_with_events_readonly(
+/// One read-only batch of job records, without their event histories.
+pub(super) fn read_jobs_readonly(
     connection: &Connection,
     path: &Path,
     ids: &[Uuid],
@@ -1098,11 +1102,7 @@ pub(super) fn read_jobs_with_events_readonly(
     read_job_bodies(
         connection,
         path,
-        "SELECT json_set(j.body, '$.events', json(COALESCE((
-            SELECT json_group_array(json(body)) FROM (
-                SELECT body FROM daemon_job_events WHERE job_id = j.job_id ORDER BY sequence
-            )
-        ), '[]'))) FROM daemon_jobs j WHERE j.job_id IN (SELECT value FROM json_each(?1))",
+        "SELECT body FROM daemon_jobs WHERE job_id IN (SELECT value FROM json_each(?1))",
         [serde_json::to_string(ids).expect("job ids serialize")],
     )
 }

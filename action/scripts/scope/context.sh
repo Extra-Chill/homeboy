@@ -21,7 +21,7 @@ scope_context() {
   printf '%s\n' "${SCOPE_CONTEXT:-manual}"
 }
 
-# What's the base ref for diffing? May also be set for full-scope PR gating.
+# What's the base ref for diffing? May also be set for full-scope PR or push gating.
 scope_base_ref() {
   printf '%s\n' "${SCOPE_BASE_REF:-}"
 }

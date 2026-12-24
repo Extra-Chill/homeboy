@@ -43,7 +43,12 @@ pub(super) fn run(command: CandidateCommand) -> crate::commands::CmdResult<Value
         homeboy::agents::agent_task_service::load_recipe_for_attempt(&target.run_id, None)?;
     let title =
         homeboy::agents::agent_task_service::candidate_publication_title(&store, &target.run_id)?;
-    let promotion = &record.metadata["cook_delivery"]["artifacts"]["promotion"];
+    let promotion = record
+        .cook_delivery()
+        .artifacts()
+        .promotion
+        .as_ref()
+        .unwrap_or(&Value::Null);
     let branch = recipe
         .as_ref()
         .and_then(|r| r.finalization["head"].as_str())
@@ -59,7 +64,7 @@ pub(super) fn run(command: CandidateCommand) -> crate::commands::CmdResult<Value
     if !into.exists() {
         let source = resolve_source_checkout(
             &into,
-            &record.metadata,
+            &record,
             recipe
                 .as_ref()
                 .and_then(|r| r.finalization["source_worktree_path"].as_str()),
@@ -89,8 +94,7 @@ pub(super) fn run(command: CandidateCommand) -> crate::commands::CmdResult<Value
         )?;
     }
     let gated_sha = record
-        .candidate
-        .as_ref()
+        .candidate()
         .map(|c| c.candidate_sha.as_str())
         .or_else(|| {
             promotion
@@ -136,7 +140,7 @@ pub(super) fn run(command: CandidateCommand) -> crate::commands::CmdResult<Value
                 .pointer("/agent_task/candidate/candidate_sha")
         })
         .and_then(Value::as_str)
-        .or_else(|| record.candidate.as_ref().map(|c| c.candidate_sha.as_str()))
+        .or_else(|| record.candidate().map(|c| c.candidate_sha.as_str()))
         .or_else(|| {
             promotion
                 .pointer("/candidate/candidate_sha")
@@ -181,7 +185,7 @@ pub(super) fn run(command: CandidateCommand) -> crate::commands::CmdResult<Value
 /// continues to use the canonical ref or retained bundle independently.
 fn resolve_source_checkout(
     into: &Path,
-    metadata: &Value,
+    record: &homeboy::agents::agent_task_lifecycle::AgentTaskRunRecord,
     recipe_source: Option<&str>,
     repo_component: Option<&str>,
 ) -> Result<std::path::PathBuf> {
@@ -198,8 +202,12 @@ fn resolve_source_checkout(
             .is_ok()
     };
     for source in [
-        metadata
-            .pointer("/cook_delivery/artifacts/promotion/target/path")
+        record
+            .cook_delivery()
+            .artifacts()
+            .promotion
+            .as_ref()
+            .and_then(|promotion| promotion.pointer("/target/path"))
             .and_then(Value::as_str),
         recipe_source,
     ]
@@ -211,9 +219,11 @@ fn resolve_source_checkout(
             return Ok(path.to_path_buf());
         }
     }
-    if let Some(source) = metadata
-        .pointer("/source_checkout/local_path")
-        .and_then(Value::as_str)
+    if let Some(source) = record
+        .materialization()
+        .source_checkout
+        .as_ref()
+        .and_then(|checkout| checkout.local_path())
     {
         let path = Path::new(source);
         if usable(path) {
@@ -226,10 +236,9 @@ fn resolve_source_checkout(
             }
         }
     }
-    let component_id = metadata
-        .pointer("/cook_repository_identity/component_id")
-        .and_then(Value::as_str)
-        .or_else(|| metadata["repo"].as_str())
+    let component_id = record
+        .repository_component()
+        .map(|component| component.component_id.as_str())
         .or(repo_component);
     let mut registration_error = None;
     if let Some(id) = component_id {
@@ -688,10 +697,12 @@ mod tests {
             homeboy::agents::agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
                 record.set_state_for_test(homeboy_lifecycle_contract::RunExecutionState::Succeeded);
                 record.set_cook_id_for_test("checkout-cook");
-                record.metadata = json!({"cook_delivery": {"artifacts": {"promotion": {
+                *record.metadata_for_test() = Value::Null;
+                record.set_cook_delivery_for_test(json!({"artifacts": {"promotion": {
                     "target": {"path": source, "branch": "cook/head"}
-                }, "candidate": {"candidate_sha": sha, "tree_sha": homeboy_test_support::git::output(&source, &["rev-parse", "HEAD^{tree}"])}}}});
-            }).unwrap();
+                }}}));
+            })
+            .unwrap();
             homeboy::agents::agent_task_lifecycle::record_cook_attempt_in_store(
                 &lifecycle,
                 "checkout-cook",
@@ -749,20 +760,26 @@ mod tests {
                 homeboy::core::component::inventory::write_standalone_registration(&component)
                     .unwrap();
                 homeboy::agents::agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-                    record.metadata["source_checkout"] = json!({"local_path": removed});
-                    record.metadata["cook_repository_identity"] =
-                        json!({"component_id": "checkout-component"});
+                    record.materialization_for_test().source_checkout = Some(
+                        homeboy::agents::agent_task_lifecycle::SourceCheckout::at_path_for_test(
+                            removed.display().to_string(),
+                        ),
+                    );
+                    record.submission_for_test().repository = Some(
+                        homeboy::agents::agent_task_lifecycle::CookRepositoryComponent {
+                            component_id: "checkout-component".into(),
+                            component_registered: true,
+                        },
+                    );
                     if case == "unpromoted" {
                         record.set_state_for_test(
                             homeboy_lifecycle_contract::RunExecutionState::Failed,
                         );
-                        record.metadata["cook_delivery"]["artifacts"]
-                            .as_object_mut()
-                            .unwrap()
-                            .remove("promotion");
+                        record.set_cook_delivery_for_test(json!({}));
                     } else {
-                        record.metadata["cook_delivery"]["artifacts"]["promotion"]["target"]
-                            ["path"] = json!(removed);
+                        record.set_cook_delivery_for_test(json!({"artifacts": {"promotion": {
+                            "target": {"path": removed, "branch": "cook/head"}
+                        }}}));
                     }
                 })
                 .unwrap();
