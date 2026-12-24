@@ -70,8 +70,9 @@ fn missing_transport_child_projection_resolves_without_recursion_or_provider_dis
             .rewrite_record_for_test(run_id, |record| {
                 record.set_state_for_test(RunExecutionState::Failed);
                 record.set_cook_membership_for_test(cook_id, 1);
-                record.metadata["provider_executions"] =
-                    serde_json::json!([{ "state": "succeeded" }]);
+                record.set_provider_execution_for_test(
+                    homeboy::agents::agent_task_lifecycle::ProviderExecutionState::Succeeded,
+                );
                 true
             })
             .expect("terminalize transport attempt");

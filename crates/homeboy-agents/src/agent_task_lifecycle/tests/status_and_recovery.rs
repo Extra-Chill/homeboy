@@ -2488,10 +2488,7 @@ fn live_verification_pending_promotion_heartbeat_is_visible_to_logs_and_status()
                         "status": "verification_pending"
                     }),
                 );
-                record.metadata["provider_executions"] = json!([{
-                    "state": "succeeded",
-                    "task_id": "task-a"
-                }]);
+                record.set_provider_execution_for_test(ProviderExecutionState::Succeeded);
                 record.set_runner_pid_for_test(std::process::id());
             })
         }

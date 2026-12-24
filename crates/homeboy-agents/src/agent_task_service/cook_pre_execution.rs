@@ -15,7 +15,9 @@
 use serde_json::Value;
 
 use crate::agent_task::AgentTaskExecutor;
-use crate::agent_task_lifecycle::{self, AgentTaskLifecycleStore};
+use crate::agent_task_lifecycle::{
+    self, AgentTaskLifecycleStore, ProviderExecutionEntry, ProviderExecutionState,
+};
 use crate::agent_task_scheduler::AgentTaskPlan;
 use homeboy_core::cook_status::CookDisposition;
 use homeboy_core::{Error, Result};
@@ -915,7 +917,7 @@ pub(crate) fn record_pre_execution_failure(
 pub(crate) fn terminal_executor_matches(
     aggregate: &crate::agent_task_scheduler::AgentTaskAggregate,
     plan: &AgentTaskPlan,
-    durable_provider_executions: Option<&Value>,
+    durable_provider_executions: &[ProviderExecutionEntry],
     follow_up: &AgentTaskExecutor,
 ) -> Option<bool> {
     let outcome = aggregate.selected_outcome().or_else(|| {
@@ -952,7 +954,7 @@ pub(crate) struct TerminalExecutorIdentity {
 pub(crate) fn terminal_executor_identity(
     outcome: &crate::agent_task::AgentTaskOutcome,
     plan: &AgentTaskPlan,
-    durable_provider_executions: Option<&Value>,
+    durable_provider_executions: &[ProviderExecutionEntry],
 ) -> Option<TerminalExecutorIdentity> {
     // Rotation evidence is the only persisted source with all three executor
     // fields after a provider swap. A durable execution ledger, when present,
@@ -972,7 +974,7 @@ pub(crate) fn terminal_executor_identity(
                 .or(attempt.attempted_model)
                 .or(attempt.model),
         };
-        if durable_provider_executions.is_some() {
+        if !durable_provider_executions.is_empty() {
             let durable = terminal_provider_execution(outcome, durable_provider_executions)?;
             return (durable.backend == terminal.backend && durable.model == terminal.model)
                 .then_some(terminal);
@@ -994,7 +996,7 @@ pub(crate) fn terminal_executor_identity(
                 .and_then(Value::as_str)
                 .map(str::to_string),
         };
-        if durable_provider_executions.is_some() {
+        if !durable_provider_executions.is_empty() {
             let durable = terminal_provider_execution(outcome, durable_provider_executions)?;
             return (durable.backend == terminal.backend && durable.model == terminal.model)
                 .then_some(terminal);
@@ -1017,69 +1019,22 @@ pub(crate) fn terminal_executor_identity(
         })
 }
 
-struct DurableTerminalExecution {
-    backend: String,
-    model: Option<String>,
-}
-
-fn terminal_provider_execution(
+fn terminal_provider_execution<'a>(
     outcome: &crate::agent_task::AgentTaskOutcome,
-    durable_provider_executions: Option<&Value>,
-) -> Option<DurableTerminalExecution> {
-    let executions = durable_provider_executions?.as_array()?;
-    let terminal_attempt = executions
+    durable_provider_executions: &'a [ProviderExecutionEntry],
+) -> Option<&'a ProviderExecutionEntry> {
+    // The ledger holds one entry per task and attempt, so the latest attempt
+    // that ran to an end names one executor.
+    durable_provider_executions
         .iter()
-        .filter(|execution| {
-            execution["task_id"] == outcome.task_id
-                && matches!(
-                    execution["state"].as_str(),
-                    Some(
-                        "succeeded"
-                            | "failed"
-                            | "cancelled"
-                            | "timed_out"
-                            | "candidate_recoverable"
-                    )
+        .filter(|entry| {
+            entry.task_id == outcome.task_id
+                && !matches!(
+                    entry.state,
+                    ProviderExecutionState::Running | ProviderExecutionState::AdmissionRefused
                 )
         })
-        .filter_map(|execution| {
-            execution["attempt"]
-                .as_u64()
-                .map(|attempt| (attempt, execution))
-        })
-        .max_by_key(|(attempt, _)| *attempt)?
-        .0;
-    let identities: Vec<_> = executions
-        .iter()
-        .filter(|execution| {
-            execution["task_id"] == outcome.task_id
-                && execution["attempt"].as_u64() == Some(terminal_attempt)
-                && matches!(
-                    execution["state"].as_str(),
-                    Some(
-                        "succeeded"
-                            | "failed"
-                            | "cancelled"
-                            | "timed_out"
-                            | "candidate_recoverable"
-                    )
-                )
-        })
-        .map(|execution| {
-            Some(DurableTerminalExecution {
-                backend: execution["backend"].as_str()?.to_string(),
-                model: execution["model"].as_str().map(str::to_string),
-            })
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let terminal = identities.first()?;
-    identities
-        .iter()
-        .all(|identity| identity.backend == terminal.backend && identity.model == terminal.model)
-        .then(|| DurableTerminalExecution {
-            backend: terminal.backend.clone(),
-            model: terminal.model.clone(),
-        })
+        .max_by_key(|entry| entry.attempt)
 }
 
 #[cfg(test)]
@@ -1216,9 +1171,12 @@ mod tests {
             lifecycle
                 .mutate_record(run_id, |record| {
                     record.set_state_for_test(RunExecutionState::Failed);
-                    record.metadata["provider_executions"] =
-                        serde_json::json!([{"state": "failed"}]);
                     true
+                })
+                .unwrap();
+            lifecycle
+                .rewrite_record_for_test(run_id, |record| {
+                    record.set_provider_execution_for_test(ProviderExecutionState::Failed)
                 })
                 .unwrap();
             let blocker =

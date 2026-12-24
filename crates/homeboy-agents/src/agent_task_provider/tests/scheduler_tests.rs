@@ -1018,8 +1018,8 @@ fn cargo_cache_io_failure_is_reported_before_provider_spawn() {
         let record = store.read_record(run_id).expect("durable Cook run");
         assert_eq!(record.provider_executions_consumed(), 0);
         assert_eq!(
-            record.metadata["provider_executions"][0]["state"],
-            "admission_refused"
+            record.provider_executions()[0].state,
+            crate::agent_task_lifecycle::ProviderExecutionState::AdmissionRefused
         );
         let outcome = &aggregate.outcomes[0];
         assert_eq!(

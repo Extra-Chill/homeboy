@@ -24,7 +24,9 @@ pub(super) use crate::agent_task_cook_loop::{
 pub(super) use crate::agent_task_dispatch_plan::validate_single_cook_prompt_source;
 pub(super) use crate::agent_task_dispatch_service::{self, AgentTaskDispatchCommand};
 pub(super) use crate::agent_task_gate::VerifyGateOptions;
-pub(super) use crate::agent_task_lifecycle::{self, AgentTaskLifecycleStore};
+pub(super) use crate::agent_task_lifecycle::{
+    self, AgentTaskLifecycleStore, ProviderExecutionEntry,
+};
 pub(super) use crate::agent_task_promotion::{
     candidate_fingerprint, AgentTaskPromotionCandidate, AgentTaskPromotionReport,
     AgentTaskPromotionStatus,
@@ -1406,11 +1408,8 @@ pub fn live_owner_continuation_denial(
         .map(|progress| progress.phase.as_str())
         .or_else(|| record.cook_progress_phase())
         .or_else(|| {
-            record.metadata["provider_executions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|execution| execution["state"] == "running")
+            record
+                .running_provider_execution()
                 .map(|_| "provider_execution")
         })
         .unwrap_or("post_provider_work");
@@ -1994,7 +1993,8 @@ mod cook_deadline_tests {
 
         assert!(live_owner_continuation_denial(&record).is_none());
 
-        record.metadata["provider_executions"] = serde_json::json!([{ "state": "running" }]);
+        record
+            .set_provider_execution_for_test(agent_task_lifecycle::ProviderExecutionState::Running);
         record.set_run_owner_for_test(agent_task_lifecycle::StoredRunOwner::for_test(
             agent_task_lifecycle::RunOwnerRole::Provider,
             std::process::id(),

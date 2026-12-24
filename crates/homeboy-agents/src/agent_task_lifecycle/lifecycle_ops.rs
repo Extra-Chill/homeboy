@@ -105,7 +105,9 @@ pub fn recover_single_task_aggregate_from_executor_outcome_in_store(
         },
     };
     let mut recovered_record = record.clone();
-    apply_aggregate_to_record(&mut recovered_record, &plan, &aggregate);
+    lifecycle_store.prepare_transition(&mut recovered_record, |record, write| {
+        apply_aggregate_to_record(record, write, &plan, &aggregate)
+    });
     lifecycle_store.project_terminal_aggregate(&recovered_record, record.state(), &aggregate)?;
     Ok(())
 }
@@ -887,9 +889,7 @@ pub fn update_unmaterialized_cook_placement_in_store(
     store.with_store_lock(|| {
         let mut intent_error = None;
         let mut authorize_local = |record: &mut AgentTaskRunRecord, write: &SealedWrite| {
-            let execution_started = record.metadata["provider_executions"]
-                .as_array()
-                .is_some_and(|executions| !executions.is_empty())
+            let execution_started = !record.provider_executions().is_empty()
                 || record.detached_handoff().and_then(|handoff| handoff.materializing_attempt_run_id.as_deref())
                     .is_some_and(|run_id| store.read_record(run_id).is_ok());
             let already_local = local_placement_authorized(record);
@@ -1768,10 +1768,8 @@ pub fn transition_execution_placement_for_continuation_in_store(
                 None,
             )
         })?;
-    let pre_provider_failure = record.runner_phase().failure().is_object()
-        && record.metadata["provider_executions"]
-            .as_array()
-            .is_none_or(Vec::is_empty);
+    let pre_provider_failure =
+        record.runner_phase().failure().is_object() && record.provider_executions().is_empty();
     if prior.required == ExecutionPlacementRequirement::Lab
         || !replacement.permits_local_execution()
         || !pre_provider_failure
@@ -3204,38 +3202,29 @@ pub fn reserve_provider_execution_in_store(
         &lifecycle_store.workspace_claim_store(),
         &lifecycle_store.read_record(&run_id)?,
     )?;
-    let execution_key = format!("{}:{attempt}", task.task_id);
     let mut reservation = ProviderExecutionReservation::AlreadyReserved;
     let kind = AgentTaskAdvance::ProviderExecution;
     lifecycle_store.advance_when(&run_id, kind, |record, write| {
         reservation = ProviderExecutionReservation::AlreadyReserved;
-        let started_at = now_timestamp();
+        if record
+            .provider_execution_of(&task.task_id, attempt)
+            .is_some()
         {
-            let metadata = record.ensure_metadata_object();
-            let executions = metadata
-                .entry("provider_executions".to_string())
-                .or_insert_with(|| json!([]))
-                .as_array_mut()
-                .expect("provider_executions must be an array");
-            if executions
-                .iter()
-                .any(|execution| execution["key"] == execution_key)
-            {
-                return false;
-            }
-            executions.push(json!({
-                "key": execution_key,
-                "task_id": task.task_id,
-                "attempt": attempt,
-                "backend": task.executor.backend,
-                "model": task.executor.model(),
-                "route": task.metadata["model_selection"]["requested"].as_str().or_else(|| task.executor.model()),
-                "state": "running",
-                "started_at": started_at.clone(),
-                "owner_identity": format!("{run_id}:{execution_key}"),
-                "execution_identity": format!("{run_id}:{execution_key}:execution"),
-            }));
+            return false;
         }
+        let mut entry = ProviderExecutionEntry::reserve(
+            &run_id,
+            &task.task_id,
+            attempt,
+            &task.executor.backend,
+        );
+        entry.model = task.executor.model().map(str::to_string);
+        entry.route = task.metadata["model_selection"]["requested"]
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| entry.model.clone());
+        let started_at = entry.started_at.clone();
+        record.provider_executions_mut(write).push(entry);
         // This process owns the synchronous local provider boundary, captured
         // before the scheduler can block on it.
         record.hand_run_owner_to_current_process(write, super::RunOwnerRole::Provider);
@@ -3277,28 +3266,16 @@ pub fn record_provider_launch_context_in_store(
             None,
         ));
     }
-    let value = serde_json::to_value(context).map_err(|error| {
-        Error::internal_json(
-            error.to_string(),
-            Some("serialize provider launch context".to_string()),
-        )
-    })?;
-    let record = lifecycle_store.mutate_record(&run_id, |record| {
-        let Some(execution) = record.metadata["provider_executions"]
-            .as_array_mut()
-            .and_then(|executions| {
-                executions
-                    .iter_mut()
-                    .find(|execution| execution["key"] == key)
-            })
-        else {
+    let recorded = context.recorded();
+    let kind = AgentTaskAdvance::ProviderExecution;
+    let record = lifecycle_store.advance_when(&run_id, kind, |record, write| {
+        let Some(entry) = record.provider_execution_of_mut(write, task_id, attempt) else {
             return false;
         };
-        if execution.get("launch_context").is_some() {
-            return execution["launch_context"] == value;
-        }
-        execution["launch_context"] = value.clone();
-        true
+        **entry
+            .launch_context
+            .get_or_insert_with(|| Box::new(recorded.clone()))
+            == recorded
     })?;
     record.ok_or_else(|| {
         Error::validation_invalid_argument(
@@ -3321,10 +3298,7 @@ pub fn record_provider_execution_process_in_store(
     let key = format!("{task_id}:{attempt}");
     let kind = AgentTaskAdvance::ProviderExecution;
     let record = lifecycle_store.advance_when(&run_id, kind, |record, write| {
-        if !record.metadata["provider_executions"]
-            .as_array()
-            .is_some_and(|executions| executions.iter().any(|execution| execution["key"] == key))
-        {
+        if record.provider_execution_of(task_id, attempt).is_none() {
             return false;
         }
         record.hand_run_owner(
@@ -3808,7 +3782,7 @@ pub fn record_provider_execution_terminal_in_store(
     run_id: &str,
     task_id: &str,
     attempt: u32,
-    state: &str,
+    state: ProviderExecutionState,
 ) -> Result<AgentTaskRunRecord> {
     record_provider_execution_terminal_with_model_in_store(
         lifecycle_store,
@@ -3825,64 +3799,40 @@ pub fn record_provider_execution_terminal_with_model_in_store(
     run_id: &str,
     task_id: &str,
     attempt: u32,
-    state: &str,
+    state: ProviderExecutionState,
     model: Option<&str>,
 ) -> Result<AgentTaskRunRecord> {
-    if !matches!(
-        state,
-        "succeeded"
-            | "cancelled"
-            | "timed_out"
-            | "candidate_recoverable"
-            | "failed"
-            | "admission_refused"
-    ) {
+    if state == ProviderExecutionState::Running {
         return Err(Error::validation_invalid_argument(
             "state",
             "provider execution terminal state is invalid",
-            Some(state.to_string()),
+            Some(state.as_str().to_string()),
             None,
         ));
     }
     let run_id = sanitize_run_id(run_id);
-    let execution_key = format!("{task_id}:{attempt}");
     let mut found = false;
     let record = lifecycle_store.advance_runner_phase(&run_id, |record, write| {
         let cancelled = record.state() == RunExecutionState::Cancelled;
-        let Some(execution) = record
-            .ensure_metadata_object()
-            .get_mut("provider_executions")
-            .and_then(Value::as_array_mut)
-            .and_then(|executions| {
-                executions
-                    .iter_mut()
-                    .find(|execution| execution["key"] == execution_key)
-            })
-        else {
+        let Some(entry) = record.provider_execution_of_mut(write, task_id, attempt) else {
             return false;
         };
+        found = true;
         // A confirmed cancellation wins over a provider return that raced with
         // it. Conversely, cancellation observes a terminal provider state
         // before it mutates the run, allowing an already-completed result to be
         // imported instead of being discarded.
-        if cancelled {
-            found = true;
+        if cancelled || !entry.is_running() {
             return false;
         }
-        if execution["state"] != json!("running") {
-            found = true;
-            return false;
-        }
-        execution["state"] = json!(state);
         if let Some(model) = model.map(str::trim).filter(|model| !model.is_empty()) {
-            execution["model"] = json!(model);
+            entry.model = Some(model.to_string());
         }
         let now = now_timestamp();
-        execution["finished_at"] = json!(now);
+        entry.finish(state, &now);
         let phase = record.runner_phase_mut(write);
         phase.enter("provider_done", "provider exited; harvesting candidate");
         phase.phase_started_at = Some(now);
-        found = true;
         true
     })?;
     if !found {
@@ -3903,30 +3853,17 @@ pub(crate) fn record_provider_execution_runtime_evidence(
     run_id: &str,
     task_id: &str,
     attempt: u32,
-    stdout_uri: Option<String>,
-    stderr_uri: Option<String>,
-    structured_progress_uri: Option<String>,
+    evidence: ProviderRuntimeEvidence,
 ) -> Result<AgentTaskRunRecord> {
     let lifecycle_store = AgentTaskLifecycleStore::from_environment()?;
     let run_id = sanitize_run_id(run_id);
     let key = format!("{task_id}:{attempt}");
-    let record = lifecycle_store.mutate_record(&run_id, |record| {
-        let Some(execution) = record.metadata["provider_executions"]
-            .as_array_mut()
-            .and_then(|executions| {
-                executions
-                    .iter_mut()
-                    .find(|execution| execution["key"] == key)
-            })
-        else {
+    let kind = AgentTaskAdvance::ProviderExecution;
+    let record = lifecycle_store.advance_when(&run_id, kind, |record, write| {
+        let Some(entry) = record.provider_execution_of_mut(write, task_id, attempt) else {
             return false;
         };
-        execution["runtime_evidence"] = json!({
-            "stdout": stdout_uri,
-            "stderr": stderr_uri,
-            "structured_progress": structured_progress_uri,
-            "capture": "bounded_incremental",
-        });
+        entry.runtime_evidence = Some(evidence.clone());
         true
     })?;
     record.ok_or_else(|| {
@@ -3955,18 +3892,13 @@ pub(crate) fn record_provider_activity(
             &ambient
         }
     };
-    let key = format!("{task_id}:{attempt}");
     store.mutate_record(run_id, |record| {
         if record.state().is_terminal() {
             return false;
         }
-        if !record.metadata["provider_executions"]
-            .as_array()
-            .is_some_and(|executions| {
-                executions
-                    .iter()
-                    .any(|item| item["key"] == key && item["state"] == "running")
-            })
+        if !record
+            .provider_execution_of(task_id, attempt)
+            .is_some_and(ProviderExecutionEntry::is_running)
         {
             return false;
         }
@@ -3981,31 +3913,22 @@ pub(crate) fn record_provider_execution_progress(
     run_id: &str,
     task_id: &str,
     attempt: u32,
-    source: &str,
+    source: ProviderHeartbeatSource,
 ) -> Result<AgentTaskRunRecord> {
     let lifecycle_store = AgentTaskLifecycleStore::from_environment()?;
     let run_id = sanitize_run_id(run_id);
     let key = format!("{task_id}:{attempt}");
-    let record = lifecycle_store.mutate_record(&run_id, |record| {
-        let Some(execution) = record.metadata["provider_executions"]
-            .as_array_mut()
-            .and_then(|executions| {
-                executions
-                    .iter_mut()
-                    .find(|execution| execution["key"] == key)
-            })
+    let kind = AgentTaskAdvance::ProviderExecution;
+    let record = lifecycle_store.advance_when(&run_id, kind, |record, write| {
+        let Some(entry) = record
+            .provider_execution_of_mut(write, task_id, attempt)
+            .filter(|entry| entry.is_running())
         else {
             return false;
         };
-        if execution["state"] != json!("running") {
-            return false;
-        }
         let now = now_timestamp();
-        if source == "workspace_activity" {
-            execution["workspace_activity_observed_at"] = json!(now);
-        }
-        execution["heartbeat_at"] = json!(now);
-        execution["heartbeat_source"] = json!(source);
+        entry.heartbeat_at = Some(now.clone());
+        entry.heartbeat_source = Some(source);
         // The run's heartbeat follows its provider's progress, as it does at
         // provider-execution start: otherwise a provider working for longer
         // than a stall bound looks silent to every `updated_at` reader. A
@@ -4032,49 +3955,7 @@ pub fn has_active_provider_execution_in_store(
     run_id: &str,
 ) -> Result<bool> {
     let record = lifecycle_store.read_record(&sanitize_run_id(run_id))?;
-    Ok(record.metadata["provider_executions"]
-        .as_array()
-        .is_some_and(|executions| {
-            executions
-                .iter()
-                .any(|execution| execution["state"] == json!("running"))
-        }))
-}
-
-pub fn record_provider_execution_cleanup_elapsed_in_store(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    run_id: &str,
-    task_id: &str,
-    attempt: u32,
-    elapsed_ms: u64,
-) -> Result<AgentTaskRunRecord> {
-    let run_id = sanitize_run_id(run_id);
-    let execution_key = format!("{task_id}:{attempt}");
-    let mut found = false;
-    let record = lifecycle_store.mutate_record(&run_id, |record| {
-        let Some(execution) = record
-            .ensure_metadata_object()
-            .get_mut("provider_executions")
-            .and_then(Value::as_array_mut)
-            .and_then(|executions| {
-                executions
-                    .iter_mut()
-                    .find(|execution| execution["key"] == execution_key)
-            })
-        else {
-            return false;
-        };
-        found = true;
-        execution["post_provider_cleanup_elapsed_ms"] = json!(elapsed_ms);
-        execution["post_provider_cleanup_finished_at"] = json!(now_timestamp());
-        true
-    })?;
-    if !found {
-        return Err(Error::internal_unexpected(
-            "provider cleanup completed without its durable attempt record",
-        ));
-    }
-    record.ok_or_else(|| Error::internal_unexpected("provider cleanup timing was unchanged"))
+    Ok(record.running_provider_execution().is_some())
 }
 
 /// Attach the spawned child's identity inside an explicitly rooted store.
@@ -4178,12 +4059,15 @@ pub(crate) enum LocalProviderOwnerDecision {
     },
 }
 
-/// Annotate persisted local-provider owner identity without terminalizing.
-/// Terminalization must persist an aggregate first.
-pub(crate) fn annotate_local_provider_ownership(
-    record: &mut AgentTaskRunRecord,
+/// What losing the observer of a local provider means for its run. The caller
+/// must persist an aggregate before it terminalizes the run.
+pub(crate) fn local_provider_owner_decision(
+    record: &AgentTaskRunRecord,
 ) -> LocalProviderOwnerDecision {
-    if record.state() != RunExecutionState::Running || record.is_runner_backed() {
+    if record.state() != RunExecutionState::Running
+        || record.is_runner_backed()
+        || record.provider_executions().is_empty()
+    {
         return LocalProviderOwnerDecision::NotApplicable;
     }
     let identity_state = record
@@ -4191,39 +4075,25 @@ pub(crate) fn annotate_local_provider_ownership(
         .and_then(super::StoredRunOwner::process_owner)
         .map(ProcessOwner::observation);
     let runner_live = record.owner_process_is_running();
-    let Some(executions) = record
-        .metadata
-        .get_mut("provider_executions")
-        .and_then(Value::as_array_mut)
-    else {
-        return LocalProviderOwnerDecision::NotApplicable;
-    };
-
     let mut has_reconcilable_execution = false;
     let mut has_succeeded = false;
     let mut has_failed = false;
     let mut has_cancelled = false;
     let mut recovery_identity = Vec::new();
-    let owner_state = json!(match identity_state {
-        Some(homeboy_core::process::ProcessIdentityState::Live) => "live",
-        Some(homeboy_core::process::ProcessIdentityState::Dead) => "dead",
-        Some(homeboy_core::process::ProcessIdentityState::IdentityMismatch) => "identity_mismatch",
-        _ => "unverifiable",
-    });
-    for execution in executions.iter_mut() {
-        match execution["state"].as_str() {
+    for entry in record.provider_executions() {
+        match entry.state {
+            ProviderExecutionState::Running => {}
+            ProviderExecutionState::Succeeded => has_succeeded = true,
+            ProviderExecutionState::Failed => has_failed = true,
             // A cancelled provider is terminal authority too. Excluding it left
             // an interrupted foreground Cook projected as running forever.
-            Some("running") | Some("succeeded") | Some("failed") | Some("cancelled") => {
-                has_reconcilable_execution = true;
-                has_succeeded |= execution["state"] == json!("succeeded");
-                has_failed |= execution["state"] == json!("failed");
-                has_cancelled |= execution["state"] == json!("cancelled");
-                recovery_identity.push(execution["owner_identity"].as_str().map(str::to_owned));
-                execution["owner_state"] = owner_state.clone();
-            }
-            _ => {}
+            ProviderExecutionState::Cancelled => has_cancelled = true,
+            ProviderExecutionState::CandidateRecoverable
+            | ProviderExecutionState::TimedOut
+            | ProviderExecutionState::AdmissionRefused => continue,
         }
+        has_reconcilable_execution = true;
+        recovery_identity.push(Some(entry.owner_identity.clone()));
     }
     let has_live_owner = has_reconcilable_execution
         && matches!(
@@ -5118,7 +4988,9 @@ fn reconcile_resolved_run_state_in_store(
         if let Ok(aggregate) = lifecycle_store.read_aggregate(&record.run_id) {
             let mut reconciled = record.clone();
             let projection_plan = aggregate_projection_plan(&controller_plan, &aggregate);
-            apply_aggregate_to_record(&mut reconciled, &projection_plan, &aggregate);
+            lifecycle_store.prepare_transition(&mut reconciled, |record, write| {
+                apply_aggregate_to_record(record, write, &projection_plan, &aggregate)
+            });
 
             if reconciled != record {
                 let committed = if reconciled.state().is_terminal() {
@@ -5133,13 +5005,13 @@ fn reconcile_resolved_run_state_in_store(
                     )
                 } else {
                     lifecycle_store
-                        .mutate_record(resolved_run_id, |stored| {
+                        .advance_runner_phase(resolved_run_id, |stored, write| {
                             if stored.state() != record.state()
                                 || stored.lab_handoff() != record.lab_handoff()
                             {
                                 return RecordMutation::Skip;
                             }
-                            apply_aggregate_to_record(stored, &projection_plan, &aggregate);
+                            apply_aggregate_to_record(stored, write, &projection_plan, &aggregate);
                             if stored.state() == record.state() {
                                 RecordMutation::RenewWorkspace
                             } else {
@@ -5161,7 +5033,7 @@ fn reconcile_resolved_run_state_in_store(
     if record.state() == RunExecutionState::Running && !record.is_runner_backed() {
         let mut interrupted = false;
         if let Some(committed) = lifecycle_store.mutate_record(resolved_run_id, |stored| {
-            let decision = annotate_local_provider_ownership(stored);
+            let decision = local_provider_owner_decision(stored);
             interrupted = matches!(decision, LocalProviderOwnerDecision::Interrupted { .. });
             if matches!(decision, LocalProviderOwnerDecision::StayRunning) {
                 RecordMutation::RenewWorkspace

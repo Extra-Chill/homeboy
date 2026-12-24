@@ -20,7 +20,6 @@ use std::collections::BTreeSet;
 use homeboy_core::cook_status::CookStatus;
 use homeboy_lifecycle_contract::RunExecutionState;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use super::run_owner::{live_run_owner_pid, OwnerLiveness, RunOwnerRole, SupervisorJobs};
 use super::{AgentTaskRunRecord, StoredRunOwner};
@@ -70,14 +69,8 @@ pub(crate) fn cook_settlement(
 
 pub(crate) fn continuation_child_owner(record: &AgentTaskRunRecord) -> Option<u32> {
     let child_provider_owner_pid = record
-        .metadata
-        .get("provider_executions")
-        .and_then(Value::as_array)
-        .is_some_and(|executions| {
-            executions
-                .iter()
-                .any(|execution| execution["state"] == "running")
-        })
+        .running_provider_execution()
+        .is_some()
         .then(|| live_run_owner_pid(record, RunOwnerRole::Provider))
         .flatten();
     // Missing typed progress does not prove the recorded owner stopped.
@@ -1272,6 +1265,7 @@ pub fn legal_actions(
 mod tests {
     use super::*;
     use homeboy_control_plane_contract::ControlPlaneAction as A;
+    use serde_json::Value;
     use CookRunPhase as P;
 
     fn record(state: RunExecutionState, metadata: Value) -> AgentTaskRunRecord {

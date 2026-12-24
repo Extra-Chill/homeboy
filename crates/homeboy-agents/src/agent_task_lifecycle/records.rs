@@ -471,6 +471,12 @@ pub struct AgentTaskRunRecord {
         deserialize_with = "crate::agent_task_service::inline_only"
     )]
     cook_progress: Option<Box<super::cook_progress::RecordedCookProgress>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::agent_task_service::inline_only"
+    )]
+    pub(super) provider_executions: Option<Box<super::provider_ledger::ProviderExecutionLedger>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_identity: Option<WorkspaceIdentity>,
     #[serde(default)]
@@ -937,18 +943,6 @@ pub(crate) const CONTROLLER_PRE_PROVIDER_PHASES: &[&str] = &[
 ];
 
 impl AgentTaskRunRecord {
-    /// Provider executions this run consumed. Keep refused reservations in the
-    /// ledger for exactly-once dispatch, but do not charge them as executions.
-    pub fn provider_executions_consumed(&self) -> u64 {
-        self.metadata
-            .get("provider_executions")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|execution| execution["state"] != "admission_refused")
-            .count() as u64
-    }
-
     /// A freshly submitted run: `Queued`, never committed (revision `0`), with
     /// an empty task list and no evidence. Every run starts here; its state
     /// moves only through the lifecycle store's transitions afterwards.
@@ -1016,6 +1010,7 @@ impl AgentTaskRunRecord {
             terminal_evidence: None,
             materialization: None,
             cook_progress: None,
+            provider_executions: None,
             workspace_identity: None,
             workspace_lifecycle_revision: 0,
             workspace_owner_lease: None,
@@ -1221,10 +1216,7 @@ impl AgentTaskRunRecord {
             && self.provider_handles.is_empty()
             && self.latest_executor_evidence.is_none()
             && self.candidate_adoption.is_none()
-            && self
-                .metadata
-                .get("provider_executions")
-                .is_none_or(|value| value.as_array().is_some_and(Vec::is_empty))
+            && self.provider_executions().is_empty()
     }
 
     /// Ownerless queued runner residue whose runner has already proved zero live
@@ -2086,6 +2078,7 @@ impl AgentTaskRunRecord {
         self.replace_terminal_evidence_of(write, Some(existing));
         self.replace_materialization_of(write, Some(existing));
         self.replace_provider_execution_of(write, Some(existing));
+        self.replace_provider_executions_of(write, Some(existing));
     }
 
     pub fn cook_workspace_binding(&self) -> Option<&super::CookWorkspaceBinding> {
@@ -2537,42 +2530,24 @@ impl AgentTaskRunRecord {
         if self.lifecycle.execution.state != RunExecutionState::Running {
             return None;
         }
-        let execution = self.metadata["provider_executions"]
-            .as_array()?
-            .iter()
-            .rev()
-            .find(|execution| execution["state"].as_str() == Some("running"))?;
+        let execution = self.running_provider_execution()?;
         let mut observations = Vec::new();
-        for (source, fields) in [
-            ("structured_progress", ["structured_progress"].as_slice()),
-            ("runtime_output", ["stdout", "stderr"].as_slice()),
-        ] {
-            for field in fields {
-                if let Some(observed_at) = execution
-                    .pointer(&format!("/runtime_evidence/{field}"))
-                    .and_then(Value::as_str)
-                    .and_then(observed_file_timestamp)
-                {
+        if let Some(evidence) = &execution.runtime_evidence {
+            for (source, uri) in [
+                ("structured_progress", &evidence.structured_progress),
+                ("runtime_output", &evidence.stdout),
+                ("runtime_output", &evidence.stderr),
+            ] {
+                if let Some(observed_at) = uri.as_deref().and_then(observed_file_timestamp) {
                     observations.push((source.to_string(), observed_at));
                 }
             }
         }
-        if let Some(observed_at) = execution
-            .get("workspace_activity_observed_at")
-            .and_then(Value::as_str)
-            .and_then(parse_rfc3339)
-        {
-            observations.push(("workspace_activity".to_string(), observed_at));
-        }
-        if let Some(observed_at) = execution
-            .get("heartbeat_at")
-            .and_then(Value::as_str)
-            .and_then(parse_rfc3339)
-        {
-            let source = execution["heartbeat_source"]
-                .as_str()
-                .unwrap_or("runtime_output");
-            observations.push((source.to_string(), observed_at));
+        if let Some(observed_at) = execution.heartbeat_at.as_deref().and_then(parse_rfc3339) {
+            let source = execution
+                .heartbeat_source
+                .unwrap_or(super::ProviderHeartbeatSource::RuntimeOutput);
+            observations.push((source.as_str().to_string(), observed_at));
         }
         observations
             .into_iter()

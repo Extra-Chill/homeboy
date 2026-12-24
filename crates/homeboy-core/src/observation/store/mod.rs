@@ -15,6 +15,7 @@ mod helpers;
 mod interventions;
 #[cfg(test)]
 mod interventions_tests;
+pub mod provider_ledger_exchange;
 mod run_payload_migration;
 pub use interventions::record_intervention;
 mod invocations;

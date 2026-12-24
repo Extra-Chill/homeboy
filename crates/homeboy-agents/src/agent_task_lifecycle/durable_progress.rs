@@ -49,15 +49,9 @@ pub(crate) fn prepared_progress_events(
             )?);
         }
     }
-    if let Some(executions) = record
-        .metadata
-        .get("provider_executions")
-        .and_then(Value::as_array)
-    {
-        for execution in executions {
-            if let Some(request) = provider_execution_request(record, execution)? {
-                events.push(prepare_request(&run, record, request)?);
-            }
+    for entry in record.provider_executions() {
+        if let Some(request) = provider_execution_request(record, entry)? {
+            events.push(prepare_request(&run, record, request)?);
         }
     }
     if let Some(aggregate) = aggregate {
@@ -916,29 +910,20 @@ fn prepare_provenance_event(
 
 fn provider_execution_request(
     record: &AgentTaskRunRecord,
-    execution: &Value,
+    entry: &ProviderExecutionEntry,
 ) -> Result<Option<ControlPlaneEventAppendRequest>> {
-    let state = match execution.get("state").and_then(Value::as_str) {
-        Some("running") => ControlPlaneState::Running,
-        Some("cancelled") => ControlPlaneState::Cancelled,
-        Some("timed_out") => ControlPlaneState::TimedOut,
-        Some("failed") => ControlPlaneState::Failed,
-        Some("succeeded") => ControlPlaneState::Succeeded,
-        _ => return Ok(None),
+    let state = match entry.state {
+        ProviderExecutionState::Running => ControlPlaneState::Running,
+        ProviderExecutionState::Cancelled => ControlPlaneState::Cancelled,
+        ProviderExecutionState::TimedOut => ControlPlaneState::TimedOut,
+        ProviderExecutionState::Failed => ControlPlaneState::Failed,
+        ProviderExecutionState::Succeeded => ControlPlaneState::Succeeded,
+        ProviderExecutionState::CandidateRecoverable | ProviderExecutionState::AdmissionRefused => {
+            return Ok(None)
+        }
     };
-    let Some(task_id) = execution
-        .get("task_id")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-    else {
-        return Ok(None);
-    };
-    let attempt = execution
-        .get("attempt")
-        .and_then(Value::as_u64)
-        .unwrap_or(1) as u32;
-    let state_name = execution["state"].as_str().unwrap_or("unknown");
+    let (task_id, attempt) = (entry.task_id.as_str(), entry.attempt);
+    let state_name = entry.state.as_str();
     Ok(Some(progress_request(
         &format!(
             "provider-execution\0{}\0{task_id}\0{attempt}\0{state_name}",
@@ -946,7 +931,7 @@ fn provider_execution_request(
         ),
         "task.state_changed",
         "agent-task",
-        Some(task_id.as_str()),
+        Some(task_id),
         None,
         json!({
             "state": state,

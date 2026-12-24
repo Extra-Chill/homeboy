@@ -360,6 +360,7 @@ mod materialization;
 mod non_terminal_transitions;
 mod private_attachment;
 mod provider_execution;
+mod provider_ledger;
 mod read_projection_guard;
 mod run_id_prefix;
 mod runner_exec;

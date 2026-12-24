@@ -31,11 +31,14 @@ fn make_multi_attempt(
     store
         .record_run_aggregate(run, &options.identity.initial_plan, &aggregate)
         .unwrap();
-    let executions = store.read_record(original).unwrap().metadata["provider_executions"].clone();
+    let executions = store
+        .read_record(original)
+        .unwrap()
+        .provider_executions()
+        .to_vec();
     store
-        .mutate_record(run, |record| {
-            record.metadata["provider_executions"] = executions.clone();
-            true
+        .rewrite_record_for_test(run, |record| {
+            *record.provider_executions_for_test() = executions;
         })
         .unwrap();
     let mut promotion = promotion.clone();
@@ -805,9 +808,7 @@ fn refused_publication_ends_the_terminal_continuation_without_regating() {
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
             record.tasks.clear();
             record.provider_handles.clear();
-            if let Some(metadata) = record.metadata.as_object_mut() {
-                metadata.remove("provider_executions");
-            }
+            record.provider_executions_for_test().clear();
         })
         .unwrap();
         let promotions = || {

@@ -16,6 +16,8 @@ use serde_json::Value;
 
 use crate::agent_task::AgentTaskProviderReadinessRouting;
 
+use crate::agent_task_lifecycle::ProviderExecutionState;
+
 use super::outcome::{
     artifact_matches_required_artifact, event, evidence_matches_required_artifact,
     invalid_required_typed_artifacts, missing_required_typed_artifacts,
@@ -452,7 +454,7 @@ impl AgentTaskScheduleSupport {
                     run_id,
                     &task.task_id,
                     task.attempt,
-                    "cancelled",
+                    ProviderExecutionState::Cancelled,
                 );
             }
             let _ = super::engine::release_scratch(&task.scratch, "cancelled", &outcome);

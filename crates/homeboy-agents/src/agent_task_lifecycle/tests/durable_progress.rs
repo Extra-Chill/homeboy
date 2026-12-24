@@ -289,14 +289,14 @@ fn provider_terminal_survives_observation_reconcile_of_a_long_run() {
         run_id,
         &plan.tasks[0].task_id,
         1,
-        "succeeded",
+        ProviderExecutionState::Succeeded,
     )
     .expect("terminal");
 
     let record = lifecycle_store.read_record(run_id).expect("record");
     assert_eq!(
-        record.metadata["provider_executions"][0]["state"],
-        "succeeded"
+        record.provider_executions()[0].state,
+        ProviderExecutionState::Succeeded
     );
 }
 
@@ -340,14 +340,14 @@ fn provider_terminal_survives_a_foreign_stale_stamp_on_a_live_run() {
         run_id,
         &plan.tasks[0].task_id,
         1,
-        "succeeded",
+        ProviderExecutionState::Succeeded,
     )
     .expect("terminal");
 
     let record = lifecycle_store.read_record(run_id).expect("record");
     assert_eq!(
-        record.metadata["provider_executions"][0]["state"],
-        "succeeded"
+        record.provider_executions()[0].state,
+        ProviderExecutionState::Succeeded
     );
     let row = observation
         .get_run(run_id)
@@ -413,14 +413,7 @@ fn logs_read_does_not_append_historical_metadata_progress() {
         .submit_plan_with_runtime_admission(&test_plan(), run_id, |_| Ok(json!({})))
         .expect("submitted");
     rewrite_record_in_store(&lifecycle_store, run_id, |record| {
-        record.metadata["provider_executions"] = json!([{
-            "key": "task-a:1",
-            "task_id": "task-a",
-            "attempt": 1,
-            "backend": "pi",
-            "state": "running",
-            "started_at": "2026-07-24T00:00:00Z"
-        }]);
+        record.set_provider_execution_for_test(ProviderExecutionState::Running);
     })
     .expect("rewrote historical metadata");
 
@@ -854,17 +847,17 @@ fn provider_success_and_enrichment_keep_stable_receipts() {
     reserve_provider_execution_in_store(&lifecycle_store, run_id, &plan.tasks[0], 1)
         .expect("reserved");
     rewrite_record_in_store(&lifecycle_store, run_id, |record| {
-        record.metadata["provider_executions"][0]["heartbeat_at"] = json!("2026-07-24T00:00:30Z");
-        record.metadata["provider_executions"][0]["launch_context"] = json!({"ok": true});
+        record.provider_executions_for_test()[0].heartbeat_at =
+            Some("2026-07-24T00:00:30Z".to_string());
     })
     .expect("enriched running execution");
     rewrite_record_in_store(&lifecycle_store, run_id, |record| {
-        record.metadata["provider_executions"][0]["state"] = json!("succeeded");
-        record.metadata["provider_executions"][0]["finished_at"] = json!("2026-07-24T00:01:00Z");
+        record.provider_executions_for_test()[0]
+            .finish(ProviderExecutionState::Succeeded, "2026-07-24T00:01:00Z");
     })
     .expect("succeeded");
     rewrite_record_in_store(&lifecycle_store, run_id, |record| {
-        record.metadata["provider_executions"][0]["model"] = json!("openai/gpt-5.6-terra");
+        record.provider_executions_for_test()[0].model = Some("openai/gpt-5.6-terra".to_string());
     })
     .expect("corrected terminal model");
     let states: Vec<_> = durable_events(&lifecycle_store, run_id)
@@ -1068,14 +1061,7 @@ fn seed_historical_fixture(store: &AgentTaskLifecycleStore, run_id: &str) -> Age
         .submit_plan_with_runtime_admission(&test_plan(), run_id, |_| Ok(json!({})))
         .expect("submitted");
     let mut record = store.read_record(run_id).expect("record");
-    record.metadata["provider_executions"] = json!([{
-        "key": "task-a:1",
-        "task_id": "task-a",
-        "attempt": 1,
-        "backend": "pi",
-        "state": "running",
-        "started_at": "2026-07-24T00:00:00Z"
-    }]);
+    record.set_provider_execution_for_test(ProviderExecutionState::Running);
     persist_record_without_writer(store, &record);
     let record = store.read_record(run_id).expect("persisted record");
     append_ledger_event(

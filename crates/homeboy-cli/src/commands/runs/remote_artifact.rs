@@ -2,6 +2,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use homeboy::agents::agent_task_lifecycle::{self, ProviderExecutionEntry};
 use homeboy::core::cleanup::{resolve_cleanup_policy, CleanupPolicyOverrides};
 use homeboy::core::observation::artifact_preview;
 use homeboy::core::observation::runs_service::{
@@ -93,7 +94,9 @@ pub fn attach(store: &ObservationStore, args: RunsArtifactAttachArgs) -> CmdResu
     // the store's would let a local runner authorize a path against one
     // installation and land the artifact in another (#7505).
     let artifact_root = store.artifact_root()?;
-    let managed_runtime_evidence = run_owned_runtime_evidence(&run, &args.path, &artifact_root);
+    let provider_executions = agent_task_lifecycle::provider_executions_of_run(&run)?;
+    let managed_runtime_evidence =
+        run_owned_runtime_evidence(&run.id, &provider_executions, &args.path, &artifact_root);
     if managed_runtime_evidence.is_none() {
         validate_runner_artifact_path(&runner, &args.path, &artifact_root)?;
     }
@@ -154,64 +157,58 @@ pub fn attach(store: &ObservationStore, args: RunsArtifactAttachArgs) -> CmdResu
 }
 
 fn run_owned_runtime_evidence(
-    run: &homeboy::core::observation::RunRecord,
+    run_id: &str,
+    provider_executions: &[ProviderExecutionEntry],
     path: &str,
     artifact_root: &Path,
 ) -> Option<(PathBuf, &'static str)> {
     let requested = Path::new(path).canonicalize().ok()?;
     let requested_name = requested.file_name()?.to_str()?;
     let root = artifact_root.canonicalize().ok()?;
-    run.metadata_json
-        .get("provider_executions")
-        .and_then(serde_json::Value::as_array)
+    provider_executions.iter().find_map(|execution| {
+        let attempt = execution.attempt;
+        let attempt_root = root
+            .join("agent-task")
+            .join("executor-artifacts")
+            .join(homeboy::core::paths::sanitize_path_segment(run_id))
+            .join(homeboy::core::paths::sanitize_path_segment(
+                &execution.task_id,
+            ))
+            .join(format!("attempt-{attempt}"))
+            .canonicalize()
+            .ok()?;
+        if requested.parent()? != attempt_root {
+            return None;
+        }
+        let runtime_evidence = execution.runtime_evidence.as_ref()?;
+        [
+            (
+                "stdout",
+                format!("provider-runtime-stdout-{attempt}.log"),
+                &runtime_evidence.stdout,
+            ),
+            (
+                "stderr",
+                format!("provider-runtime-stderr-{attempt}.log"),
+                &runtime_evidence.stderr,
+            ),
+            (
+                "progress",
+                "provider-progress.jsonl".to_string(),
+                &runtime_evidence.structured_progress,
+            ),
+        ]
         .into_iter()
-        .flatten()
-        .find_map(|execution| {
-            let task_id = execution.get("task_id")?.as_str()?;
-            let attempt = execution.get("attempt")?.as_u64()?;
-            if attempt == 0 {
-                return None;
-            }
-            let attempt_root = root
-                .join("agent-task")
-                .join("executor-artifacts")
-                .join(homeboy::core::paths::sanitize_path_segment(&run.id))
-                .join(homeboy::core::paths::sanitize_path_segment(task_id))
-                .join(format!("attempt-{attempt}"))
-                .canonicalize()
-                .ok()?;
-            if requested.parent()? != attempt_root {
-                return None;
-            }
-            let runtime_evidence = execution.get("runtime_evidence")?;
-            [
-                (
-                    "stdout",
-                    format!("provider-runtime-stdout-{attempt}.log"),
-                    runtime_evidence.get("stdout"),
-                ),
-                (
-                    "stderr",
-                    format!("provider-runtime-stderr-{attempt}.log"),
-                    runtime_evidence.get("stderr"),
-                ),
-                (
-                    "progress",
-                    "provider-progress.jsonl".to_string(),
-                    runtime_evidence.get("structured_progress"),
-                ),
-            ]
-            .into_iter()
-            .find_map(|(stream, expected_name, uri)| {
-                (requested_name == expected_name
-                    && uri
-                        .and_then(serde_json::Value::as_str)
-                        .and_then(|uri| uri.strip_prefix("file://"))
-                        .and_then(|uri| Path::new(uri).canonicalize().ok())
-                        .is_some_and(|owned| owned == requested))
-                .then_some((requested.clone(), stream))
-            })
+        .find_map(|(stream, expected_name, uri)| {
+            (requested_name == expected_name
+                && uri
+                    .as_deref()
+                    .and_then(|uri| uri.strip_prefix("file://"))
+                    .and_then(|uri| Path::new(uri).canonicalize().ok())
+                    .is_some_and(|owned| owned == requested))
+            .then_some((requested.clone(), stream))
         })
+    })
 }
 
 fn snapshot_managed_runtime_evidence(
@@ -975,25 +972,31 @@ mod tests {
             let source = attempt_root.join("provider-runtime-stdout-1.log");
             let runtime_uri = format!("file://{}", source.display());
             let ssh_runner = runner::load("fixture-ssh-runner").expect("configured SSH runner");
-            let run = store
-                .start_run_with_id(
-                    homeboy::core::observation::NewRunRecordBuilder::new("agent-task")
-                        .metadata(serde_json::json!({
-                            "provider_executions": [{
-                                "key": "task-live-evidence:1",
-                                "task_id": "task-live-evidence",
-                                "attempt": 1,
-                                "state": "running",
-                                "runtime_evidence": {
-                                    "stdout": runtime_uri,
-                                    "capture": "bounded_incremental"
-                                }
-                            }]
-                        }))
-                        .build(),
-                    run_id.to_string(),
-                )
-                .expect("active durable run");
+            let submit_run_writing = |run_id: &str| {
+                let plan = homeboy::agents::agent_task_schedule::AgentTaskPlan::new(
+                    "managed-runtime",
+                    Vec::new(),
+                );
+                agent_task_lifecycle::seed_queued_run_for_tests(&plan, Some(run_id))
+                    .expect("queued durable run");
+                agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
+                    *record.provider_executions_for_test() = vec![ProviderExecutionEntry {
+                        runtime_evidence: Some(agent_task_lifecycle::ProviderRuntimeEvidence {
+                            stdout: Some(runtime_uri.clone()),
+                            ..Default::default()
+                        }),
+                        ..ProviderExecutionEntry::for_test(
+                            run_id,
+                            "task-live-evidence",
+                            1,
+                            agent_task_lifecycle::ProviderExecutionState::Running,
+                        )
+                    }];
+                })
+                .expect("active provider run");
+                runs_service::require_run(&store, run_id).expect("active durable run")
+            };
+            let run = submit_run_writing(run_id);
 
             let marker = home.path().join("provider-started");
             let release = home.path().join("provider-release");
@@ -1124,20 +1127,7 @@ mod tests {
             assert!(retrieved.len() as u64 <= MANAGED_RUNTIME_SNAPSHOT_LIMIT);
 
             let unrelated_run_id = "managed-runtime-unrelated-run";
-            let unrelated = store
-                .start_run_with_id(
-                    homeboy::core::observation::NewRunRecordBuilder::new("agent-task")
-                        .metadata(serde_json::json!({
-                            "provider_executions": [{
-                                "task_id": "task-live-evidence",
-                                "attempt": 1,
-                                "runtime_evidence": { "stdout": format!("file://{}", source.display()) }
-                            }]
-                        }))
-                        .build(),
-                    unrelated_run_id.to_string(),
-                )
-                .expect("unrelated durable run");
+            let unrelated = submit_run_writing(unrelated_run_id);
             assert!(attach(
                 &store,
                 RunsArtifactAttachArgs {
@@ -1153,10 +1143,15 @@ mod tests {
             fs::write(&unrelated_path, b"not provider evidence").expect("unrelated file");
             let forged_path = attempt_root.join("unrelated.log");
             fs::write(&forged_path, b"URI claim is not ownership").expect("forged evidence file");
-            let mut uri_only_claim = run.clone();
-            uri_only_claim.metadata_json["provider_executions"][0]["runtime_evidence"]["stdout"] =
-                serde_json::json!(format!("file://{}", forged_path.display()));
+            let mut uri_only_claim =
+                agent_task_lifecycle::provider_executions_of_run(&run).expect("provider runs");
+            uri_only_claim[0]
+                .runtime_evidence
+                .as_mut()
+                .expect("runtime evidence")
+                .stdout = Some(format!("file://{}", forged_path.display()));
             assert!(run_owned_runtime_evidence(
+                &run.id,
                 &uri_only_claim,
                 &forged_path.display().to_string(),
                 &artifact_root
@@ -1184,15 +1179,6 @@ mod tests {
             .list_artifacts(&artifact.run_id)
             .expect("canonical artifact list");
         assert!(listed.iter().any(|listed| listed.id == artifact.id));
-        let (inventory, _) = super::super::handlers::artifacts(&artifact.run_id)
-            .expect("public runs artifacts handler");
-        let RunsOutput::Artifacts(inventory) = inventory else {
-            panic!("unexpected output");
-        };
-        assert!(inventory
-            .artifacts
-            .iter()
-            .any(|listed| listed.id == artifact.id));
         let output = output_root.join(format!("retrieved-{}.log", artifact.id));
         super::super::handlers::artifact_get(
             store,

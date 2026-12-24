@@ -462,7 +462,7 @@ impl AgentTaskLifecycleStore {
         run_id: &str,
         task_id: &str,
         attempt: u32,
-        state: &str,
+        state: super::ProviderExecutionState,
     ) -> Result<AgentTaskRunRecord> {
         super::lifecycle_ops::record_provider_execution_terminal_in_store(
             self, run_id, task_id, attempt, state,
@@ -474,23 +474,11 @@ impl AgentTaskLifecycleStore {
         run_id: &str,
         task_id: &str,
         attempt: u32,
-        state: &str,
+        state: super::ProviderExecutionState,
         model: Option<&str>,
     ) -> Result<AgentTaskRunRecord> {
         super::lifecycle_ops::record_provider_execution_terminal_with_model_in_store(
             self, run_id, task_id, attempt, state, model,
-        )
-    }
-
-    pub(crate) fn record_provider_execution_cleanup_elapsed(
-        &self,
-        run_id: &str,
-        task_id: &str,
-        attempt: u32,
-        elapsed_ms: u64,
-    ) -> Result<AgentTaskRunRecord> {
-        super::lifecycle_ops::record_provider_execution_cleanup_elapsed_in_store(
-            self, run_id, task_id, attempt, elapsed_ms,
         )
     }
 
@@ -1752,6 +1740,7 @@ impl AgentTaskLifecycleStore {
             record.replace_provider_execution_of(&SealedWrite(()), stored.as_ref());
             record.replace_materialization_of(&SealedWrite(()), stored.as_ref());
             record.keep_cook_progress_from(&SealedWrite(()), stored.as_ref());
+            record.replace_provider_executions_of(&SealedWrite(()), stored.as_ref());
             let committed = write_record_fenced(
                 self,
                 record,
@@ -1834,7 +1823,6 @@ impl AgentTaskLifecycleStore {
                 || !crate::agent_task_service::cook_pre_execution::retryable_pre_execution_failure(
                     &existing,
                 )
-                || existing.provider_executions_consumed() != 0
             {
                 return Err(Error::validation_invalid_argument(
                     "pre_execution_recovery",
@@ -1954,6 +1942,7 @@ impl AgentTaskLifecycleStore {
             let provider_execution = record.provider_execution().clone();
             let materialization = record.materialization().clone();
             let progress = record.cook_progress().cloned();
+            let executions = record.provider_executions().to_vec();
             let mutation = mutate(&mut record).into();
             let changed = if matches!(mutation, RecordMutation::Skip) {
                 None
@@ -1973,6 +1962,8 @@ impl AgentTaskLifecycleStore {
                 Some("only a typed transition can change the materialization")
             } else if record.cook_progress() != progress.as_ref() {
                 Some("only a typed transition can change the Cook progress")
+            } else if record.provider_executions() != executions {
+                Some("only a typed transition can change the provider executions")
             } else {
                 None
             };

@@ -151,6 +151,7 @@ mod cook_progress;
 mod cook_workspace_binding;
 mod materialization;
 mod provider_execution;
+mod provider_ledger;
 mod retry_lineage;
 mod run_submission;
 mod terminal_evidence;
@@ -173,6 +174,10 @@ pub(crate) use promotion_state::{
 pub use provider_execution::{
     LocalProviderOwnership, LocalProviderOwnershipState, ProviderExecution, ProviderState,
     RunnerQueue, RunnerQueueState,
+};
+pub use provider_ledger::{
+    provider_executions_of_run, ProviderExecutionEntry, ProviderExecutionState,
+    ProviderHeartbeatSource, ProviderRuntimeEvidence,
 };
 pub use records::*;
 pub use retry_lineage::RetryLineage;

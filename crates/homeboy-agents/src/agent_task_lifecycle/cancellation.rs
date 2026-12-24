@@ -729,13 +729,7 @@ fn deferred_cancellation(reason: Option<&str>) -> CancellationRequest {
 fn successful_provider_execution_is_pending_import(record: &AgentTaskRunRecord) -> bool {
     record.state() == RunExecutionState::Running
         && !record.is_runner_backed()
-        && record.metadata["provider_executions"]
-            .as_array()
-            .is_some_and(|executions| {
-                executions
-                    .iter()
-                    .any(|execution| execution["state"] == json!("succeeded"))
-            })
+        && record.has_provider_execution_in(ProviderExecutionState::Succeeded)
 }
 
 /// The one agent-task cancellation pipeline: cancel one already-resolved
@@ -965,9 +959,18 @@ fn cancel_resolved_run_in_store(
             .and_then(|c| c.cancelled_at.as_deref())
             .unwrap_or_else(|| record.updated_at.as_deref().unwrap_or("unknown"))
             .to_string();
-        record = annotate_stored_record(lifecycle_store, &record.run_id, |stored| {
-            terminalize_running_provider_executions(stored.ensure_metadata_object(), &cancelled_at);
-        })?;
+        let kind = AgentTaskAdvance::ProviderExecution;
+        if let Some(settled) =
+            lifecycle_store.advance_when(&record.run_id, kind, |stored, write| {
+                stored.finish_running_provider_executions(
+                    write,
+                    ProviderExecutionState::Cancelled,
+                    &cancelled_at,
+                )
+            })?
+        {
+            record = settled;
+        }
         crate::controller_scratch::finalize_run_at_explicit_roots(
             &lifecycle_store.data_root(),
             &lifecycle_store.artifact_root(),
@@ -1228,8 +1231,11 @@ fn cancel_resolved_run_in_store(
             if was_stale_running {
                 record.terminal_evidence_mut(write).cancelled_stale_running = true;
             }
-            let metadata = record.ensure_metadata_object();
-            terminalize_running_provider_executions(metadata, &cancelled_at);
+            record.finish_running_provider_executions(
+                write,
+                ProviderExecutionState::Cancelled,
+                &cancelled_at,
+            );
             let mut settled = current.cancellation().cloned().unwrap_or_default();
             settled.cancelled_at = Some(cancelled_at.clone());
             settled.reason = Some(reason.unwrap_or("cancel requested").to_string());
@@ -1419,7 +1425,7 @@ pub(super) fn reconcile_controller_job_cancellation_in_store(
             Ok(job) if job.status == JobStatus::Cancelled => {
                 let now = now_timestamp();
                 settle_run(&mut prepared, RunExecutionState::Cancelled, ControlPlaneState::Cancelled);
-                terminalize_running_provider_executions(prepared.ensure_metadata_object(), &now);
+                prepared.finish_running_provider_executions(write, ProviderExecutionState::Cancelled, &now);
                 prepared.updated_at = Some(now.clone());
                 let mut cancellation = stored.cancellation().cloned().unwrap_or_default();
                 cancellation.cancelled_at = Some(now.clone());
@@ -1716,12 +1722,12 @@ pub fn cancel(run_id: &str) -> Result<AgentTaskRunRecord> {
     };
     // Decide from the stored record and commit at its revision, so a terminal
     // result committed after an earlier read is never overwritten (#15718).
-    let committed = lifecycle_store.transition_when(&run_id, |current, _| {
+    let committed = lifecycle_store.transition_when(&run_id, |current, write| {
         if refuses_cancellation(current) {
             return None;
         }
         let mut record = current.clone();
-        let cancellation = cancel_record_with_opaque_provider_handles(&mut record);
+        let cancellation = cancel_record_with_opaque_provider_handles(&mut record, write);
         Some(AgentTaskTransition::SettleCancellation {
             prepared: Box::new(record),
             cancellation: Box::new(cancellation),
@@ -1736,7 +1742,10 @@ pub fn cancel(run_id: &str) -> Result<AgentTaskRunRecord> {
     Ok(record)
 }
 
-fn cancel_record_with_opaque_provider_handles(record: &mut AgentTaskRunRecord) -> RunCancellation {
+fn cancel_record_with_opaque_provider_handles(
+    record: &mut AgentTaskRunRecord,
+    write: &SealedWrite,
+) -> RunCancellation {
     let cancelled_at = now_timestamp();
     record.updated_at = Some(cancelled_at.clone());
     settle_run(
@@ -1756,8 +1765,11 @@ fn cancel_record_with_opaque_provider_handles(record: &mut AgentTaskRunRecord) -
             handle.state = Some(ControlPlaneState::Cancelled);
         }
     }
-    let metadata = record.ensure_metadata_object();
-    terminalize_running_provider_executions(metadata, &cancelled_at);
+    record.finish_running_provider_executions(
+        write,
+        ProviderExecutionState::Cancelled,
+        &cancelled_at,
+    );
     RunCancellation {
         requested_at: Some(cancelled_at.clone()),
         provenance: Some(json!({
@@ -1771,24 +1783,6 @@ fn cancel_record_with_opaque_provider_handles(record: &mut AgentTaskRunRecord) -
             "provider-specific cancellation is delegated through opaque provider handles".into(),
         ),
         ..record.cancellation().cloned().unwrap_or_default()
-    }
-}
-
-fn terminalize_running_provider_executions(
-    metadata: &mut serde_json::Map<String, serde_json::Value>,
-    finished_at: &str,
-) {
-    let Some(executions) = metadata
-        .get_mut("provider_executions")
-        .and_then(serde_json::Value::as_array_mut)
-    else {
-        return;
-    };
-    for execution in executions {
-        if execution["state"] == "running" {
-            execution["state"] = json!("cancelled");
-            execution["finished_at"] = json!(finished_at);
-        }
     }
 }
 
@@ -2436,8 +2430,12 @@ mod tests {
         store
             .mutate_record(run_id, |record| {
                 set_run_state(record, RunExecutionState::Running);
-                record.metadata["provider_executions"] = json!([{ "state": "succeeded" }]);
                 true
+            })
+            .unwrap();
+        store
+            .rewrite_record_for_test(run_id, |record| {
+                record.set_provider_execution_for_test(ProviderExecutionState::Succeeded)
             })
             .unwrap();
 

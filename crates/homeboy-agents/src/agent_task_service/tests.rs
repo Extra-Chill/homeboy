@@ -1322,10 +1322,10 @@ fn execution_step_interrupted_materialization_retains_the_reserved_child_and_pro
         // not cause pre-publication replay. Existing interrupted-owner semantics
         // settle that child without creating a new initial admission.
         store
-            .mutate_record(child, |record| {
-                record.metadata["provider_executions"] =
-                    serde_json::json!([{ "state": "succeeded" }]);
-                true
+            .rewrite_record_for_test(child, |record| {
+                record.set_provider_execution_for_test(
+                    crate::agent_task_lifecycle::ProviderExecutionState::Succeeded,
+                );
             })
             .unwrap();
         let delivery = terminal_delivery(&current_intent(&store, parent));
@@ -1360,12 +1360,12 @@ fn execution_step_delivery_leaves_controller_staged_lab_attempt_to_its_controlle
         // A detached Lab Cook's step exits once the controller staging job owns
         // the attempt, before any runner job or accepted handoff exists.
         store
-            .mutate_record(child, |record| {
-                record.metadata["provider_executions"] =
-                    serde_json::json!([{ "state": "succeeded" }]);
+            .rewrite_record_for_test(child, |record| {
+                record.set_provider_execution_for_test(
+                    crate::agent_task_lifecycle::ProviderExecutionState::Succeeded,
+                );
                 record.metadata["lab_staging_controller_job_id"] =
                     serde_json::json!("controller-job");
-                true
             })
             .unwrap();
         let before = store.read_record(child).unwrap();
@@ -1572,10 +1572,10 @@ fn execution_step_materialized_provider_progress_still_interrupts_owner() {
         let delivery = published_interrupted_delivery(&store);
         let child = "lost-materialized-attempt-1";
         store
-            .mutate_record(child, |record| {
-                record.metadata["provider_executions"] =
-                    serde_json::json!([{"state": "succeeded"}]);
-                true
+            .rewrite_record_for_test(child, |record| {
+                record.set_provider_execution_for_test(
+                    crate::agent_task_lifecycle::ProviderExecutionState::Succeeded,
+                );
             })
             .unwrap();
         assert_eq!(
@@ -1753,13 +1753,17 @@ fn terminal_executor_matches_the_authoritative_terminal_identity() {
         }
     });
     let durable = |backend: &str, model: &str| {
-        serde_json::json!([{
-            "task_id": "service-task",
-            "attempt": 1,
-            "backend": backend,
-            "model": model,
-            "state": "succeeded"
-        }])
+        let state = agent_task_lifecycle::ProviderExecutionState::Succeeded;
+        vec![agent_task_lifecycle::ProviderExecutionEntry {
+            backend: backend.to_string(),
+            model: Some(model.to_string()),
+            ..agent_task_lifecycle::ProviderExecutionEntry::for_test(
+                "run",
+                "service-task",
+                1,
+                state,
+            )
+        }]
     };
     let mut plan = test_plan();
     plan.tasks[0].executor.model = Some("initial-model".to_string());
@@ -1776,60 +1780,55 @@ fn terminal_executor_matches_the_authoritative_terminal_identity() {
         (
             "durable execution stands in for an absent outcome executor",
             serde_json::json!({}),
-            Some(durable("test", "initial-model")),
+            durable("test", "initial-model"),
             &initial,
             Some(true),
         ),
         (
             "normalized outcome identity",
             normalized.clone(),
-            None,
+            Vec::new(),
             &initial,
             Some(true),
         ),
         (
             "rotated terminal identity, not the initial plan",
             rotated_outcome.clone(),
-            Some(durable("rotated", "terminal-model")),
+            durable("rotated", "terminal-model"),
             &rotated,
             Some(true),
         ),
         (
             "initial plan executor after rotation",
             rotated_outcome.clone(),
-            Some(durable("rotated", "terminal-model")),
+            durable("rotated", "terminal-model"),
             &initial,
             Some(false),
         ),
         (
             "durable execution conflicts with the outcome",
             rotated_outcome,
-            Some(durable("other", "terminal-model")),
+            durable("other", "terminal-model"),
             &initial,
             None,
         ),
         (
             "durable execution conflicts with a normalized outcome",
             normalized,
-            Some(durable("other", "initial-model")),
+            durable("other", "initial-model"),
             &initial,
             None,
         ),
         (
             "no authority at all",
             serde_json::json!({}),
-            None,
+            Vec::new(),
             &initial,
             None,
         ),
     ] {
         assert_eq!(
-            terminal_executor_matches(
-                &aggregate_with_outcome(outcome),
-                &plan,
-                durable.as_ref(),
-                follow_up
-            ),
+            terminal_executor_matches(&aggregate_with_outcome(outcome), &plan, &durable, follow_up),
             expected,
             "{case}"
         );
@@ -2022,15 +2021,15 @@ fn provider_execution_reservation_is_exactly_once_and_terminal() {
             "provider-reservation",
             &task.task_id,
             1,
-            "cancelled",
+            agent_task_lifecycle::ProviderExecutionState::Cancelled,
         )
         .expect("terminal cancellation recorded");
 
         let record = lifecycle_status("provider-reservation").expect("durable record");
         assert_eq!(record.provider_executions_consumed(), 1);
         assert_eq!(
-            record.metadata["provider_executions"][0]["state"],
-            "cancelled"
+            record.provider_executions()[0].state,
+            crate::agent_task_lifecycle::ProviderExecutionState::Cancelled
         );
     });
 }
@@ -2055,9 +2054,7 @@ fn local_reservation_advances_heartbeat_to_execution_start() {
         .expect("reservation acquired");
 
         let record = lifecycle_status("local-heartbeat").expect("durable record");
-        let started_at = record.metadata["provider_executions"][0]["started_at"]
-            .as_str()
-            .expect("running execution start recorded");
+        let started_at = record.provider_executions()[0].started_at.as_str();
         assert_eq!(
             record.updated_at.as_deref(),
             Some(started_at),
@@ -2074,12 +2071,13 @@ fn local_reservation_advances_heartbeat_to_execution_start() {
             "local-heartbeat",
             &task.task_id,
             1,
-            "runtime_output",
+            agent_task_lifecycle::ProviderHeartbeatSource::RuntimeOutput,
         )
         .expect("progress recorded");
         let record = lifecycle_status("local-heartbeat").expect("durable record");
-        let heartbeat = record.metadata["provider_executions"][0]["heartbeat_at"]
-            .as_str()
+        let heartbeat = record.provider_executions()[0]
+            .heartbeat_at
+            .as_deref()
             .expect("provider heartbeat recorded");
         assert_eq!(record.updated_at.as_deref(), Some(heartbeat));
         let progress =
@@ -2438,11 +2436,7 @@ fn submitted_run_admission_denial_never_enters_running_or_spends_budget() {
             record.runner_phase().failure()["phase"],
             "admit_plan_provider_dispatchability"
         );
-        assert!(record
-            .metadata
-            .get("provider_executions")
-            .and_then(Value::as_array)
-            .is_none_or(Vec::is_empty));
+        assert!(record.provider_executions().is_empty());
     });
 }
 
@@ -2465,8 +2459,8 @@ fn service_persists_timed_out_run_record_and_evidence_refs() {
         assert!(record.totals.is_some());
         assert_eq!(record.provider_executions_consumed(), 1);
         assert_eq!(
-            record.metadata["provider_executions"][0]["state"],
-            "timed_out"
+            record.provider_executions()[0].state,
+            crate::agent_task_lifecycle::ProviderExecutionState::TimedOut
         );
         assert_eq!(
             record.provider_runtime()[0].state,
@@ -5445,7 +5439,7 @@ impl AgentTaskExecutorAdapter for LocalBoundaryExecutor {
     ) -> AgentTaskOutcome {
         let record = lifecycle_status(&self.run_id).expect("local provider record");
         *self.observed.lock().expect("provider boundary") =
-            Some(record.metadata["provider_executions"][0]["state"].clone());
+            Some(serde_json::json!(record.provider_executions()[0].state));
         SucceedingExecutor.execute(request, context)
     }
 }

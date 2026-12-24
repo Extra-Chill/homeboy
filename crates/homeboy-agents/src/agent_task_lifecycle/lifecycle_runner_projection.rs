@@ -170,7 +170,9 @@ pub(crate) fn project_terminal_runner_record(
             },
         )?;
     } else {
-        apply_aggregate_to_record(record, &plan, &aggregate);
+        lifecycle_store.prepare_transition(record, |record, write| {
+            apply_aggregate_to_record(record, write, &plan, &aggregate)
+        });
     }
     Ok(true)
 }
