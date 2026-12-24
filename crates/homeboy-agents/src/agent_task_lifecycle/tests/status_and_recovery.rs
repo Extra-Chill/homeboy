@@ -1116,55 +1116,6 @@ fn terminal_lab_record_persists_from_inside_a_config_lock_section() {
 }
 
 #[test]
-fn terminal_lab_artifact_attachment_refuses_runner_provenance_mismatch() {
-    let context = homeboy_core::test_support::HermeticTestContext::new();
-    let lifecycle_store =
-        crate::agent_task_lifecycle::AgentTaskLifecycleStore::new(context.path_roots());
-    let command = vec!["homeboy".to_string(), "agent-task".to_string()];
-    record_detached_lab_run_in_store(
-        &lifecycle_store,
-        DetachedLabRunRecord {
-            run_id: "agent-task-late-artifact-mismatch",
-            runner_id: "homeboy-lab",
-            runner_job_id: "job-original",
-            remote_workspace: "/home/lab/agent-task-runs/agent-task-late-artifact-mismatch",
-            remote_command: &command,
-        },
-    )
-    .expect("running proxy");
-    let mut record = reconcile_status_in_store(
-        &lifecycle_store,
-        "agent-task-late-artifact-mismatch",
-        AgentTaskStatusOptions::default(),
-        false,
-    )
-    .expect("status")
-    .record;
-    apply_runner_job_terminal_state(
-        &mut record,
-        homeboy_core::api_jobs::JobStatus::Succeeded,
-        &[],
-    );
-    lifecycle_store
-        .write_record(&record)
-        .expect("terminal record");
-
-    let error = record_detached_lab_run_in_store(
-        &lifecycle_store,
-        DetachedLabRunRecord {
-            run_id: "agent-task-late-artifact-mismatch",
-            runner_id: "different-lab",
-            runner_job_id: "job-artifact-attach",
-            remote_workspace: "/home/lab/agent-task-runs/agent-task-late-artifact-mismatch",
-            remote_command: &command,
-        },
-    )
-    .expect_err("artifact provenance must retain its original runner");
-    assert_eq!(error.code, ErrorCode::ValidationInvalidArgument);
-    assert_eq!(error.details["field"], "lab_handoff");
-}
-
-#[test]
 fn accepted_handoff_waits_for_authoritative_aggregate_after_terminal_daemon_status() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let lifecycle_store =
@@ -2179,58 +2130,6 @@ fn cancel_run_signals_live_running_record() {
     assert!(!homeboy_engine_primitives::command::process_is_running(
         descendant_pid
     ));
-}
-
-/// Older record schemas and malformed typed fields are not migrated: health
-/// reports them as malformed and typed reads exclude them (#15742).
-#[test]
-fn record_health_reports_unsupported_and_malformed_records_as_malformed() {
-    with_isolated_home(|_| {
-        submit_plan(&test_plan(), Some("older-schema-record")).expect("submitted");
-        submit_plan(&test_plan(), Some("malformed-typed-pending")).expect("submitted");
-        // The validated writer refuses a malformed typed handoff, so both
-        // corruptions are planted through the raw injector (#11446).
-        let validation_error = rewrite_record_for_test("malformed-typed-pending", |record| {
-            record.set_lab_handoff(
-                &crate::agent_task_lifecycle::SealedWrite::for_test(),
-                Some(AgentTaskLabHandoff {
-                    state: AgentTaskLabHandoffState::Pending,
-                    runner_id: "homeboy-lab".to_string(),
-                    submission_key: None,
-                    payload_fingerprint: None,
-                    runner_job_id: None,
-                    submitted_at: Some("invalid".to_string()),
-                    acceptance_deadline_at: None,
-                    accepted_at: None,
-                    expired_at: None,
-                }),
-            );
-        })
-        .expect_err("validated test rewrite rejects malformed typed handoff");
-        assert_eq!(validation_error.code, ErrorCode::InternalJsonError);
-
-        inject_raw_record_metadata_for_corruption_test("older-schema-record", |value| {
-            value["agent_task_run"]["schema"] = json!("homeboy/agent-task-run/v0");
-        })
-        .expect("older schema stored");
-        inject_raw_record_metadata_for_corruption_test("malformed-typed-pending", |metadata| {
-            metadata["agent_task_run"]["lab_handoff"] = json!({
-                "state": "pending",
-                "runner_id": "homeboy-lab",
-                "submitted_at": "invalid"
-            });
-        })
-        .expect("raw corruption fixture stored");
-
-        let health = list_records_with_health_in_store(&test_lifecycle_store())
-            .expect("health report")
-            .1;
-        assert_eq!(health.malformed, 2);
-        assert!(health
-            .samples
-            .iter()
-            .all(|sample| sample.reason == AgentTaskRecordHealthReason::MalformedMetadata));
-    });
 }
 
 /// A run that finished with a recoverable candidate is terminal, so

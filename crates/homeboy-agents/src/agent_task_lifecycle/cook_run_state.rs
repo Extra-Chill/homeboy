@@ -265,9 +265,6 @@ pub(crate) fn classify_liveness(
     if crate::agent_task_lifecycle::detached_cook_admission_is_live(record, now) {
         return AgentTaskLiveness::Active;
     }
-    if record.lab_handoff_validation_error().is_some() {
-        return AgentTaskLiveness::Unreconciled;
-    }
     if durable_queued_retry_is_live(record) {
         return AgentTaskLiveness::Active;
     }

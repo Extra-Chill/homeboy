@@ -893,7 +893,7 @@ fn project_terminal_runner_lifecycle_event_in_store(
     event: &crate::agent_task_lifecycle::agent_task_lifecycle_event::AgentTaskRunPlanLifecycleEvent,
 ) -> Result<()> {
     validate_runner_job_snapshot(record, snapshot)?;
-    validate_terminal_child_identity(record, snapshot, event)?;
+    validate_terminal_child_event_identity(record, event)?;
     let aggregate = projected_runner_aggregate(record, &event.aggregate);
     let projection_plan = aggregate_projection_plan_from_outcomes(&aggregate);
     record.verify_lab_placement_outcome()?;
@@ -1225,7 +1225,7 @@ pub(crate) fn validate_runner_job_snapshot(
 ) -> Result<()> {
     // Build the canonical run/runner/job identity the controller expects, so
     // this validator names the same tuple as every other handoff-identity site
-    // (`validate_terminal_child_identity`, `accepted_lab_runner_handoff_identity`,
+    // (`validate_terminal_child_event_identity`, `accepted_lab_runner_handoff_identity`,
     // …). This is a snapshot-scoped check: only the `runner_job_id` field is
     // compared against the daemon snapshot; the run/runner fields are carried
     // for diagnostics and mismatch descriptions.
@@ -1265,23 +1265,6 @@ pub(crate) fn validate_runner_job_snapshot(
             "runner snapshot job {} does not match controller job {}",
             snapshot.job.id, expected.runner_job_id
         ),
-        Some(record.run_id.clone()),
-        None,
-    ))
-}
-
-fn validate_terminal_child_identity(
-    record: &AgentTaskRunRecord,
-    snapshot: &homeboy_core::api_jobs::RunnerJobLogSnapshot,
-    event: &crate::agent_task_lifecycle::agent_task_lifecycle_event::AgentTaskRunPlanLifecycleEvent,
-) -> Result<()> {
-    validate_terminal_child_event_identity(record, event)?;
-    if snapshot.job.id.to_string() == record.runner_job_id().unwrap_or_default() {
-        return Ok(());
-    }
-    Err(Error::validation_invalid_argument(
-        "runner_lifecycle_identity",
-        "terminal runner child lifecycle event does not match its controller run, persisted run, runner, and job identity",
         Some(record.run_id.clone()),
         None,
     ))

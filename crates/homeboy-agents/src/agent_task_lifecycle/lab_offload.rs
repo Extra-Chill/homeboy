@@ -219,7 +219,6 @@ pub(crate) fn record_lab_offload_phase_with_submission_in_store(
             if super::is_transport_proxy(&record)
                 && record.runner_id() == Some(input.runner_id)
                 && record.runner_job_id().is_none()
-                && record.lab_handoff_validation_error().is_none()
                 && lifecycle_store.read_controller_plan(&record.run_id).is_ok() =>
         {
             record
@@ -586,14 +585,6 @@ pub(crate) fn record_detached_lab_run_with_submission_locked_in_store(
         }
         Err(error) => return Err(error),
     };
-    if let Some(problem) = record.lab_handoff_validation_error() {
-        return Err(Error::validation_invalid_argument(
-            "lab_handoff",
-            problem,
-            Some(record.run_id.clone()),
-            None,
-        ));
-    }
     // The accepted handoff is the controller-side attachment authority. Capture
     // the exact durable run binding here so later attachment writes cannot be
     // authorized by a substituted workspace claim. The claim ledger is a
@@ -836,14 +827,6 @@ fn record_lab_offload_proxy_in_store(
         }
         Err(error) => return Err(error),
     };
-    if let Some(problem) = record.lab_handoff_validation_error() {
-        return Err(Error::validation_invalid_argument(
-            "lab_handoff",
-            problem,
-            Some(record.run_id.clone()),
-            None,
-        ));
-    }
     if let Some(accepted) = record
         .lab_handoff()
         .filter(|_| CookRunState::accepted_lab_handoff(&record))
