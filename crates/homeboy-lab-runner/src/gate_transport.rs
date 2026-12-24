@@ -572,8 +572,9 @@ fn gate_test_secret_env_names(
     cwd: &Path,
     gate_argv: &[String],
 ) -> Vec<String> {
-    homeboy_agents::agent_task_gate::gate_test_secret_env_names(
-        admitted_component_id,
+    use homeboy_agents::agent_task_gate::{gate_test_secret_env_names, resolve_gate_component};
+    gate_test_secret_env_names(
+        resolve_gate_component(admitted_component_id, cwd).as_ref(),
         cwd,
         [gate_argv],
     )

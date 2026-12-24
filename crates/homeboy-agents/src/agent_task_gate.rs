@@ -2387,6 +2387,7 @@ mod extension_sources;
 use extension_sources::*;
 
 mod environment;
+pub use environment::resolve_gate_component;
 use environment::*;
 
 mod gate_secret_env;

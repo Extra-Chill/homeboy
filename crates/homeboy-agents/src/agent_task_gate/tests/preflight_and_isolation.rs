@@ -329,7 +329,10 @@ exit 2
     let mut selected = selected_gate_environment(&gates.gate_environment, None)
         .expect("isolated gate environment");
     selected
-        .configure_linked_extensions(workspace.path())
+        .configure_linked_extensions(
+            resolve_gate_component(Some("probe-root"), workspace.path()).as_ref(),
+            workspace.path(),
+        )
         .unwrap();
     assert_eq!(selected.report.linked_extensions.len(), 1);
     assert_eq!(selected.report.linked_extensions[0].id, "probe-ext");
