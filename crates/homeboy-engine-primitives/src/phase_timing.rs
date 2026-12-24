@@ -27,21 +27,7 @@ pub use super::resource_usage::ResourceUsage;
 /// Generic run phase vocabulary. Domain sub-phases are namespaced under their
 /// owner, e.g. `stage.transfer` or `gate.cargo-test`.
 pub const PHASE_ADMIT: &str = "admit";
-pub const PHASE_RESOLVE: &str = "resolve";
 pub const PHASE_STAGE: &str = "stage";
-pub const PHASE_PROVIDER: &str = "provider";
-pub const PHASE_GATE: &str = "gate";
-pub const PHASE_PROMOTE: &str = "promote";
-pub const PHASE_PUBLISH: &str = "publish";
-pub const GENERIC_PHASES: [&str; 7] = [
-    PHASE_ADMIT,
-    PHASE_RESOLVE,
-    PHASE_STAGE,
-    PHASE_PROVIDER,
-    PHASE_GATE,
-    PHASE_PROMOTE,
-    PHASE_PUBLISH,
-];
 
 /// Run event kind carrying a [`PhaseTimingReport`] in a run's durable ledger.
 pub const PHASE_SPANS_EVENT_KIND: &str = "run.phase_spans";

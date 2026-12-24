@@ -771,12 +771,6 @@ pub enum ControlPlaneAction {
     Reconcile,
 }
 
-impl ControlPlaneAction {
-    pub const fn is_mutating(self) -> bool {
-        true
-    }
-}
-
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ControlPlaneActionConfirmation {

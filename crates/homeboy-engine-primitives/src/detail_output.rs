@@ -2,8 +2,6 @@
 
 use serde::Serialize;
 
-pub const DEFAULT_DETAIL_ITEM_LIMIT: usize = 100;
-
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 pub struct DetailOutputMetadata {
     pub items_seen: usize,

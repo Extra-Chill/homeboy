@@ -391,14 +391,6 @@ fn run_single_changed_since(
     Ok((BuildResult::Single(Box::new(output)), exit_code))
 }
 
-/// Build a single component with an overridden local_path.
-///
-/// Use this for workspace clones, temporary checkouts, or CI builds
-/// where the source lives somewhere other than the configured `local_path`.
-pub fn run_with_path(component_id: &str, path: &str) -> Result<(BuildResult, i32)> {
-    run_with_path_changed_since(component_id, path, None)
-}
-
 pub fn run_with_path_changed_since(
     component_id: &str,
     path: &str,

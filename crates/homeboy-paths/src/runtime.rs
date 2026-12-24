@@ -147,18 +147,6 @@ pub fn runner_controller_session_file(id: &str, controller_id: &str) -> Result<P
     ))
 }
 
-/// Managed service tunnel runtime state directory (~/.local/share/homeboy/service-tunnels/{id}/).
-pub fn service_tunnel_runtime_dir(id: &str) -> Result<PathBuf> {
-    Ok(homeboy_data()?
-        .join("service-tunnels")
-        .join(sanitize_path_segment(id)))
-}
-
-/// Managed service tunnel runtime state file.
-pub fn service_tunnel_runtime_state_file(id: &str) -> Result<PathBuf> {
-    Ok(service_tunnel_runtime_dir(id)?.join("state.json"))
-}
-
 /// Preview ingress route declarations (~/.config/homeboy/preview-ingress/routes/).
 pub fn preview_ingress_routes_dir() -> Result<PathBuf> {
     Ok(homeboy()?.join("preview-ingress").join("routes"))

@@ -188,13 +188,6 @@ pub fn git_exclude_pathspecs(excludes: &[String]) -> Vec<String> {
     pathspecs
 }
 
-pub fn declared_sync_excludes_for_path(path: &Path) -> Vec<String> {
-    let mut excludes = Vec::new();
-    append_unique(&mut excludes, component_extension_sync_excludes(path));
-    append_unique(&mut excludes, gitignore_sync_excludes(path));
-    excludes
-}
-
 fn component_extension_sync_excludes(path: &Path) -> Vec<String> {
     let Ok(path) = fs::canonicalize(path) else {
         return Vec::new();

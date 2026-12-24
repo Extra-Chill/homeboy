@@ -426,10 +426,6 @@ impl Component {
         self.deploy_config().deploy_strategy
     }
 
-    pub fn git_deploy_config(&self) -> Option<&GitDeployConfig> {
-        self.deploy_config().git_deploy
-    }
-
     pub fn remote_url(&self) -> Option<&str> {
         self.deploy_config().remote_url
     }

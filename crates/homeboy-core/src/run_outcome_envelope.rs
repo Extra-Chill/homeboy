@@ -4,7 +4,6 @@ use serde_json::Value;
 use crate::artifact_ref::{artifact_uri, ArtifactRef, EvidenceRef, ARTIFACT_REF_SCHEMA};
 use crate::lab_contract::JobArtifactMetadata;
 use crate::runner_execution_envelope::RunnerExecutionRecord;
-use homeboy_runner_contract::RunnerArtifactRef;
 
 pub const RUN_OUTCOME_ENVELOPE_SCHEMA: &str = "homeboy/run-outcome-envelope/v1";
 pub const RUN_OUTCOME_ENVELOPE_FILE: &str = "run-outcome-envelope.json";
@@ -91,16 +90,6 @@ impl RunOutcomeEnvelope {
         }
     }
 
-    pub fn add_runner_artifact_refs(
-        &mut self,
-        run_id: &str,
-        artifacts: impl IntoIterator<Item = RunnerArtifactRef>,
-    ) {
-        for artifact in artifacts {
-            self.push_artifact_ref(runner_artifact_ref(run_id, artifact));
-        }
-    }
-
     pub fn add_runner_execution_artifact_refs(
         &mut self,
         run_id: &str,
@@ -109,24 +98,6 @@ impl RunOutcomeEnvelope {
         for artifact in artifacts {
             self.push_artifact_ref(runner_execution_artifact_ref(run_id, artifact));
         }
-    }
-
-    /// Record a runner handoff. Takes the already-extracted primitive fields
-    /// (rather than the runner-owned `LabRunnerHandoff` type) so this core envelope
-    /// does not depend on runner.
-    pub fn add_handoff(
-        &mut self,
-        runner_id: String,
-        transport: String,
-        lifecycle_owner: String,
-        job_id: Option<String>,
-    ) {
-        self.handoffs.push(RunOutcomeHandoffRef {
-            runner_id,
-            transport,
-            lifecycle_owner,
-            job_id,
-        });
     }
 
     /// Inspection view: everything except the opaque `result` payload, which is
@@ -185,18 +156,6 @@ fn job_artifact_metadata_ref(run_id: &str, artifact: JobArtifactMetadata) -> Art
             semantic_key: metadata_string(metadata, "semantic_key")
                 .or_else(|| metadata_string(metadata, "semanticKey")),
         },
-    )
-}
-
-fn runner_artifact_ref(run_id: &str, artifact: RunnerArtifactRef) -> ArtifactRef {
-    project_artifact_ref(
-        run_id,
-        ArtifactProjection::from_named(
-            artifact.artifact_id,
-            artifact.name,
-            artifact.path,
-            artifact.url,
-        ),
     )
 }
 
@@ -391,19 +350,6 @@ mod tests {
             "run-1",
             job_artifact("job-camel", Some(json!({ "semanticKey": "camel" }))),
         );
-        let runner = runner_artifact_ref(
-            "run-1",
-            RunnerArtifactRef {
-                artifact_id: "runner".to_string(),
-                name: Some("runner-name".to_string()),
-                path: Some("artifacts/runner.json".to_string()),
-                url: None,
-                mime: None,
-                size_bytes: None,
-                sha256: None,
-                transport: None,
-            },
-        );
         let execution = runner_execution_artifact_ref(
             "run-1",
             JobArtifactMetadata {
@@ -416,12 +362,11 @@ mod tests {
         );
 
         assert_eq!(
-            serde_json::to_string(&vec![job_snake, job_camel, runner, execution])
+            serde_json::to_string(&vec![job_snake, job_camel, execution])
                 .expect("artifact projection json"),
             concat!(
                 r#"[{"schema":"homeboy/artifact-ref/v1","id":"job-snake","run_id":"run-1","kind":"report","type":"reference","path":"homeboy://run/run-1/artifact/job-snake","role":"summary","semantic_key":"snake-wins"},"#,
                 r#"{"schema":"homeboy/artifact-ref/v1","id":"job-camel","run_id":"run-1","kind":"artifact","type":"reference","path":"homeboy://run/run-1/artifact/job-camel","semantic_key":"camel"},"#,
-                r#"{"schema":"homeboy/artifact-ref/v1","id":"runner","run_id":"run-1","kind":"runner-name","type":"file","path":"artifacts/runner.json","semantic_key":"runner-name"},"#,
                 r#"{"schema":"homeboy/artifact-ref/v1","id":"execution","run_id":"run-1","kind":"artifact","type":"file","path":"homeboy://run/run-1/artifact/execution","url":"https://example.test/execution.json"}]"#,
             )
         );

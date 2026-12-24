@@ -558,17 +558,3 @@ pub(super) fn incomplete_no_candidate_reason(
         .filter(|reason| !reason.is_empty())
         .map(str::to_string)
 }
-
-/// Read the first durable outcome diagnostic for a failed attempt. Batch
-/// coordinators use this bounded projection when a Cook report only retains
-/// generic failure context; expanded evidence remains attached to the run.
-pub fn attempt_primary_failure_diagnostic(run_id: &str) -> Option<Value> {
-    let aggregate = agent_task_lifecycle::read_attempt_aggregate(run_id).ok()?;
-    aggregate
-        .outcomes
-        .iter()
-        .filter(|outcome| outcome.status == crate::agent_task::AgentTaskOutcomeStatus::Failed)
-        .flat_map(|outcome| &outcome.diagnostics)
-        .next()
-        .and_then(|diagnostic| serde_json::to_value(diagnostic).ok())
-}

@@ -18,10 +18,8 @@ impl TemplateVars {
     pub const TARGET_PARENT_DIR: &'static str = "targetParentDir";
     pub const TARGET_ADJACENT_TEMP_PATTERN: &'static str = "targetAdjacentTempPattern";
     pub const DB_HOST: &'static str = "db_host";
-    pub const DB_PORT: &'static str = "db_port";
     pub const DB_NAME: &'static str = "db_name";
     pub const DB_USER: &'static str = "db_user";
-    pub const DB_PASSWORD: &'static str = "db_password";
     pub const EXTENSION_PATH: &'static str = "extension_path";
     pub const COMPONENT_ID: &'static str = "component_id";
     pub const INSTALL_DIR: &'static str = "install_dir";

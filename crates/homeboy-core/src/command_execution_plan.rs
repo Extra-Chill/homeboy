@@ -45,21 +45,12 @@ impl CommandOutputContract {
             includes_plan: false,
         }
     }
-
-    pub const fn structured_json_with_execution_plan() -> Self {
-        Self {
-            format: CommandOutputFormat::StructuredJson,
-            includes_execution: true,
-            includes_plan: true,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CommandOutputFormat {
     Inherit,
-    StructuredJson,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]

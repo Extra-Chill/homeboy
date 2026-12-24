@@ -341,14 +341,6 @@ pub use workspace::register_workspace_snapshot_provider;
 pub(crate) use workspace::verify_lab_workspace_from_env;
 pub use workspace::{estimate_cook_materialization, CookMaterializationEstimate};
 
-/// Compute the same controller workspace identity used by Lab snapshot
-/// materialization before a detached command is admitted.
-pub fn controller_workspace_materialization_identity(
-    path: &std::path::Path,
-) -> homeboy_core::error::Result<String> {
-    workspace::snapshot_identity(path, &[], &[])
-}
-
 /// The generic Lab replay contract is an artifact digest, not a mutable
 /// controller-workspace observation. Callers which only have the historical
 /// `snapshot:` identity must recover through a fresh run.

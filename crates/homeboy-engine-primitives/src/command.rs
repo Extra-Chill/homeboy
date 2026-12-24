@@ -556,23 +556,6 @@ pub fn process_is_running(pid: u32) -> bool {
     }
 }
 
-/// Whether a PID names an exited process its parent has not reaped yet.
-///
-/// [`process_is_running`] already treats such a zombie as exited. Lifecycle
-/// observation reports it separately so an operator can tell "dead" from
-/// "dead, but still in the process table" (#15557). Always `false` off Linux.
-pub fn process_is_zombie(pid: u32) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        pid <= i32::MAX as u32 && linux_process_state(pid) == Some('Z')
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = pid;
-        false
-    }
-}
-
 #[cfg(target_os = "linux")]
 fn linux_process_state(pid: u32) -> Option<char> {
     linux_process_stat(pid).map(|stat| stat.state)
@@ -1443,17 +1426,6 @@ pub fn succeeded_in(dir: &str, program: &str, args: &[&str]) -> bool {
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
-}
-
-pub fn require_success(success: bool, stderr: &str, operation: &str) -> Result<()> {
-    if success {
-        Ok(())
-    } else {
-        Err(Error::internal_io(
-            format!("{}_FAILED: {}", operation, stderr),
-            Some(operation.to_string()),
-        ))
-    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

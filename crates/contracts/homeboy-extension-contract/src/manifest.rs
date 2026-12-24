@@ -284,10 +284,6 @@ impl ExtensionManifest {
         Ok(())
     }
 
-    pub fn has_cli(&self) -> bool {
-        self.cli.is_some()
-    }
-
     /// Setting keys this extension declares it understands.
     ///
     /// Used to validate `--setting` / `--setting-json` overrides before a
@@ -482,11 +478,6 @@ impl ExtensionManifest {
             .as_ref()
             .map(|p| p.discovery_markers.as_slice())
             .unwrap_or(&[])
-    }
-
-    /// Check if this extension handles a given file extension.
-    pub fn handles_file_extension(&self, ext: &str) -> bool {
-        self.provided_file_extensions().iter().any(|e| e == ext)
     }
 
     /// Get the format script path (relative to extension dir), if configured.

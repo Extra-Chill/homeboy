@@ -104,10 +104,8 @@ Available in most template contexts:
 | `{{format}}` | Output format |
 | `{{targetDir}}` | Target directory |
 | `{{db_host}}` | Database host |
-| `{{db_port}}` | Database port |
 | `{{db_name}}` | Database name |
 | `{{db_user}}` | Database user |
-| `{{db_password}}` | Database password |
 
 ## Syntax Notes
 

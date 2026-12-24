@@ -69,43 +69,6 @@ pub(crate) fn project_cook_alias_adoption_in_store(
     }
 }
 
-pub fn start_candidate_adoption_with_rerun_policy(
-    run_id: &str,
-    candidate_sha: &str,
-    ai_model: &str,
-    active_gate: &str,
-    rerun_completed_gates: bool,
-) -> Result<AgentTaskRunRecord> {
-    start_candidate_adoption_with_policy(
-        run_id,
-        candidate_sha,
-        ai_model,
-        active_gate,
-        rerun_completed_gates,
-        false,
-    )
-}
-
-pub(crate) fn start_candidate_adoption_with_policy(
-    run_id: &str,
-    candidate_sha: &str,
-    ai_model: &str,
-    active_gate: &str,
-    rerun_completed_gates: bool,
-    replace_interrupted: bool,
-) -> Result<AgentTaskRunRecord> {
-    let lifecycle_store = AgentTaskLifecycleStore::from_environment()?;
-    start_candidate_adoption_with_policy_in_store(
-        &lifecycle_store,
-        run_id,
-        candidate_sha,
-        ai_model,
-        active_gate,
-        rerun_completed_gates,
-        replace_interrupted,
-    )
-}
-
 pub fn start_candidate_adoption_with_policy_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     run_id: &str,

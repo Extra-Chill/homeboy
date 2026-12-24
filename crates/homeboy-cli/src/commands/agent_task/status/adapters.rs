@@ -333,8 +333,6 @@ pub(super) fn watch_status_output(
         OutputBudget {
             max_items: STATUS_WATCH_CHANGE_LIMIT,
             max_bytes: STATUS_WATCH_CHANGE_BYTE_LIMIT,
-            max_events: None,
-            max_seconds: None,
         },
         continuation.clone(),
         format!(

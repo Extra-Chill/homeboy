@@ -114,27 +114,6 @@ impl ResolveOptions {
         }
     }
 
-    /// Create options for a command that needs an extension capability AND
-    /// typed-JSON setting overrides. Mirrors `with_capability` but accepts
-    /// the JSON overrides too.
-    pub fn with_capability_and_json(
-        component_id: &str,
-        path_override: Option<String>,
-        capability: ExtensionCapability,
-        settings: Vec<(String, String)>,
-        settings_json: Vec<(String, serde_json::Value)>,
-    ) -> Self {
-        Self {
-            component_id: Some(component_id.to_string()),
-            path_override,
-            capability: Some(capability),
-            settings_overrides: settings,
-            settings_profile_json_overrides: Vec::new(),
-            settings_json_overrides: settings_json,
-            extension_overrides: Vec::new(),
-        }
-    }
-
     /// Create options for a command that only needs source path resolution (no extension).
     pub fn source_only(component_id: &str, path_override: Option<String>) -> Self {
         Self {
@@ -497,47 +476,6 @@ impl ExecutionContext {
     /// Returns the source path as a string reference.
     pub fn working_dir(&self) -> &str {
         self.source_path.to_str().unwrap_or(".")
-    }
-
-    /// Emit a structured debug summary to stderr.
-    ///
-    /// Useful for diagnosing resolution issues — shows every resolved value
-    /// so operators can see exactly what the command will use.
-    pub fn log_debug(&self) {
-        crate::log_status!("context", "component_id: {}", self.component_id);
-        crate::log_status!("context", "source_path: {}", self.source_path.display());
-        crate::log_status!(
-            "context",
-            "git_root: {}",
-            self.git_root
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "(none)".to_string())
-        );
-        crate::log_status!(
-            "context",
-            "extension_id: {}",
-            self.extension_id.as_deref().unwrap_or("(none)")
-        );
-        crate::log_status!(
-            "context",
-            "extension_path: {}",
-            self.extension_path
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "(none)".to_string())
-        );
-        if !self.settings.is_empty() {
-            crate::log_status!(
-                "context",
-                "settings: {}",
-                self.settings
-                    .iter()
-                    .map(|(k, v)| format!("{}={}", k, v))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-        }
     }
 }
 

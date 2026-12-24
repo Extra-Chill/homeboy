@@ -1057,23 +1057,6 @@ fn cook_continuation_failed_with(
 }
 
 // ---------------------------------------------------------------------------
-// Batch / wave terminal (W3-5)
-// ---------------------------------------------------------------------------
-
-/// Whole-portfolio counts a fanout supervisor computes but a plain cook batch
-/// report does not carry.
-///
-/// `blocked` is the number the operator actually asks about — a child held on
-/// a dependency is neither green nor broken, and reporting it as a failure is
-/// the reason "10 unrelated cook messages" was never a usable wave summary.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct BatchPortfolioCounts {
-    pub ready: usize,
-    pub blocked: usize,
-    pub merged: usize,
-}
-
-// ---------------------------------------------------------------------------
 // Daemon reconcile (W3-10)
 // ---------------------------------------------------------------------------
 

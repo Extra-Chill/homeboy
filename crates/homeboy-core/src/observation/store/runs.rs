@@ -630,11 +630,6 @@ impl ObservationStore {
         self.readonly
     }
 
-    /// Whether this store was opened against injected roots.
-    pub fn is_rooted(&self) -> bool {
-        self.roots.is_some()
-    }
-
     /// The exact SQLite database file backing this store.
     ///
     /// Always the truth for this handle and never an ambient re-resolution, so
@@ -2440,38 +2435,6 @@ impl ObservationStore {
         }
     }
 
-    /// Discard a run whose observation could not be completed. Terminal runs
-    /// are deliberately preserved for retention instead.
-    pub fn discard_running_run(&self, run_id: &str) -> Result<bool> {
-        validate_required("run_id", run_id)?;
-        let tx = self
-            .connection
-            .unchecked_transaction()
-            .map_err(sqlite_error("begin running run rollback"))?;
-        let running: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM runs WHERE id = ?1 AND status = 'running')",
-                [run_id],
-                |row| row.get(0),
-            )
-            .map_err(sqlite_error("read running run rollback eligibility"))?;
-        if !running {
-            return Ok(false);
-        }
-        for table in RUN_OWNED_CHILD_TABLES {
-            tx.execute(&format!("DELETE FROM {table} WHERE run_id = ?1"), [run_id])
-                .map_err(sqlite_error(format!("delete running run {table}")))?;
-        }
-        tx.execute(
-            "DELETE FROM runs WHERE id = ?1 AND status = 'running'",
-            [run_id],
-        )
-        .map_err(sqlite_error("delete running run"))?;
-        tx.commit()
-            .map_err(sqlite_error("commit running run rollback"))?;
-        Ok(true)
-    }
-
     pub fn list_runs_started_since(&self, started_at: &str) -> Result<Vec<RunRecord>> {
         validate_required("started_at", started_at)?;
         let mut statement = self
@@ -2696,22 +2659,6 @@ impl ObservationStore {
     ) -> Result<()> {
         validate_required("mission_id", mission_id)?;
         self.upsert_imported_run_with_terminal_guard(run, preserve_terminal, Some(mission_id), None)
-    }
-
-    pub fn upsert_imported_run_with_mission_and_resource_projection(
-        &self,
-        run: &RunRecord,
-        mission_id: &str,
-        projection: &ControlPlaneResourceProjection,
-        preserve_terminal: bool,
-    ) -> Result<()> {
-        validate_required("mission_id", mission_id)?;
-        self.upsert_imported_run_with_terminal_guard(
-            run,
-            preserve_terminal,
-            Some(mission_id),
-            Some(projection),
-        )
     }
 
     /// Atomically replace a run projection and its domain-neutral action
