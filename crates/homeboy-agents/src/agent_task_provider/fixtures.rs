@@ -51,12 +51,6 @@ pub(super) fn run_fixture_provider(
             .expect("release fixture provider");
         assert_eq!(release, [1], "fixture provider release token");
     }
-    if let Some(delay_ms) = std::env::var("HOMEBOY_FIXTURE_PROVIDER_DELAY_MS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-    {
-        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-    }
     let mode = request
         .executor
         .config
