@@ -464,9 +464,8 @@ fn queued_cook_placement_update_preserves_binding_identity_and_refuses_execution
     );
 
     store
-        .mutate_record(cook_id, |record| {
-            record.metadata["provider_executions"] = json!([{ "state": "running" }]);
-            true
+        .rewrite_record_for_test(cook_id, |record| {
+            record.set_provider_execution_for_test(ProviderExecutionState::Running);
         })
         .expect("record execution ownership");
     assert!(
@@ -1044,12 +1043,16 @@ fn retry_lineage_does_not_require_force_after_continuation_only_cook_successors(
             |_| Ok(json!({})),
         )
     };
-    let fail = |run_id: &str, provider_executions: usize| {
+    let fail = |run_id: &str, provider_executions: u32| {
         lifecycle_store
             .rewrite_record_for_test(run_id, |record| {
                 record.set_cook_id_for_test("cook-without-recipe");
-                record.metadata["provider_executions"] =
-                    json!(vec![json!({ "state": "succeeded" }); provider_executions]);
+                *record.provider_executions_for_test() = (1..=provider_executions)
+                    .map(|attempt| {
+                        let state = ProviderExecutionState::Succeeded;
+                        ProviderExecutionEntry::for_test(run_id, "task", attempt, state)
+                    })
+                    .collect();
                 set_run_state(record, RunExecutionState::Failed);
                 true
             })
@@ -2033,17 +2036,8 @@ fn run_outcome_siblings_record_placement_and_acceptance() {
         // prior slice already rooted; what this test needs is the durable shape
         // it leaves behind, so the binding recorder has something to find.
         lifecycle_store
-            .mutate_record(run_id, |record| {
-                record.ensure_metadata_object().insert(
-                    "provider_executions".to_string(),
-                    json!([{
-                        "key": "task-a:1",
-                        "task_id": "task-a",
-                        "attempt": 1,
-                        "state": "running",
-                    }]),
-                );
-                true
+            .rewrite_record_for_test(run_id, |record| {
+                record.set_provider_execution_for_test(ProviderExecutionState::Running);
             })
             .expect("seed a reserved provider execution");
         record_cook_controller_failure_in_store(
@@ -2435,15 +2429,10 @@ fn local_cook_logs_surface_running_provider_execution_before_aggregate() {
             lifecycle_store.roots().data(),
         );
         rewrite_record_for_test(run_id, |record| {
-            record.metadata["provider_executions"] = serde_json::json!([{
-                "key": "task:1",
-                "task_id": "task",
-                "attempt": 1,
-                "backend": "pi",
-                "model": "openai/gpt-5.6-sol",
-                "state": "running",
-                "started_at": "2026-07-24T00:00:00Z"
-            }]);
+            record.set_provider_execution_for_test(ProviderExecutionState::Running);
+            let execution = &mut record.provider_executions_for_test()[0];
+            execution.backend = "pi".to_string();
+            execution.model = Some("openai/gpt-5.6-sol".to_string());
         })
     })
     .expect("running provider execution recorded");
@@ -2462,10 +2451,10 @@ fn local_cook_logs_surface_running_provider_execution_before_aggregate() {
         "logs must surface the running provider execution, got: {messages:?}"
     );
     let record = lifecycle_store.read_record(run_id).expect("record");
-    assert_eq!(record.metadata["provider_executions"][0]["backend"], "pi");
+    assert_eq!(record.provider_executions()[0].backend, "pi");
     assert_eq!(
-        record.metadata["provider_executions"][0]["model"],
-        "openai/gpt-5.6-sol"
+        record.provider_executions()[0].model.as_deref(),
+        Some("openai/gpt-5.6-sol")
     );
 }
 
@@ -2492,9 +2481,10 @@ fn cancelled_local_provider_retains_runtime_evidence_in_terminal_logs() {
             run_id,
             &plan.tasks[0].task_id,
             1,
-            Some(format!("file://{}", stdout.display())),
-            None,
-            None,
+            ProviderRuntimeEvidence {
+                stdout: Some(format!("file://{}", stdout.display())),
+                ..Default::default()
+            },
         )
         .expect("runtime evidence recorded before cancellation");
 
@@ -2518,8 +2508,10 @@ fn cancelled_local_provider_retains_runtime_evidence_in_terminal_logs() {
             "terminal logs carry the cancelled provider execution"
         );
         let record = lifecycle_store.read_record(run_id).expect("record");
-        let stdout_uri = record.metadata["provider_executions"][0]["runtime_evidence"]["stdout"]
-            .as_str()
+        let stdout_uri = record.provider_executions()[0]
+            .runtime_evidence
+            .as_ref()
+            .and_then(|evidence| evidence.stdout.as_deref())
             .expect("durable stdout evidence");
         assert_eq!(stdout_uri, format!("file://{}", stdout.display()));
         assert_eq!(
@@ -2535,7 +2527,7 @@ fn cancelled_local_provider_retains_runtime_evidence_in_terminal_logs() {
 /// execution the reservation and terminalization wrote, so answering it from an
 /// ambient home would report on a boundary this test never opened.
 #[test]
-fn terminal_provider_execution_is_inactive_while_cleanup_timing_remains_durable() {
+fn a_terminal_provider_execution_is_inactive() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let lifecycle_store =
         crate::agent_task_lifecycle::AgentTaskLifecycleStore::new(context.path_roots());
@@ -2558,17 +2550,9 @@ fn terminal_provider_execution_is_inactive_while_cleanup_timing_remains_durable(
         run_id,
         &plan.tasks[0].task_id,
         1,
-        "failed",
+        ProviderExecutionState::Failed,
     )
     .expect("policy-denied provider terminalized");
-    record_provider_execution_cleanup_elapsed_in_store(
-        &lifecycle_store,
-        run_id,
-        &plan.tasks[0].task_id,
-        1,
-        17,
-    )
-    .expect("cleanup timing recorded");
 
     assert!(
         !has_active_provider_execution_in_store(&lifecycle_store, run_id)
@@ -2583,11 +2567,9 @@ fn terminal_provider_execution_is_inactive_while_cleanup_timing_remains_durable(
     )
     .expect("durable record")
     .record;
-    let execution = &record.metadata["provider_executions"][0];
-    assert_eq!(execution["state"], "failed");
-    assert!(execution["finished_at"].is_string());
-    assert_eq!(execution["post_provider_cleanup_elapsed_ms"], 17);
-    assert!(execution["post_provider_cleanup_finished_at"].is_string());
+    let execution = &record.provider_executions()[0];
+    assert_eq!(execution.state, ProviderExecutionState::Failed);
+    assert!(execution.finished_at.is_some());
 }
 
 /// Rooted in an explicit store rather than a mutated process environment

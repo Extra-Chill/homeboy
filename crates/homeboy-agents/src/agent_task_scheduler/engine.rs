@@ -7,6 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::agent_task::AgentTaskProviderReadinessExhaustion;
+use crate::agent_task_lifecycle::ProviderExecutionState;
 use crate::agent_task_service::DerivedCookBaselineCapability;
 
 use super::scheduling::UsageCapSkip;
@@ -1192,7 +1193,6 @@ impl AgentTaskScheduler {
                             attempt,
                             outcome,
                             scratch,
-                            completed_at: Instant::now(),
                         })));
                     })
                 });
@@ -1246,7 +1246,6 @@ impl AgentTaskScheduler {
                         let _ = join_handle.join();
                     }
                     let mut outcome = result.outcome;
-                    let provider_completed_at = result.completed_at;
                     attach_candidate_adoption_provenance(
                         &mut outcome,
                         running_task.adoption.as_ref(),
@@ -1259,15 +1258,17 @@ impl AgentTaskScheduler {
                     if let Some(run_id) = running_task.run_id.as_deref() {
                         let terminal_state = match outcome.status {
                             AgentTaskOutcomeStatus::Succeeded | AgentTaskOutcomeStatus::NoOp => {
-                                "succeeded"
+                                ProviderExecutionState::Succeeded
                             }
-                            AgentTaskOutcomeStatus::Cancelled => "cancelled",
-                            AgentTaskOutcomeStatus::Timeout => "timed_out",
-                            AgentTaskOutcomeStatus::CandidateRecoverable => "candidate_recoverable",
+                            AgentTaskOutcomeStatus::Cancelled => ProviderExecutionState::Cancelled,
+                            AgentTaskOutcomeStatus::Timeout => ProviderExecutionState::TimedOut,
+                            AgentTaskOutcomeStatus::CandidateRecoverable => {
+                                ProviderExecutionState::CandidateRecoverable
+                            }
                             _ if AgentTaskScheduleSupport::cargo_admission_refused(&outcome) => {
-                                "admission_refused"
+                                ProviderExecutionState::AdmissionRefused
                             }
-                            _ => "failed",
+                            _ => ProviderExecutionState::Failed,
                         };
                         let terminal = self.durable_lifecycle_store().and_then(|store| {
                             // Persist before retry/rotation can discard this outcome.
@@ -1807,16 +1808,6 @@ impl AgentTaskScheduler {
                         },
                         &outcome,
                     );
-                    if let Some(run_id) = running_task.run_id.as_deref() {
-                        let _ = self.durable_lifecycle_store().and_then(|store| {
-                            store.record_provider_execution_cleanup_elapsed(
-                                run_id,
-                                &outcome.task_id,
-                                result.attempt,
-                                provider_completed_at.elapsed().as_millis() as u64,
-                            )
-                        });
-                    }
                     record_completed_outcome(&mut completed_by_task, &mut outcomes, outcome);
                     if candidate_completion == AgentTaskCandidateCompletionPolicy::FirstGreen
                         && outcomes.last().is_some_and(|outcome| {
@@ -2128,8 +2119,6 @@ struct TaskResult {
     attempt: u32,
     outcome: AgentTaskOutcome,
     scratch: crate::controller_scratch::ControllerScratchAllocation,
-    /// Captured by the provider worker before controller-owned artifact work.
-    completed_at: Instant,
 }
 
 pub(super) fn artifact_root_for_running(running: &RunningTask) -> Result<PathBuf, HarvestError> {

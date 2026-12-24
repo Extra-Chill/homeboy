@@ -139,6 +139,10 @@ pub(crate) fn reject_retired_run_workspace_evidence(
             ],
         )?;
     }
+    // So does the ledger of provider executions.
+    if !record.has_provider_execution_ledger() {
+        reject_retired_workspace_evidence(&record.metadata, run_id, &["provider_executions"])?;
+    }
     Ok(())
 }
 

@@ -11,6 +11,7 @@ use crate::agent_task::WorkspaceEvidence;
 use crate::agent_task_executor_evidence::{
     classify_structured_runtime_failure, link_latest_executor_evidence,
 };
+use crate::agent_task_lifecycle::{ProviderHeartbeatSource, ProviderRuntimeEvidence};
 use crate::agent_task_process_containment::{
     contained_group_recovery_commands, AgentTaskProcessContainment, AgentTaskProcessSupervisor,
 };
@@ -1357,19 +1358,21 @@ pub(super) fn run_materialized_provider_command_once(
             run_id,
             &request.request.task_id,
             attempt,
-            stdout_runtime_capture
-                .as_ref()
-                .map(|capture| capture.uri.clone()),
-            stderr_runtime_capture
-                .as_ref()
-                .map(|capture| capture.uri.clone()),
-            Some(format!(
-                "file://{}",
-                request
-                    .artifacts_path
-                    .join("provider-progress.jsonl")
-                    .display()
-            )),
+            ProviderRuntimeEvidence {
+                stdout: stdout_runtime_capture
+                    .as_ref()
+                    .map(|capture| capture.uri.clone()),
+                stderr: stderr_runtime_capture
+                    .as_ref()
+                    .map(|capture| capture.uri.clone()),
+                structured_progress: Some(format!(
+                    "file://{}",
+                    request
+                        .artifacts_path
+                        .join("provider-progress.jsonl")
+                        .display()
+                )),
+            },
         );
     }
     let stdout_reader = child.take_stdout().map(|stdout| {
@@ -1473,7 +1476,7 @@ pub(super) fn run_materialized_provider_command_once(
                 }
                 let mut progressed = output_progress_ms > observed_output_progress_ms;
                 observed_output_progress_ms = output_progress_ms;
-                let mut progress_source = "runtime_output";
+                let mut progress_source = ProviderHeartbeatSource::RuntimeOutput;
                 // Liveness is judged at this pass's observation instant, never
                 // after the samples below: on macOS each one forks `ps` and the
                 // workspace sample forks `git` twice, and charging that monitor
@@ -1510,7 +1513,7 @@ pub(super) fn run_materialized_provider_command_once(
                         )
                     {
                         progressed = true;
-                        progress_source = "descendant_activity";
+                        progress_source = ProviderHeartbeatSource::DescendantActivity;
                         descendant_activity_events = descendant_activity_events.saturating_add(1);
                     }
                     descendant_activity = current_activity;
@@ -1524,7 +1527,7 @@ pub(super) fn run_materialized_provider_command_once(
                         live_activity.observe_workspace(current_workspace_progress.files_changed, advanced);
                         if advanced {
                             progressed = true;
-                            progress_source = "workspace_activity";
+                            progress_source = ProviderHeartbeatSource::WorkspaceActivity;
                             workspace_progress_events = workspace_progress_events.saturating_add(1);
                         }
                         workspace_progress = current_workspace_progress;

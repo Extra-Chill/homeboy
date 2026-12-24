@@ -57,6 +57,7 @@ use crate::agent_task_lifecycle::{
     canonical_control_plane_identities, cook_cancellation_fence,
     lifecycle_action_eligibility_fenced, now_timestamp, AgentTaskLifecycleStore,
     AgentTaskRunRecord, CanonicalControlPlaneIdentities, ControllerCancellationPhase,
+    ProviderExecutionEntry, ProviderExecutionState,
 };
 use crate::agent_task_promotion::AgentTaskPromotionStatus;
 use crate::agent_task_schedule::AgentTaskPlan;
@@ -1016,73 +1017,60 @@ fn provider_attempts(
             "run {run} contains duplicate task identity {task}"
         )));
     }
-    let executions = record
-        .metadata
-        .get("provider_executions")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    let mut attempts = executions
+    let mut attempts = record
+        .provider_executions()
         .iter()
-        .filter(|execution| execution["task_id"].as_str() == Some(task.as_str()))
-        .map(|execution| project_provider_attempt(&run, task, execution))
+        .filter(|entry| entry.task_id == task.as_str())
+        .map(|entry| project_provider_attempt(&run, task, entry))
         .collect::<Result<Vec<_>, _>>()?;
     attempts.sort_by_key(|attempt| attempt.attempt_number);
-    if attempts
-        .windows(2)
-        .any(|pair| pair[0].attempt_number == pair[1].attempt_number)
-    {
-        return Err(ControlPlaneError::invalid_argument(format!(
-            "run {run}, task {task} contains duplicate provider attempt numbers"
-        )));
-    }
     Ok(attempts)
 }
 
 fn project_provider_attempt(
     run: &RunId,
     task: &TaskId,
-    execution: &Value,
+    entry: &ProviderExecutionEntry,
 ) -> Result<ControlPlaneAttempt, ControlPlaneError> {
-    let number = execution["attempt"]
-        .as_u64()
-        .and_then(|value| u32::try_from(value).ok())
-        .filter(|value| *value > 0)
-        .ok_or_else(|| ControlPlaneError::invalid_argument("provider attempt number is invalid"))?;
-    let expected_id = format!("{run}:{task}:{number}");
-    let id = execution["owner_identity"].as_str().ok_or_else(|| {
-        ControlPlaneError::invalid_argument("provider attempt owner identity is missing")
-    })?;
-    if id != expected_id {
+    let number = entry.attempt;
+    if number == 0 {
+        return Err(ControlPlaneError::invalid_argument(
+            "provider attempt number is invalid",
+        ));
+    }
+    let id = entry.owner_identity.as_str();
+    if id != format!("{run}:{task}:{number}") {
         return Err(ControlPlaneError::invalid_argument(
             "provider attempt owner identity does not match its run, task, and number",
         ));
     }
-    let execution_id = execution
-        .get("execution_identity")
-        .and_then(Value::as_str)
-        .map(|execution_id| {
-            if execution_id != format!("{id}:execution") {
-                return Err(ControlPlaneError::invalid_argument(
-                    "provider execution identity does not match its attempt",
-                ));
-            }
-            ExecutionId::new(execution_id)
-                .map_err(|error| ControlPlaneError::invalid_argument(error.to_string()))
-        })
-        .transpose()?;
-    let state = execution["state"]
-        .as_str()
-        .and_then(provider_attempt_state)
-        .ok_or_else(|| ControlPlaneError::invalid_argument("provider attempt state is invalid"))?;
-    let started_at = execution["started_at"]
-        .as_str()
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| ControlPlaneError::invalid_argument("provider attempt start is missing"))?;
-    let finished_at = execution["finished_at"]
-        .as_str()
-        .filter(|value| !value.trim().is_empty())
-        .map(str::to_string);
+    if entry.execution_identity != format!("{id}:execution") {
+        return Err(ControlPlaneError::invalid_argument(
+            "provider execution identity does not match its attempt",
+        ));
+    }
+    let state = match entry.state {
+        ProviderExecutionState::Running => ControlPlaneState::Running,
+        ProviderExecutionState::Succeeded => ControlPlaneState::Succeeded,
+        ProviderExecutionState::CandidateRecoverable => ControlPlaneState::CandidateRecoverable,
+        ProviderExecutionState::Failed => ControlPlaneState::Failed,
+        ProviderExecutionState::Cancelled => ControlPlaneState::Cancelled,
+        ProviderExecutionState::TimedOut => ControlPlaneState::TimedOut,
+        ProviderExecutionState::AdmissionRefused => {
+            return Err(ControlPlaneError::invalid_argument(
+                "provider attempt state is invalid",
+            ))
+        }
+    };
+    if entry.started_at.trim().is_empty() {
+        return Err(ControlPlaneError::invalid_argument(
+            "provider attempt start is missing",
+        ));
+    }
+    let finished_at = entry
+        .finished_at
+        .clone()
+        .filter(|value| !value.trim().is_empty());
     if state.is_terminal() != finished_at.is_some() {
         return Err(ControlPlaneError::invalid_argument(
             "provider attempt terminal state and finish timestamp disagree",
@@ -1096,22 +1084,13 @@ fn project_provider_attempt(
             .map_err(|error| ControlPlaneError::invalid_argument(error.to_string()))?,
         attempt_number: number,
         state,
-        started_at: started_at.to_string(),
+        started_at: entry.started_at.clone(),
         finished_at,
-        execution: execution_id,
+        execution: Some(
+            ExecutionId::new(&entry.execution_identity)
+                .map_err(|error| ControlPlaneError::invalid_argument(error.to_string()))?,
+        ),
     })
-}
-
-fn provider_attempt_state(state: &str) -> Option<ControlPlaneState> {
-    match state {
-        "running" => Some(ControlPlaneState::Running),
-        "succeeded" => Some(ControlPlaneState::Succeeded),
-        "candidate_recoverable" => Some(ControlPlaneState::CandidateRecoverable),
-        "failed" => Some(ControlPlaneState::Failed),
-        "cancelled" => Some(ControlPlaneState::Cancelled),
-        "timed_out" => Some(ControlPlaneState::TimedOut),
-        _ => None,
-    }
 }
 
 fn encode_attempt_cursor(
@@ -5355,12 +5334,7 @@ pub(crate) fn phase(record: &AgentTaskRunRecord) -> Option<String> {
 }
 
 fn has_running_provider_execution(record: &AgentTaskRunRecord) -> bool {
-    record.state() == RunExecutionState::Running
-        && record.metadata["provider_executions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|execution| execution["state"].as_str() == Some("running"))
+    record.state() == RunExecutionState::Running && record.running_provider_execution().is_some()
 }
 
 /// Read metadata for the finite stream references recorded at provider launch.
@@ -5373,21 +5347,13 @@ fn live_provider_liveness(
     if record.state() != RunExecutionState::Running {
         return None;
     }
-    let executions = record.metadata["provider_executions"].as_array()?;
-    let execution = executions
-        .iter()
-        .rev()
-        .find(|execution| execution["state"].as_str() == Some("running"))?;
-    let window_seconds = execution
-        .get("task_id")
-        .and_then(Value::as_str)
-        .and_then(|task_id| {
-            plan.and_then(|plan| {
-                plan.tasks
-                    .iter()
-                    .find(|task| task.task_id == task_id)
-                    .and_then(|task| task.limits.liveness_timeout_ms)
-            })
+    let entry = record.running_provider_execution()?;
+    let window_seconds = plan
+        .and_then(|plan| {
+            plan.tasks
+                .iter()
+                .find(|task| task.task_id == entry.task_id)
+                .and_then(|task| task.limits.liveness_timeout_ms)
         })
         .map(|milliseconds| milliseconds.saturating_add(999) / 1_000)
         .unwrap_or_else(|| {
@@ -5395,10 +5361,7 @@ fn live_provider_liveness(
                 .saturating_add(999)
                 / 1_000
         });
-    let started_at = execution
-        .get("started_at")
-        .and_then(Value::as_str)
-        .and_then(parse_timestamp);
+    let started_at = parse_timestamp(&entry.started_at);
     let latest = record.latest_job_progress();
     let (source, observed_at) = match latest {
         Some((source, observed_at)) => (Some(source), Some(observed_at)),
@@ -5978,25 +5941,12 @@ fn assigned_provider(record: &AgentTaskRunRecord) -> Option<ControlPlaneProvider
         });
     }
     record
-        .metadata
-        .get("provider_executions")
-        .and_then(|value| value.as_array())
-        .into_iter()
-        .flatten()
-        .find(|execution| {
-            execution.get("state").and_then(|value| value.as_str()) == Some("running")
-        })
-        .and_then(|execution| {
-            let id = execution.get("backend").and_then(|value| value.as_str())?;
-            Some(ControlPlaneProviderSummary {
-                id: bounded(id, ID_BOUND),
-                state: Some("running".to_string()),
-                session: execution
-                    .get("provider_run_id")
-                    .and_then(|value| value.as_str())
-                    .and_then(|id| ProviderSessionId::new(id).ok()),
-                model,
-            })
+        .running_provider_execution()
+        .map(|entry| ControlPlaneProviderSummary {
+            id: bounded(&entry.backend, ID_BOUND),
+            state: Some(entry.state.as_str().to_string()),
+            session: None,
+            model,
         })
 }
 
@@ -6010,18 +5960,10 @@ fn assigned_provider(record: &AgentTaskRunRecord) -> Option<ControlPlaneProvider
 fn executed_provider_model(record: &AgentTaskRunRecord) -> Option<String> {
     let non_empty = |model: &str| (!model.trim().is_empty()).then(|| bounded(model, ID_BOUND));
     record
-        .metadata
-        .get("provider_executions")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+        .provider_executions()
+        .iter()
         .rev()
-        .find_map(|execution| {
-            execution
-                .get("model")
-                .and_then(Value::as_str)
-                .and_then(non_empty)
-        })
+        .find_map(|entry| entry.model.as_deref().and_then(non_empty))
         .or_else(|| {
             record.provider_handles.iter().find_map(|handle| {
                 handle
@@ -7143,6 +7085,8 @@ mod tests {
     use crate::agent_task_lifecycle::observed_file_timestamp;
     use crate::agent_task_lifecycle::{
         AgentTaskArtifactRef, AgentTaskLifecycleStore, AgentTaskRunRecord, AgentTaskRunTask,
+        ProviderExecutionEntry, ProviderExecutionState, ProviderHeartbeatSource,
+        ProviderRuntimeEvidence,
     };
     use crate::agent_task_schedule::AgentTaskPlan;
     use base64::Engine;
@@ -7603,14 +7547,11 @@ mod tests {
         assert_eq!(provider.model, None);
 
         // Readiness skipped the primary and the ledger reserved the fallback.
-        bound.metadata["provider_executions"] = json!([{
-            "key": "review:1",
-            "task_id": "review",
-            "attempt": 1,
-            "backend": "pi",
-            "model": "openai/gpt-6-luna",
-            "state": "failed",
-        }]);
+        *bound.provider_executions_for_test() = vec![ProviderExecutionEntry {
+            backend: "pi".to_string(),
+            model: Some("openai/gpt-6-luna".to_string()),
+            ..review_execution(ProviderExecutionState::Failed)
+        }];
         let projected = project_record(&bound, None, None).expect("project run");
         assert_eq!(
             projected.provider.as_ref().expect("provider summary").model,
@@ -7620,14 +7561,11 @@ mod tests {
         // A running execution without executor evidence names its own model.
         let mut running = record("bound-model-running-execution");
         running.provider_handles.clear();
-        running.metadata["provider_executions"] = json!([{
-            "key": "review:1",
-            "task_id": "review",
-            "attempt": 1,
-            "backend": "pi",
-            "model": "openai/gpt-6-luna",
-            "state": "running",
-        }]);
+        *running.provider_executions_for_test() = vec![ProviderExecutionEntry {
+            backend: "pi".to_string(),
+            model: Some("openai/gpt-6-luna".to_string()),
+            ..review_execution(ProviderExecutionState::Running)
+        }];
         let projected = project_record(&running, None, None).expect("project run");
         let provider = projected.provider.as_ref().expect("provider summary");
         assert_eq!(provider.state.as_deref(), Some("running"));
@@ -7777,15 +7715,15 @@ mod tests {
         let mut record = record(AGENT_TASK_RUN);
         record.set_state_for_test(RunExecutionState::Running);
         record.updated_at = Some("1970-01-01T00:00:01Z".to_string());
-        record.metadata["provider_executions"] = json!([{
-            "task_id": "review",
-            "state": "running",
-            "started_at": "2020-01-01T00:00:00Z",
-            "runtime_evidence": {
-                "stdout": format!("file://{}", runtime_output.display()),
-                "structured_progress": format!("file://{}", structured_progress.display()),
-            },
-        }]);
+        *record.provider_executions_for_test() = vec![ProviderExecutionEntry {
+            started_at: "2020-01-01T00:00:00Z".to_string(),
+            runtime_evidence: Some(ProviderRuntimeEvidence {
+                stdout: Some(format!("file://{}", runtime_output.display())),
+                structured_progress: Some(format!("file://{}", structured_progress.display())),
+                ..Default::default()
+            }),
+            ..review_execution(ProviderExecutionState::Running)
+        }];
 
         let liveness =
             live_provider_liveness(&record, None, observed_at + chrono::Duration::seconds(5))
@@ -7864,48 +7802,49 @@ mod tests {
         assert!(record.has_fresh_controller_pre_provider_heartbeat());
     }
 
+    fn review_execution(state: ProviderExecutionState) -> ProviderExecutionEntry {
+        ProviderExecutionEntry::for_test(AGENT_TASK_RUN, "review", 1, state)
+    }
+
     #[test]
     fn live_provider_liveness_uses_the_newest_durable_evidence() {
-        let workspace_activity =
-            json!({ "workspace_activity_observed_at": "2020-01-01T00:00:05Z" });
-        let mut heartbeat = workspace_activity.clone();
-        heartbeat["heartbeat_at"] = json!("2020-01-01T00:00:08Z");
-        heartbeat["heartbeat_source"] = json!("descendant_activity");
-        for (evidence, now, state, source, last_observed) in [
+        for (heartbeat, now, state, source, last_observed) in [
             (
-                json!({}),
+                None,
                 "2020-01-02T00:00:00Z",
                 "silent",
                 None,
                 "2020-01-01T00:00:00+00:00",
             ),
             (
-                workspace_activity,
+                Some((
+                    "2020-01-01T00:00:05Z",
+                    ProviderHeartbeatSource::WorkspaceActivity,
+                )),
                 "2020-01-01T00:00:10Z",
                 "active",
                 Some("workspace_activity"),
                 "2020-01-01T00:00:05+00:00",
             ),
             (
-                heartbeat,
+                Some((
+                    "2020-01-01T00:00:08Z",
+                    ProviderHeartbeatSource::DescendantActivity,
+                )),
                 "2020-01-01T00:00:10Z",
                 "active",
                 Some("descendant_activity"),
                 "2020-01-01T00:00:08+00:00",
             ),
         ] {
-            let mut execution = json!({
-                "task_id": "review",
-                "state": "running",
-                "started_at": "2020-01-01T00:00:00Z",
-            });
-            execution
-                .as_object_mut()
-                .unwrap()
-                .extend(evidence.as_object().unwrap().clone());
             let mut record = record(AGENT_TASK_RUN);
             record.set_state_for_test(RunExecutionState::Running);
-            record.metadata["provider_executions"] = json!([execution]);
+            *record.provider_executions_for_test() = vec![ProviderExecutionEntry {
+                started_at: "2020-01-01T00:00:00Z".to_string(),
+                heartbeat_at: heartbeat.map(|(at, _)| at.to_string()),
+                heartbeat_source: heartbeat.map(|(_, source)| source),
+                ..review_execution(ProviderExecutionState::Running)
+            }];
             let now = chrono::DateTime::parse_from_rfc3339(now)
                 .expect("timestamp")
                 .with_timezone(&chrono::Utc);
@@ -7913,17 +7852,17 @@ mod tests {
             let liveness =
                 live_provider_liveness(&record, None, now).expect("running provider liveness");
 
-            assert_eq!(liveness.state, state, "{evidence}");
-            assert_eq!(liveness.source.as_deref(), source, "{evidence}");
+            assert_eq!(liveness.state, state, "{heartbeat:?}");
+            assert_eq!(liveness.source.as_deref(), source, "{heartbeat:?}");
             assert_eq!(
                 liveness.last_observed_progress_at.as_deref(),
                 Some(last_observed),
-                "{evidence}"
+                "{heartbeat:?}"
             );
             assert_eq!(
                 liveness.age_seconds > liveness.window_seconds,
                 state == "silent",
-                "{evidence}"
+                "{heartbeat:?}"
             );
         }
     }
@@ -8006,15 +7945,8 @@ mod tests {
         });
         let attempt = format!("{AGENT_TASK_RUN}:review:1");
         let execution = format!("{attempt}:execution");
-        record.metadata["provider_executions"] = json!([{
-            "task_id": "review",
-            "attempt": 1,
-            "owner_identity": attempt,
-            "execution_identity": execution,
-            "state": "succeeded",
-            "started_at": "2026-01-01T00:00:00Z",
-            "finished_at": "2026-01-01T00:01:00Z"
-        }]);
+        *record.provider_executions_for_test() =
+            vec![review_execution(ProviderExecutionState::Succeeded)];
         let mut request = event_append_request();
         request.task = Some(TaskId::new("review").expect("task"));
         request.attempt = Some(
@@ -8356,26 +8288,14 @@ mod tests {
             task
         })
         .collect();
-        run_snapshot.record.metadata["provider_executions"] = json!([
-            {
-                "key": "m-task:1",
-                "task_id": "m-task",
-                "attempt": 1,
-                "state": "failed",
-                "started_at": "2026-01-01T00:00:00Z",
-                "finished_at": "2026-01-01T00:01:00Z",
-                "owner_identity": "run-with-tasks:m-task:1"
-            },
-            {
-                "key": "m-task:2",
-                "task_id": "m-task",
-                "attempt": 2,
-                "state": "running",
-                "started_at": "2026-01-01T00:02:00Z",
-                "owner_identity": "run-with-tasks:m-task:2",
-                "execution_identity": "run-with-tasks:m-task:2:execution"
-            }
-        ]);
+        *run_snapshot.record.provider_executions_for_test() = [
+            (1, ProviderExecutionState::Failed),
+            (2, ProviderExecutionState::Running),
+        ]
+        .map(|(attempt, state)| {
+            ProviderExecutionEntry::for_test("run-with-tasks", "m-task", attempt, state)
+        })
+        .to_vec();
         let service = OrchestrationService::new(MapLookup {
             snapshots: BTreeMap::from([("run-with-tasks".to_string(), run_snapshot)]),
         });
@@ -9701,7 +9621,9 @@ mod tests {
                     .rewrite_record_for_test(&attempt_id, |record| {
                         record.set_state_for_test(RunExecutionState::Running);
                         record.set_cook_id_for_test(&cook_id);
-                        record.metadata["provider_executions"] = json!([{ "state": "succeeded" }]);
+                        record.set_provider_execution_for_test(
+                            crate::agent_task_lifecycle::ProviderExecutionState::Succeeded,
+                        );
                         record.set_run_owner_for_test(
                             crate::agent_task_lifecycle::StoredRunOwner::for_test(
                                 crate::agent_task_lifecycle::RunOwnerRole::Runner,

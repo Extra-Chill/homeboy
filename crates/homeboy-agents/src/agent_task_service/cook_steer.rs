@@ -143,16 +143,10 @@ pub fn steer_cook(
     let mut position = None;
     let delivery = if attempt.state().is_terminal() {
         Delivery::Continuation
-    } else if attempt.metadata["provider_executions"]
-        .as_array()
-        .is_some_and(|entries| {
-            entries.iter().any(|entry| {
-                entry["state"] == "running"
-                    && entry["backend"]
-                        .as_str()
-                        .is_some_and(|backend| backend != "pi")
-            })
-        })
+    } else if attempt
+        .provider_executions()
+        .iter()
+        .any(|entry| entry.is_running() && entry.backend != "pi")
     {
         Delivery::Continuation
     } else {

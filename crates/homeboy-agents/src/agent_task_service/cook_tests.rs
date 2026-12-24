@@ -1846,7 +1846,9 @@ fn seed_moving_base_attempt_with(
     agent_task_lifecycle::record_promotion(run_id, serde_json::to_value(&applied).unwrap())
         .unwrap();
     agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-        record.metadata["provider_executions"] = serde_json::json!([{ "state": "succeeded" }]);
+        record.set_provider_execution_for_test(
+            crate::agent_task_lifecycle::ProviderExecutionState::Succeeded,
+        );
     })
     .unwrap();
     (options, applied)
@@ -2813,7 +2815,9 @@ fn executed_attempt_waits_out_short_runtime_owner_instead_of_failing_at_zero_ms(
         agent_task_lifecycle::submit_plan(&options.identity.initial_plan, Some(&run_id))
             .expect("materialize Cook lifecycle record");
         agent_task_lifecycle::rewrite_record_for_test(&run_id, |record| {
-            record.metadata["provider_executions"] = serde_json::json!([{ "state": "succeeded" }]);
+            record.set_provider_execution_for_test(
+                crate::agent_task_lifecycle::ProviderExecutionState::Succeeded,
+            );
         })
         .expect("record the consumed provider execution");
         let lifecycle_store = test_lifecycle_store();
@@ -6488,7 +6492,8 @@ fn operator_timeout_override_appends_a_budget_bounded_recipe_attempt() {
         assert!(error.message.contains("must increase"), "{error:?}");
 
         agent_task_lifecycle::rewrite_record_for_test(&options.identity.initial_run_id, |record| {
-            record.metadata["provider_executions"][0]["state"] = serde_json::json!("running");
+            record.provider_executions_for_test()[0].state =
+                agent_task_lifecycle::ProviderExecutionState::Running;
         })
         .expect("restore a live provider execution");
         let owner_error = crate::agent_task_service::retry(
@@ -6504,7 +6509,8 @@ fn operator_timeout_override_appends_a_budget_bounded_recipe_attempt() {
             "{owner_error:?}"
         );
         agent_task_lifecycle::rewrite_record_for_test(&options.identity.initial_run_id, |record| {
-            record.metadata["provider_executions"][0]["state"] = serde_json::json!("timed_out");
+            record.provider_executions_for_test()[0].state =
+                agent_task_lifecycle::ProviderExecutionState::TimedOut;
         })
         .expect("terminalize the provider execution");
 
@@ -8555,9 +8561,8 @@ fn failed_provider_retry_returns_terminal_successor_without_reexecution() {
             // An executed attempt without a candidate is eligible for a new
             // attempt, not a replay of the same pre-execution failure.
             record.runner_phase_for_test().pre_execution_failure = None;
-            record.metadata.as_object_mut().unwrap().insert(
-                "provider_executions".to_string(),
-                serde_json::json!([{ "state": "failed" }]),
+            record.set_provider_execution_for_test(
+                agent_task_lifecycle::ProviderExecutionState::Failed,
             );
         })
         .unwrap();
@@ -11440,13 +11445,7 @@ fn timed_out_attempt_follow_up_retries_the_same_provider_instead_of_rotating() {
         "a timed-out attempt is not a verified no-change"
     );
     assert_eq!(
-        cook_remediation_same_provider(
-            &promotion,
-            &aggregate,
-            &plan,
-            None,
-            &plan.tasks[0].executor,
-        ),
+        cook_remediation_same_provider(&promotion, &aggregate, &plan, &[], &plan.tasks[0].executor,),
         Some(true),
         "a timed-out route still retries itself"
     );
@@ -12243,10 +12242,17 @@ fn with_corrected_gate_failure(lab: bool, test: impl FnOnce(CookRequest, PathBuf
             .unwrap();
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
             let task_id = &options.identity.initial_plan.tasks[0].task_id;
-            record.metadata["provider_executions"] = serde_json::json!([{
-                "key": format!("{task_id}:1"), "task_id": task_id, "attempt": 1,
-                "backend": "pi", "state": "failed", "model": "openai/gpt-6.1-sol",
-            }]);
+            *record.provider_executions_for_test() =
+                vec![agent_task_lifecycle::ProviderExecutionEntry {
+                    backend: "pi".to_string(),
+                    model: Some("openai/gpt-6.1-sol".to_string()),
+                    ..agent_task_lifecycle::ProviderExecutionEntry::for_test(
+                        run_id,
+                        task_id,
+                        1,
+                        agent_task_lifecycle::ProviderExecutionState::Failed,
+                    )
+                }];
         })
         .unwrap();
         let mut failed = persisted_promotion_for_attempt(run_id).unwrap().unwrap();
@@ -14641,8 +14647,8 @@ fn assert_unavailable_gate_recovery(case: &str, unavailable_runs: usize, follow_
             let first_record = store.read_record(&first).unwrap();
             agent_task_lifecycle::rewrite_record_for_test(&successor, |record| {
                 record.candidate = first_record.candidate.clone();
-                record.metadata["provider_executions"] =
-                    first_record.metadata["provider_executions"].clone();
+                *record.provider_executions_for_test() =
+                    first_record.provider_executions().to_vec();
             })
             .unwrap();
             let mut promotion = persisted_promotion_for_attempt(&first).unwrap().unwrap();
@@ -20440,7 +20446,7 @@ fn workspace_snapshot_fence_invalidation_is_retryable_without_provider_execution
         );
         assert_eq!(record.runner_phase().failure()["retryable"], true);
         assert_eq!(record.provider_executions_consumed(), 0);
-        assert!(record.metadata["provider_executions"].is_null());
+        assert!(record.provider_executions().is_empty());
         let retry = crate::agent_task_service::retry(
             &options.identity.initial_run_id,
             crate::agent_task_service::AgentTaskRetryOptions::default(),

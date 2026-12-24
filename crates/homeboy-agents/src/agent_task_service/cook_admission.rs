@@ -285,16 +285,9 @@ pub(super) fn pre_artifact_interruption_phase(
     if runner_reported_success(record) {
         return PreArtifactInterruptionPhase::RunnerResultNotProjected;
     }
-    let executions = record.metadata["provider_executions"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    if executions.is_empty() {
+    if record.provider_executions().is_empty() {
         PreArtifactInterruptionPhase::BeforeProviderStart
-    } else if executions
-        .iter()
-        .any(|execution| execution["state"] == "running")
-    {
+    } else if record.running_provider_execution().is_some() {
         PreArtifactInterruptionPhase::DuringProviderExecution
     } else {
         PreArtifactInterruptionPhase::AfterProviderReturn
@@ -344,10 +337,11 @@ pub(super) fn no_change_requires_substantive_candidate(
 pub(super) fn pre_artifact_execution_count(
     record: &agent_task_lifecycle::AgentTaskRunRecord,
 ) -> u32 {
-    record.metadata["provider_executions"]
-        .as_array()
-        .map(|executions| executions.len().try_into().unwrap_or(u32::MAX))
-        .unwrap_or_default()
+    record
+        .provider_executions()
+        .len()
+        .try_into()
+        .unwrap_or(u32::MAX)
 }
 
 pub(super) fn pre_artifact_interruption_report(

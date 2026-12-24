@@ -84,6 +84,14 @@ impl std::fmt::Debug for InheritedEnv {
 }
 
 impl AgentTaskProviderLaunchContext {
+    /// The context as a run stores it, without the inherited values.
+    pub(crate) fn recorded(&self) -> Self {
+        Self {
+            inherited_env: InheritedEnv::default(),
+            ..self.clone()
+        }
+    }
+
     pub fn materialize(
         request: &AgentTaskRequest,
         provider: &AgentTaskExecutorProvider,
@@ -289,7 +297,8 @@ mod tests {
         .run(plan);
 
         let record = store.read_record(run_id).expect("durable record");
-        let context = &record.metadata["provider_executions"][0]["launch_context"];
+        let context = serde_json::to_value(&record.provider_executions()[0].launch_context)
+            .expect("recorded launch context");
         assert_eq!(context["schema"], AGENT_TASK_PROVIDER_LAUNCH_CONTEXT_SCHEMA);
         assert_eq!(context["provider_id"], "pi.agent-task-executor");
         assert_eq!(context["public_env"]["PROVIDER_MODE"], "test");

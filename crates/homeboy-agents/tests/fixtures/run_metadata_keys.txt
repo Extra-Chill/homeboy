@@ -74,7 +74,6 @@ annotation payload
 annotation payload_schema
 annotation prompt_source
 annotation provider_error
-annotation provider_executions
 annotation provider_model
 annotation provider_run_result
 annotation provider_usage

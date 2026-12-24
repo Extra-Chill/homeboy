@@ -4482,13 +4482,11 @@ fn continuation_preflight_rejects_legacy_patch_only_terminal_candidate() {
             .lock_exclusive()
             .expect("hold the live child Cook driver lock");
         test_lifecycle_store()
-            .mutate_record(run_id, |record| {
-                record.metadata["provider_executions"] = json!([{
-                    "state": "succeeded",
-                    "task_id": "provider"
-                }]);
+            .rewrite_record_for_test(run_id, |record| {
+                record.set_provider_execution_for_test(
+                    agent_task_lifecycle::ProviderExecutionState::Succeeded,
+                );
                 record.set_runner_pid_for_test(std::process::id());
-                true
             })
             .expect("persist live Cook owner");
         let (live_report, live_exit_code) =
@@ -7127,14 +7125,13 @@ fn diagnose_interrupted_local_owner_names_budget_and_duplication_instead_of_gene
             .spawn()
             .expect("start cook observer");
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.metadata["provider_executions"] = json!([{
-                "key": "task-a:1",
-                "task_id": "task-a",
-                "attempt": 1,
-                "backend": "test",
-                "state": "running",
-                "owner_identity": format!("{run_id}:task-a:1"),
-            }]);
+            *record.provider_executions_for_test() =
+                vec![agent_task_lifecycle::ProviderExecutionEntry::for_test(
+                    run_id,
+                    "task-a",
+                    1,
+                    agent_task_lifecycle::ProviderExecutionState::Running,
+                )];
             record.set_run_owner_for_test(agent_task_lifecycle::StoredRunOwner::for_test(
                 agent_task_lifecycle::RunOwnerRole::Provider,
                 owner.id(),
@@ -7983,7 +7980,9 @@ fn cancel_command_reports_a_deferred_cancellation_without_claiming_the_run_is_ca
         agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).expect("submitted");
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
             record.set_state_for_test(RunExecutionState::Running);
-            record.metadata["provider_executions"] = json!([{ "state": "succeeded" }]);
+            record.set_provider_execution_for_test(
+                homeboy::agents::agent_task_lifecycle::ProviderExecutionState::Succeeded,
+            );
         })
         .expect("persist a terminal provider reservation");
 

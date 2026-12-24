@@ -193,9 +193,7 @@ fn placement_update_availability(
     if state.phase != CookRunPhase::Queued || !super::is_unmaterialized_cook_admission(record) {
         return unavailable("placement updates require a queued unmaterialized Cook admission");
     }
-    if record.metadata["provider_executions"]
-        .as_array()
-        .is_some_and(|executions| !executions.is_empty())
+    if !record.provider_executions().is_empty()
         || record
             .detached_handoff()
             .is_some_and(|handoff| handoff.materializing_attempt_run_id.is_some())
@@ -385,6 +383,7 @@ fn retry_availability(
 
 #[cfg(test)]
 mod tests {
+    use super::super::ProviderExecutionState;
     use super::*;
     use homeboy_lifecycle_contract::RunExecutionState;
 
@@ -647,12 +646,11 @@ mod tests {
     fn every_stored_owner_role_reads_one_liveness() {
         use super::super::run_owner::{live_run_owner_pid, OwnerLiveness};
         use super::super::{
-            annotate_local_provider_ownership, LocalProviderOwnerDecision, ProcessOwner,
-            RunOwnerRole, StoredRunOwner,
+            local_provider_owner_decision, LocalProviderOwnerDecision, ProcessOwner, RunOwnerRole,
+            StoredRunOwner,
         };
         use crate::agent_task_scheduler::persisted_claim_is_recoverable_for_test;
         use crate::agent_task_service::replacement_gate_execution_owner_live;
-        use serde_json::json;
 
         let pid = std::process::id();
         let identity = homeboy_core::process::process_start_identity(pid)
@@ -707,24 +705,18 @@ mod tests {
                 }
             }
             RunOwnerRole::Provider => {
-                record.metadata["provider_executions"] = json!([{ "state": "running" }]);
-                let decision = annotate_local_provider_ownership(record);
-                match record.metadata["provider_executions"][0]["owner_state"].as_str() {
-                    Some("live") => {
-                        assert!(matches!(decision, LocalProviderOwnerDecision::StayRunning));
+                record.set_provider_execution_for_test(ProviderExecutionState::Running);
+                match local_provider_owner_decision(record) {
+                    LocalProviderOwnerDecision::Interrupted { .. } => OwnerLiveness::Dead,
+                    LocalProviderOwnerDecision::StayRunning
+                        if live_run_owner_pid(record, role).is_some() =>
+                    {
                         OwnerLiveness::Live
                     }
-                    Some("identity_mismatch") => {
-                        assert!(matches!(
-                            decision,
-                            LocalProviderOwnerDecision::Interrupted { .. }
-                        ));
-                        OwnerLiveness::Dead
-                    }
-                    _ => {
-                        // An unverifiable owner of a running provider fences it.
-                        assert!(matches!(decision, LocalProviderOwnerDecision::StayRunning));
-                        OwnerLiveness::Unverifiable
+                    // An unverifiable owner of a running provider fences it.
+                    LocalProviderOwnerDecision::StayRunning => OwnerLiveness::Unverifiable,
+                    LocalProviderOwnerDecision::NotApplicable => {
+                        unreachable!("the provider is running")
                     }
                 }
             }
@@ -1019,7 +1011,7 @@ mod tests {
             ),
             ControlPlaneActionAvailability::Available
         );
-        record.metadata["provider_executions"] = serde_json::json!([{ "state": "running" }]);
+        record.set_provider_execution_for_test(ProviderExecutionState::Running);
         assert_eq!(
             decision(
                 &lifecycle_action_eligibility(&record, None),

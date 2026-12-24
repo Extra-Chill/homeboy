@@ -85,10 +85,16 @@ fn recover_gates_formless_candidate_before_requiring_publication_title() {
                 .record_run_aggregate(run, &options.identity.initial_plan, &aggregate)
                 .unwrap();
             agent_task_lifecycle::rewrite_record_for_test(run, |record| {
-                record.metadata["provider_executions"] = json!([{
-                    "key": "provider:1", "task_id": "provider", "attempt": 1,
-                    "backend": "fixture", "state": "failed", "model": "fixture-model",
-                }]);
+                *record.provider_executions_for_test() =
+                    vec![agent_task_lifecycle::ProviderExecutionEntry {
+                        model: Some("fixture-model".to_string()),
+                        ..agent_task_lifecycle::ProviderExecutionEntry::for_test(
+                            run,
+                            "provider",
+                            1,
+                            agent_task_lifecycle::ProviderExecutionState::Failed,
+                        )
+                    }];
             })
             .unwrap();
             homeboy_core::git::run_git_trimmed(&target, &["reset", "--hard", &base]).unwrap();

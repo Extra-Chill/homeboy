@@ -3208,11 +3208,7 @@ pub(super) fn reconstruct_options_without_dispatcher(
 pub(crate) fn has_unambiguous_zero_execution(
     record: &agent_task_lifecycle::AgentTaskRunRecord,
 ) -> bool {
-    record.provider_executions_consumed() == 0
-        && record
-            .metadata
-            .get("provider_executions")
-            .is_none_or(|value| value.as_array().is_some_and(Vec::is_empty))
+    record.provider_executions().is_empty()
         && record.provider_handles.is_empty()
         // A submitted Lab staging job can still dispatch the provider, so it
         // owns execution exactly like an accepted runner job.
@@ -6538,8 +6534,9 @@ mod tests {
         lifecycle_store
             .rewrite_record_for_test("run", |record| {
                 record_feedback_candidate(record);
-                record.metadata["provider_executions"] =
-                    serde_json::json!([{ "state": "succeeded" }]);
+                record.set_provider_execution_for_test(
+                    crate::agent_task_lifecycle::ProviderExecutionState::Succeeded,
+                );
             })
             .unwrap();
         store.enqueue_terminal_continuation("cook", "run").unwrap();
@@ -7442,8 +7439,9 @@ mod tests {
             )
             .expect("materialize provider attempt");
             crate::agent_task_lifecycle::rewrite_record_for_test("run-2", |record| {
-                record.metadata["provider_executions"] =
-                    serde_json::json!([{ "state": "succeeded" }]);
+                record.set_provider_execution_for_test(
+                    crate::agent_task_lifecycle::ProviderExecutionState::Succeeded,
+                );
             })
             .expect("record provider execution");
             let existing = load_recipe("cook").expect("load corrected recipe");
@@ -7564,8 +7562,9 @@ mod tests {
                     lifecycle_store.roots().data(),
                 );
                 crate::agent_task_lifecycle::rewrite_record_for_test("run", |record| {
-                    record.metadata["provider_executions"] =
-                        serde_json::json!([{ "state": "succeeded" }]);
+                    record.set_provider_execution_for_test(
+                        crate::agent_task_lifecycle::ProviderExecutionState::Succeeded,
+                    );
                 })
             }
             .expect("record provider execution");

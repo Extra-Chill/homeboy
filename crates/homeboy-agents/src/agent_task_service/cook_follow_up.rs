@@ -64,7 +64,7 @@ pub(super) fn cook_remediation_same_provider(
     promotion: &AgentTaskPromotionReport,
     aggregate: &crate::agent_task_schedule::AgentTaskAggregate,
     plan: &AgentTaskPlan,
-    durable_provider_executions: Option<&Value>,
+    durable_provider_executions: &[ProviderExecutionEntry],
     follow_up: &crate::agent_task::AgentTaskExecutor,
 ) -> Option<bool> {
     // A gate result authenticates the durable candidate and identifies this as
@@ -94,7 +94,7 @@ pub(crate) fn no_change_rotation_route(
     promotion: &AgentTaskPromotionReport,
     plan: &AgentTaskPlan,
     aggregate: &crate::agent_task_schedule::AgentTaskAggregate,
-    durable_provider_executions: Option<&Value>,
+    durable_provider_executions: &[ProviderExecutionEntry],
 ) -> Option<(AgentTaskProviderRotationPolicy, usize)> {
     let source = plan.tasks.first()?;
     let policy =
@@ -373,18 +373,9 @@ pub(crate) fn dispatch_cook_follow_up(
         let durable_provider_executions = lifecycle_store
             .read_record(source_run_id)
             .ok()
-            .and_then(|record| record.metadata.get("provider_executions").cloned())
-            .filter(|executions| {
-                executions
-                    .as_array()
-                    .is_some_and(|executions| !executions.is_empty())
-            });
-        no_change_rotation_route(
-            promotion,
-            plan,
-            aggregate,
-            durable_provider_executions.as_ref(),
-        )
+            .map(|record| record.provider_executions().to_vec())
+            .unwrap_or_default();
+        no_change_rotation_route(promotion, plan, aggregate, &durable_provider_executions)
     })
     .flatten();
     if let Some((policy, entry_index)) = no_change_rotation.as_ref() {
@@ -532,12 +523,8 @@ pub(crate) fn dispatch_cook_follow_up(
     let durable_provider_executions = lifecycle_store
         .read_record(source_run_id)
         .ok()
-        .and_then(|record| record.metadata.get("provider_executions").cloned())
-        .filter(|executions| {
-            executions
-                .as_array()
-                .is_some_and(|executions| !executions.is_empty())
-        });
+        .map(|record| record.provider_executions().to_vec())
+        .unwrap_or_default();
     let mut reserved_no_change_rotation = None;
     let same_provider = if no_change_rotation.is_some() {
         // When the rotation budget is spent, restore the unrotated request and
@@ -555,7 +542,7 @@ pub(crate) fn dispatch_cook_follow_up(
                     promotion,
                     aggregate,
                     plan,
-                    durable_provider_executions.as_ref(),
+                    &durable_provider_executions,
                     &follow_up_request.executor,
                 )
             }
@@ -580,7 +567,7 @@ pub(crate) fn dispatch_cook_follow_up(
                     promotion,
                     aggregate,
                     plan,
-                    durable_provider_executions.as_ref(),
+                    &durable_provider_executions,
                     &follow_up_request.executor,
                 )
             })

@@ -790,7 +790,7 @@ fn failed_lab_preacceptance_reconstructs_only_authenticated_zero_execution_recov
     assert!(candidate_adoption_recovery_outcome(&wrong_phase, &plan.tasks[0]).is_none());
 
     let mut consumed_execution = record.clone();
-    consumed_execution.metadata["provider_executions"] = json!([{ "state": "succeeded" }]);
+    consumed_execution.set_provider_execution_for_test(ProviderExecutionState::Succeeded);
     assert!(candidate_adoption_recovery_outcome(&consumed_execution, &plan.tasks[0]).is_none());
 
     let mut provider_handle = record.clone();
@@ -4355,10 +4355,10 @@ fn cancel_run_reclaims_stale_running_record() {
     assert_eq!(cancelled.tasks[0].state(), ControlPlaneState::Cancelled);
     assert!(cancelled.terminal_evidence().cancelled_stale_running);
     assert_eq!(
-        cancelled.metadata["provider_executions"][0]["state"],
-        json!("cancelled")
+        cancelled.provider_executions()[0].state,
+        ProviderExecutionState::Cancelled
     );
-    assert!(cancelled.metadata["provider_executions"][0]["finished_at"].is_string());
+    assert!(cancelled.provider_executions()[0].finished_at.is_some());
     assert!(!cancelled.is_stale_running());
     let recovery = cancelled
         .cancellation()
@@ -4404,10 +4404,10 @@ fn replaying_cancel_repairs_stale_provider_execution() {
 
     assert_eq!(repaired.state(), RunExecutionState::Cancelled);
     assert_eq!(
-        repaired.metadata["provider_executions"][0]["state"],
-        "cancelled"
+        repaired.provider_executions()[0].state,
+        ProviderExecutionState::Cancelled
     );
-    assert!(repaired.metadata["provider_executions"][0]["finished_at"].is_string());
+    assert!(repaired.provider_executions()[0].finished_at.is_some());
 }
 
 #[test]
@@ -4477,8 +4477,8 @@ fn replaying_cancel_recovers_stale_released_and_orphaned_scratch_before_bounded_
 
         let repaired = cancel_run(run_id, None).expect("replayed cancellation");
         assert_eq!(
-            repaired.metadata["provider_executions"][0]["state"],
-            "cancelled"
+            repaired.provider_executions()[0].state,
+            ProviderExecutionState::Cancelled
         );
 
         let preview = crate::controller_scratch::cleanup(
@@ -4575,16 +4575,13 @@ fn local_provider_reservation_persists_reusable_owner_identity_before_execution(
         .expect("provider owner");
     assert_eq!(owner.pid(), Some(std::process::id()));
     assert!(owner.process_owner().unwrap().start_identity.is_some());
-    let execution = &record.metadata["provider_executions"][0];
+    let execution = &record.provider_executions()[0];
+    assert_eq!(execution.owner_identity, "owner-identity:task-a:1");
     assert_eq!(
-        execution["owner_identity"],
-        json!("owner-identity:task-a:1")
+        execution.execution_identity,
+        "owner-identity:task-a:1:execution"
     );
-    assert_eq!(
-        execution["execution_identity"],
-        json!("owner-identity:task-a:1:execution")
-    );
-    assert_eq!(execution["state"], json!("running"));
+    assert!(execution.is_running());
 }
 
 #[test]
@@ -4605,7 +4602,7 @@ fn status_does_not_terminalize_a_live_owner_after_provider_success() {
             "owner-live-late-import",
             "task-a",
             1,
-            "succeeded",
+            ProviderExecutionState::Succeeded,
         )
         .expect("provider success recorded");
 
@@ -4614,10 +4611,6 @@ fn status_does_not_terminalize_a_live_owner_after_provider_success() {
             let record =
                 reconcile_status("owner-live-late-import").expect("status before aggregate import");
             assert_eq!(record.state(), RunExecutionState::Running);
-            assert_eq!(
-                record.metadata["provider_executions"][0]["owner_state"],
-                json!("live")
-            );
         }
     });
 }
@@ -4636,20 +4629,12 @@ fn legacy_provider_reservation_without_owner_proof_remains_joinable() {
         )
         .expect("reserved");
         rewrite_record_for_test("owner-legacy", |record| {
-            let execution = record.metadata["provider_executions"][0]
-                .as_object_mut()
-                .expect("provider execution object");
-            execution.remove("owner_identity");
             record.release_run_owner(&SealedWrite::for_test(), RunOwnerRole::Provider);
         })
         .expect("legacy reservation fixture");
 
         let record = reconcile_status("owner-legacy").expect("legacy status");
         assert_eq!(record.state(), RunExecutionState::Running);
-        assert_eq!(
-            record.metadata["provider_executions"][0]["owner_state"],
-            json!("unverifiable")
-        );
     });
 }
 
@@ -4679,10 +4664,6 @@ fn pid_starttime_mismatch_reclaims_a_reused_provider_pid_without_signalling_it()
 
         let record = reconcile_status("owner-pid-reused").expect("reconcile PID reuse");
         assert_eq!(record.state(), RunExecutionState::Failed);
-        assert_eq!(
-            record.metadata["provider_executions"][0]["owner_state"],
-            json!("identity_mismatch")
-        );
         assert!(homeboy_engine_primitives::command::process_is_running(
             std::process::id()
         ));
@@ -4780,8 +4761,8 @@ fn dead_local_provider_owner_terminalizes_running_reservation_once() {
             .and_then(|c| c.reason.as_ref())
             .is_none());
         assert_eq!(
-            replay.metadata["provider_executions"][0]["state"],
-            json!("failed")
+            replay.provider_executions()[0].state,
+            ProviderExecutionState::Failed
         );
         assert_eq!(
             replay
@@ -4846,10 +4827,6 @@ fn observer_interruption_is_retryable_but_operator_cancellation_stays_terminal()
                     &crate::agent_task_lifecycle::SealedWrite::for_test(),
                     crate::agent_task_lifecycle::RunOwnerRole::Runner,
                 );
-                let execution = record.metadata["provider_executions"][0]
-                    .as_object_mut()
-                    .expect("provider execution");
-                execution.remove("owner_identity");
                 record.release_run_owner(&SealedWrite::for_test(), RunOwnerRole::Provider);
             })
             .expect("unverifiable owner");
@@ -4934,7 +4911,7 @@ fn dead_owner_does_not_call_late_provider_success_a_candidate_without_artifact()
             "owner-late-success",
             "task-a",
             1,
-            "succeeded",
+            ProviderExecutionState::Succeeded,
         )
         .expect("provider success recorded");
         let mut owner = Command::new("sleep")
@@ -4960,8 +4937,8 @@ fn dead_owner_does_not_call_late_provider_success_a_candidate_without_artifact()
             "provider completion without a harvested artifact is not a recoverable candidate"
         );
         assert_eq!(
-            recovered.metadata["provider_executions"][0]["state"],
-            json!("succeeded")
+            recovered.provider_executions()[0].state,
+            ProviderExecutionState::Succeeded
         );
         assert_eq!(
             recovered
@@ -4987,19 +4964,19 @@ fn ownerless_terminal_provider_results_converge_once() {
         let store = test_lifecycle_store();
         for (provider_state, run_state, task_state, ownership) in [
             (
-                "failed",
+                ProviderExecutionState::Failed,
                 RunExecutionState::Failed,
                 ControlPlaneState::Failed,
                 "provider_failed",
             ),
             (
-                "cancelled",
+                ProviderExecutionState::Cancelled,
                 RunExecutionState::Cancelled,
                 ControlPlaneState::Cancelled,
                 "provider_cancelled",
             ),
         ] {
-            let run_id = format!("provider-{provider_state}-no-owner");
+            let run_id = format!("provider-{}-no-owner", provider_state.as_str());
             submit_plan(&plan, Some(&run_id)).expect("submitted");
             mark_running(&run_id).expect("running");
             reserve_provider_execution_in_store(&store, &run_id, &plan.tasks[0], 1)
@@ -5014,10 +4991,6 @@ fn ownerless_terminal_provider_results_converge_once() {
             .expect("provider result recorded");
             rewrite_record_for_test(&run_id, |record| {
                 record.set_runner_pid_for_test(u32::MAX);
-                let execution = record.metadata["provider_executions"][0]
-                    .as_object_mut()
-                    .expect("provider execution");
-                execution.remove("owner_identity");
                 record.release_run_owner(&SealedWrite::for_test(), RunOwnerRole::Provider);
             })
             .expect("interrupted foreground owner fixture");
@@ -5030,10 +5003,7 @@ fn ownerless_terminal_provider_results_converge_once() {
                     json!(record.provider_execution().local_ownership)["state"],
                     ownership
                 );
-                assert_eq!(
-                    record.metadata["provider_executions"][0]["state"],
-                    provider_state
-                );
+                assert_eq!(record.provider_executions()[0].state, provider_state);
             }
             let aggregate = store
                 .read_aggregate(&run_id)
@@ -5070,7 +5040,7 @@ fn interrupted_foreground_owner_converges_terminal_provider_failure() {
             "provider-failed-owner-dead",
             "task-a",
             1,
-            "failed",
+            ProviderExecutionState::Failed,
         )
         .expect("provider failure recorded");
         let mut owner = Command::new("sleep")
@@ -5091,10 +5061,6 @@ fn interrupted_foreground_owner_converges_terminal_provider_failure() {
 
         let terminal = reconcile_status("provider-failed-owner-dead").expect("reconciled status");
         assert_eq!(terminal.state(), RunExecutionState::Failed);
-        assert_eq!(
-            terminal.metadata["provider_executions"][0]["owner_state"],
-            json!("dead")
-        );
         assert_eq!(
             terminal
                 .provider_execution()
@@ -5124,7 +5090,7 @@ fn cancellation_race_defers_to_a_durable_provider_success() {
             "cancel-race",
             "task-a",
             1,
-            "succeeded",
+            ProviderExecutionState::Succeeded,
         )
         .expect("provider success recorded");
 
@@ -5135,8 +5101,8 @@ fn cancellation_race_defers_to_a_durable_provider_success() {
         assert_eq!(deferred.state(), RunExecutionState::Running);
         assert_eq!(replay.state(), RunExecutionState::Running);
         assert_eq!(
-            replay.metadata["provider_executions"][0]["state"],
-            json!("succeeded")
+            replay.provider_executions()[0].state,
+            ProviderExecutionState::Succeeded
         );
         assert_eq!(replay.provider_executions_consumed(), json!(1));
     });
@@ -5156,13 +5122,9 @@ fn provider_terminalization_observes_cancellation_that_won_the_race() {
         )
         .expect("reserved");
         rewrite_record_for_test("provider-terminal-cancel-race", |record| {
-            let execution = record.metadata["provider_executions"][0]
-                .as_object_mut()
-                .expect("provider execution object");
             // The test covers durable ordering, not process signalling. Remove
             // the reservation's libtest PID so cancelling this fixture cannot
             // kill subprocesses belonging to parallel tests (#11897).
-            execution.remove("owner_identity");
             let write = &SealedWrite::for_test();
             record.release_run_owner(write, RunOwnerRole::Provider);
             record.release_run_owner(write, RunOwnerRole::Runner);
@@ -5176,14 +5138,14 @@ fn provider_terminalization_observes_cancellation_that_won_the_race() {
             "provider-terminal-cancel-race",
             "task-a",
             1,
-            "timed_out",
+            ProviderExecutionState::TimedOut,
         )
         .expect("provider timeout observes the durable cancellation");
 
         assert_eq!(terminal.state(), RunExecutionState::Cancelled);
         assert_eq!(
-            terminal.metadata["provider_executions"][0]["state"],
-            json!("cancelled")
+            terminal.provider_executions()[0].state,
+            ProviderExecutionState::Cancelled
         );
         assert_eq!(terminal.provider_executions_consumed(), json!(1));
     });
@@ -5208,15 +5170,16 @@ fn provider_terminalization_rejects_invalid_requests_without_writing() {
             "invalid-provider-terminal-state",
             "task-a",
             1,
-            "running",
+            ProviderExecutionState::Running,
         )
         .expect_err("running is not a terminal provider state");
         assert_eq!(error.code, ErrorCode::ValidationInvalidArgument);
         assert_eq!(
             reconcile_status("invalid-provider-terminal-state")
                 .expect("durable record")
-                .metadata["provider_executions"][0]["state"],
-            json!("running")
+                .provider_executions()[0]
+                .state,
+            ProviderExecutionState::Running
         );
 
         submit_plan(&plan, Some("missing-provider-terminal-attempt")).expect("submitted");
@@ -5225,7 +5188,7 @@ fn provider_terminalization_rejects_invalid_requests_without_writing() {
             "missing-provider-terminal-attempt",
             "task-a",
             1,
-            "timed_out",
+            ProviderExecutionState::TimedOut,
         )
         .expect_err("a terminal result needs a reserved execution attempt");
         assert_eq!(error.code, ErrorCode::InternalUnexpected);

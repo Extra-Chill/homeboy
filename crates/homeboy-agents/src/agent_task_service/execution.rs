@@ -4382,12 +4382,8 @@ mod tests {
                 homeboy_lifecycle_contract::RunExecutionState::Succeeded
             );
             assert_eq!(
-                record.metadata["provider_executions"][0]["state"],
-                "succeeded"
-            );
-            assert!(
-                record.metadata["provider_executions"][0]["post_provider_cleanup_finished_at"]
-                    .is_string()
+                record.provider_executions()[0].state,
+                crate::agent_task_lifecycle::ProviderExecutionState::Succeeded
             );
             let aggregate = store.read_aggregate(run_id).expect("rooted aggregate");
             assert!(aggregate.outcomes[0].candidate.is_some());

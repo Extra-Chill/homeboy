@@ -3864,7 +3864,11 @@ mod tests {
             "plan.json",
             "2026-10-23T02:29:33Z",
         );
-        crate::agent_task_lifecycle::project_outcome_models(&mut record, &aggregate);
+        crate::agent_task_lifecycle::project_outcome_models(
+            &mut record,
+            &crate::agent_task_lifecycle::SealedWrite::for_test(),
+            &aggregate,
+        );
         let persisted = serde_json::to_vec(&record).expect("durable run serialization");
         let record: crate::agent_task_lifecycle::AgentTaskRunRecord =
             serde_json::from_slice(&persisted).expect("durable run read");

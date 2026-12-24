@@ -1187,10 +1187,9 @@ mod tests {
             agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("submit");
             agent_task_lifecycle::mark_running(run_id).expect("controller running");
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-                record.metadata["provider_executions"] = serde_json::json!([{
-                    "state": "running",
-                    "owner_identity": "exited-provider"
-                }]);
+                record.set_provider_execution_for_test(
+                    agent_task_lifecycle::ProviderExecutionState::Running,
+                );
                 record.set_run_owner_for_test(agent_task_lifecycle::StoredRunOwner::for_test(
                     agent_task_lifecycle::RunOwnerRole::Provider,
                     999_999,
@@ -2217,13 +2216,15 @@ mod tests {
             let stdout = home.path().join("provider-stdout.log");
             std::fs::write(&stdout, "still working\n").expect("provider output");
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-                record.metadata["provider_executions"] = serde_json::json!([{
-                    "key": "task:1",
-                    "task_id": "task",
-                    "state": "running",
-                    "started_at": "2020-01-01T00:00:00Z",
-                    "runtime_evidence": { "stdout": format!("file://{}", stdout.display()) },
-                }]);
+                record.set_provider_execution_for_test(
+                    agent_task_lifecycle::ProviderExecutionState::Running,
+                );
+                let execution = &mut record.provider_executions_for_test()[0];
+                execution.started_at = "2020-01-01T00:00:00Z".to_string();
+                execution.runtime_evidence = Some(agent_task_lifecycle::ProviderRuntimeEvidence {
+                    stdout: Some(format!("file://{}", stdout.display())),
+                    ..Default::default()
+                });
             })
             .expect("record provider execution");
 

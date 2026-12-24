@@ -280,6 +280,14 @@ impl AgentTaskAdvance {
         {
             return Some("this transition cannot change the Cook progress");
         }
+        if prepared.provider_executions() != stored.provider_executions()
+            && !matches!(
+                self,
+                Self::Submit | Self::ProviderExecution | Self::RunnerPhase
+            )
+        {
+            return Some("this transition cannot change the provider executions");
+        }
         if prepared.cook_baseline() != stored.cook_baseline() && self != Self::CookBaseline {
             return Some("this transition cannot change the Cook baseline");
         }

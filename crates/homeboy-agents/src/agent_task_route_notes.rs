@@ -9,8 +9,6 @@
 
 use std::collections::BTreeSet;
 
-use serde_json::Value;
-
 use crate::agent_task_lifecycle::AgentTaskRunRecord;
 use crate::agent_task_scheduler::{AgentTaskPlan, ProviderRouteEvidence};
 
@@ -93,11 +91,9 @@ fn executed_route_model(record: &AgentTaskRunRecord) -> Option<String> {
         return Some(model.trim().to_string());
     }
     record
-        .metadata
-        .get("provider_executions")
-        .and_then(Value::as_array)?
+        .provider_executions()
         .last()
-        .and_then(|execution| execution.get("model").and_then(Value::as_str))
+        .and_then(|entry| entry.model.as_deref())
         .filter(|model| !model.trim().is_empty())
         .map(str::to_string)
 }

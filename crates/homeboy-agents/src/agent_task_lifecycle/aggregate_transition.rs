@@ -38,7 +38,9 @@ pub(crate) fn apply_aggregate_transition_in_store(
     let repaired = retain_target_conflict_verdict(lifecycle_store, record, plan, aggregate)?;
     let aggregate = repaired.as_ref().unwrap_or(aggregate);
     let decided_from = record.state();
-    apply_aggregate_to_record(record, plan, aggregate);
+    lifecycle_store.prepare_transition(record, |record, write| {
+        apply_aggregate_to_record(record, write, plan, aggregate)
+    });
     // Compare-and-swap at the revision this record was read at: a stale
     // projection can no longer replace a terminal decision it never saw (#15718).
     lifecycle_store.project_terminal_aggregate(record, decided_from, aggregate)?;

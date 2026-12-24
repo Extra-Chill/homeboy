@@ -5,8 +5,9 @@
 //! depends on into `candidate_acceptance` (9), what ending or recovering a run
 //! left behind into `terminal_evidence` (10), what the controller recorded
 //! about its provider into `runner_observation.provider_execution` (11), the
-//! source it was materialized from into `materialization` (12), and what the
-//! Cook's controller last reported into `cook_progress` (13).
+//! source it was materialized from into `materialization` (12), what the
+//! Cook's controller last reported into `cook_progress` (13), and the ledger of
+//! provider runs into `provider_executions` (14).
 
 use rusqlite::params;
 use serde_json::{json, Value};
@@ -28,7 +29,8 @@ const ACCEPTANCE_VERSION: i64 = 9;
 const EVIDENCE_VERSION: i64 = 10;
 const EXECUTION_VERSION: i64 = 11;
 const MATERIALIZATION_VERSION: i64 = 12;
-pub(super) const REPAIRED_VERSION: i64 = 13;
+const PROGRESS_VERSION: i64 = 13;
+pub(super) const REPAIRED_VERSION: i64 = 14;
 const LEGACY_EVENTS: &str = "runner_job_events";
 const TERMINAL: &str = "runner_job_terminal";
 const RUN: &str = "$.agent_task_run";
@@ -113,6 +115,9 @@ const PROGRESS_KEYS: [(&str, &str); 4] = [
         "fresh_attempt_workspace_reset",
     ),
 ];
+pub(super) const LEDGER: &str = "provider_executions";
+/// The run metadata key and the `LEDGER` field that replaced it.
+pub(super) const LEDGER_KEYS: [(&str, &str); 1] = [("provider_executions", "entries")];
 /// The runner observation of a run that has none, with every field an older
 /// process requires.
 const EMPTY_OBSERVATION: &str =
@@ -191,8 +196,11 @@ impl ObservationStore {
                 materialization_sql,
             )
         })?;
-        self.migrate_run_payload_batches(REPAIRED_VERSION, "agent-task", |document| {
+        self.migrate_run_payload_batches(PROGRESS_VERSION, "agent-task", |document| {
             self.move_whole(document, "cook_progress", &PROGRESS_KEYS, cook_progress_sql)
+        })?;
+        self.migrate_run_payload_batches(REPAIRED_VERSION, "agent-task", |document| {
+            self.move_whole(document, LEDGER, &LEDGER_KEYS, provider_ledger_sql)
         })
     }
 
@@ -378,7 +386,7 @@ impl ObservationStore {
 
     /// Move `keys` into the typed `target`, a path inside the run, together, or
     /// not at all when one of them cannot be read.
-    fn move_whole(
+    pub(super) fn move_whole(
         &self,
         document: &mut Value,
         target: &str,
@@ -481,7 +489,7 @@ fn may_have_older_process(record: &Value) -> bool {
 /// repaired stores carry these triggers. They can go once no process that old
 /// can still be writing.
 fn typed_field_triggers() -> String {
-    let fields: [(&str, Restore); 8] = [
+    let fields: [(&str, Restore); 9] = [
         ("cook_membership", cook_membership_sql),
         ("submission", submission_sql),
         ("cook_delivery", cook_delivery_sql),
@@ -490,6 +498,7 @@ fn typed_field_triggers() -> String {
         (PROVIDER_EXECUTION, provider_execution_sql),
         ("materialization", materialization_sql),
         ("cook_progress", cook_progress_sql),
+        (LEDGER, provider_ledger_sql),
     ];
     let mut triggers = String::new();
     for (field, restore) in fields {
@@ -1054,6 +1063,168 @@ fn cook_progress_sql(new: &str, old: &str) -> String {
         },
     });
     moved_keys_sql(new, old, "cook_progress", &columns)
+}
+
+/// SQL for the provider execution `LEDGER` of the run document `new`, which
+/// replaces `old`.
+pub(super) fn provider_ledger_sql(new: &str, old: &str) -> String {
+    let list = format!("{RUN}.metadata.provider_executions");
+    let kind =
+        |path: &str| format!("COALESCE(json_type({new}, entry.fullkey || '.{path}'), 'absent')");
+    let value = |path: &str| format!("json_extract({new}, entry.fullkey || '.{path}')");
+    let every = |paths: &[&str], kinds: &str| {
+        let checks: Vec<_> = paths
+            .iter()
+            .map(|path| format!("{} IN ({kinds})", kind(path)))
+            .collect();
+        checks.join(" AND ")
+    };
+    // Every item of the list or object at `path`, if there is one, is a text.
+    let texts = |path: &str| {
+        format!(
+            "NOT EXISTS (SELECT 1 FROM json_each({new}, entry.fullkey || '.{path}') AS item
+               WHERE item.type <> 'text')"
+        )
+    };
+    let count = |path: &str| {
+        format!(
+            "{} = 'integer' AND {} BETWEEN 0 AND {}",
+            kind(path),
+            value(path),
+            u32::MAX
+        )
+    };
+    const OPTIONAL_TEXT: &str = "'text', 'null', 'absent'";
+    const OPTIONAL_LIST: &str = "'array', 'absent'";
+    // The secret plan of a launch names its secrets and their sources, and
+    // leaves everything else out.
+    let context = format!(
+        "{} AND {} AND {} AND {} AND {} AND {} AND {} AND {} AND {} AND {} AND {} AND {}
+         AND NOT EXISTS (
+           SELECT 1 FROM json_each({new}, entry.fullkey || '.launch_context') AS field
+           WHERE field.key NOT IN (
+             'schema', 'plan_id', 'run_id', 'task_id', 'attempt', 'provider_id', 'backend',
+             'workspace_root', 'execution_cwd', 'inherited_env_names', 'public_env',
+             'secret_env_plan', 'portable', 'portability_blockers'))
+         AND NOT EXISTS (
+           SELECT 1 FROM json_each({new}, entry.fullkey || '.launch_context.secret_env_plan') AS field
+           WHERE field.key NOT IN ('schema', 'secret_env_names', 'status'))
+         AND NOT EXISTS (
+           SELECT 1
+           FROM json_each({new}, entry.fullkey || '.launch_context.secret_env_plan.status') AS status
+           WHERE json_type({new}, status.fullkey || '.name') IS NOT 'text'
+             OR json_type({new}, status.fullkey || '.source') IS NOT 'text'
+             OR COALESCE(json_type({new}, status.fullkey || '.configured'), 'absent')
+               NOT IN ('true', 'false')
+             OR json_type({new}, status.fullkey || '.source_env_name') NOT IN ('text', 'null')
+             OR json_type({new}, status.fullkey || '.missing_source_env_names') <> 'array'
+             OR EXISTS (
+               SELECT 1 FROM json_each({new}, status.fullkey || '.missing_source_env_names') AS name
+               WHERE name.type <> 'text'))",
+        every(
+            &[
+                "launch_context.schema",
+                "launch_context.plan_id",
+                "launch_context.task_id",
+                "launch_context.provider_id",
+                "launch_context.backend",
+            ],
+            "'text'",
+        ),
+        count("launch_context.attempt"),
+        every(
+            &[
+                "launch_context.run_id",
+                "launch_context.workspace_root",
+                "launch_context.execution_cwd",
+            ],
+            OPTIONAL_TEXT,
+        ),
+        every(
+            &[
+                "launch_context.inherited_env_names",
+                "launch_context.portability_blockers",
+                "launch_context.secret_env_plan.secret_env_names",
+                "launch_context.secret_env_plan.status",
+            ],
+            OPTIONAL_LIST,
+        ),
+        texts("launch_context.inherited_env_names"),
+        texts("launch_context.portability_blockers"),
+        texts("launch_context.secret_env_plan.secret_env_names"),
+        every(&["launch_context.public_env"], "'object', 'absent'"),
+        texts("launch_context.public_env"),
+        every(&["launch_context.secret_env_plan"], "'object'"),
+        every(&["launch_context.secret_env_plan.schema"], "'text', 'absent'"),
+        every(&["launch_context.portable"], "'true', 'false'"),
+    );
+    let entry = format!(
+        "{} AND {} AND {} AND {} IN ('running', 'succeeded', 'candidate_recoverable', 'failed',
+           'cancelled', 'timed_out', 'admission_refused')
+         AND COALESCE({}, 'runtime_output') IN
+           ('runtime_output', 'descendant_activity', 'workspace_activity')
+         AND {} AND {}
+         AND ({} OR ({context}))",
+        every(
+            &[
+                "task_id",
+                "backend",
+                "state",
+                "started_at",
+                "owner_identity",
+                "execution_identity",
+            ],
+            "'text'",
+        ),
+        count("attempt"),
+        every(
+            &[
+                "model",
+                "route",
+                "finished_at",
+                "heartbeat_at",
+                "heartbeat_source",
+            ],
+            OPTIONAL_TEXT,
+        ),
+        value("state"),
+        value("heartbeat_source"),
+        every(&["runtime_evidence"], "'object', 'null', 'absent'"),
+        every(
+            &[
+                "runtime_evidence.stdout",
+                "runtime_evidence.stderr",
+                "runtime_evidence.structured_progress",
+            ],
+            OPTIONAL_TEXT,
+        ),
+        every(&["launch_context"], "'null', 'absent'"),
+    );
+    let columns = LEDGER_KEYS.map(|(key, field)| MovedKey {
+        key,
+        field,
+        // The task and attempt are the key. Nothing read the others: the run
+        // names its owner's process, a heartbeat has the time of the activity
+        // it saw, and the capture never varied.
+        value: format!(
+            "(SELECT json_group_array(json_remove({new} -> entry.fullkey, '$.key',
+                '$.owner_pid', '$.owner_linux_starttime_ticks', '$.owner_state',
+                '$.workspace_activity_observed_at', '$.post_provider_cleanup_elapsed_ms',
+                '$.post_provider_cleanup_finished_at', '$.runtime_evidence.capture'))
+              FROM json_each({new}, '{list}') AS entry)"
+        ),
+        // One entry per task and attempt is what makes a provider run once.
+        readable: format!(
+            "json_type({new}, '{list}') IS 'array'
+             AND NOT EXISTS (SELECT 1 FROM json_each({new}, '{list}') AS entry
+               WHERE ({entry}) IS NOT TRUE)
+             AND NOT EXISTS (SELECT 1 FROM json_each({new}, '{list}') AS entry
+               GROUP BY {}, {} HAVING COUNT(*) > 1)",
+            value("task_id"),
+            value("attempt"),
+        ),
+    });
+    moved_keys_sql(new, old, LEDGER, &columns)
 }
 
 /// One metadata key moving into a field of a typed object: SQL for the value it

@@ -243,14 +243,12 @@ fn running_provider_ms(
     if record.state().is_terminal() {
         return 0;
     }
-    record.metadata["provider_executions"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|execution| execution["state"] == "running")
-        .filter_map(|execution| {
-            let started = execution["started_at"].as_str()?;
-            let started = chrono::DateTime::parse_from_rfc3339(started).ok()?;
+    record
+        .provider_executions()
+        .iter()
+        .filter(|entry| entry.is_running())
+        .filter_map(|entry| {
+            let started = chrono::DateTime::parse_from_rfc3339(&entry.started_at).ok()?;
             u64::try_from((now - started.with_timezone(&chrono::Utc)).num_milliseconds()).ok()
         })
         .sum()
@@ -756,12 +754,11 @@ mod tests {
             );
             let now = chrono::Utc::now();
             let started = now - chrono::Duration::minutes(25);
-            record.metadata = json!({
-                "cook_id": cook,
-                "provider_executions": [
-                    {"key": "task:1", "state": "running", "started_at": started.to_rfc3339()},
-                ],
-            });
+            record.metadata = json!({ "cook_id": cook });
+            record.set_provider_execution_for_test(
+                crate::agent_task_lifecycle::ProviderExecutionState::Running,
+            );
+            record.provider_executions_for_test()[0].started_at = started.to_rfc3339();
             record.set_state_for_test(RunExecutionState::Running);
             store.write_record(&record).expect("write running attempt");
             store
@@ -793,12 +790,12 @@ mod tests {
             let run_id = format!("{cook}-attempt-1");
             let started = chrono::Utc::now() - chrono::Duration::hours(147);
             store
-                .mutate_record(&run_id, |record| {
-                    record.metadata["provider_executions"] = json!([
-                        {"key": "task:1", "state": "running", "started_at": started.to_rfc3339()},
-                    ]);
+                .rewrite_record_for_test(&run_id, |record| {
+                    record.set_provider_execution_for_test(
+                        crate::agent_task_lifecycle::ProviderExecutionState::Running,
+                    );
+                    record.provider_executions_for_test()[0].started_at = started.to_rfc3339();
                     record.set_state_for_test(RunExecutionState::CandidateRecoverable);
-                    true
                 })
                 .expect("stop attempt");
 
