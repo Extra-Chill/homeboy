@@ -663,7 +663,7 @@ fn lab_wait_standing(
         "effective_budget": lab.map(|reply| reply["effective_budget"].clone()),
         "active_slots": lab.map(|reply| reply["active_slots"].clone()),
         "cpus": lab.map(|reply| reply["cpus"].clone()),
-        "load_average_1m": lab.map(|reply| reply["load_average_1m"].clone()),
+        "cpu_demand": lab.map(|reply| reply["cpu_demand"].clone()),
     })
 }
 
@@ -946,7 +946,7 @@ impl ControllerJobDriver for StepJobDriver {
             "effective_budget": progress.get("effective_budget").cloned().unwrap_or(Value::Null),
             "active_slots": progress.get("active_slots").cloned().unwrap_or(Value::Null),
             "cpus": progress.get("cpus").cloned().unwrap_or(Value::Null),
-            "load_average_1m": progress.get("load_average_1m").cloned().unwrap_or(Value::Null),
+            "cpu_demand": progress.get("cpu_demand").cloned().unwrap_or(Value::Null),
         }))
     }
 
@@ -1174,7 +1174,7 @@ fn launch_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> 
                     "active_slots": standing.active_slots,
                     "priority": standing.priority,
                     "owner_slot_cap": standing.owner_slot_cap,
-                    "load_average_1m": capacity.load_average_1m,
+                    "cpu_demand": capacity.cpu_demand,
                     "effective_budget": capacity.effective_budget,
                     "eta_seconds": standing.eta_seconds,
                     "eta_kind": "upper_bound_from_declared_budgets",
@@ -1763,7 +1763,7 @@ pub(super) fn await_wait_with(
                             "effective_budget": queue["effective_budget"],
                             "active_slots": queue["active_slots"],
                             "cpus": queue["cpus"],
-                            "load_average_1m": queue["load_average_1m"],
+                            "cpu_demand": queue["cpu_demand"],
                             "priority": step_priority(request),
                             "next_attempt_at": (chrono::Utc::now()
                                 + chrono::Duration::from_std(backoff)

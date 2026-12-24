@@ -33,8 +33,33 @@ pub fn host_load_averages() -> Option<[f64; 3]> {
         .map(|load| [load.one, load.five, load.fifteen])
 }
 
-/// Logical CPUs available to this process.
+/// CPUs the host's work asks for: the one reading Lab and local gate admission
+/// judge, and the one `/capacity` reports. A job counts for at most its CPU
+/// share. Without a job tree that has cgroup v2 CPU accounting this is the
+/// one-minute load average.
+pub fn cpu_demand() -> Option<f64> {
+    let load = || host_load_averages().map(|load| load[0]);
+    #[cfg(any(test, feature = "test-support"))]
+    if test_load_averages().is_some() {
+        return load();
+    }
+    crate::job_cgroup::cpu_demand().or_else(load)
+}
+
+/// Logical CPUs of this host. A process pinned to a [`CpuShare`] still sees the
+/// whole host, so everything it compares with host-wide readings agrees with
+/// unpinned processes.
+///
+/// [`CpuShare`]: crate::lab_capacity::cpu_share::CpuShare
 pub fn host_cpu_count() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        // Init's affinity is the host's, or this container's.
+        let host = crate::lab_capacity::process_cpus(1).len();
+        if crate::lab_capacity::allowed_cpus().len() < host {
+            return host;
+        }
+    }
     std::thread::available_parallelism()
         .map(|count| count.get())
         .unwrap_or(1)

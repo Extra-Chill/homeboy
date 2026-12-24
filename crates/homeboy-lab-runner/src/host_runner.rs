@@ -143,7 +143,12 @@ mod tests {
                 Some("lease-host")
             );
 
-            drop(listener);
+            let stopped = crate::test_support::RefusedEndpoint::reserve();
+            write_lease(
+                home.path(),
+                std::process::id(),
+                &stopped.address().to_string(),
+            );
             assert!(
                 session_at_home(home.path()).is_none(),
                 "an unanswering address is not a runner"
