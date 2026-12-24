@@ -82,7 +82,7 @@ impl AgentTaskRunRecord {
             .map(|entry| entry.task_id.as_str())
             .collect();
         let mut runtime: Vec<ProviderRuntimeLifecycle> = self
-            .provider_handles
+            .provider_handles()
             .iter()
             .filter(|handle| !durable_task_ids.contains(handle.task_id.as_str()))
             .map(|handle| self.handle_runtime(handle))
@@ -94,7 +94,7 @@ impl AgentTaskRunRecord {
                 continue;
             }
             if self
-                .provider_handles
+                .provider_handles()
                 .iter()
                 .any(|handle| handle.task_id == task.task_id)
                 || matches!(
@@ -139,8 +139,7 @@ impl AgentTaskRunRecord {
         task: &'a AgentTaskRunTask,
     ) -> (&'a str, Option<&'a str>, Option<&'a str>) {
         match self
-            .latest_executor_evidence
-            .as_ref()
+            .latest_executor_evidence()
             .filter(|evidence| evidence.task_id == task.task_id)
         {
             Some(evidence) => (

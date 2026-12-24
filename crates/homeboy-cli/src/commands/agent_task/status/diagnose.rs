@@ -552,7 +552,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         }
     }
     // Opt-in self-review evidence for this run's candidate (#19588).
-    if let Some(review) = record.self_review.as_ref() {
+    if let Some(review) = record.self_review() {
         value["self_review"] = json!(review);
     }
     if let Some(projection) = lab_transport_failure_projection(&record, run_id) {

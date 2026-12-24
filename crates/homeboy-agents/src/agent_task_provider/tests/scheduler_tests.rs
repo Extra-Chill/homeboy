@@ -699,7 +699,7 @@ fn provider_empty_stdout_records_failed_run_with_executor_evidence() {
         homeboy_engine_primitives::phase_timing::PhaseStatus::Failed
     );
     assert!(command.duration_ms.unwrap() > 0.0);
-    assert!(record.latest_executor_evidence.is_some());
+    assert!(record.latest_executor_evidence().is_some());
     assert!(record
         .artifact_refs
         .iter()

@@ -126,8 +126,7 @@ fn publication_carries_candidate(record: &AgentTaskRunRecord, delivery: &CookDel
         )
         .collect();
     let harvested = record
-        .candidate
-        .as_ref()
+        .candidate()
         .filter(|_| record.has_harvested_candidate());
     let Some(latest) = promoted.last().or(harvested) else {
         // Without a recorded candidate only a recoverable run claims to hold one.
@@ -149,8 +148,7 @@ fn publication_carries_candidate(record: &AgentTaskRunRecord, delivery: &CookDel
     if harvested.is_some_and(|candidate| {
         !was_promoted(&candidate.candidate_sha) && !is_published(candidate)
     }) || record
-        .candidate_adoption
-        .as_ref()
+        .candidate_adoption()
         .is_some_and(|adoption| !was_promoted(&adoption.candidate_sha))
     {
         return false;
@@ -278,7 +276,8 @@ mod tests {
                 store
                     .rewrite_record_for_test(&id, |record| {
                         record.set_state_for_test(state);
-                        record.candidate = serde_json::from_value(candidate(harvested)).ok();
+                        *record.candidate_for_test() =
+                            serde_json::from_value(candidate(harvested)).ok();
                         *record.cook_delivery_for_test() = delivery;
                     })
                     .unwrap();

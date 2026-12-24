@@ -147,8 +147,7 @@ fn attempt_line(attempt: u32, record: &AgentTaskRunRecord, latest: bool) -> Stri
         .map(|candidate| candidate.candidate_sha.clone())
         .or_else(|| {
             record
-                .candidate
-                .as_ref()
+                .candidate()
                 .map(|candidate| candidate.candidate_sha.clone())
         })
         .filter(|sha| !sha.trim().is_empty());
@@ -251,8 +250,7 @@ fn project_summary(record: &AgentTaskRunRecord) -> CookSummary {
         })
         .or_else(|| {
             record
-                .candidate
-                .as_ref()
+                .candidate()
                 .map(|candidate| candidate.candidate_sha.clone())
         });
     let base_sha = candidate
@@ -266,8 +264,7 @@ fn project_summary(record: &AgentTaskRunRecord) -> CookSummary {
         })
         .or_else(|| {
             record
-                .candidate
-                .as_ref()
+                .candidate()
                 .map(|candidate| candidate.base_sha.clone())
         });
     let pr_url = delivery

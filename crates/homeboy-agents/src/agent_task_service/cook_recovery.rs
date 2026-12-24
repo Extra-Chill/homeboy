@@ -2934,8 +2934,7 @@ fn continuation_progress(cook_id: &str, run_id: &str) -> ContinuationProgress {
         ),
         outcomes: aggregate.map_or(0, |aggregate| aggregate.outcomes.len()),
         candidate: record
-            .candidate
-            .as_ref()
+            .candidate()
             .map(|candidate| candidate.candidate_sha.clone()),
         promotion: super::cook_promotion::persisted_promotion_from_record(run_id, &record)
             .ok()
@@ -3007,7 +3006,7 @@ fn continue_no_progress_refusal(cook_id: &str, run_id: &str, mut value: Value) -
                 .or_else(|| {
                     record
                         .as_ref()
-                        .and_then(|record| record.candidate.as_ref())
+                        .and_then(|record| record.candidate())
                         .map(|candidate| candidate.candidate_sha.clone())
                 }) {
                 Some(candidate) => format!(
@@ -3491,7 +3490,7 @@ fn plan_recovery_step(
                     // A committed candidate whose gate dispatch failed before
                     // promotion persisted is still re-gateable (#19427).
                     Ok(None) => agent_task_lifecycle::exact_record(&attempt.run_id)
-                        .is_ok_and(|record| record.candidate.is_some()),
+                        .is_ok_and(|record| record.candidate().is_some()),
                     Err(_) => false,
                 }
             })
@@ -3975,7 +3974,7 @@ fn validate_step_inputs<'a>(
         && publish.review_overrides.is_empty()
     {
         if let (Some(title), Some(record)) = (publish.title.as_deref(), record.as_ref()) {
-            if record.candidate.is_some()
+            if record.candidate().is_some()
                 && super::cook_promotion::persisted_promotion_from_record(&plan.run_id, record)?
                     .is_none()
             {
@@ -4143,8 +4142,7 @@ fn recovery_blocker(record: &agent_task_lifecycle::AgentTaskRunRecord) -> Option
     {
         let candidate = crate::agent_task_feedback::candidate_sha(record).or_else(|| {
             record
-                .candidate
-                .as_ref()
+                .candidate()
                 .map(|candidate| candidate.candidate_sha.clone())
         });
         let tip = blocker.target_move.as_ref().map(|verdict| &verdict.tip);
@@ -4172,8 +4170,7 @@ fn recovery_blocker(record: &agent_task_lifecycle::AgentTaskRunRecord) -> Option
         .map(str::to_string)
         .or_else(|| {
             record
-                .candidate
-                .as_ref()
+                .candidate()
                 .map(|candidate| candidate.candidate_sha.clone())
         })?;
     let base = promotion
@@ -5495,7 +5492,7 @@ mod tests {
             )
             .unwrap();
             store
-                .mutate_record(cook_id, |record| {
+                .rewrite_record_for_test(cook_id, |record| {
                     record.detached_handoff_for_test().admission =
                         agent_task_lifecycle::DetachedAdmission::Failed {
                             reason: String::new(),
@@ -5503,7 +5500,6 @@ mod tests {
                         };
                     record
                         .set_state_for_test(homeboy_lifecycle_contract::RunExecutionState::Failed);
-                    true
                 })
                 .unwrap();
 
@@ -5829,14 +5825,13 @@ mod tests {
         )
         .unwrap();
         store
-            .mutate_record(cook_id, |record| {
+            .rewrite_record_for_test(cook_id, |record| {
                 record.execution_step_for_test().failure = Some(serde_json::json!({
                     "message": "failed to read admission inputs after upgrade",
                     "code": code,
                     "classification": "failed",
                 }));
                 record.set_state_for_test(state);
-                true
             })
             .unwrap();
     }

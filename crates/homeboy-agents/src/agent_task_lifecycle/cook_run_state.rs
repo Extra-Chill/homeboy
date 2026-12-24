@@ -656,7 +656,7 @@ fn unsettled_success(record: &AgentTaskRunRecord) -> Option<UnsettledSuccess> {
     {
         return None;
     }
-    let has_candidate = record.candidate.is_some()
+    let has_candidate = record.candidate().is_some()
         || delivery
             .as_ref()
             .and_then(|delivery| delivery.candidate.as_ref())

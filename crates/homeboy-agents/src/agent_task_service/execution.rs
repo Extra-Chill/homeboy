@@ -2429,8 +2429,7 @@ fn retryable_cook_attempt(
         return Ok(None);
     }
     let acceptance_repair = source
-        .acceptance
-        .as_ref()
+        .acceptance()
         .filter(|acceptance| acceptance.repair_attempts == 1)
         .and_then(|acceptance| acceptance.rejection_feedback());
     let failed_provider_without_candidate = matches!(

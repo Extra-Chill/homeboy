@@ -1756,7 +1756,7 @@ pub(super) fn deliver_local_candidate(
         LocalDelivery::Refused(_) => "deterministic gates completed green; local fast-forward refused; see candidate status for the reason and apply command",
     };
     let delivery = serde_json::to_value(delivery).expect("local delivery receipt serializes");
-    agent_task_lifecycle::record_cook_delivery(store, run, |_, draft| {
+    agent_task_lifecycle::record_cook_delivery(store, run, |_, draft, _| {
         draft.artifacts.local_delivery = Some(delivery.clone());
         Some(agent_task_lifecycle::CookDeliveryCommit::FollowDelivery)
     })?;

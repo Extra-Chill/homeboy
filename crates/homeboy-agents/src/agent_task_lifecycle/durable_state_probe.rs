@@ -147,7 +147,7 @@ pub fn seed_status_purity_fixtures_for_test() -> super::Result<Vec<StatusPurityF
     let (status, events) = terminal_runner_observation(lab_run, &purity_aggregate(&plan));
     rewrite_record_for_test(lab_run, |record| {
         record.runner_observation_mut().status = Some(status);
-        record.observe_runner_job_events(&events);
+        record.observe_runner_job_events(&super::SealedWrite::for_test(), &events);
     })?;
     push("pending_runner_snapshot", lab_run);
 

@@ -1609,13 +1609,12 @@ fn execution_step_materialized_recovery_exhaustion_retains_interrupted_diagnosti
         let delivery = published_interrupted_delivery(&store);
         let child = "lost-materialized-attempt-1";
         store
-            .mutate_record(child, |record| {
+            .rewrite_record_for_test(child, |record| {
                 record.execution_step_for_test().scheduling =
                     Some(crate::agent_task_lifecycle::ExecutionScheduling {
                         recovery_failures: 19,
                         ..Default::default()
                     });
-                true
             })
             .unwrap();
         consume_execution_terminal_in_store(&store, &delivery).unwrap();
@@ -4134,10 +4133,10 @@ fn stale_record_that_a_reconciling_read_would_rewrite(
     agent_task_lifecycle::submit_plan_in_store(lifecycle_store, &discovery_plan(), Some(run_id))
         .expect("submitted");
     lifecycle_store
-        .mutate_record(run_id, |record| {
+        .rewrite_record_for_test(run_id, |record| {
             record.submitted_at = "2000-01-01T00:00:00+00:00".to_string();
             record.updated_at = None;
-            record.candidate_adoption =
+            *record.candidate_adoption_for_test() =
                 Some(serde_json::from_value(orphaned_candidate_adoption()).expect("adoption"));
             true
         })
@@ -4190,9 +4189,9 @@ fn active_reconcile_preview_writes_nothing() {
             })
             .expect("accepted Lab run");
         lifecycle_store
-            .mutate_record(run_id, |record| {
+            .rewrite_record_for_test(run_id, |record| {
                 record.set_runner_pid_for_test(u32::MAX);
-                record.candidate_adoption =
+                *record.candidate_adoption_for_test() =
                     Some(serde_json::from_value(orphaned_candidate_adoption()).expect("adoption"));
                 true
             })

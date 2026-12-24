@@ -183,8 +183,8 @@ fn published_cook_status_names_the_pushed_commit_and_verified_target() {
     let run_id = "public-publication-identity-attempt-1";
     let (context, store) = finalized_receipt_fixture(cook_id, run_id);
     store
-        .mutate_record(run_id, |record| {
-            record.candidate = Some(
+        .rewrite_record_for_test(run_id, |record| {
+            *record.candidate_for_test() = Some(
                 homeboy_lab_contract::agent_task_outcome::AgentTaskCandidate {
                     excluded_dependency_paths: 0,
                     base_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
@@ -192,7 +192,6 @@ fn published_cook_status_names_the_pushed_commit_and_verified_target() {
                     tree_sha: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string(),
                 },
             );
-            true
         })
         .expect("record the original candidate separately from publication");
     let output = context

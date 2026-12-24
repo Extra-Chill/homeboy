@@ -2459,25 +2459,37 @@ where
     );
     record.tasks = plan.tasks.iter().map(queued_task).collect();
     record.lifecycle = lifecycle_for_submitted_plan(plan);
-    record.workspace_identity = plan.workspace_identity.clone();
     record.workspace_lifecycle_revision = plan.workspace_lifecycle_revision;
-    record.workspace_owner_lease = plan.workspace_owner_lease.clone();
     record.metadata = annotations.into_iter().collect();
-    if let Some(route) = retry
+    let route = retry
         .as_ref()
         .and_then(|retry| retry.notification_route.clone())
-        .or_else(homeboy_core::notification_route::current)
-    {
-        record.set_notification_route(&route);
-    }
+        .or_else(homeboy_core::notification_route::current);
     let recorded_progress = existing
         .as_ref()
         .and_then(|existing| existing.cook_progress().cloned());
-    if let Some(progress) = recorded_progress.or(cook_progress) {
-        lifecycle_store.prepare_transition(&mut record, |record, write| {
+    // A replay of the same run retains its fenced ownership. A different claim
+    // is never silently substituted after ownership was established.
+    let workspace_owner_lease = existing
+        .as_ref()
+        .filter(|existing| {
+            existing.workspace_identity() == plan.workspace_identity.as_ref()
+                && existing.workspace_lifecycle_revision == plan.workspace_lifecycle_revision
+        })
+        .map_or(plan.workspace_owner_lease.as_ref(), |existing| {
+            existing.workspace_owner_lease()
+        })
+        .cloned();
+    lifecycle_store.prepare_transition(&mut record, |record, write| {
+        *record.workspace_identity_mut(write) = plan.workspace_identity.clone();
+        *record.workspace_owner_lease_mut(write) = workspace_owner_lease;
+        if let Some(route) = &route {
+            record.set_notification_route(write, route);
+        }
+        if let Some(progress) = recorded_progress.or(cook_progress) {
             record.set_cook_progress(write, Some(progress));
-        });
-    }
+        }
+    });
     let mut preserved_controller_runtime = None;
     let mut pre_execution_recovery = false;
     let mut controller_pre_execution_recovery = false;
@@ -2534,13 +2546,6 @@ where
                 .annotation(RunAnnotation::ControllerRuntime)
                 .cloned();
             keeps_lab_handoff = CookRunState::accepted_lab_handoff(existing);
-        }
-        // A replay of the same run retains its fenced ownership. A different
-        // claim is never silently substituted after ownership was established.
-        if existing.workspace_identity == record.workspace_identity
-            && existing.workspace_lifecycle_revision == record.workspace_lifecycle_revision
-        {
-            record.workspace_owner_lease = existing.workspace_owner_lease.clone();
         }
     }
     let env_supervisor =
@@ -2773,8 +2778,8 @@ pub fn persist_notification_route(
     route: &homeboy_core::notification_route::NotificationRoute,
 ) -> Result<()> {
     AgentTaskLifecycleStore::from_environment()?
-        .mutate_record(run_id, |record| {
-            record.set_notification_route(route);
+        .advance_when(run_id, AgentTaskAdvance::BindSubmission, |record, write| {
+            record.set_notification_route(write, route);
             true
         })
         .map(|_| ())
@@ -3398,11 +3403,13 @@ pub fn record_cook_landing_event_in_store(
     event: Value,
 ) -> Result<AgentTaskRunRecord> {
     lifecycle_store
-        .mutate_record(run_id, |record| {
-            record.landing_events.push(AgentTaskLandingEvent {
-                at: now_timestamp(),
-                event,
-            });
+        .advance_when(run_id, AgentTaskAdvance::CookDelivery, |record, write| {
+            record
+                .landing_events_mut(write)
+                .push(AgentTaskLandingEvent {
+                    at: now_timestamp(),
+                    event: event.clone(),
+                });
             true
         })?
         .ok_or_else(|| Error::internal_unexpected("Cook landing event record was unchanged"))
@@ -3868,12 +3875,12 @@ pub fn record_detached_cook_handoff_child_in_store(
     start_identity: homeboy_core::process::ProcessStartIdentity,
 ) -> Result<AgentTaskRunRecord> {
     let cook_id = sanitize_run_id(cook_id);
-    let record = lifecycle_store.mutate_record(&cook_id, |record| {
+    lifecycle_store.rewrite_record_for_test(&cook_id, |record| {
         // A concurrent observer may have already terminalized the handoff
         // before this attachment write acquired the record lock. Keep that
         // classification intact for the launcher to report.
         if record.state().is_terminal() {
-            return false;
+            return;
         }
         let mut handoff = DetachedHandoff::new(DetachedAdmission::ChildAttached);
         handoff.child = Some(ProcessOwner {
@@ -3884,9 +3891,7 @@ pub fn record_detached_cook_handoff_child_in_store(
         handoff.deadline = Some(detached_admission_deadline());
         record.set_detached_handoff_for_test(Some(handoff));
         record.updated_at = Some(now_timestamp());
-        true
-    })?;
-    Ok(record.unwrap_or(lifecycle_store.read_record(&cook_id)?))
+    })
 }
 
 /// Persist the supervising daemon job inside an explicitly rooted store
@@ -3906,14 +3911,13 @@ pub fn record_detached_cook_supervisor_in_store(
 ) -> Result<()> {
     let cook_id = sanitize_run_id(cook_id);
     let job_id = job_id.to_string();
-    let _ = lifecycle_store.mutate_record(&cook_id, |record| {
+    lifecycle_store.rewrite_record_for_test(&cook_id, |record| {
         if record.detached_handoff().is_none() {
-            return false;
+            return;
         }
         let handoff = record.detached_handoff_for_test();
         handoff.supervisor_job_id = Some(job_id);
         handoff.admission = DetachedAdmission::Supervising;
-        true
     })?;
     Ok(())
 }
@@ -4621,7 +4625,7 @@ fn candidate_adoption_terminal_state_is_known(
     {
         return false;
     }
-    let Some(adoption) = record.candidate_adoption.as_ref() else {
+    let Some(adoption) = record.candidate_adoption() else {
         return false;
     };
     if !matches!(adoption.state.as_str(), "completed" | "failed") {
@@ -5692,7 +5696,7 @@ where
             ));
         }
     }
-    if source.acceptance.as_ref().is_some_and(|acceptance| {
+    if source.acceptance().is_some_and(|acceptance| {
         acceptance.repair_attempts > 1
             || (acceptance.repair_attempts > 0
                 && acceptance.verdict != AgentTaskAcceptanceVerdict::Rejected)
@@ -5767,8 +5771,7 @@ where
     }
     if frozen_preparation.is_none() {
         if let Some(feedback) = source
-            .acceptance
-            .as_ref()
+            .acceptance()
             .and_then(AgentTaskAcceptanceRecord::rejection_feedback)
         {
             for task in &mut plan.tasks {
@@ -5866,7 +5869,7 @@ where
             notification_route: source.notification_route(),
         }),
     )?;
-    if let Some(mut acceptance) = source.acceptance.clone() {
+    if let Some(mut acceptance) = source.acceptance().cloned() {
         // A repair is a new candidate, but it retains the rejected verdict and
         // evidence as lineage instead of erasing the reviewer decision.
         acceptance.archive();
@@ -5879,14 +5882,16 @@ where
         acceptance.verifier = None;
         acceptance.evidence_refs.clear();
         acceptance.repair_attempts = source
-            .acceptance
-            .as_ref()
+            .acceptance()
             .map(|acceptance| acceptance.repair_attempts)
             .unwrap_or_default();
-        if let Some(updated) = lifecycle_store.mutate_record(&record.run_id, |child| {
-            child.acceptance = Some(acceptance.clone());
-            true
-        })? {
+        let kind = AgentTaskAdvance::RetryLineage;
+        if let Some(updated) =
+            lifecycle_store.advance_when(&record.run_id, kind, |child, write| {
+                *child.acceptance_mut(write) = Some(acceptance.clone());
+                true
+            })?
+        {
             record = updated;
         }
     }
@@ -6125,7 +6130,7 @@ pub fn artifacts_in_store(
     let record = snapshot.record;
     let run_id = record.run_id.clone();
     let aggregate = snapshot.aggregate;
-    let latest_executor_evidence = record.latest_executor_evidence.as_ref();
+    let latest_executor_evidence = record.latest_executor_evidence();
     let mut evidence_refs = aggregate_evidence_refs(aggregate.as_ref(), latest_executor_evidence);
     if aggregate.is_none()
         && record
@@ -6346,16 +6351,20 @@ fn inherit_cook_notification_route_locked_in_store(
     let resolution = cook
         .annotation(RunAnnotation::NotificationResolution)
         .cloned();
-    lifecycle_store.mutate_record(&run_id, |attempt| {
-        if attempt.notification_route().is_some() {
-            return false;
-        }
-        attempt.set_notification_route(&route);
-        if let Some(resolution) = resolution {
-            attempt.annotate(RunAnnotation::NotificationResolution, resolution);
-        }
-        true
-    })?;
+    lifecycle_store.advance_when(
+        &run_id,
+        AgentTaskAdvance::CookMembership,
+        |attempt, write| {
+            if attempt.notification_route().is_some() {
+                return false;
+            }
+            attempt.set_notification_route(write, &route);
+            if let Some(resolution) = &resolution {
+                attempt.annotate(RunAnnotation::NotificationResolution, resolution.clone());
+            }
+            true
+        },
+    )?;
     Ok(())
 }
 
@@ -7087,10 +7096,10 @@ pub(crate) fn attempt_preserves_candidate_or_gate(
     let Ok(record) = lifecycle_store.read_record_bounded(run_id) else {
         return false;
     };
-    if record.candidate.is_some() {
+    if record.candidate().is_some() {
         return true;
     }
-    if let Some(evidence) = &record.latest_executor_evidence {
+    if let Some(evidence) = record.latest_executor_evidence() {
         let setup_failure = lifecycle_store
             .read_aggregate(run_id)
             .is_ok_and(|aggregate| {
@@ -7225,7 +7234,7 @@ pub fn record_promotion_in_store(
     // controller-owned verification is recoverable evidence, not a successful
     // completed run (#14315), and a verified one releases a latch its own
     // pending or deferred verification set (homeboy#15008).
-    let record = record_cook_delivery(lifecycle_store, &run_id, |record, draft| {
+    let record = record_cook_delivery(lifecycle_store, &run_id, |record, draft, write| {
         let artifacts = &mut draft.artifacts;
         // The history appends each new report once.
         if artifacts.promotion.as_ref() == Some(&promotion) {
@@ -7259,7 +7268,7 @@ pub fn record_promotion_in_store(
         }
         artifacts.promotions.push(promotion.clone());
         artifacts.promotion = Some(promotion.clone());
-        if let Some(acceptance) = record.acceptance.as_mut() {
+        if let Some(acceptance) = record.acceptance_mut(write).as_mut() {
             let candidate = acceptance_candidate(&promotion);
             let base_sha = promotion
                 .pointer("/verified_base/sha")
@@ -7286,7 +7295,7 @@ pub fn record_promotion_in_store(
                 acceptance.repair_feedback = None;
             }
         }
-        if record.acceptance.is_none()
+        if record.acceptance().is_none()
             && promotion.get("status").and_then(Value::as_str) == Some("applied")
         {
             let requirement = record.candidate_acceptance().requirement.clone();
@@ -7298,7 +7307,7 @@ pub fn record_promotion_in_store(
             if let (Some(requirement), Some(candidate), Some(base_sha)) =
                 (requirement, candidate, base_sha)
             {
-                record.acceptance = Some(AgentTaskAcceptanceRecord::pending(
+                *record.acceptance_mut(write) = Some(AgentTaskAcceptanceRecord::pending(
                     requirement,
                     candidate,
                     base_sha.to_string(),
@@ -7395,7 +7404,7 @@ pub fn record_acceptance_verdict_with_feedback_in_store(
         ));
     }
     let existing = lifecycle_store.read_record(&run_id)?;
-    let acceptance = existing.acceptance.as_ref().ok_or_else(|| {
+    let acceptance = existing.acceptance().ok_or_else(|| {
         Error::validation_invalid_argument(
             "acceptance",
             "acceptance is not required for this run",
@@ -7456,47 +7465,51 @@ pub fn record_acceptance_verdict_with_feedback_in_store(
         return Ok(existing);
     }
     let mut promotion_drifted = false;
-    let record = lifecycle_store.mutate_record(&run_id, |record| {
-        let applied = promotion_is_applied(record);
-        let Some(acceptance) = record.acceptance.as_mut() else {
-            promotion_drifted = true;
-            return false;
-        };
-        if acceptance.requirement != expected_requirement
-            || acceptance.candidate != expected_candidate
-            || acceptance.base_sha != expected_base_sha
-            || !applied
-        {
-            promotion_drifted = true;
-            return false;
-        }
-        if matches!(verdict, AgentTaskAcceptanceVerdict::Pending) {
-            return false;
-        }
-        if acceptance.verdict == verdict
-            && acceptance.actor.as_deref() == Some(attestation.actor.as_str())
-            && acceptance.evidence_refs == evidence_refs
-        {
-            return false;
-        }
-        acceptance.archive();
-        acceptance.verdict = verdict;
-        acceptance.actor = Some(attestation.actor.clone());
-        acceptance.recorded_at = Some(attestation.issued_at.clone());
-        acceptance.provider_ref = Some(attestation.provider_ref.clone());
-        acceptance.verifier = Some(verifier.clone());
-        acceptance.attestation = Some(attestation.clone());
-        acceptance.signature = Some(attestation.signature.clone());
-        acceptance.key_id = Some(attestation.key_id.clone());
-        acceptance.evidence_refs = evidence_refs.clone();
-        acceptance.repair_feedback = None;
-        if verdict == AgentTaskAcceptanceVerdict::Rejected {
-            acceptance.repair_attempts = acceptance.repair_attempts.saturating_add(1);
-            acceptance.repair_feedback = feedback;
-        }
-        record.updated_at = Some(now_timestamp());
-        true
-    })?;
+    let record = lifecycle_store.advance_when(
+        &run_id,
+        AgentTaskAdvance::CookDelivery,
+        |record, write| {
+            let applied = promotion_is_applied(record);
+            let Some(acceptance) = record.acceptance_mut(write).as_mut() else {
+                promotion_drifted = true;
+                return false;
+            };
+            if acceptance.requirement != expected_requirement
+                || acceptance.candidate != expected_candidate
+                || acceptance.base_sha != expected_base_sha
+                || !applied
+            {
+                promotion_drifted = true;
+                return false;
+            }
+            if matches!(verdict, AgentTaskAcceptanceVerdict::Pending) {
+                return false;
+            }
+            if acceptance.verdict == verdict
+                && acceptance.actor.as_deref() == Some(attestation.actor.as_str())
+                && acceptance.evidence_refs == evidence_refs
+            {
+                return false;
+            }
+            acceptance.archive();
+            acceptance.verdict = verdict;
+            acceptance.actor = Some(attestation.actor.clone());
+            acceptance.recorded_at = Some(attestation.issued_at.clone());
+            acceptance.provider_ref = Some(attestation.provider_ref.clone());
+            acceptance.verifier = Some(verifier.clone());
+            acceptance.attestation = Some(attestation.clone());
+            acceptance.signature = Some(attestation.signature.clone());
+            acceptance.key_id = Some(attestation.key_id.clone());
+            acceptance.evidence_refs = evidence_refs.clone();
+            acceptance.repair_feedback = None;
+            if verdict == AgentTaskAcceptanceVerdict::Rejected {
+                acceptance.repair_attempts = acceptance.repair_attempts.saturating_add(1);
+                acceptance.repair_feedback = feedback.clone();
+            }
+            record.updated_at = Some(now_timestamp());
+            true
+        },
+    )?;
     if promotion_drifted {
         return Err(Error::validation_invalid_argument(
             "acceptance",
@@ -7523,7 +7536,7 @@ pub fn record_cook_finalization_in_store(
     mut finalization: Value,
 ) -> Result<AgentTaskRunRecord> {
     crate::agent_task_finalization::store_finalization_report(&mut finalization);
-    let record = record_cook_delivery(lifecycle_store, run_id, |_, draft| {
+    let record = record_cook_delivery(lifecycle_store, run_id, |_, draft, _| {
         draft.artifacts.finalization = Some(finalization.clone());
         Some(CookDeliveryCommit::FollowDelivery)
     })?;
@@ -7546,7 +7559,7 @@ pub fn record_cook_force_with_lease_receipt_in_store(
     run_id: &str,
     receipt: Value,
 ) -> Result<AgentTaskRunRecord> {
-    record_cook_delivery(lifecycle_store, run_id, |_, draft| {
+    record_cook_delivery(lifecycle_store, run_id, |_, draft, _| {
         draft.artifacts.force_with_lease = Some(receipt.clone());
         Some(CookDeliveryCommit::FollowDelivery)
     })
@@ -7561,7 +7574,7 @@ pub(crate) fn record_cook_delivery_blocker_in_store(
     run_id: &str,
     blocker: crate::agent_task_service::CookDeliveryBlocker,
 ) -> Result<AgentTaskRunRecord> {
-    record_cook_delivery(lifecycle_store, run_id, |_, draft| {
+    record_cook_delivery(lifecycle_store, run_id, |_, draft, _| {
         let mut delivery = crate::agent_task_service::CookDelivery::project(
             &draft.artifacts,
             draft.recorded.as_ref(),

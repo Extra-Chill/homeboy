@@ -757,8 +757,7 @@ fn history_entry(record: AgentTaskRunRecord, task_url: Option<String>) -> AgentT
         });
     let pr_url = published_pr_url(&record).or_else(|| published_pr_url(&projected));
     let candidate_head_sha = record
-        .candidate
-        .as_ref()
+        .candidate()
         .map(|candidate| candidate.candidate_sha.clone())
         .or_else(|| {
             let delivery = delivery.as_ref()?;
@@ -1000,14 +999,13 @@ mod tests {
             let store = AgentTaskLifecycleStore::from_environment().unwrap();
             store.record_cook_attempt(cook, 1, cook).unwrap();
             store
-                .mutate_record(cook, |record| {
+                .rewrite_record_for_test(cook, |record| {
                     record.set_state_for_test(
                         homeboy_lifecycle_contract::RunExecutionState::CandidateRecoverable,
                     );
                     record.set_cook_continuation_for_test(Some(
                         crate::agent_task_lifecycle::CookContinuation::claimed_by_this_process_for_test(cook),
                     ));
-                    true
                 })
                 .unwrap();
             let error = admit(None).expect_err("a live continuation keeps the Cook in flight");

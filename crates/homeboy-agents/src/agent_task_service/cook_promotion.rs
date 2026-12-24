@@ -276,17 +276,13 @@ fn executor_outcome_available(
     lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
     record: &agent_task_lifecycle::AgentTaskRunRecord,
 ) -> bool {
-    let referenced_outcome_available =
-        record
-            .latest_executor_evidence
-            .as_ref()
-            .is_some_and(|evidence| {
-                evidence
-                    .outcome_ref
-                    .uri
-                    .strip_prefix("file://")
-                    .is_some_and(|path| Path::new(path).is_file())
-            });
+    let referenced_outcome_available = record.latest_executor_evidence().is_some_and(|evidence| {
+        evidence
+            .outcome_ref
+            .uri
+            .strip_prefix("file://")
+            .is_some_and(|path| Path::new(path).is_file())
+    });
     if referenced_outcome_available {
         return true;
     }
@@ -388,18 +384,15 @@ fn recover_executor_outcome_source(
     record: &agent_task_lifecycle::AgentTaskRunRecord,
     aggregate_error: &Error,
 ) -> Result<String> {
-    let (task_id, path) = match record
-        .latest_executor_evidence
-        .as_ref()
-        .and_then(|evidence| {
-            evidence
-                .outcome_ref
-                .uri
-                .strip_prefix("file://")
-                .map(PathBuf::from)
-                .filter(|path| path.is_file())
-                .map(|path| (evidence.task_id.as_str(), path))
-        }) {
+    let (task_id, path) = match record.latest_executor_evidence().and_then(|evidence| {
+        evidence
+            .outcome_ref
+            .uri
+            .strip_prefix("file://")
+            .map(PathBuf::from)
+            .filter(|path| path.is_file())
+            .map(|path| (evidence.task_id.as_str(), path))
+    }) {
         Some((task_id, path)) => (task_id, path),
         None => {
             let candidates = record
@@ -421,8 +414,7 @@ fn recover_executor_outcome_source(
                 [(task_id, path)] => (*task_id, path.clone()),
                 [] => {
                     let reason = if record
-                        .latest_executor_evidence
-                        .as_ref()
+                        .latest_executor_evidence()
                         .is_some_and(|evidence| !evidence.outcome_ref.uri.starts_with("file://"))
                     {
                         "the executor outcome evidence is not a local file reference"
@@ -2613,8 +2605,9 @@ fn recorded_self_review(
     lifecycle_store
         .read_record(run_id)
         .ok()?
-        .self_review
+        .self_review()
         .filter(|review| review.reviews(candidate_sha))
+        .cloned()
 }
 
 pub(super) fn blocking_self_review(
@@ -4456,8 +4449,8 @@ fn cook_attempt_execution_in_store(
     // (homeboy#15005).
     let never_executed = record.totals.is_none()
         && record.artifact_refs.is_empty()
-        && record.provider_handles.is_empty()
-        && record.latest_executor_evidence.is_none()
+        && record.provider_handles().is_empty()
+        && record.latest_executor_evidence().is_none()
         && record.provider_executions_consumed() == 0;
     let described_task = plan
         .tasks
@@ -6617,7 +6610,7 @@ fn delivered_candidate_facts(
 /// never persisted because Lab gate dispatch or transport failed before any
 /// gate judged it (#19427). Such an attempt is re-gated, not re-armed.
 pub(crate) fn stranded_gate_candidate(record: &agent_task_lifecycle::AgentTaskRunRecord) -> bool {
-    record.candidate.is_some()
+    record.candidate().is_some()
         && recorded_promotion_report(record.cook_delivery())
             .ok()
             .flatten()
@@ -6648,7 +6641,7 @@ pub(crate) fn regate_stranded_candidate(
 ) -> Result<AgentTaskPromotionReport> {
     let lifecycle_store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
     let record = lifecycle_store.read_record(run_id)?;
-    if record.candidate.is_none() {
+    if record.candidate().is_none() {
         return Err(Error::validation_invalid_argument(
             "regate",
             "attempt has neither a persisted promotion nor a committed candidate to re-gate",

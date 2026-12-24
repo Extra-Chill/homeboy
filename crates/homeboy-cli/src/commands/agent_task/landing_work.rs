@@ -107,7 +107,7 @@ fn bind(request: &Value, record: &lifecycle::AgentTaskRunRecord) -> Result<Child
     let inputs = [pr.to_string()];
     let (_, _, repo) = parse_children(&inputs)?.remove(0);
     let events: Vec<_> = record
-        .landing_events
+        .landing_events()
         .iter()
         .filter(|e| e.event["pr"] == pr)
         .map(|e| e.event.clone())
@@ -159,9 +159,9 @@ fn poll(checkpoint: Value) -> Result<WorkJobStep> {
         let prior = lifecycle::exact_record(&attempt.run_id)?;
         history.extend(
             prior
-                .landing_events
-                .into_iter()
-                .map(|entry| entry.event)
+                .landing_events()
+                .iter()
+                .map(|entry| entry.event.clone())
                 .filter(|event| {
                     event["pr"] == child.url
                         && matches!(

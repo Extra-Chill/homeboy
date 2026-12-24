@@ -774,12 +774,11 @@ fn expired_detached_parent_does_not_announce_a_handoff_failure() {
         crate::agent_task_lifecycle::record_detached_cook_handoff_parent_in_store(&store, cook_id)
             .unwrap();
         store
-            .mutate_record(cook_id, |record| {
+            .rewrite_record_for_test(cook_id, |record| {
                 // The writer is gone; only the lease decides.
                 let handoff = record.detached_handoff_for_test();
                 handoff.deadline = Some("2020-01-01T00:00:00Z".parse().unwrap());
                 handoff.launcher = None;
-                true
             })
             .unwrap();
         assert!(

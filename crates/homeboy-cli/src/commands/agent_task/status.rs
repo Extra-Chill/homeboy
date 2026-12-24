@@ -415,7 +415,7 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
                 .unwrap_or(Value::Null);
         }
         // The typed immutable candidate commit harvest recorded (#16303).
-        if let Some(candidate) = &outcome.candidate {
+        if let Some(candidate) = outcome.candidate() {
             value["candidate_commit"] = json!(candidate);
             value["candidate_sha"] = json!(candidate.candidate_sha);
             value["tree"] = json!(candidate.tree_sha);

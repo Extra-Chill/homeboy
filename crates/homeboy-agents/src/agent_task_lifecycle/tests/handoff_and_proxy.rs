@@ -1378,7 +1378,7 @@ fn accepted_handoff_adopts_a_job_found_on_another_known_generation() {
             "running"
         );
         assert_eq!(reconciled.provider_executions_consumed(), 0);
-        assert!(reconciled.provider_handles.is_empty());
+        assert!(reconciled.provider_handles().is_empty());
     });
 }
 
@@ -1417,7 +1417,7 @@ fn reconcile_accepted_handoff_fails_after_typed_ledger_absence() {
             "runner_job_absent"
         );
         assert_eq!(terminal.provider_executions_consumed(), 0);
-        assert!(terminal.provider_handles.is_empty());
+        assert!(terminal.provider_handles().is_empty());
         let aggregate = read_aggregate(run_id).expect("failure aggregate");
         assert!(aggregate.outcomes[0]
             .summary
@@ -2106,9 +2106,9 @@ fn running_child_snapshot_persists_provider_handle_and_live_log_progress() {
         record.provider_execution().state,
         Some(ProviderState::Active)
     );
-    assert_eq!(record.provider_handles.len(), 1);
+    assert_eq!(record.provider_handles().len(), 1);
     assert_eq!(
-        record.provider_handles[0].provider_run_id,
+        record.provider_handles()[0].provider_run_id,
         "provider-run-live"
     );
     let log = logs_in_store(&lifecycle_store, &record.run_id).expect("live logs");
@@ -2509,8 +2509,7 @@ fn completed_run_exposes_latest_executor_input_output_and_expectations() {
     let record = record_aggregate_in_store(&lifecycle_store, &mut submitted, &plan, &aggregate)
         .expect("recorded");
     let evidence = record
-        .latest_executor_evidence
-        .as_ref()
+        .latest_executor_evidence()
         .expect("latest executor evidence");
     let artifact_report =
         artifacts_in_store(&lifecycle_store, "run-evidence").expect("artifacts loaded");

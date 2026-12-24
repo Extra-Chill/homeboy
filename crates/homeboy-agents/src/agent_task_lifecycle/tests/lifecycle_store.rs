@@ -512,6 +512,11 @@ fn cook_baseline_survives_record_rewrites() {
     store
         .mutate_record("baseline", |record| {
             record.set_cook_baseline_for_test(None);
+            true
+        })
+        .expect_err("an annotation cannot change the Cook baseline");
+    store
+        .mutate_record("baseline", |record| {
             record.metadata_for_test()["update"] = json!(true);
             true
         })
@@ -605,8 +610,13 @@ fn active_scope_original_owner_survives_metadata_updates_and_cannot_be_reassigne
     store.write_record(&owned).unwrap();
     store
         .mutate_record(&owned.run_id, |record| {
-            *record.metadata_for_test() = json!({"update": true});
             record.cook_workspace_binding_for_test().caller_workspace = None;
+            true
+        })
+        .expect_err("an annotation cannot change the workspace binding");
+    store
+        .mutate_record(&owned.run_id, |record| {
+            *record.metadata_for_test() = json!({"update": true});
             true
         })
         .unwrap();

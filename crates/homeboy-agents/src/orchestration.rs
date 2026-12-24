@@ -1972,7 +1972,7 @@ impl OrchestrationService<LifecycleStoreLookup> {
                 .filter(|run| {
                     !run.state().is_terminal()
                         || crate::agent_task_lifecycle::CookRunState::of(run).live_owner
-                        || !run.owned_gate_jobs.is_empty()
+                        || !run.owned_gate_jobs().is_empty()
                 })
                 .map(|run| CancellationAttempt::capture(&self.lookup.store, run))
                 .collect::<Vec<_>>();
@@ -3399,8 +3399,7 @@ fn review_candidate_diff(
     recipe_source: Option<&str>,
 ) -> Option<Value> {
     let candidate = record
-        .candidate
-        .as_ref()
+        .candidate()
         .or_else(|| delivery?.candidate.as_ref()?.candidate.as_ref())?;
     let (base, head) = (&candidate.base_sha, &candidate.candidate_sha);
     let is_oid =
@@ -3780,10 +3779,10 @@ impl CancellationAttempt {
         let gate_job = record
             .promotion_progress()
             .and_then(|progress| progress.runner_job_id.as_deref())
-            .and_then(|id| record.owned_gate_jobs.get_key_value(id))
+            .and_then(|id| record.owned_gate_jobs().get_key_value(id))
             .or_else(|| {
-                (record.owned_gate_jobs.len() == 1)
-                    .then(|| record.owned_gate_jobs.first_key_value())
+                (record.owned_gate_jobs().len() == 1)
+                    .then(|| record.owned_gate_jobs().first_key_value())
                     .flatten()
             });
         Self {
@@ -5289,8 +5288,7 @@ pub(crate) fn phase(record: &AgentTaskRunRecord) -> Option<String> {
         .map(|value| bounded(value, STATE_BOUND))
         .or_else(|| {
             record
-                .candidate_adoption
-                .as_ref()
+                .candidate_adoption()
                 .map(|adoption| bounded(&adoption.phase, STATE_BOUND))
                 .filter(|value| !value.is_empty())
         })
@@ -5550,8 +5548,7 @@ fn blocker(
         }
     }
     record
-        .candidate_adoption
-        .as_ref()
+        .candidate_adoption()
         .and_then(|adoption| adoption.terminal_error.as_deref())
         .filter(|value| !value.trim().is_empty())
         .map(|message| ControlPlaneBlocker {
@@ -5898,7 +5895,7 @@ fn runtime(record: &AgentTaskRunRecord) -> Option<ControlPlaneRuntime> {
 
 fn assigned_provider(record: &AgentTaskRunRecord) -> Option<ControlPlaneProviderSummary> {
     let model = executed_provider_model(record);
-    if let Some(evidence) = record.latest_executor_evidence.as_ref() {
+    if let Some(evidence) = record.latest_executor_evidence() {
         return Some(ControlPlaneProviderSummary {
             id: bounded(&evidence.backend, ID_BOUND),
             state: None,
@@ -5909,7 +5906,7 @@ fn assigned_provider(record: &AgentTaskRunRecord) -> Option<ControlPlaneProvider
             model,
         });
     }
-    if let Some(handle) = record.provider_handles.first() {
+    if let Some(handle) = record.provider_handles().first() {
         return Some(ControlPlaneProviderSummary {
             id: bounded(&handle.backend, ID_BOUND),
             state: handle.state.as_ref().map(|state| {
@@ -5951,7 +5948,7 @@ fn executed_provider_model(record: &AgentTaskRunRecord) -> Option<String> {
         .find_map(|entry| entry.model.as_deref().and_then(non_empty))
         .or_else(|| {
             record
-                .provider_handles
+                .provider_handles()
                 .iter()
                 .find_map(|handle| handle.model().and_then(non_empty))
         })
@@ -6018,8 +6015,7 @@ fn heartbeat_at(record: &AgentTaskRunRecord) -> Option<String> {
         })
         .or_else(|| {
             record
-                .candidate_adoption
-                .as_ref()
+                .candidate_adoption()
                 .map(|adoption| adoption.heartbeat_at.clone())
                 .filter(|value| !value.trim().is_empty())
         })
@@ -6059,7 +6055,7 @@ fn candidate(
     record: &AgentTaskRunRecord,
     delivery: Option<&CookDelivery>,
 ) -> Option<ControlPlaneStateSummary> {
-    if let Some(adoption) = record.candidate_adoption.as_ref() {
+    if let Some(adoption) = record.candidate_adoption() {
         return Some(ControlPlaneStateSummary {
             id: nonempty_bounded(&adoption.candidate_sha, ID_BOUND),
             state: bounded(&adoption.state, STATE_BOUND),
@@ -6155,7 +6151,7 @@ fn publication(delivery: &CookDelivery) -> Option<ControlPlaneStateSummary> {
 
 fn evidence_refs(record: &AgentTaskRunRecord) -> Vec<ControlPlaneEvidenceRef> {
     record
-        .latest_executor_evidence
+        .latest_executor_evidence()
         .iter()
         .flat_map(|evidence| evidence.refs())
         .map(|evidence| {
@@ -7551,7 +7547,7 @@ mod tests {
 
         // A running execution without executor evidence names its own model.
         let mut running = record("bound-model-running-execution");
-        running.provider_handles.clear();
+        running.provider_handles_for_test().clear();
         *running.provider_executions_for_test() = vec![ProviderExecutionEntry {
             backend: "pi".to_string(),
             model: Some("openai/gpt-6-luna".to_string()),
@@ -7568,7 +7564,7 @@ mod tests {
         executed_model: Option<String>,
     ) -> AgentTaskRunRecord {
         let mut bound = record(run_id);
-        bound.latest_executor_evidence = Some(
+        *bound.latest_executor_evidence_for_test() = Some(
             crate::agent_task_lifecycle::AgentTaskLatestExecutorEvidence {
                 task_id: "review".to_string(),
                 backend: "anthropic".to_string(),
@@ -8063,7 +8059,7 @@ mod tests {
                 .accepted("job-1", "2026-01-01T00:01:00Z".to_string()),
             ),
         );
-        snapshot.record.observe_runner_job_events(&[homeboy_core::api_jobs::JobEvent {
+        snapshot.record.observe_runner_job_events(&crate::agent_task_lifecycle::SealedWrite::for_test(), &[homeboy_core::api_jobs::JobEvent {
             sequence: 1,
             job_id: uuid::Uuid::nil(),
             kind: homeboy_core::api_jobs::JobEventKind::Error,
@@ -8092,9 +8088,9 @@ mod tests {
         }
 
         // Without an envelope, the error and its stderr tail are the cause.
-        snapshot
-            .record
-            .observe_runner_job_events(&[homeboy_core::api_jobs::JobEvent {
+        snapshot.record.observe_runner_job_events(
+            &crate::agent_task_lifecycle::SealedWrite::for_test(),
+            &[homeboy_core::api_jobs::JobEvent {
                 sequence: 1,
                 job_id: uuid::Uuid::nil(),
                 kind: homeboy_core::api_jobs::JobEventKind::Error,
@@ -8104,7 +8100,8 @@ mod tests {
                     "error": "Remote command failed",
                     "error_details": {"exit_code": 2, "stderr": "fatal: no such checkout\n"},
                 })),
-            }]);
+            }],
+        );
         let blocker = project_snapshot(&snapshot, false).unwrap().blocker.unwrap();
         assert_eq!(
             blocker.message,
@@ -10094,7 +10091,7 @@ mod tests {
             candidate.set_state_for_test(RunExecutionState::Running);
             *candidate.metadata_for_test() = json!({});
             candidate.artifact_refs.clear();
-            candidate.provider_handles.clear();
+            candidate.provider_handles_for_test().clear();
             store.write_record(&candidate).unwrap();
             let aggregate = serde_json::from_value(json!({
                 "schema": "homeboy/agent-task-aggregate/v1",
@@ -10185,7 +10182,7 @@ mod tests {
             terminal.set_state_for_test(RunExecutionState::Running);
             *terminal.metadata_for_test() = json!({});
             terminal.artifact_refs.clear();
-            terminal.provider_handles.clear();
+            terminal.provider_handles_for_test().clear();
             store.write_record(&terminal).expect("record");
             let aggregate = serde_json::from_value(json!({
                 "schema": "homeboy/agent-task-aggregate/v1",
@@ -10257,7 +10254,7 @@ mod tests {
             let mut stranded = record(AGENT_TASK_RUN);
             stranded.set_state_for_test(RunExecutionState::CandidateRecoverable);
             stranded.artifact_refs.clear();
-            stranded.provider_handles.clear();
+            stranded.provider_handles_for_test().clear();
             *stranded.metadata_for_test() = json!({});
             stranded.set_cook_id_for_test("cook-15668");
             store.write_record(&stranded).expect("record");
@@ -11184,7 +11181,7 @@ mod tests {
     #[test]
     fn dead_candidate_adoption_owner_is_projected_interrupted_without_writing() {
         let mut record = record(AGENT_TASK_RUN);
-        record.candidate_adoption = Some(
+        *record.candidate_adoption_for_test() = Some(
             serde_json::from_value(json!({
                 "candidate_sha": "candidate-sha",
                 "ai_model": "openai/gpt-5.6-terra",
@@ -11206,7 +11203,7 @@ mod tests {
         let resource = project_record(&record, None, None).expect("project stale adoption");
         assert_eq!(resource.candidate.expect("candidate").state, "interrupted");
         assert_eq!(
-            record.candidate_adoption.expect("durable adoption").state,
+            record.candidate_adoption().expect("durable adoption").state,
             "verification_running"
         );
         let actions = resource

@@ -5,6 +5,13 @@ use homeboy_lifecycle_contract::RunExecutionState;
 
 use homeboy_runner_contract::{WorkspaceClaim, WorkspaceIdentity, WorkspaceOwnerLease};
 
+mod acceptance;
+mod cook_index;
+mod sealed_fields;
+pub use acceptance::*;
+pub use cook_index::*;
+pub(crate) use sealed_fields::{advance_refusal, annotation_refusal};
+
 pub(crate) mod schemas {
     pub(crate) const RUN: &str = "homeboy/agent-task-run/v1";
     pub(crate) const RUN_ARTIFACTS: &str = "homeboy/agent-task-run-artifacts/v1";
@@ -314,12 +321,12 @@ pub struct AgentTaskRunRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifact_refs: Vec<AgentTaskArtifactRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub provider_handles: Vec<AgentTaskRunProviderHandle>,
+    provider_handles: Vec<AgentTaskRunProviderHandle>,
     /// Latest bounded observation of the active provider, independent of liveness.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_activity: Option<Box<ProviderActivitySnapshot>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub latest_executor_evidence: Option<AgentTaskLatestExecutorEvidence>,
+    latest_executor_evidence: Option<AgentTaskLatestExecutorEvidence>,
     #[serde(default)]
     pub lifecycle: RunLifecycleRecord,
     /// The controller's Lab handoff. It, the execution custody, detached
@@ -430,15 +437,15 @@ pub struct AgentTaskRunRecord {
     gate_replacement: Option<super::GateReplacement>,
     /// Accepted Lab gate jobs that can outlive their controller worker.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub(crate) owned_gate_jobs: std::collections::BTreeMap<String, OwnedGateJob>,
+    owned_gate_jobs: std::collections::BTreeMap<String, OwnedGateJob>,
     /// Controller-owned progress for an externally prepared candidate being
     /// verified against this durable cook run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub candidate_adoption: Option<AgentTaskCandidateAdoptionAttempt>,
+    candidate_adoption: Option<AgentTaskCandidateAdoptionAttempt>,
     /// `agent-task ship` decisions for this run's publication, appended before
     /// each side effect so a later landing run resumes from them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub landing_events: Vec<AgentTaskLandingEvent>,
+    landing_events: Vec<AgentTaskLandingEvent>,
     /// Owning run for `candidate_adoption` when status was resolved through a
     /// Cook alias. Exact run status leaves this unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -446,7 +453,7 @@ pub struct AgentTaskRunRecord {
     /// Independent acceptance is deliberately separate from provider, review,
     /// promotion, and gate state. It is the only acceptance authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub acceptance: Option<AgentTaskAcceptanceRecord>,
+    acceptance: Option<AgentTaskAcceptanceRecord>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -484,21 +491,21 @@ pub struct AgentTaskRunRecord {
     )]
     pub(super) provider_executions: Option<Box<super::provider_ledger::ProviderExecutionLedger>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_identity: Option<WorkspaceIdentity>,
+    workspace_identity: Option<WorkspaceIdentity>,
     #[serde(default)]
     pub workspace_lifecycle_revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_owner_lease: Option<WorkspaceOwnerLease>,
+    workspace_owner_lease: Option<WorkspaceOwnerLease>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_claim: Option<WorkspaceClaim>,
+    workspace_claim: Option<WorkspaceClaim>,
     #[serde(default, skip_serializing_if = "super::RunAnnotations::is_null")]
     pub(super) metadata: super::RunAnnotations,
     /// Opt-in self-review evidence for this run's candidate (#19588).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub self_review: Option<crate::agent_task_self_review::AgentTaskSelfReview>,
+    self_review: Option<crate::agent_task_self_review::AgentTaskSelfReview>,
     /// The latest Homeboy-harvested candidate commit of this run (#16303).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub candidate: Option<crate::agent_task::AgentTaskCandidate>,
+    candidate: Option<crate::agent_task::AgentTaskCandidate>,
     /// The bounded terminal projection of this run's runner job (#20498);
     /// read through [`Self::runner_job_terminal`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -551,133 +558,6 @@ impl AgentTaskRunRecord {
 pub struct AgentTaskAcceptanceRequirement {
     pub authority: String,
     pub policy: String,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentTaskAcceptanceVerdict {
-    Pending,
-    Accepted,
-    Rejected,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AgentTaskAcceptanceRecord {
-    pub requirement: AgentTaskAcceptanceRequirement,
-    pub verdict: AgentTaskAcceptanceVerdict,
-    /// Exact promoted content accepted by the authority. A commit SHA alone is
-    /// insufficient because a dirty worktree can change without moving HEAD.
-    pub candidate: crate::agent_task_promotion::AgentTaskCandidateFingerprint,
-    pub base_sha: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub actor: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recorded_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider_ref: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub verifier: Option<super::acceptance_verifier::AgentTaskAcceptanceVerifierProvenance>,
-    /// The complete signed authority response. This is the canonical durable
-    /// attestation used to revalidate acceptance after a controller restart.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attestation: Option<super::acceptance_verifier::AgentTaskAcceptanceAttestation>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signature: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub evidence_refs: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub history: Vec<AgentTaskAcceptanceHistory>,
-    /// A rejection permits exactly one explicit repair continuation for this
-    /// candidate. A changed candidate invalidates the verdict and resets it.
-    #[serde(default)]
-    pub repair_attempts: u8,
-    /// What the reviewer asked the repair to address.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repair_feedback: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AgentTaskAcceptanceHistory {
-    pub verdict: AgentTaskAcceptanceVerdict,
-    pub candidate: crate::agent_task_promotion::AgentTaskCandidateFingerprint,
-    pub base_sha: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub actor: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recorded_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider_ref: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub verifier: Option<super::acceptance_verifier::AgentTaskAcceptanceVerifierProvenance>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attestation: Option<super::acceptance_verifier::AgentTaskAcceptanceAttestation>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signature: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub evidence_refs: Vec<String>,
-}
-
-impl AgentTaskAcceptanceRecord {
-    pub(crate) fn pending(
-        requirement: AgentTaskAcceptanceRequirement,
-        candidate: crate::agent_task_promotion::AgentTaskCandidateFingerprint,
-        base_sha: String,
-    ) -> Self {
-        Self {
-            requirement,
-            verdict: AgentTaskAcceptanceVerdict::Pending,
-            candidate,
-            base_sha,
-            actor: None,
-            recorded_at: None,
-            provider_ref: None,
-            verifier: None,
-            attestation: None,
-            signature: None,
-            key_id: None,
-            evidence_refs: Vec::new(),
-            history: Vec::new(),
-            repair_attempts: 0,
-            repair_feedback: None,
-        }
-    }
-
-    /// The feedback a repair of this rejected candidate must address.
-    pub(crate) fn rejection_feedback(&self) -> Option<&str> {
-        self.repair_feedback.as_deref().filter(|feedback| {
-            self.verdict == AgentTaskAcceptanceVerdict::Rejected && !feedback.is_empty()
-        })
-    }
-
-    pub(crate) fn matches_candidate(
-        &self,
-        candidate: &crate::agent_task_promotion::AgentTaskCandidateFingerprint,
-        base_sha: &str,
-    ) -> bool {
-        &self.candidate == candidate && self.base_sha == base_sha
-    }
-
-    pub(crate) fn archive(&mut self) {
-        if self.verdict != AgentTaskAcceptanceVerdict::Pending {
-            self.history.push(AgentTaskAcceptanceHistory {
-                verdict: self.verdict,
-                candidate: self.candidate.clone(),
-                base_sha: self.base_sha.clone(),
-                actor: self.actor.clone(),
-                recorded_at: self.recorded_at.clone(),
-                provider_ref: self.provider_ref.clone(),
-                verifier: self.verifier.clone(),
-                attestation: self.attestation.clone(),
-                signature: self.signature.clone(),
-                key_id: self.key_id.clone(),
-                evidence_refs: self.evidence_refs.clone(),
-            });
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -834,46 +714,6 @@ pub(crate) enum AgentTaskLabHandoffState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AgentTaskCookIndex {
-    #[serde(default = "cook_index_schema")]
-    pub schema: String,
-    pub cook_id: String,
-    pub latest_run_id: String,
-    /// The latest completed attempt with controller-validated canonical patch
-    /// bytes. Unlike `latest_run_id`, empty retries never replace this.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub latest_substantive_candidate: Option<AgentTaskCookLatestSubstantiveCandidate>,
-    /// Mission-level cancellation is durable authority over later Cook attempt
-    /// admission and completion projection.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cancellation_fence: Option<Value>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub attempts: Vec<AgentTaskCookIndexAttempt>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AgentTaskCookLatestSubstantiveCandidate {
-    pub schema: String,
-    pub run_id: String,
-    pub attempt: u32,
-    pub task_id: String,
-    pub candidate: crate::agent_task::AgentTaskCandidate,
-    pub integrity: Value,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub promotion_provenance: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub destination_provenance: Option<Value>,
-    pub recorded_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AgentTaskCookIndexAttempt {
-    pub attempt: u32,
-    pub run_id: String,
-    pub recorded_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct OwnedGateJob {
     pub runner_id: String,
     pub child_run_id: String,
@@ -881,10 +721,6 @@ pub(crate) struct OwnedGateJob {
 
 fn is_zero_revision(revision: &u64) -> bool {
     *revision == 0
-}
-
-fn cook_index_schema() -> String {
-    schemas::COOK_INDEX.to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -948,7 +784,87 @@ pub(crate) const CONTROLLER_PRE_PROVIDER_PHASES: &[&str] = &[
     "in_flight",
 ];
 
+/// A reader, a mutator only a typed transition can call, and a test setter for
+/// each sealed field stored as it is read.
+macro_rules! sealed_accessors {
+    ($($(#[$doc:meta])* $field:ident.$read:ident() -> $out:ty,
+        $field_mut:ident, $for_test:ident: $stored:ty;)*) => {
+        impl AgentTaskRunRecord {
+            $(
+                $(#[$doc])*
+                pub fn $field(&self) -> $out {
+                    self.$field.$read()
+                }
+
+                pub(crate) fn $field_mut(&mut self, _: &SealedWrite) -> &mut $stored {
+                    &mut self.$field
+                }
+
+                #[cfg(any(test, feature = "test-support"))]
+                pub fn $for_test(&mut self) -> &mut $stored {
+                    &mut self.$field
+                }
+            )*
+        }
+    };
+}
+
+sealed_accessors! {
+    provider_handles.as_slice() -> &[AgentTaskRunProviderHandle],
+        provider_handles_mut, provider_handles_for_test: Vec<AgentTaskRunProviderHandle>;
+    latest_executor_evidence.as_ref() -> Option<&AgentTaskLatestExecutorEvidence>,
+        latest_executor_evidence_mut, latest_executor_evidence_for_test:
+        Option<AgentTaskLatestExecutorEvidence>;
+    candidate_adoption.as_ref() -> Option<&AgentTaskCandidateAdoptionAttempt>,
+        candidate_adoption_mut, candidate_adoption_for_test:
+        Option<AgentTaskCandidateAdoptionAttempt>;
+    landing_events.as_slice() -> &[AgentTaskLandingEvent],
+        landing_events_mut, landing_events_for_test: Vec<AgentTaskLandingEvent>;
+    acceptance.as_ref() -> Option<&AgentTaskAcceptanceRecord>,
+        acceptance_mut, acceptance_for_test: Option<AgentTaskAcceptanceRecord>;
+    workspace_identity.as_ref() -> Option<&WorkspaceIdentity>,
+        workspace_identity_mut, workspace_identity_for_test: Option<WorkspaceIdentity>;
+    workspace_owner_lease.as_ref() -> Option<&WorkspaceOwnerLease>,
+        workspace_owner_lease_mut, workspace_owner_lease_for_test: Option<WorkspaceOwnerLease>;
+    self_review.as_ref() -> Option<&crate::agent_task_self_review::AgentTaskSelfReview>,
+        self_review_mut, self_review_for_test:
+        Option<crate::agent_task_self_review::AgentTaskSelfReview>;
+    candidate.as_ref() -> Option<&crate::agent_task::AgentTaskCandidate>,
+        candidate_mut, candidate_for_test: Option<crate::agent_task::AgentTaskCandidate>;
+}
+
 impl AgentTaskRunRecord {
+    /// The claim held on the run's workspace. No build writes one; older
+    /// records can carry it.
+    pub fn workspace_claim(&self) -> Option<&WorkspaceClaim> {
+        self.workspace_claim.as_ref()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn workspace_claim_for_test(&mut self) -> &mut Option<WorkspaceClaim> {
+        &mut self.workspace_claim
+    }
+
+    pub(crate) fn owned_gate_jobs(&self) -> &std::collections::BTreeMap<String, OwnedGateJob> {
+        &self.owned_gate_jobs
+    }
+
+    pub(crate) fn owned_gate_jobs_mut(
+        &mut self,
+        _: &SealedWrite,
+    ) -> &mut std::collections::BTreeMap<String, OwnedGateJob> {
+        &mut self.owned_gate_jobs
+    }
+
+    /// Show `adoption` on a copy that is read, not committed: the store refuses
+    /// this change outside a transition that owns the adoption.
+    pub(crate) fn project_candidate_adoption(
+        &mut self,
+        adoption: Option<AgentTaskCandidateAdoptionAttempt>,
+    ) {
+        self.candidate_adoption = adoption;
+    }
+
     /// A freshly submitted run: `Queued`, never committed (revision `0`), with
     /// an empty task list and no evidence. Every run starts here; its state
     /// moves only through the lifecycle store's transitions afterwards.
@@ -2257,14 +2173,6 @@ impl AgentTaskRunRecord {
         self.cook_workspace_binding()?
             .superseded_by_active_cook
             .as_ref()
-    }
-
-    pub(crate) fn set_cook_workspace_binding(
-        &mut self,
-        _: &SealedWrite,
-        binding: Option<super::CookWorkspaceBinding>,
-    ) {
-        self.cook_workspace_binding = binding.map(Box::new);
     }
 
     pub(crate) fn cook_workspace_binding_mut(

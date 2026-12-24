@@ -40,10 +40,9 @@ fn detached_admission_preserves_live_launcher_past_deadline_until_supervision() 
         Some(identity.clone())
     );
     store
-        .mutate_record(cook_id, |record| {
+        .rewrite_record_for_test(cook_id, |record| {
             record.detached_handoff_for_test().deadline =
                 Some("2020-01-01T00:00:00Z".parse().unwrap());
-            true
         })
         .expect("simulate runtime sealing longer than the initial lease");
 
@@ -76,10 +75,9 @@ fn unclaimed_placeholder_survives_its_lease_while_its_writer_lives() {
     let cook_id = "slow-claim-placeholder";
     record_detached_cook_handoff_parent_in_store(&store, cook_id).expect("write placeholder");
     store
-        .mutate_record(cook_id, |record| {
+        .rewrite_record_for_test(cook_id, |record| {
             record.detached_handoff_for_test().deadline =
                 Some("2020-01-01T00:00:00Z".parse().unwrap());
-            true
         })
         .expect("simulate a claim delayed past the lease");
 
@@ -112,14 +110,13 @@ fn admitted_step_keeps_custody_after_launcher_exit_before_child_binding() {
     owner.kill().unwrap();
     owner.wait().unwrap();
     store
-        .mutate_record(cook_id, |record| {
+        .rewrite_record_for_test(cook_id, |record| {
             let handoff = record.detached_handoff_for_test();
             handoff.launcher = Some(ProcessOwner {
                 pid,
                 start_identity: Some(identity),
                 boot_id: None,
             });
-            true
         })
         .unwrap();
 
@@ -169,7 +166,7 @@ fn detached_admission_expires_dead_launcher_even_before_fallback_deadline() {
     child.kill().expect("terminate owner");
     child.wait().expect("reap owner");
     store
-        .mutate_record(cook_id, |record| {
+        .rewrite_record_for_test(cook_id, |record| {
             let handoff = record.detached_handoff_for_test();
             handoff.launcher = Some(ProcessOwner {
                 pid,
@@ -177,7 +174,6 @@ fn detached_admission_expires_dead_launcher_even_before_fallback_deadline() {
                 boot_id: None,
             });
             handoff.deadline = Some(chrono::Utc::now() + chrono::Duration::hours(1));
-            true
         })
         .expect("persist dead owner with an unexpired fallback lease");
     assert!(
@@ -197,7 +193,7 @@ fn detached_admission_without_observable_launcher_identity_uses_deadline() {
     claim_detached_cook_handoff_parent_in_store(&store, cook_id, "unverifiable-owner")
         .expect("claim launcher custody");
     store
-        .mutate_record(cook_id, |record| {
+        .rewrite_record_for_test(cook_id, |record| {
             record
                 .detached_handoff_for_test()
                 .launcher
@@ -210,15 +206,13 @@ fn detached_admission_without_observable_launcher_identity_uses_deadline() {
                     .parse()
                     .unwrap(),
             );
-            true
         })
         .expect("persist unavailable process identity");
     assert!(!expire_detached_cook_admission_in_store(&store, cook_id).unwrap());
     store
-        .mutate_record(cook_id, |record| {
+        .rewrite_record_for_test(cook_id, |record| {
             record.detached_handoff_for_test().deadline =
                 Some("2020-01-01T00:00:00Z".parse().unwrap());
-            true
         })
         .expect("expire fallback lease");
     assert!(expire_detached_cook_admission_in_store(&store, cook_id).unwrap());
@@ -269,11 +263,10 @@ fn seed_unmaterialized_admission_parent(store: &AgentTaskLifecycleStore, cook_id
         .submit_plan_with_runtime_admission(&test_plan(), cook_id, |_| Ok(json!({})))
         .expect("submit admission parent");
     store
-        .mutate_record(cook_id, |record| {
+        .rewrite_record_for_test(cook_id, |record| {
             record.detached_handoff_for_test().admission = DetachedAdmission::PreSupervisor;
             record.detached_handoff_for_test().deadline =
                 Some(chrono::Utc::now() + chrono::Duration::hours(1));
-            true
         })
         .expect("seed admission parent");
 }
@@ -723,7 +716,7 @@ fn replacement_launcher_reclaims_a_dead_pre_supervisor_owner() {
         .expect("inspect launcher owner")
         .expect("launcher owner has stable identity");
     store
-        .mutate_record(cook_id, |record| {
+        .rewrite_record_for_test(cook_id, |record| {
             record
                 .detached_handoff_for_test()
                 .launcher
@@ -736,7 +729,6 @@ fn replacement_launcher_reclaims_a_dead_pre_supervisor_owner() {
                 .as_mut()
                 .unwrap()
                 .start_identity = Some(identity);
-            true
         })
         .unwrap();
     owner.kill().expect("kill launcher owner fixture");
@@ -1576,10 +1568,9 @@ fn claim_family_siblings_skip_expire_and_notify() {
                 .expect("strip the controller runtime pin");
         }
         lifecycle_store
-            .mutate_record(handoff_cook_id, |record| {
+            .rewrite_record_for_test(handoff_cook_id, |record| {
                 record.detached_handoff_for_test().deadline =
                     Some("2020-01-01T00:00:00Z".parse().unwrap());
-                true
             })
             .expect("seed an expired detached Cook admission");
     }
@@ -1770,10 +1761,9 @@ fn detached_handoff_siblings_attach_supervision_and_enforce_admission_guards() {
                 .submit_plan_with_runtime_admission(&plan, cook_id, |_| Ok(json!({})))
                 .expect("submit a detached handoff parent identity");
             lifecycle_store
-                .mutate_record(cook_id, |record| {
+                .rewrite_record_for_test(cook_id, |record| {
                     record.detached_handoff_for_test().deadline =
                         Some(chrono::Utc::now() + chrono::Duration::hours(1));
-                    true
                 })
                 .expect("seed the pre-supervisor handoff shape");
         };
@@ -1904,9 +1894,8 @@ fn detached_handoff_siblings_attach_supervision_and_enforce_admission_guards() {
 
     // Once materialized, a cancelled root no longer fences its attempt.
     seeded
-        .mutate_record(handoff_cook_id, |record| {
+        .rewrite_record_for_test(handoff_cook_id, |record| {
             record.detached_handoff_for_test().admission = DetachedAdmission::Materialized;
-            true
         })
         .unwrap();
     require_detached_cook_handoff_fence_open_in_store(&seeded, handoff_cook_id).unwrap();
@@ -2077,7 +2066,7 @@ fn run_outcome_siblings_record_placement_and_acceptance() {
             lifecycle_store
                 .read_record(run_id)
                 .expect("read the seeded record back")
-                .acceptance
+                .acceptance()
                 .expect("an applied promotion opens acceptance")
                 .verdict,
             AgentTaskAcceptanceVerdict::Pending,
@@ -2117,11 +2106,7 @@ fn run_outcome_siblings_record_placement_and_acceptance() {
     )
     .expect("record the authority verdict into the injected store");
     assert_eq!(
-        accepted
-            .acceptance
-            .as_ref()
-            .expect("acceptance record")
-            .verdict,
+        accepted.acceptance().expect("acceptance record").verdict,
         AgentTaskAcceptanceVerdict::Accepted
     );
 
@@ -2142,10 +2127,7 @@ fn run_outcome_siblings_record_placement_and_acceptance() {
             .and_then(|owner| owner.pid()),
         Some(515_151)
     );
-    let acceptance = persisted
-        .acceptance
-        .as_ref()
-        .expect("durable acceptance record");
+    let acceptance = persisted.acceptance().expect("durable acceptance record");
     assert_eq!(acceptance.verdict, AgentTaskAcceptanceVerdict::Accepted);
     assert_eq!(acceptance.actor.as_deref(), Some("rooted-reviewer"));
     assert_eq!(acceptance.signature.as_deref(), Some("rooted-signature"));
@@ -3778,7 +3760,7 @@ fn pre_dispatch_failure_persists_failed_run_without_provider_handle() {
         assert_eq!(record.state(), RunExecutionState::Failed);
         assert_eq!(loaded.state(), RunExecutionState::Failed);
         assert_eq!(loaded.tasks[0].state(), ControlPlaneState::Failed);
-        assert!(loaded.provider_handles.is_empty());
+        assert!(loaded.provider_handles().is_empty());
         assert!(
             log.events
                 .iter()
@@ -3893,23 +3875,23 @@ fn completed_run_persists_opaque_provider_handles_from_outcome_metadata() {
             aggregate
         );
 
-        assert_eq!(record.provider_handles.len(), 1);
-        assert_eq!(record.provider_handles[0].task_id, "task-a");
-        assert_eq!(record.provider_handles[0].backend, "sample-runtime");
+        assert_eq!(record.provider_handles().len(), 1);
+        assert_eq!(record.provider_handles()[0].task_id, "task-a");
+        assert_eq!(record.provider_handles()[0].backend, "sample-runtime");
         assert_eq!(
-            record.provider_handles[0].provider_run_id,
+            record.provider_handles()[0].provider_run_id,
             "provider-run-123"
         );
         assert_eq!(
-            record.provider_handles[0].stream_uri.as_deref(),
+            record.provider_handles()[0].stream_uri.as_deref(),
             Some("provider://runs/provider-run-123/events")
         );
         assert_eq!(
-            record.provider_handles[0].state,
+            record.provider_handles()[0].state,
             Some(ControlPlaneState::Succeeded)
         );
         assert_eq!(
-            record.provider_handles[0].metadata["opaque"]["provider_owned"],
+            record.provider_handles()[0].metadata["opaque"]["provider_owned"],
             json!(true)
         );
         assert_eq!(

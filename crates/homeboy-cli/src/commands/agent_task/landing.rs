@@ -307,7 +307,7 @@ fn land_with(args: ShipArgs, mut wait: impl FnMut(Duration)) -> CmdResult<Value>
         }
         let record = homeboy::agents::agent_task_lifecycle::exact_record(&selection.run_id)?;
         let events: Vec<Value> = record
-            .landing_events
+            .landing_events()
             .iter()
             .map(|e| &e.event)
             .filter(|e| e["pr"] == url)
@@ -1094,8 +1094,8 @@ esac
                 if allowed {
                     result.unwrap();
                     assert_eq!(child.run, "new-run");
-                    let event =
-                        &lifecycle::exact_record("new-run").unwrap().landing_events[0].event;
+                    let record = lifecycle::exact_record("new-run").unwrap();
+                    let event = &record.landing_events()[0].event;
                     assert_eq!(event["action"], "rebound");
                     assert_eq!(
                         event["detail"],

@@ -1598,10 +1598,9 @@ mod tests {
                 )
                 .unwrap();
             store
-                .mutate_record(cook_id, |record| {
+                .rewrite_record_for_test(cook_id, |record| {
                     record.detached_handoff_for_test().admission =
                         agent_task_lifecycle::DetachedAdmission::PreSupervisor;
-                    true
                 })
                 .unwrap();
             agent_task_lifecycle::reserve_detached_cook_handoff_materialization_in_store(

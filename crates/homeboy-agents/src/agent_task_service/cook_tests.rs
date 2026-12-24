@@ -1005,7 +1005,7 @@ fn cook_recovery_replays_compacted_runner_result_or_falls_back() {
                 CookRecoveryStep::Continue { .. } | CookRecoveryStep::Regate
             ));
             let record = agent_task_lifecycle::exact_record(&report.run_id)?;
-            assert!(record.candidate.is_some());
+            assert!(record.candidate().is_some());
             self.continues.fetch_add(1, Ordering::SeqCst);
             Ok(Some(json!({"status": "admitted"})))
         }
@@ -1517,14 +1517,17 @@ fn unprojected_successful_runner_result_does_not_rerun_the_provider() {
                 record.set_state_for_test(state);
                 record.clear_cancellation_for_test();
                 record.set_runner_status_for_test(homeboy_core::api_jobs::JobStatus::Succeeded);
-                record.observe_runner_job_events(&[homeboy_core::api_jobs::JobEvent {
-                    sequence: 1,
-                    job_id: uuid::Uuid::nil(),
-                    kind: homeboy_core::api_jobs::JobEventKind::Result,
-                    timestamp_ms: 0,
-                    message: None,
-                    data: Some(serde_json::json!({"exit_code": 0, "stdout": "{unparseable"})),
-                }]);
+                record.observe_runner_job_events(
+                    &crate::agent_task_lifecycle::SealedWrite::for_test(),
+                    &[homeboy_core::api_jobs::JobEvent {
+                        sequence: 1,
+                        job_id: uuid::Uuid::nil(),
+                        kind: homeboy_core::api_jobs::JobEventKind::Result,
+                        timestamp_ms: 0,
+                        message: None,
+                        data: Some(serde_json::json!({"exit_code": 0, "stdout": "{unparseable"})),
+                    }],
+                );
             })
             .unwrap();
             let record = agent_task_lifecycle::reconcile_status(&run_id).unwrap();
@@ -4347,8 +4350,7 @@ fn dirty_destination_recovery_actions_commit_review_and_adopt_through_publicatio
         .is_ok());
         assert!(
             record
-                .candidate_adoption
-                .as_ref()
+                .candidate_adoption()
                 .and_then(|attempt| attempt.remediation_run_id.as_deref())
                 .is_none(),
             "gated recovery publishes without a review-only successor"
@@ -5578,7 +5580,7 @@ fn cook_persists_controller_admission_timeout_before_provider_execution() {
             record.state(),
             homeboy_lifecycle_contract::RunExecutionState::Failed
         );
-        assert!(record.provider_handles.is_empty());
+        assert!(record.provider_handles().is_empty());
         assert_eq!(record.provider_executions_consumed(), 0);
         assert_eq!(
             record.runner_phase().failure()["phase"],
@@ -12903,7 +12905,7 @@ fn stranded_candidate_after_gate_transport_failure_selects_regate() {
             .provenance["candidate_commit"]
             .clone();
         agent_task_lifecycle::rewrite_record_for_test(run, |record| {
-            record.candidate = Some(serde_json::from_value(candidate.clone()).unwrap());
+            *record.candidate_for_test() = Some(serde_json::from_value(candidate.clone()).unwrap());
             record.cook_delivery_for_test().artifacts_mut().promotion = None;
             record.controller_record_for_test().failure = Some(crate::agent_task_lifecycle::CookControllerFailure::new(serde_json::json!({
                 "status": "failed",
@@ -14718,7 +14720,7 @@ fn assert_unavailable_gate_recovery(case: &str, unavailable_runs: usize, follow_
             );
             let first_record = store.read_record(&first).unwrap();
             agent_task_lifecycle::rewrite_record_for_test(&successor, |record| {
-                record.candidate = first_record.candidate.clone();
+                *record.candidate_for_test() = first_record.candidate().cloned();
                 *record.provider_executions_for_test() =
                     first_record.provider_executions().to_vec();
             })
@@ -18389,9 +18391,8 @@ fn a_destination_whose_cook_is_still_driving_supersedes_another_cook_before_disp
             })
             .unwrap();
         lifecycle_store
-            .mutate_record(&prior_run, |record| {
+            .rewrite_record_for_test(&prior_run, |record| {
                 record.set_runner_pid_for_test(std::process::id());
-                true
             })
             .unwrap();
 
@@ -20718,7 +20719,7 @@ fn cook_lab_workspace_stage_failure_advertises_runtime_refresh_and_retry() {
             Some("invalid_input")
         );
         let record = agent_task_lifecycle::reconcile_status(run_id).expect("attempt exists");
-        assert!(record.provider_handles.is_empty());
+        assert!(record.provider_handles().is_empty());
         assert_eq!(record.provider_executions_consumed(), 0);
     });
 }

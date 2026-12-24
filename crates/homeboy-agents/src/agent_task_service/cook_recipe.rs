@@ -3209,7 +3209,7 @@ pub(crate) fn has_unambiguous_zero_execution(
     record: &agent_task_lifecycle::AgentTaskRunRecord,
 ) -> bool {
     record.provider_executions().is_empty()
-        && record.provider_handles.is_empty()
+        && record.provider_handles().is_empty()
         // A submitted Lab staging job can still dispatch the provider, so it
         // owns execution exactly like an accepted runner job.
         && !record.has_remote_execution_owner()
@@ -4067,13 +4067,12 @@ mod tests {
                 Unverifiable => uuid::Uuid::new_v4(),
             };
             store
-                .mutate_record("run", |record| {
+                .rewrite_record_for_test("run", |record| {
                     agent_task_lifecycle::set_run_state(
                         record,
                         homeboy_lifecycle_contract::RunExecutionState::Succeeded,
                     );
                     scheduled(record, id);
-                    true
                 })
                 .unwrap();
             let recovery = homeboy_core::test_support::with_isolated_home(|_| {
@@ -4209,13 +4208,12 @@ mod tests {
             let dead = jobs.create("table-continuation");
             jobs.cancel(dead.id, "worker stopped").unwrap();
             lifecycle
-                .mutate_record("run", |record| {
+                .rewrite_record_for_test("run", |record| {
                     agent_task_lifecycle::set_run_state(
                         record,
                         homeboy_lifecycle_contract::RunExecutionState::Succeeded,
                     );
                     scheduled(record, dead.id);
-                    true
                 })
                 .unwrap();
             let generation = work_of(&lifecycle.read_record("run").unwrap()).generation;
@@ -4389,7 +4387,7 @@ mod tests {
                     )
                     .unwrap();
                     store
-                        .mutate_record(run_id, |record| {
+                        .rewrite_record_for_test(run_id, |record| {
                             edit_continuation(record, |c| {
                                 c.work = Some(CookContinuationWork {
                                     cook_id: recipe.cook_id.clone(),
@@ -4405,7 +4403,6 @@ mod tests {
                                     verified_rearms: 0,
                                 });
                             });
-                            true
                         })
                         .unwrap();
                     if case == "blocked" {
@@ -4537,7 +4534,7 @@ mod tests {
                             (None, "failed", "failed"),
                         ] {
                             store
-                                .mutate_record(run_id, |record| {
+                                .rewrite_record_for_test(run_id, |record| {
                                     record.execution_step_for_test().recovery_terminal =
                                         Some(crate::agent_task_lifecycle::RecoveryStepTerminal {
                                             intent_id: projection["intent_id"]
@@ -4554,7 +4551,6 @@ mod tests {
                                                 "message": "runner connection lost"
                                             })),
                                         });
-                                    true
                                 })
                                 .unwrap();
                             let projection = super::super::recovery_step_projection(
@@ -5096,17 +5092,16 @@ mod tests {
         let (store, lifecycle_store) = rooted_stores(&context);
         let (_, plan) = persist_recipe_run(&store, &lifecycle_store);
         lifecycle_store
-            .mutate_record("run", |record| {
+            .rewrite_record_for_test("run", |record| {
                 record.set_state_for_test(
                     homeboy_lifecycle_contract::RunExecutionState::CandidateRecoverable,
                 );
-                record.candidate = Some(crate::agent_task::AgentTaskCandidate {
+                *record.candidate_for_test() = Some(crate::agent_task::AgentTaskCandidate {
                     excluded_dependency_paths: 0,
                     base_sha: "base".into(),
                     candidate_sha: "candidate".into(),
                     tree_sha: "tree".into(),
                 });
-                true
             })
             .unwrap();
         let mut retry = plan;
@@ -5136,7 +5131,7 @@ mod tests {
         let record = lifecycle_store
             .record_run_aggregate("retry", &retry, &refused)
             .unwrap();
-        assert!(record.latest_executor_evidence.is_some());
+        assert!(record.latest_executor_evidence().is_some());
         assert_eq!(record.provider_executions_consumed(), 0);
         assert_eq!(
             resolve_cook_continuation_in_store(&store, &lifecycle_store, "cook", &[])
@@ -5773,7 +5768,7 @@ mod tests {
         let claim_as = |owner_boot_id: Option<String>| {
             store
                 .lifecycle_store()
-                .mutate_record("run", |record| {
+                .rewrite_record_for_test("run", |record| {
                     let mut continuation = record.cook_continuation().cloned().unwrap();
                     continuation.work.as_mut().expect("continuation").stage =
                         CookContinuationStage::Claimed {
@@ -5785,7 +5780,6 @@ mod tests {
                             cancel_requested: false,
                         };
                     record.set_cook_continuation_for_test(Some(continuation));
-                    true
                 })
                 .unwrap();
         };
@@ -5827,7 +5821,7 @@ mod tests {
             let lifecycle = store.lifecycle_store();
             let fail = || {
                 lifecycle
-                    .mutate_record("run", |record| {
+                    .rewrite_record_for_test("run", |record| {
                         edit_continuation(record, |c| {
                             let work = c.work.as_mut().unwrap();
                             work.retries = MAX_CONTINUATION_RETRIES + 1;
@@ -5835,7 +5829,6 @@ mod tests {
                                 diagnostic: "cook continuation retry budget exhausted".into(),
                             };
                         });
-                        true
                     })
                     .unwrap();
             };
@@ -6009,13 +6002,12 @@ mod tests {
         store.enqueue_terminal_continuation("cook", "run").unwrap();
         let lifecycle = store.lifecycle_store();
         lifecycle
-            .mutate_record("run", |record| {
+            .rewrite_record_for_test("run", |record| {
                 record.set_cook_continuation_for_test(None);
                 agent_task_lifecycle::set_run_state(
                     record,
                     homeboy_lifecycle_contract::RunExecutionState::Succeeded,
                 );
-                true
             })
             .unwrap();
         store.enqueue_terminal_continuation("cook", "run").unwrap();
@@ -6042,13 +6034,12 @@ mod tests {
         store.enqueue_terminal_continuation("cook", "run").unwrap();
         store
             .lifecycle_store()
-            .mutate_record("run", |record| {
+            .rewrite_record_for_test("run", |record| {
                 record.set_cook_continuation_for_test(None);
                 agent_task_lifecycle::set_run_state(
                     record,
                     homeboy_lifecycle_contract::RunExecutionState::Succeeded,
                 );
-                true
             })
             .unwrap();
         assert!(store
@@ -6203,9 +6194,8 @@ mod tests {
         ] {
             store
                 .lifecycle_store()
-                .mutate_record("run", |record| {
+                .rewrite_record_for_test("run", |record| {
                     edit_continuation(record, |c| c.work.as_mut().unwrap().stage = stage);
-                    true
                 })
                 .unwrap();
             assert_eq!(
@@ -6312,14 +6302,13 @@ mod tests {
         // Once the deadline passes the scheduled consumer claims it again and
         // the claim clears the deadline.
         lifecycle_store
-            .mutate_record("run", |record| {
+            .rewrite_record_for_test("run", |record| {
                 edit_continuation(record, |c| {
                     c.work.as_mut().unwrap().stage = CookContinuationStage::Pending {
                         next_attempt_at: Some("2020-01-01T00:00:00Z".parse().unwrap()),
                         diagnostic: None,
                     };
                 });
-                true
             })
             .unwrap();
         let ScheduledContinuationClaim::Claimed(claim) = store
@@ -6882,7 +6871,7 @@ mod tests {
         let (store, lifecycle_store) = rooted_stores(&context);
         let (recipe, plan) = persist_recipe_run(&store, &lifecycle_store);
         lifecycle_store
-            .mutate_record("run", |record| {
+            .rewrite_record_for_test("run", |record| {
                 let identity = homeboy_lab_contract::ExecutionPlacementIdentity {
                     repository: "fixture".to_string(),
                     workspace: "fixture".to_string(),
@@ -6899,7 +6888,7 @@ mod tests {
                         homeboy_lab_contract::Placement::Local,
                     ),
                     crate::agent_task_lifecycle::ExecutionPlacementSource::Route,
-                )
+                );
             })
             .unwrap();
         let mut aggregate = succeeded_aggregate(&plan);
@@ -6960,7 +6949,7 @@ mod tests {
         drop(claim);
 
         lifecycle_store
-            .mutate_record("run", |record| {
+            .rewrite_record_for_test("run", |record| {
                 edit_continuation(record, |c| {
                     c.work.as_mut().expect("continuation").stage = CookContinuationStage::Claimed {
                         claim_identity: "dead".into(),
@@ -6970,7 +6959,6 @@ mod tests {
                         cancel_requested: false,
                     };
                 });
-                true
             })
             .unwrap();
 
@@ -7060,7 +7048,7 @@ mod tests {
                 .expect("targeted continuation");
             if !own_claim {
                 lifecycle_store
-                    .mutate_record("run", |record| {
+                    .rewrite_record_for_test("run", |record| {
                         edit_continuation(record, |c| {
                             if let CookContinuationStage::Claimed { owner_pid, .. } =
                                 &mut c.work.as_mut().expect("continuation").stage
@@ -7068,7 +7056,6 @@ mod tests {
                                 *owner_pid = std::process::id() + 1;
                             }
                         });
-                        true
                     })
                     .unwrap();
             }
