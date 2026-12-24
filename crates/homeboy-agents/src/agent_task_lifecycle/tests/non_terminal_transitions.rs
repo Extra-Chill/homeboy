@@ -41,7 +41,7 @@ fn unbound_transport_proxy_cannot_fall_through_to_local_execution() {
     );
     // A record from before the typed kind names its runner and kind only in
     // metadata; its planned runner execution still keeps it runner-owned.
-    record.metadata = serde_json::json!({
+    *record.metadata_for_test() = serde_json::json!({
         "kind": "lab_offload_controller_proxy",
         "runner_id": RUNNER_ID,
         "runner_job_id": RUNNER_JOB_ID,
@@ -83,7 +83,7 @@ fn runner_phase_changes_only_through_its_typed_advance() {
         store.controller_plan_path(RUN_ID).display().to_string(),
         "2026-01-01T00:00:00Z",
     );
-    record.metadata = serde_json::json!({
+    *record.metadata_for_test() = serde_json::json!({
         "phase": "provider_done",
         "retryable": true,
         "pre_execution_failure": {"retryable": true, "error_code": "runner.job_lost"},
@@ -121,7 +121,7 @@ fn runner_phase_changes_only_through_its_typed_advance() {
 
     store
         .mutate_record(RUN_ID, |record| {
-            record.metadata = serde_json::json!({});
+            *record.metadata_for_test() = serde_json::json!({});
             true
         })
         .expect("annotate");
@@ -251,7 +251,7 @@ fn stale_proxy_recovery_cannot_unbind_a_concurrent_lab_handoff_acceptance() {
 /// cancellation validate the pin, so these fixtures carry none.
 fn drop_stub_runtime_pin(store: &AgentTaskLifecycleStore) {
     rewrite_record_in_store(store, RUN_ID, |record| {
-        if let Some(metadata) = record.metadata.as_object_mut() {
+        if let Some(metadata) = record.metadata_for_test().as_object_mut() {
             metadata.remove(homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY);
         }
     })
@@ -305,7 +305,7 @@ fn a_stale_handoff_binding_preserves_concurrent_progress() {
     let store = AgentTaskLifecycleStore::new(context.path_roots());
     planned_proxy(&store);
     let mut snapshot = store.read_record(RUN_ID).expect("snapshot");
-    snapshot.metadata["controller_annotation"] = serde_json::json!("kept");
+    snapshot.metadata_for_test()["controller_annotation"] = serde_json::json!("kept");
     snapshot.set_lab_handoff(
         &crate::agent_task_lifecycle::SealedWrite::for_test(),
         Some(
@@ -320,7 +320,7 @@ fn a_stale_handoff_binding_preserves_concurrent_progress() {
     set_run_state(&mut snapshot, RunExecutionState::Running);
     store
         .mutate_record(RUN_ID, |record| {
-            record.metadata["heartbeat"] = serde_json::json!("concurrent");
+            record.metadata_for_test()["heartbeat"] = serde_json::json!("concurrent");
             true
         })
         .expect("concurrent annotate");
@@ -330,8 +330,8 @@ fn a_stale_handoff_binding_preserves_concurrent_progress() {
         })
         .expect("stale transition rebases");
     let stored = store.read_record(RUN_ID).expect("committed");
-    assert_eq!(stored.metadata["heartbeat"], "concurrent");
-    assert_eq!(stored.metadata["controller_annotation"], "kept");
+    assert_eq!(stored.metadata()["heartbeat"], "concurrent");
+    assert_eq!(stored.metadata()["controller_annotation"], "kept");
     assert_eq!(snapshot, stored);
     assert_eq!(stored.state(), RunExecutionState::Running);
     assert_eq!(stored.runner_job_id(), Some(RUNNER_JOB_ID));
@@ -556,12 +556,12 @@ fn sealed_attempt_fields_survive_later_annotations() {
         let annotated = store
             .mutate_record(RUN_ID, |record| {
                 assert_eq!(read_field(record), after, "{field}");
-                record.metadata["test_annotation"] = serde_json::json!(field);
+                record.metadata_for_test()["test_annotation"] = serde_json::json!(field);
                 true
             })
             .expect("commit annotation")
             .expect("annotation changed the record");
-        assert_eq!(annotated.metadata["test_annotation"], field);
+        assert_eq!(annotated.metadata()["test_annotation"], field);
         assert_eq!(
             read_field(&store.read_record(RUN_ID).unwrap()),
             after,

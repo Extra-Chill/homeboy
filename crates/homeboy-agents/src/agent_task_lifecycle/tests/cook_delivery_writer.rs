@@ -163,7 +163,7 @@ fn the_record_is_the_only_stored_form_of_delivery() {
         "cook_finalization",
         "cook_recovery_source_checkpoint",
     ] {
-        assert!(record.metadata.get(key).is_none(), "{key} is not written");
+        assert!(record.metadata().get(key).is_none(), "{key} is not written");
     }
 }
 
@@ -218,7 +218,9 @@ fn concurrent_delivery_writers_do_not_lose_an_update() {
         std::thread::spawn(move || {
             record_cook_delivery(&lifecycle_store, run_id, |record, _| {
                 record
-                    .ensure_metadata_object()
+                    .metadata_for_test()
+                    .as_object_mut()
+                    .unwrap()
                     .insert(format!("concurrent_receipt_{key}"), json!(key));
                 Some(CookDeliveryCommit::FollowDelivery)
             })
@@ -230,7 +232,7 @@ fn concurrent_delivery_writers_do_not_lose_an_update() {
     }
     let record = lifecycle_store.read_record(run_id).expect("record");
     for key in ["a", "b", "c", "d"] {
-        assert_eq!(record.metadata[format!("concurrent_receipt_{key}")], key);
+        assert_eq!(record.metadata()[format!("concurrent_receipt_{key}")], key);
     }
     assert_eq!(
         persisted_delivery(&record).state,

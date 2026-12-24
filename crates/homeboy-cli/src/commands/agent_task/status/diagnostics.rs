@@ -485,7 +485,8 @@ pub(super) fn collect_nested_diagnostics(
 }
 
 pub(super) fn lab_staging_root_cause(record: &AgentTaskRunRecord) -> Option<CollectedDiagnostic> {
-    let diagnostic = record.metadata.get("lab_staging_diagnostic")?;
+    let diagnostic = record
+        .annotation(homeboy::agents::agent_task_lifecycle::RunAnnotation::LabStagingDiagnostic)?;
     if diagnostic.get("schema")?.as_str()? != "homeboy/lab-staging-diagnostic/v1"
         || diagnostic.get("cause")?.as_str()? != "json_parse"
     {
@@ -550,7 +551,7 @@ pub(super) fn provenance_build_skew_root_cause(
             ProvenanceBuildSkew::parse(&item.message)
                 .or_else(|| ProvenanceBuildSkew::parse(&item.data.to_string()))
         })
-        .or_else(|| ProvenanceBuildSkew::parse(&record.metadata.to_string()))
+        .or_else(|| ProvenanceBuildSkew::parse(&record.metadata().to_string()))
         .or_else(|| {
             serde_json::to_string(record.runner_phase())
                 .ok()

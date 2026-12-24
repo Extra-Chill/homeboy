@@ -251,10 +251,8 @@ fn notify(
     state: &str,
     reason: Option<&str>,
 ) -> Value {
-    use homeboy::core::{
-        notification_route::NotificationRoute, notify::NotifyEvent, notify_outbox,
-    };
-    let route = NotificationRoute::from_metadata(&record.metadata);
+    use homeboy::core::{notify::NotifyEvent, notify_outbox};
+    let route = record.notification_route();
     let mut event = NotifyEvent::run_completed_with_route(
         child.ship_intent.as_deref().unwrap_or(&record.run_id),
         state,

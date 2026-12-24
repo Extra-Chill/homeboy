@@ -100,7 +100,7 @@ fn detached_handoff_authority_table() {
         record.set_detached_handoff_for_test(handoff.cloned());
         // An old in-flight row may still carry the retired key, but it affords no custody.
         if handoff.is_none() {
-            record.metadata["detached_cook_handoff"] =
+            record.metadata_for_test()["detached_cook_handoff"] =
                 json!({"cook_id": "cook", "admission_state": "supervising"});
         }
         let restored = serde_json::from_value(serde_json::to_value(&record).unwrap()).unwrap();

@@ -69,7 +69,10 @@ mod private_attachment;
 mod promotion_state;
 mod record_rebase;
 mod records;
+mod run_annotations;
 mod run_cancellation;
+pub use run_annotations::RunAnnotation;
+use run_annotations::RunAnnotations;
 pub(crate) mod run_owner;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod run_processes;

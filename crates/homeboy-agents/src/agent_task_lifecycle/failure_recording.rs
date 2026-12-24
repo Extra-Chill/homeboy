@@ -1310,9 +1310,6 @@ pub fn record_remote_dispatch_failure(
             .controller_record_mut(write)
             .remote_command
             .clone_from(&failure.remote_command);
-        let metadata = record.ensure_metadata_object();
-        metadata.insert("stdout".to_string(), json!(failure.stdout));
-        metadata.insert("stderr".to_string(), json!(failure.stderr));
         true
     };
     lifecycle_store.prepare_transition(&mut record, annotate);
@@ -2746,14 +2743,6 @@ pub(crate) fn apply_aggregate_to_record(
     // The model each provider actually ran is aggregate evidence; it is
     // projected with the aggregate it came from, not repaired on a later read.
     project_outcome_models(record, write, aggregate);
-    let latest_executor_evidence_value = record
-        .latest_executor_evidence
-        .as_ref()
-        .map(|evidence| serde_json::to_value(evidence).unwrap_or(Value::Null));
-    let metadata = record.ensure_metadata_object();
-    if let Some(evidence) = latest_executor_evidence_value {
-        metadata.insert("latest_executor_evidence".to_string(), evidence);
-    }
 }
 
 #[cfg(test)]

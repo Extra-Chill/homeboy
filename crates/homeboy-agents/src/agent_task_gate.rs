@@ -2174,6 +2174,12 @@ impl AgentTaskGateReport {
             })
     }
 
+    /// Whether the gate ran and rejected the candidate, as opposed to passing,
+    /// being skipped, or never reaching a verdict.
+    pub(crate) fn rejected_candidate(&self) -> bool {
+        self.status == AgentTaskGateStatus::Failed && !self.environment_unavailable()
+    }
+
     /// Whether the gate produced no verdict because storage ran out, either
     /// before the command started or while it ran.
     pub(crate) fn storage_unavailable(&self) -> bool {

@@ -1557,9 +1557,12 @@ mod tests {
 
         assert_eq!(left_record.run_id, run_id);
         assert_eq!(right_record.run_id, run_id);
-        assert_eq!(left_record.metadata["controller_runtime"]["store"], "left");
         assert_eq!(
-            right_record.metadata["controller_runtime"]["store"],
+            left_record.metadata()["controller_runtime"]["store"],
+            "left"
+        );
+        assert_eq!(
+            right_record.metadata()["controller_runtime"]["store"],
             "right"
         );
         assert_eq!(
@@ -1740,13 +1743,15 @@ mod tests {
             "right-plan"
         );
         assert_eq!(
-            left_lifecycle_store.read_record(run_id).unwrap().metadata["controller_runtime"]
+            left_lifecycle_store.read_record(run_id).unwrap().metadata()["controller_runtime"]
                 ["store"],
             "left"
         );
         assert_eq!(
-            right_lifecycle_store.read_record(run_id).unwrap().metadata["controller_runtime"]
-                ["store"],
+            right_lifecycle_store
+                .read_record(run_id)
+                .unwrap()
+                .metadata()["controller_runtime"]["store"],
             "right"
         );
         assert_eq!(
@@ -2272,7 +2277,7 @@ mod tests {
             );
             assert!(
                 record
-                    .metadata
+                    .metadata()
                     .get("execution_placement_decision")
                     .is_none(),
                 "{name}: the record metadata carries no copy"

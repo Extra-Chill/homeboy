@@ -384,7 +384,7 @@ fn execution_step_failed_writer_and_sqlite_conflict_leave_no_intent_or_lifecycle
         changed.step.wait.not_before = changed.not_before.clone();
         let mut record = store.read_record("step-conflict").unwrap();
         let revision = record.revision;
-        record.metadata["must_rollback"] = serde_json::json!(true);
+        record.metadata_for_test()["must_rollback"] = serde_json::json!(true);
         record.execution_step_for_test().pending_intent = Some(changed.work_intent().unwrap());
         assert!(
             store.write_record(&record).is_err(),
@@ -392,7 +392,7 @@ fn execution_step_failed_writer_and_sqlite_conflict_leave_no_intent_or_lifecycle
         );
         let after = store.read_record("step-conflict").unwrap();
         assert_eq!(after.revision, revision);
-        assert!(after.metadata.get("must_rollback").is_none());
+        assert!(after.metadata().get("must_rollback").is_none());
         assert_eq!(
             load_execution_intent(&store, &initial.intent_id)
                 .unwrap()
@@ -1011,7 +1011,7 @@ fn queued_cook_admission_survives_its_owner_exiting_and_dispatches_when_unblocke
             requeued.state(),
             RunExecutionState::Queued,
             "{:#}",
-            requeued.metadata
+            requeued.metadata()
         );
         assert!(requeued
             .run_owner(agent_task_lifecycle::RunOwnerRole::Runner)
@@ -3136,7 +3136,7 @@ fn reconcile_previews_then_cancels_a_running_record_whose_owner_is_dead() {
         agent_task_lifecycle::rewrite_record_for_test("run-dead-owner", |record| {
             agent_task_lifecycle::set_run_state(record, RunExecutionState::Running);
             record.tasks[0].set_state_for_test(ControlPlaneState::Running);
-            record.metadata = serde_json::json!({});
+            *record.metadata_for_test() = serde_json::json!({});
             record.set_runner_pid_for_test(i32::MAX as u32);
         })
         .expect("dead-owner record stored");
@@ -3191,7 +3191,7 @@ fn scoped_reconcile_applies_only_the_inspected_run_and_preserves_other_stale_rec
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
                 agent_task_lifecycle::set_run_state(record, RunExecutionState::Running);
                 record.tasks[0].set_state_for_test(ControlPlaneState::Running);
-                record.metadata = serde_json::json!({});
+                *record.metadata_for_test() = serde_json::json!({});
                 record.set_runner_pid_for_test(u32::MAX);
             })
             .expect("stale record stored");
@@ -4427,7 +4427,7 @@ fn scoped_reconcile_is_a_no_op_when_the_owner_becomes_live_after_preview() {
         agent_task_lifecycle::rewrite_record_for_test("run-owner-changed", |record| {
             agent_task_lifecycle::set_run_state(record, RunExecutionState::Running);
             record.tasks[0].set_state_for_test(ControlPlaneState::Running);
-            record.metadata = serde_json::json!({});
+            *record.metadata_for_test() = serde_json::json!({});
             record.set_runner_pid_for_test(u32::MAX);
         })
         .expect("stale record stored");
@@ -4440,7 +4440,7 @@ fn scoped_reconcile_is_a_no_op_when_the_owner_becomes_live_after_preview() {
             "would-reconcile"
         );
         agent_task_lifecycle::rewrite_record_for_test("run-owner-changed", |record| {
-            record.metadata = serde_json::json!({});
+            *record.metadata_for_test() = serde_json::json!({});
             record.set_runner_pid_for_test(std::process::id());
         })
         .expect("live owner stored");
@@ -4937,7 +4937,7 @@ fn upgrade_admission_ignores_terminal_records_with_stale_owner_metadata() {
             agent_task_lifecycle::submit_plan(&discovery_plan(), Some(run_id)).expect("submitted");
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
                 agent_task_lifecycle::set_run_state(record, state);
-                record.metadata = serde_json::json!({});
+                *record.metadata_for_test() = serde_json::json!({});
                 record.set_runner_pid_for_test(u32::MAX);
             })
             .expect("terminal record stored");
@@ -5120,7 +5120,7 @@ fn upgrade_admission_keeps_a_live_provider_owner_active_despite_heartbeat_lag() 
             // refreshed its durable execution ownership.
             record.updated_at = Some("2000-01-01T00:00:00+00:00".to_string());
             // A legacy persisted latch is ignored; liveness is derived.
-            record.metadata["stale_running"] = serde_json::json!(true);
+            record.metadata_for_test()["stale_running"] = serde_json::json!(true);
         })
         .expect("lagging heartbeat fixture");
 
@@ -5161,7 +5161,7 @@ fn upgrade_admission_keeps_ambiguous_controller_evidence_fail_closed_and_read_on
             // owner merely because the heartbeat is old.
             record.set_runner_pid_for_test(0);
             // A legacy persisted latch is ignored; liveness is derived.
-            record.metadata["stale_running"] = serde_json::json!(true);
+            record.metadata_for_test()["stale_running"] = serde_json::json!(true);
         })
         .expect("ambiguous owner fixture");
 

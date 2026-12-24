@@ -826,7 +826,7 @@ fn cook_terminal_in_store_with(
         })
         .or_else(|| {
             let parent = lifecycle_store.read_record(&report.cook_id).ok()?;
-            NotificationRoute::from_metadata(&parent.metadata)
+            parent.notification_route()
         });
     let mut payload = terminal_payload(report, component, exit_code);
     // A Cook whose task or pull request is already resolved is superseded,
@@ -1002,7 +1002,7 @@ fn cook_continuation_failed_with(
     };
     let route = effective_route(run_id).or_else(|| {
         let parent = lifecycle_store.read_record(cook_id).ok()?;
-        NotificationRoute::from_metadata(&parent.metadata)
+        parent.notification_route()
     });
     // An explicitly routed continuation failure is the Cook's outcome, not
     // a separate alert that can race or duplicate the driver's final report.

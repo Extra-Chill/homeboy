@@ -51,7 +51,7 @@ fn finished(
             running.revision,
             AgentTaskTransition::Terminate {
                 outcome,
-                metadata: serde_json::Map::new(),
+                metadata: Vec::new(),
             },
         )
         .expect("finish the run");

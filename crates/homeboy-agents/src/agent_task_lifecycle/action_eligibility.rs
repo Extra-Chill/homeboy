@@ -598,9 +598,9 @@ mod tests {
                     .supervisor = Some(supervisor);
             }
             if legacy {
-                record.metadata["execution_step_owner"] =
+                record.metadata_for_test()["execution_step_owner"] =
                     json!(process(pid, Some(identity.clone())));
-                record.metadata["local_cook_supervisor"] = json!({
+                record.metadata_for_test()["local_cook_supervisor"] = json!({
                     "job_id": job_id,
                     "job_type": homeboy_core::daemon::step_job::STEP_JOB_TYPE,
                     "state": "supervising",

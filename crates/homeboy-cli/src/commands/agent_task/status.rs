@@ -429,9 +429,9 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
         attach_gate_cleanup_warnings(&mut value, outcome);
         let telemetry_key = homeboy_lab_contract::LAB_HOST_TELEMETRY_KEY;
         if let Some(telemetry) = outcome
-            .metadata
+            .metadata()
             .get(telemetry_key)
-            .or_else(|| record.metadata.get(telemetry_key))
+            .or_else(|| record.metadata().get(telemetry_key))
         {
             value[telemetry_key] = telemetry.clone();
         }

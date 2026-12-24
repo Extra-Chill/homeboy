@@ -5609,9 +5609,7 @@ fn status_for_report(
     // A gate whose environment failed before reaching a verdict (a missing
     // tool, failed setup) is unavailable verification, not a candidate
     // rejection (#20167). Cook test deltas are settled before this projection.
-    let has_gate_failure = gates
-        .iter()
-        .any(|gate| gate.status == AgentTaskGateStatus::Failed && !gate.environment_unavailable());
+    let has_gate_failure = gates.iter().any(|gate| gate.rejected_candidate());
     let has_gate_deferral = gates.iter().any(|gate| {
         gate.environment_unavailable()
             || matches!(

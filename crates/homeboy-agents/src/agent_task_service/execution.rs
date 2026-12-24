@@ -4140,7 +4140,7 @@ mod tests {
             // A record written before retry lineage was typed is refused.
             let mut untyped = store.read_record(&reserved.run_id).unwrap();
             untyped.set_retry_lineage_for_test(None);
-            untyped.metadata["retry_of"] = json!(preparation.source_run_id);
+            untyped.metadata_for_test()["retry_of"] = json!(preparation.source_run_id);
             store.write_record(&untyped).unwrap();
             assert!(prepare_reserved_cook_retry(&store, &reserved.run_id, &preparation).is_err());
         });

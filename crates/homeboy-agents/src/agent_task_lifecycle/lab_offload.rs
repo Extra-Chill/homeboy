@@ -292,8 +292,8 @@ pub fn record_local_lab_identity_fallback(
     }
 
     record.updated_at = Some(now_timestamp());
-    record.ensure_metadata_object().insert(
-        "lab_identity_fallback".to_string(),
+    record.annotate(
+        RunAnnotation::LabIdentityFallback,
         json!({
             "schema": "homeboy/lab-identity-fallback/v1",
             "selected_runner": runner_id,
@@ -408,9 +408,8 @@ pub fn record_lab_staging_controller_failure_in_store(
 ) -> Result<AgentTaskRunRecord> {
     let run_id = sanitize_run_id(run_id);
     let record = lifecycle_store.mutate_record(&run_id, |record| {
-        let metadata = record.ensure_metadata_object();
-        metadata.insert(
-            "lab_staging_controller_failure".to_string(),
+        record.annotate(
+            RunAnnotation::LabStagingControllerFailure,
             json!({
                 "phase": phase,
                 "controller_job_id": controller_job_id,
@@ -456,12 +455,11 @@ pub fn record_lab_staging_json_error(
     });
     let mut differs = false;
     lifecycle_store.mutate_record(&sanitize_run_id(run_id), |record| {
-        let metadata = record.ensure_metadata_object();
-        if let Some(existing) = metadata.get("lab_staging_diagnostic") {
+        if let Some(existing) = record.annotation(RunAnnotation::LabStagingDiagnostic) {
             differs = existing != &diagnostic;
             return RecordMutation::Skip;
         }
-        metadata.insert("lab_staging_diagnostic".to_string(), diagnostic);
+        record.annotate(RunAnnotation::LabStagingDiagnostic, diagnostic);
         record.updated_at = Some(now_timestamp());
         RecordMutation::RenewWorkspace
     })?;
@@ -996,19 +994,19 @@ mod admission_tests {
             let record = store::read_record(run_id).expect("fallback record");
             assert!(record.lab_handoff().is_none());
             assert_eq!(
-                record.metadata["lab_identity_fallback"]["selected_runner"],
+                record.metadata()["lab_identity_fallback"]["selected_runner"],
                 "homeboy-lab"
             );
             assert_eq!(
-                record.metadata["lab_identity_fallback"]["final_placement"],
+                record.metadata()["lab_identity_fallback"]["final_placement"],
                 "local"
             );
             assert_eq!(
-                record.metadata["lab_identity_fallback"]["runner_jobs_created"],
+                record.metadata()["lab_identity_fallback"]["runner_jobs_created"],
                 0
             );
             assert_eq!(
-                record.metadata["lab_identity_fallback"]["transport_retry_attempts"],
+                record.metadata()["lab_identity_fallback"]["transport_retry_attempts"],
                 0
             );
         });

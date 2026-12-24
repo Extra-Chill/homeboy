@@ -1613,7 +1613,7 @@ mod tests {
                 "2026-08-13T00:00:00Z".to_string(),
             );
             record.lifecycle = RunLifecycleRecord::with_execution_state(state.into());
-            record.metadata = metadata;
+            *record.metadata_for_test() = metadata;
             record.set_state_for_test(state);
             record
         };

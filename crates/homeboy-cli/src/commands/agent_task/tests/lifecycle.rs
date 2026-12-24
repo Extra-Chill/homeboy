@@ -90,7 +90,7 @@ fn explicit_retry_of_an_unmaterialized_cook_is_not_refused_toward_itself() {
                 store.read_record(cook_id).unwrap().revision,
                 homeboy::agents::agent_task_lifecycle::AgentTaskTransition::Terminate {
                     outcome: RunExecutionState::Failed,
-                    metadata: serde_json::Map::new(),
+                    metadata: Vec::new(),
                 },
             )
             .unwrap();
@@ -557,7 +557,7 @@ fn cancelled_lab_json_failure_is_compactly_visible_in_status_and_diagnose() {
         let run_id = "run-cli-cancelled-lab-json-error";
         agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).expect("submit plan");
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.metadata["lab_staging_diagnostic"] = json!({
+            record.metadata_for_test()["lab_staging_diagnostic"] = json!({
                 "schema": "homeboy/lab-staging-diagnostic/v1",
                 "phase": "loading_recipe",
                 "cause": "json_parse",
@@ -2042,7 +2042,7 @@ fn canonical_status_omits_unrelated_high_cardinality_cleanup_inventory() {
             .map(|index| format!("/workspace/unrelated-{index}"))
             .collect::<Vec<_>>();
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-            record.metadata["automatic_artifact_retention"] = json!({
+            record.metadata_for_test()["automatic_artifact_retention"] = json!({
                 "status": "completed",
                 "worktree_count": worktrees.len(),
                 "worktrees": worktrees,
@@ -2067,7 +2067,7 @@ fn canonical_status_omits_unrelated_high_cardinality_cleanup_inventory() {
         let persisted = agent_task_lifecycle::reconcile_status(run_id).expect("persisted record");
         let retention =
             homeboy::core::observation::store::metadata_payloads::resolve_metadata_payload(
-                &persisted.metadata["automatic_artifact_retention"],
+                &persisted.metadata()["automatic_artifact_retention"],
                 &homeboy::core::paths::artifact_root().expect("artifact root"),
             )
             .expect("resolve retention inventory");
@@ -4809,7 +4809,7 @@ fn cook_retry_run_recovers_a_historical_transport_recipe_after_zero_provider_exe
         assert_eq!(recovered.retry_of(), Some(run_id));
         assert_eq!(recovered.provider_executions_consumed(), 0);
         assert!(recovered
-            .metadata
+            .metadata()
             .get("controller_runtime_recovery")
             .is_none());
         assert_eq!(
@@ -8320,7 +8320,7 @@ fn resume_from_a_different_build_executes_in_process_and_returns_replayable_ackn
     with_temp_home(|| {
         agent_task_lifecycle::submit_plan(&test_plan(), Some("run-resume-cli")).expect("submitted");
         agent_task_lifecycle::rewrite_record_for_test("run-resume-cli", |record| {
-            record.metadata["controller_runtime"]["originating"] = json!({
+            record.metadata_for_test()["controller_runtime"]["originating"] = json!({
                 "build_identity": "homeboy previous-build",
                 "pinned_executable": "/missing/previous-build/homeboy",
                 "sha256": "unavailable"
@@ -8363,7 +8363,7 @@ fn resume_from_a_different_build_executes_in_process_and_returns_replayable_ackn
             acknowledgement.resource.state,
             homeboy_control_plane_contract::ControlPlaneState::Succeeded
         );
-        assert!(observed.metadata["resume_requested_at"].is_string());
+        assert_eq!(observed.state(), RunExecutionState::Running);
         assert_eq!(completed.state(), RunExecutionState::Succeeded);
 
         let replay_executor = Arc::new(CapturingExecutor::default());

@@ -1645,11 +1645,6 @@ pub(super) fn ensure_verified(
             let selection_required = error.details["selection_required"] == Value::Bool(true);
             let diagnostic = bounded_error_diagnostic(&error);
             let stop_reason = if selection_required {
-                lifecycle_store.record_metadata_value(
-                    run_id,
-                    "cook_selection_required",
-                    error.details.clone(),
-                )?;
                 "Cook found distinct canonical patch candidates. Select one of the exact commands in failure_context before promotion.".to_string()
             } else {
                 let cause = diagnostic["deepest_cause"]["message"]
@@ -1933,7 +1928,6 @@ mod step_tests {
                 store.controller_plan_path(run).display().to_string(),
                 "2026-11-30T00:00:00Z".to_string(),
             );
-            record.ensure_metadata_object();
             crate::agent_task_service::set_cook_delivery_artifact_for_test(
                 record.cook_delivery_for_test(),
                 "/promotion",
@@ -1995,7 +1989,7 @@ mod step_tests {
                     .to_string(),
                 "2026-11-30T00:00:00Z".to_string(),
             );
-            record.metadata = serde_json::json!({});
+            *record.metadata_for_test() = serde_json::json!({});
             record.set_cook_id_for_test(&cook_id);
             crate::agent_task_service::set_cook_delivery_artifact_for_test(
                 record.cook_delivery_for_test(),

@@ -615,15 +615,14 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
                 published_sha = commit;
                 changed_files = replayed_files;
                 intent.changed_files.clone_from(&changed_files);
-                let move_kind = match options
-                    .reverification_skip
-                    .as_ref()
-                    .expect("explicit skip authorization")
-                {
-                    PublicationReverificationSkip::OperatorEvidence(_) => {
+                let move_kind = match &options.reverification_skip {
+                    Some(PublicationReverificationSkip::OperatorEvidence(_)) => {
                         PublicationBaseMove::SkippedWithOperatorEvidence
                     }
-                    PublicationReverificationSkip::PrCi => PublicationBaseMove::SkippedForPrCi,
+                    Some(PublicationReverificationSkip::PrCi) => {
+                        PublicationBaseMove::SkippedForPrCi
+                    }
+                    None => PublicationBaseMove::NotReverified,
                 };
                 Some(move_kind)
             }

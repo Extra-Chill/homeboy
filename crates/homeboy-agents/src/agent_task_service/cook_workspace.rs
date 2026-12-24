@@ -119,7 +119,7 @@ pub(super) fn cook_run_record_needs_execution(
 #[cfg(test)]
 pub(super) fn validate_cook_workspace(
     options: &CookRequest,
-) -> Result<Option<CookWorkspaceBaseValidation>> {
+) -> Result<Option<CookWorkspaceBaseSnapshot>> {
     validate_cook_workspace_with_adopted_candidate(
         &AgentTaskLifecycleStore::from_environment()?,
         options,
@@ -131,7 +131,7 @@ pub(super) fn validate_cook_workspace_with_adopted_candidate(
     lifecycle_store: &AgentTaskLifecycleStore,
     options: &CookRequest,
     adopted_dirty_candidate: bool,
-) -> Result<Option<CookWorkspaceBaseValidation>> {
+) -> Result<Option<CookWorkspaceBaseSnapshot>> {
     let native_record = native_cook_destination_record(options)?;
     let adopted_dirty_candidate = adopted_dirty_candidate
         && native_record.as_ref().is_none_or(|record| {
@@ -303,27 +303,6 @@ pub(super) fn supersede_previous_cook_candidate(
         })?;
         return Ok(());
     }
-    Ok(())
-}
-
-/// Snapshot authority is passed to the scheduler, while convergence evidence is
-/// durable controller metadata. Keeping them distinct prevents provider details
-/// from being interpreted as an immutable workspace snapshot.
-#[derive(Debug)]
-pub(super) enum CookWorkspaceBaseValidation {
-    Snapshot(CookWorkspaceBaseSnapshot),
-    Convergence(Value),
-}
-
-pub(super) fn record_cook_workspace_base_convergence(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    run_id: &str,
-    evidence: Value,
-) -> Result<()> {
-    lifecycle_store.mutate_record(run_id, |record| {
-        record.metadata["cook_workspace_base_convergence"] = evidence;
-        true
-    })?;
     Ok(())
 }
 
@@ -654,7 +633,7 @@ pub(super) fn preflight_cook_workspace_base_ancestry_with_provider(
     options: &CookRequest,
     adopted_dirty_candidate: bool,
     tracked_candidate: bool,
-) -> Result<Option<CookWorkspaceBaseValidation>> {
+) -> Result<Option<CookWorkspaceBaseSnapshot>> {
     crate::agent_task_promotion::destination::check(target, Some(&options.identity.cook_id))?;
     let plan = &options.identity.initial_plan;
     let task_url = plan
@@ -696,8 +675,7 @@ pub(super) fn preflight_cook_workspace_base_ancestry_with_provider(
             &resolved,
             adopted_dirty_candidate,
             task_url,
-        )
-        .map(|snapshot| snapshot.map(CookWorkspaceBaseValidation::Snapshot));
+        );
     }
     let base = pin.unwrap_or(&options.finalization.base);
     if tracked_candidate {
@@ -743,15 +721,7 @@ pub(super) fn preflight_cook_workspace_base_ancestry_with_provider(
         if issue_owned && !adopted_dirty_candidate {
             super::cook_attempt_workspace::assert_attempt_workspace_at_base(target, &resolved)?;
         }
-        return Ok(Some(CookWorkspaceBaseValidation::Convergence(
-            serde_json::json!({
-                "schema": "homeboy/cook-workspace-base-convergence/v1",
-                "planned_base_sha": resolved,
-                "provider_id": "native",
-                "handle": options.workspace.to_worktree,
-                "path": target,
-            }),
-        )));
+        return Ok(None);
     }
     preflight_cook_workspace_base_ancestry(
         target,
@@ -760,7 +730,6 @@ pub(super) fn preflight_cook_workspace_base_ancestry_with_provider(
         adopted_dirty_candidate,
         task_url,
     )
-    .map(|snapshot| snapshot.map(CookWorkspaceBaseValidation::Snapshot))
 }
 
 /// A candidate diff is meaningful only when its destination contains the
@@ -2071,65 +2040,6 @@ pub(super) fn authenticate_tracked_promotion_continuation(
             None,
         ));
     }
-    Ok(())
-}
-
-pub(super) fn record_active_cook_worktree_warning(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    options: &CookRequest,
-) -> Result<()> {
-    let Some(source) = options.workspace.source_worktree_path.as_deref() else {
-        return Ok(());
-    };
-    let target = std::fs::canonicalize(source).map_err(|error| {
-        Error::internal_io(error.to_string(), Some(source.display().to_string()))
-    })?;
-    let mut active = lifecycle_store
-        .read_active_records()?
-        .0
-        .into_iter()
-        .filter(|record| record.run_id != options.identity.initial_run_id)
-        .filter(|record| record.cook_id().is_some())
-        .filter_map(|record| {
-            let plan = agent_task_lifecycle::load_plan_for_execution_in_store(
-                lifecycle_store,
-                &record.run_id,
-            )
-            .ok()?;
-            let matches_target = plan.tasks.iter().any(|task| {
-                task.workspace
-                    .root
-                    .as_deref()
-                    .and_then(|root| std::fs::canonicalize(root).ok())
-                    .as_ref()
-                    == Some(&target)
-            });
-            matches_target.then_some(record)
-        })
-        .collect::<Vec<_>>();
-    active.sort_by(|left, right| left.run_id.cmp(&right.run_id));
-    if active.is_empty() {
-        return Ok(());
-    }
-    let run_ids = active
-        .iter()
-        .map(|record| record.run_id.clone())
-        .collect::<Vec<_>>();
-    lifecycle_store.record_metadata_value(
-        &options.identity.initial_run_id,
-        "cook_active_worktree_warning",
-        serde_json::json!({
-            "schema": "homeboy/cook-active-worktree-warning/v1",
-            "canonical_worktree": target,
-            "active_run_ids": run_ids,
-            "status_commands": active.iter().map(|record| {
-                cook_recovery_command_with_prefix(
-                    &cook_recovery_command_prefix_for_record(record),
-                    &["status", &record.run_id],
-                )
-            }).collect::<Vec<_>>(),
-        }),
-    )?;
     Ok(())
 }
 

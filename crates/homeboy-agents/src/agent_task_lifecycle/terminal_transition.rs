@@ -33,12 +33,11 @@ pub enum AgentTaskTransition {
         handoff: super::DetachedHandoff,
         failure: Option<super::CookControllerFailure>,
     },
-    /// Terminalize the run. `metadata` entries replace the same top-level
-    /// metadata keys (a `null` value removes the key); every other field of
-    /// the stored record is preserved.
+    /// Terminalize the run and write its `metadata` annotations; every other
+    /// field of the stored record is preserved.
     Terminate {
         outcome: RunExecutionState,
-        metadata: serde_json::Map<String, Value>,
+        metadata: Vec<(RunAnnotation, Value)>,
     },
     /// Terminalize the run from its execution step, recording the step's
     /// failure and, when given, its final scheduling fence.
@@ -579,7 +578,7 @@ impl AgentTaskTransition {
                         "expected a live detached admission",
                     ));
                 }
-                let metadata = serde_json::Map::new();
+                let metadata = Vec::new();
                 let (mut record, aggregate) = Self::Terminate { outcome, metadata }.apply_record(
                     stored,
                     stored_aggregate,
@@ -601,13 +600,8 @@ impl AgentTaskTransition {
                     ));
                 }
                 let mut record = stored;
-                let object = record.ensure_metadata_object();
-                for (key, value) in metadata {
-                    if value.is_null() {
-                        object.remove(&key);
-                    } else {
-                        object.insert(key, value);
-                    }
+                for (annotation, value) in metadata {
+                    record.annotate(annotation, value);
                 }
                 record.updated_at = Some(now_timestamp());
                 set_run_state(&mut record, outcome);
@@ -618,7 +612,7 @@ impl AgentTaskTransition {
                 scheduling,
                 failure,
             } => {
-                let metadata = serde_json::Map::new();
+                let metadata = Vec::new();
                 let (mut record, aggregate) = Self::Terminate { outcome, metadata }.apply_record(
                     stored,
                     stored_aggregate,

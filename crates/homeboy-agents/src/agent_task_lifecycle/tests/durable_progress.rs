@@ -24,14 +24,14 @@ fn annotation_cannot_replace_sealed_promotion_progress() {
     store
         .mutate_record(run_id, |record| {
             record.set_promotion_progress_for_test(None);
-            record.metadata["test_annotation"] = json!(true);
+            record.metadata_for_test()["test_annotation"] = json!(true);
             true
         })
         .unwrap();
     let after = store.read_record(run_id).unwrap();
     assert_eq!(after.promotion_progress(), before.promotion_progress());
     assert!(after.promotion_progress().unwrap().active);
-    assert_eq!(after.metadata["test_annotation"], true);
+    assert_eq!(after.metadata()["test_annotation"], true);
 }
 
 /// Persist a snapshot directly, bypassing the owning writer so no progress

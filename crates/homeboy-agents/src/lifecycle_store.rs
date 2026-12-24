@@ -1251,23 +1251,6 @@ impl AgentTaskLifecycleStore {
         )
     }
 
-    pub(crate) fn record_metadata_value(
-        &self,
-        run_id: &str,
-        key: &str,
-        value: Value,
-    ) -> Result<()> {
-        let run_id = sanitize_run_id(run_id);
-        self.mutate_record(&run_id, |record| {
-            record
-                .ensure_metadata_object()
-                .insert(key.to_string(), value.clone());
-            record.updated_at = Some(super::now_timestamp());
-            true
-        })
-        .map(|_| ())
-    }
-
     /// Offer `decision` to the run's placement owner,
     /// [`AgentTaskRunRecord::adopt_execution_placement`], and persist it when
     /// adopted. Returns whether the record changed.

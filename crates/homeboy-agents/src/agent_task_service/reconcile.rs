@@ -2150,7 +2150,7 @@ mod tests {
                 .and_then(|c| c.provenance.as_ref())
                 .is_none());
             assert!(
-                retained.metadata.get("stale_running").is_none(),
+                retained.metadata().get("stale_running").is_none(),
                 "reconcile never persists a stale-running latch"
             );
 
@@ -2248,7 +2248,7 @@ mod tests {
                 retained.state(),
                 homeboy_lifecycle_contract::RunExecutionState::Running
             );
-            assert!(!retained.is_stale_running(), "{:?}", retained.metadata);
+            assert!(!retained.is_stale_running(), "{:?}", retained.metadata());
         });
     }
 

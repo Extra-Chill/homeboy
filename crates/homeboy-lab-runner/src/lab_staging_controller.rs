@@ -8864,7 +8864,7 @@ mod tests {
 
             let status = homeboy_agents::agent_task_lifecycle::status_in_store(&store, run_id)
                 .expect("status after cancellation");
-            let diagnostic = &status.metadata["lab_staging_diagnostic"];
+            let diagnostic = &status.metadata()["lab_staging_diagnostic"];
             assert_eq!(diagnostic["cause"], "json_parse");
             assert_eq!(diagnostic["field_status"], "unknown");
             assert!(diagnostic["field"].is_null());

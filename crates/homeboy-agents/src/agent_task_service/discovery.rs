@@ -746,8 +746,8 @@ fn matches_discovery_options(
             .is_none_or(|value| identity.task_url.as_deref() == Some(value))
         && options.parent_id.as_deref().is_none_or(|_| parent_matches)
         && options.branch.as_deref().is_none_or(|branch| {
-            metadata_string(&record.metadata, "branch")
-                .or_else(|| metadata_string(&record.metadata, "worktree_branch"))
+            metadata_string(record.metadata(), "branch")
+                .or_else(|| metadata_string(record.metadata(), "worktree_branch"))
                 .as_deref()
                 == Some(branch)
         })
@@ -1225,8 +1225,8 @@ fn discovery_run(
     let retryable = record.runner_phase().retryable.or(stale);
     AgentTaskDiscoveryRun {
         run_id: run_id.clone(),
-        branch: metadata_string(&record.metadata, "branch")
-            .or_else(|| metadata_string(&record.metadata, "worktree_branch")),
+        branch: metadata_string(record.metadata(), "branch")
+            .or_else(|| metadata_string(record.metadata(), "worktree_branch")),
         state: record.state(),
         repo: identity.repo,
         component,

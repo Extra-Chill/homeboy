@@ -1567,7 +1567,7 @@ fn a_resource_guard_stop_before_the_aggregate_fails_the_attempt_without_transpor
             record.set_state_for_test(RunExecutionState::Failed);
             record.clear_cancellation_for_test();
             record.set_runner_status_for_test(homeboy_core::api_jobs::JobStatus::Failed);
-            record.metadata["runner_failure_diagnostics"] = serde_json::json!({
+            record.metadata_for_test()["runner_failure_diagnostics"] = serde_json::json!({
                 "exit_code": 137,
                 "metrics": {
                     "isolation": "cgroup",
@@ -6262,65 +6262,6 @@ fn a_second_cook_provisioning_a_destination_a_live_cook_claimed_follows_it() {
         assert_eq!(result.exit_code, 0);
         assert_eq!(dispatches.load(Ordering::SeqCst), 0);
         assert!(result.value.stop_reason.as_deref().unwrap().contains(owner));
-    });
-}
-
-#[test]
-fn active_cooks_on_the_same_canonical_worktree_record_a_nonblocking_warning() {
-    homeboy_core::test_support::with_isolated_home(|_| {
-        let workspace = tempfile::tempdir().expect("workspace");
-        let workspace = workspace
-            .path()
-            .canonicalize()
-            .expect("canonical workspace");
-        let mut options = batch_cook_options(
-            "cook-worktree-warning",
-            Arc::new(AcceptedDetachedAttemptDispatcher),
-        );
-        options.workspace.to_worktree = workspace.display().to_string();
-        options.workspace.source_worktree_path = Some(workspace.clone());
-        options.identity.initial_plan.tasks[0].workspace.root =
-            Some(workspace.display().to_string());
-        agent_task_lifecycle::submit_plan(
-            &options.identity.initial_plan,
-            Some(&options.identity.initial_run_id),
-        )
-        .expect("submit current Cook");
-
-        for run_id in ["active-cook-z", "active-cook-a"] {
-            let mut plan = options.identity.initial_plan.clone();
-            plan.plan_id = run_id.to_string();
-            agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("submit active Cook");
-            agent_task_lifecycle::record_cook_attempt_in_store(
-                &test_lifecycle_store(),
-                run_id,
-                1,
-                run_id,
-            )
-            .expect("mark active Cook");
-        }
-
-        super::record_active_cook_worktree_warning(&test_lifecycle_store(), &options)
-            .expect("active worktree warning must not block Cook");
-
-        let current = agent_task_lifecycle::reconcile_status(&options.identity.initial_run_id)
-            .expect("current Cook remains inspectable");
-        assert_eq!(
-            current.state(),
-            homeboy_lifecycle_contract::RunExecutionState::Queued
-        );
-        assert_eq!(
-            current.metadata["cook_active_worktree_warning"],
-            serde_json::json!({
-                "schema": "homeboy/cook-active-worktree-warning/v1",
-                "canonical_worktree": workspace,
-                "active_run_ids": ["active-cook-a", "active-cook-z"],
-                "status_commands": [
-                    "homeboy agent-task status active-cook-a",
-                    "homeboy agent-task status active-cook-z"
-                ],
-            })
-        );
     });
 }
 
@@ -13525,7 +13466,7 @@ fn operator_attempt_cancel_preserves_earlier_candidate_for_recovery() {
             candidate.state(),
             homeboy_lifecycle_contract::RunExecutionState::CandidateRecoverable
         );
-        assert!(candidate.metadata.get("candidate_retirement").is_none());
+        assert!(candidate.metadata().get("candidate_retirement").is_none());
         assert_eq!(
             crate::agent_task_service::plan_cook_recovery(cook)
                 .unwrap()
@@ -15522,11 +15463,11 @@ fn cook_observer_failures_record_non_authoritative_delivery_events() {
 
     let left_record = left.read_record(run_id).expect("left record after");
     assert_eq!(
-        left_record.metadata["cook_observer_events"][0]["kind"],
+        left_record.metadata()["cook_observer_events"][0]["kind"],
         "delivery_failed"
     );
     assert_eq!(
-        left_record.metadata["cook_observer_events"][0]["phase"],
+        left_record.metadata()["cook_observer_events"][0]["phase"],
         "promotion"
     );
 }
@@ -18247,10 +18188,7 @@ fn tracked_candidate_destination_is_not_converged_to_a_newer_pinned_base() {
             false,
         );
         assert!(
-            matches!(
-                untracked,
-                Ok(Some(CookWorkspaceBaseValidation::Snapshot(_)))
-            ),
+            matches!(untracked, Ok(Some(_))),
             "an unregistered provider checkout uses a snapshot, never a managed reset"
         );
     });

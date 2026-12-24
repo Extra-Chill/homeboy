@@ -519,9 +519,7 @@ pub(crate) fn terminalize_lost_accepted_lab_job_in_store(
                 safe_next_action: format!("homeboy agent-task retry {run_id} --run"),
             });
             if service_cleanup != serde_json::json!({ "transport": "local", "services": [] }) {
-                stored
-                    .ensure_metadata_object()
-                    .insert("managed_service_cleanup".to_string(), service_cleanup);
+                stored.annotate(RunAnnotation::ManagedServiceCleanup, service_cleanup);
             }
             true
         })?

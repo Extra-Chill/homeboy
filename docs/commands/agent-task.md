@@ -1077,7 +1077,9 @@ Before Cook pushes a PR branch, it checks the target tip. If the tip has moved
 since the original gates ran, Cook merges the candidate onto that tip. If the
 merged tree exactly matches the gated tree, Cook reuses the passing evidence.
 It also reuses that evidence for a clean replay onto a target that only
-advanced and changed none of the candidate's paths. Otherwise Cook reruns the
+advanced and changed none of the candidate's paths. A candidate whose own gates
+failed is never re-verified: its `--publish-incomplete-draft` PR keeps the
+original red gates and reports `re-verified: no`. Otherwise Cook reruns the
 recorded gates in an isolated checkout, on the Lab runner and in the component
 environment used for verification. The merge fetches blobs a blobless workspace clone lacks from its promisor remote. A
 target that already contains the candidate settles the Cook as superseded. A

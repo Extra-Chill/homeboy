@@ -124,7 +124,7 @@ pub fn seed_status_purity_fixtures_for_test() -> super::Result<Vec<StatusPurityF
                 current.revision,
                 AgentTaskTransition::Terminate {
                     outcome,
-                    metadata: serde_json::Map::new(),
+                    metadata: Vec::new(),
                 },
             )
             .map_err(Error::from)?;
@@ -253,7 +253,7 @@ fn seed_terminal_cook_attempts(
                     current.revision,
                     super::AgentTaskTransition::Terminate {
                         outcome,
-                        metadata: serde_json::Map::new(),
+                        metadata: Vec::new(),
                     },
                 )
                 .map_err(super::Error::from)?;

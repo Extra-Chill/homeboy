@@ -26,10 +26,7 @@ impl AgentTaskRunRecord {
             .find(|event| event.kind == homeboy_core::api_jobs::JobEventKind::Result)
             .and_then(|event| event.data.as_ref())
         {
-            homeboy_core::api_jobs::record_runner_guard_diagnostic(
-                self.ensure_metadata_object(),
-                data,
-            );
+            self.record_runner_guard_diagnostic(data);
         }
         self.runner_job_terminal = Some(terminal.clone());
         self.observed_runner_job_events =

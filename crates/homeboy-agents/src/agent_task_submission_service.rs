@@ -1149,7 +1149,8 @@ mod tests {
             .expect("queued submission");
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
                 record.submission_for_test().control_plane = None;
-                record.metadata["control_plane_submission"] = json!({"plan_sha256": "retired"});
+                record.metadata_for_test()["control_plane_submission"] =
+                    json!({"plan_sha256": "retired"});
             })
             .expect("retired row");
 

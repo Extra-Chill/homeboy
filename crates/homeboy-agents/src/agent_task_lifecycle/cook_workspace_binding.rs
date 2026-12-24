@@ -6,7 +6,7 @@ pub(crate) fn reject_retired_run_workspace_evidence(
     run_id: &str,
 ) -> homeboy_core::Result<()> {
     reject_retired_workspace_evidence(
-        &record.metadata,
+        record.metadata(),
         run_id,
         &[
             "cook_workspace_identity",
@@ -30,7 +30,7 @@ pub(crate) fn reject_retired_run_workspace_evidence(
     let submission = record.submission();
     // Admission wrote a null component for a repository that has none.
     let names_no_component = record
-        .metadata
+        .metadata()
         .pointer("/cook_repository_identity/component_id")
         .is_some_and(serde_json::Value::is_null);
     let unread = [
@@ -50,12 +50,12 @@ pub(crate) fn reject_retired_run_workspace_evidence(
     .into_iter()
     .filter_map(|(key, bound)| (!bound).then_some(key))
     .collect::<Vec<_>>();
-    reject_retired_workspace_evidence(&record.metadata, run_id, &unread)?;
+    reject_retired_workspace_evidence(record.metadata(), run_id, &unread)?;
     // Delivery converts as a whole, so a run without the typed field still
     // holding one of these has a value the store could not read.
     if !record.has_cook_delivery() {
         reject_retired_workspace_evidence(
-            &record.metadata,
+            record.metadata(),
             run_id,
             &[
                 "cook_delivery",
@@ -68,7 +68,7 @@ pub(crate) fn reject_retired_run_workspace_evidence(
     // So does candidate acceptance.
     if !record.has_candidate_acceptance() {
         reject_retired_workspace_evidence(
-            &record.metadata,
+            record.metadata(),
             run_id,
             &[
                 "candidate_adoption_replacements",
@@ -80,7 +80,7 @@ pub(crate) fn reject_retired_run_workspace_evidence(
     // So does terminal evidence.
     if !record.has_terminal_evidence() {
         reject_retired_workspace_evidence(
-            &record.metadata,
+            record.metadata(),
             run_id,
             &[
                 "interrupted_owner",
@@ -98,7 +98,7 @@ pub(crate) fn reject_retired_run_workspace_evidence(
     // So does the provider execution.
     if !record.has_provider_execution() {
         reject_retired_workspace_evidence(
-            &record.metadata,
+            record.metadata(),
             run_id,
             &[
                 "provider_state",
@@ -116,7 +116,7 @@ pub(crate) fn reject_retired_run_workspace_evidence(
     // So does the materialization.
     if !record.has_materialization() {
         reject_retired_workspace_evidence(
-            &record.metadata,
+            record.metadata(),
             run_id,
             &[
                 "source_checkout",
@@ -129,7 +129,7 @@ pub(crate) fn reject_retired_run_workspace_evidence(
     // So does what the controller recorded.
     if !record.has_controller_record() {
         reject_retired_workspace_evidence(
-            &record.metadata,
+            record.metadata(),
             run_id,
             &[
                 "cook_controller_failure",
@@ -146,7 +146,7 @@ pub(crate) fn reject_retired_run_workspace_evidence(
     // So does the Cook progress.
     if !record.has_cook_progress() {
         reject_retired_workspace_evidence(
-            &record.metadata,
+            record.metadata(),
             run_id,
             &[
                 "cook_progress",
@@ -158,7 +158,7 @@ pub(crate) fn reject_retired_run_workspace_evidence(
     }
     // So does the ledger of provider executions.
     if !record.has_provider_execution_ledger() {
-        reject_retired_workspace_evidence(&record.metadata, run_id, &["provider_executions"])?;
+        reject_retired_workspace_evidence(record.metadata(), run_id, &["provider_executions"])?;
     }
     Ok(())
 }
