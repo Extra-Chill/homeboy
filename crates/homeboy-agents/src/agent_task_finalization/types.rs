@@ -158,8 +158,8 @@ pub enum PublicationBaseMove {
     /// A previous target verification was blocked by infrastructure.
     SkippedWithOperatorEvidence,
     SkippedForPrCi,
-    /// A manual finalization published on a moved target it did not
-    /// re-verify.
+    /// Published on a moved target without re-verification: a manual
+    /// finalization, or the draft of a candidate its own gates rejected.
     NotReverified,
 }
 
