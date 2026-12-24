@@ -328,22 +328,8 @@ fn materialize_cook_attempt_with_stores_and_runtime(
         }
         #[cfg(feature = "test-support")]
         homeboy_core::test_support::wait_at_file_gate("HOMEBOY_TEST_COOK_ATTEMPT_COMMIT_GATE")?;
-        // The durable identity/progress observation must accompany the first
-        // queued record commit. Publishing it immediately afterward leaves a
-        // window where the daemon watchdog sees an ownerless queued Cook and
-        // cancels it before controller setup can advance to runner dispatch.
-        let mut submission_metadata = serde_json::Map::new();
         let mission_placement =
             recipe_attempt_dispatch_placement(&recipe_store.load_recipe(cook_id)?);
-        if plan.metadata.get("cook_progress").is_none() {
-            submission_metadata.insert(
-                "cook_progress".to_string(),
-                serde_json::json!({
-                    "phase": "durable_identity",
-                    "updated_at": chrono::Utc::now().to_rfc3339(),
-                }),
-            );
-        }
         let observation = lifecycle_store.open_observation_initialized()?;
         let submission = observation
             .phase_timer(run_id)
@@ -354,7 +340,6 @@ fn materialize_cook_attempt_with_stores_and_runtime(
                     run_id,
                     handoff_cook_id,
                     execution_runner_id,
-                    submission_metadata,
                     mission_placement.as_ref(),
                     admit_runtime,
                 )
@@ -1136,10 +1121,7 @@ mod tests {
             .expect("materialize initial attempt");
 
             let record = lifecycle_store.read_record(run_id).expect("read attempt");
-            assert_eq!(
-                record.metadata["cook_progress"]["phase"],
-                "durable_identity"
-            );
+            assert_eq!(record.cook_progress_phase(), Some("durable_identity"));
             assert!(record.has_fresh_controller_pre_provider_heartbeat());
         });
     }

@@ -26,6 +26,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::agent_task_lifecycle;
+use crate::agent_task_lifecycle::AttemptWorkspace;
 
 /// Typed failure: an attempt would start from a workspace whose HEAD is not
 /// the recorded Cook base or whose tree is not clean.
@@ -115,7 +116,7 @@ pub(crate) fn reset_attempt_workspace_to_base(
     workspace: &Path,
     base: &str,
     label: &str,
-) -> Result<Option<Value>> {
+) -> Result<Option<AttemptWorkspace>> {
     let base_sha = run_git_trimmed(
         workspace,
         &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
@@ -128,15 +129,16 @@ pub(crate) fn reset_attempt_workspace_to_base(
     run_git_trimmed(workspace, &["reset", "--hard", &base_sha])?;
     run_git_trimmed(workspace, &["clean", "-fd"])?;
     assert_attempt_workspace_at_base(workspace, &base_sha)?;
-    Ok(Some(serde_json::json!({
-        "schema": "homeboy/cook-attempt-workspace-reset/v1",
-        "workspace": workspace,
-        "base": base_sha,
-        "previous_head": head,
-        "dirty_paths": dirty_paths,
-        "snapshot_ref": reference,
-        "snapshot": snapshot,
-    })))
+    Ok(Some(AttemptWorkspace {
+        workspace: workspace.to_path_buf(),
+        base: base_sha,
+        previous_head: head,
+        dirty_paths,
+        snapshot_ref: reference,
+        snapshot,
+        candidate: None,
+        upstream_tip: None,
+    }))
 }
 
 /// The full workspace tree (tracked and untracked changes), written through a
@@ -218,7 +220,7 @@ pub(crate) fn checkout_candidate_on_base(
     base: &str,
     candidate_sha: &str,
     label: &str,
-) -> Result<Option<Value>> {
+) -> Result<Option<AttemptWorkspace>> {
     let base_sha = run_git_trimmed(
         workspace,
         &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
@@ -258,7 +260,7 @@ pub(crate) fn checkout_candidate_on_base(
             &candidate_commit,
         )
         .map_err(|error| candidate_base_advanced(workspace, error))?,
-        None => candidate_tree.clone(),
+        None => candidate_tree,
     };
     if workspace_tree(workspace)? == target_tree {
         return Ok(None);
@@ -282,22 +284,16 @@ pub(crate) fn checkout_candidate_on_base(
             None,
         ));
     }
-    Ok(Some(serde_json::json!({
-        "schema": "homeboy/cook-attempt-workspace-candidate/v1",
-        "workspace": workspace,
-        "base": base_sha,
-        "candidate": candidate_sha,
-        "candidate_tree": candidate_tree,
-        "workspace_tree": target_tree,
-        "upstream_advance": advance.map(|advance| serde_json::json!({
-            "upstream_tip": advance.tip,
-            "upstream_commits": advance.commits,
-        })),
-        "previous_head": head,
-        "dirty_paths": dirty_paths,
-        "snapshot_ref": reference,
-        "snapshot": snapshot,
-    })))
+    Ok(Some(AttemptWorkspace {
+        workspace: workspace.to_path_buf(),
+        base: base_sha,
+        previous_head: head,
+        dirty_paths,
+        snapshot_ref: reference,
+        snapshot,
+        candidate: Some(candidate_sha.to_string()),
+        upstream_tip: advance.map(|advance| advance.tip),
+    }))
 }
 
 /// Typed refusal: the candidate's own delta cannot be isolated from upstream
@@ -746,9 +742,8 @@ pub(crate) fn prepare_fresh_attempt_workspace_for_cook(
     let label = run_id.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "-");
     if let Some(evidence) = reset_attempt_workspace_to_base(&workspace, &base, &label)? {
         if let Ok(store) = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment() {
-            let _ = store.mutate_record(run_id, |record| {
-                record.metadata["fresh_attempt_workspace_reset"] = evidence.clone();
-                true
+            let _ = store.advance_cook_workspace(run_id, |binding| {
+                binding.attempt_workspace = Some(evidence.clone());
             });
         }
     }
@@ -779,7 +774,7 @@ pub(crate) fn prepare_gate_guided_attempt_workspace(
     request: &crate::agent_task::AgentTaskRequest,
     workspace: &Path,
     run_id: &str,
-) -> Result<Option<Value>> {
+) -> Result<Option<AttemptWorkspace>> {
     let Some(candidate) = gate_guided_candidate(request) else {
         return Ok(None);
     };
@@ -959,8 +954,8 @@ mod tests {
         );
         assert!(!dir.path().join("CHANGELOG.md").exists());
         assert_eq!(
-            evidence["upstream_advance"]["upstream_tip"],
-            git(&["rev-parse", "origin/main"])
+            evidence.upstream_tip,
+            Some(git(&["rev-parse", "origin/main"]))
         );
 
         // A candidate whose change cannot be separated from upstream is refused.
@@ -1004,7 +999,7 @@ mod tests {
         );
         assert!(!dir.path().join("regression_test.rs").exists());
         // The previous attempt's work is preserved, not discarded.
-        let snapshot = evidence["snapshot"].as_str().unwrap();
+        let snapshot = evidence.snapshot.as_str();
         assert_eq!(
             git(&["rev-parse", "refs/homeboy/attempt-reset/cook-1-attempt-2"]),
             snapshot

@@ -1440,7 +1440,7 @@ mod tests {
         )
         .unwrap()
         .expect("the reset destination is moved onto the candidate");
-        assert_eq!(evidence["candidate"], candidate_sha.as_str());
+        assert_eq!(evidence.candidate, Some(candidate_sha.to_string()));
         // HEAD stays the Cook base; the candidate is the working tree's change.
         assert_eq!(git(&["rev-parse", "HEAD"]), base);
         assert_eq!(

@@ -293,11 +293,8 @@ fn a_deferred_then_executed_gate_never_stays_gate_environment_unavailable() {
         assert_eq!(deferred.state(), RunExecutionState::CandidateRecoverable);
         // The Cook loop recorded its deferred result.
         lifecycle_store
-            .mutate_record(run_id, |record| {
-                record
-                    .ensure_metadata_object()
-                    .insert("cook_progress".to_string(), json!({ "phase": "terminal" }));
-                true
+            .rewrite_record_for_test(run_id, |record| {
+                record.cook_progress_for_test().phase = "terminal".into();
             })
             .expect("cook progress recorded");
         record_cook_terminal_result_in_store(

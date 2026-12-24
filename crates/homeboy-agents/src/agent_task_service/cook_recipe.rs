@@ -3797,10 +3797,10 @@ fn consume_claimed_with_dispatcher_policy(
         &run_id,
         agent_task_lifecycle::AgentTaskAdvance::CookDelivery,
         |record, write| {
-            let progress = record
-                .ensure_metadata_object()
-                .remove("cook_progress")
-                .is_some();
+            let progress = record.cook_progress().is_some();
+            if progress {
+                record.set_cook_progress(write, None);
+            }
             let settled = record.cook_delivery().outcome().is_some()
                 && record.cook_delivery_mut(write).write_outcome(None);
             settled || progress
@@ -7165,10 +7165,8 @@ mod tests {
                         "detached-child",
                         |_| Ok(serde_json::json!({})),
                     )?;
-                    lifecycle_store.mutate_record("detached-child", |record| {
-                        record.metadata["cook_progress"] =
-                            serde_json::json!({"phase": disposition.phase()});
-                        true
+                    lifecycle_store.rewrite_record_for_test("detached-child", |record| {
+                        record.cook_progress_for_test().phase = disposition.phase().into();
                     })?;
                     // Exit zero alone cannot distinguish settlement from handoff.
                     Ok((0, disposition))
@@ -7178,8 +7176,7 @@ mod tests {
             assert!(lifecycle_store
                 .read_record("run")
                 .unwrap()
-                .metadata
-                .get("cook_progress")
+                .cook_progress()
                 .is_none());
             assert_eq!(
                 continuation_state_in_store(&store, "cook", "run").unwrap(),

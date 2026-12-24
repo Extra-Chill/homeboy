@@ -5418,6 +5418,51 @@ pub(crate) fn pre_provider_diagnostic_cause<'a>(
 /// whose lifecycle record was never written.
 pub(crate) const RECIPE_ONLY_LIFECYCLE_STATE: &str = "recipe_persisted_without_lifecycle_record";
 
+/// What a failed finalization of `record_run_id` reported, while it is the
+/// latest one of the candidate being delivered.
+fn failed_finalization(
+    lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    record_run_id: &str,
+    record: Option<&agent_task_lifecycle::AgentTaskRunRecord>,
+) -> Option<Value> {
+    let claim = |operation: String| {
+        lifecycle_store
+            .operation_claim(record_run_id, &operation)
+            .ok()
+            .flatten()
+    };
+    record
+        .and_then(|record| record.cook_delivery().delivery())
+        .and_then(|delivery| {
+            Some(
+                delivery
+                    .candidate
+                    .as_ref()?
+                    .candidate
+                    .as_ref()?
+                    .tree_sha
+                    .clone(),
+            )
+        })
+        .and_then(|sha| claim(format!("finalize:{record_run_id}:{sha}")))
+        .or_else(|| claim(format!("finalize:{record_run_id}")))
+        .filter(|claim| claim.state == agent_task_lifecycle::ClaimState::Failed)
+        .and_then(|claim| claim.result)
+}
+
+/// What the promotion or finalization that failed a Cook run reported.
+pub fn failed_cook_operation(record: &agent_task_lifecycle::AgentTaskRunRecord) -> Option<Value> {
+    let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment().ok()?;
+    failed_finalization(&store, &record.run_id, Some(record)).or_else(|| {
+        store
+            .operation_claim(&record.run_id, &format!("promote:{}", record.run_id))
+            .ok()
+            .flatten()
+            .filter(|claim| claim.state == agent_task_lifecycle::ClaimState::Failed)
+            .and_then(|claim| claim.result)
+    })
+}
+
 pub fn cook_failure_context(
     cook_id: &str,
     latest_run_id: Option<&str>,
@@ -5536,26 +5581,8 @@ pub(crate) fn cook_failure_context_with_probe_policy(
     let delivery = record
         .as_ref()
         .and_then(|record| record.cook_delivery().delivery());
-    let finalization_claim = delivery
-        .as_ref()
-        .and_then(|delivery| delivery.candidate.as_ref()?.candidate.as_ref())
-        .map(|candidate| candidate.tree_sha.as_str())
-        .and_then(|sha| {
-            lifecycle_store
-                .operation_claim(record_run_id, &format!("finalize:{record_run_id}:{sha}"))
-                .ok()
-                .flatten()
-        })
-        .or_else(|| {
-            lifecycle_store
-                .operation_claim(record_run_id, &format!("finalize:{record_run_id}"))
-                .ok()
-                .flatten()
-        });
-    let finalization_diagnostic = finalization_claim
-        .as_ref()
-        .filter(|claim| claim.state == agent_task_lifecycle::ClaimState::Failed)
-        .and_then(|claim| claim.result.clone());
+    let finalization_diagnostic =
+        failed_finalization(lifecycle_store, record_run_id, record.as_ref());
     let promotion_gate_failed = delivery.as_ref().is_some_and(|delivery| {
         delivery.blocker_code()
             == Some(super::CookDeliveryBlockerCode::Gate(
@@ -5571,8 +5598,7 @@ pub(crate) fn cook_failure_context_with_probe_policy(
     });
     let progress_phase = record
         .as_ref()
-        .and_then(|record| record.metadata.pointer("/cook_progress/phase"))
-        .and_then(Value::as_str);
+        .and_then(|record| record.cook_progress_phase());
     let post_agent_failure = record
         .as_ref()
         .filter(|record| record.has_cook_agent_progress())

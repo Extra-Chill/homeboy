@@ -168,22 +168,6 @@ fn prepare(value: &mut Value, root: PayloadRoot) -> Result<()> {
                     }
                 }
             }
-            if let Some(claims) = object
-                .get_mut("cook_operation_claims")
-                .and_then(Value::as_array_mut)
-            {
-                for claim in claims {
-                    if claim
-                        .get("operation_key")
-                        .and_then(Value::as_str)
-                        .is_some_and(|key| key.starts_with("promote:"))
-                    {
-                        if let Some(report) = claim.get_mut("result") {
-                            externalize(report, root)?;
-                        }
-                    }
-                }
-            }
             if let Some(diff) = object
                 .get_mut("gate_feedback_baseline")
                 .and_then(|v| v.get_mut("current_diff"))

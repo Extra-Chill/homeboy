@@ -215,7 +215,7 @@ pub(super) fn reliability(
             .map(|s| s.id.as_str())
             .or_else(|| {
                 run.metadata_json
-                    .pointer("/agent_task_run/metadata/cook_progress/phase")
+                    .pointer("/agent_task_run/cook_progress/current/phase")
                     .and_then(Value::as_str)
             })
             .or_else(|| {

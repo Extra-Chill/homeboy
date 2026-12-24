@@ -214,18 +214,11 @@ pub fn admission_queue_blocker(record: &agent_task_lifecycle::AgentTaskRunRecord
     if record.state().is_terminal() {
         return None;
     }
-    if record
-        .metadata
-        .pointer("/cook_progress/phase")
-        .and_then(Value::as_str)
-        == Some("queued_local_pressure")
+    if let Some(wait) = record
+        .cook_progress()
+        .and_then(|progress| progress.local_dispatch_wait())
     {
-        if let Some(wait) = record
-            .metadata
-            .pointer("/cook_progress/activity/local_dispatch_wait")
-        {
-            return Some(wait.clone());
-        }
+        return Some(wait.clone());
     }
     if let Some(lab) = record.admission_wait().filter(|wait| wait.owner.is_some()) {
         let runner = record.runner_id();

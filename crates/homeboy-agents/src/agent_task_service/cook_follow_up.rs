@@ -762,9 +762,8 @@ pub(super) fn dispatch_bound_cook_follow_up(
         ensure_cook_attempt_admitted(lifecycle_store, cook_id)?;
         lifecycle_store.submit_plan_with_current_runtime(&follow_up_plan, &next_run_id)?;
         if let Some(evidence) = gate_guided_evidence {
-            let _ = lifecycle_store.mutate_record(&next_run_id, |record| {
-                record.metadata["gate_guided_attempt_workspace"] = evidence.clone();
-                true
+            let _ = lifecycle_store.advance_cook_workspace(&next_run_id, |binding| {
+                binding.attempt_workspace = Some(evidence.clone());
             });
         }
         lifecycle_store.record_cook_attempt(cook_id, next_attempt, &next_run_id)?;

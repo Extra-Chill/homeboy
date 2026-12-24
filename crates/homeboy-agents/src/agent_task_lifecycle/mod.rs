@@ -147,6 +147,7 @@ pub use private_attachment::*;
 mod cook_baseline;
 pub use cook_baseline::{CookBaseline, PriorAttemptCandidate};
 mod cook_membership;
+mod cook_progress;
 mod cook_workspace_binding;
 mod materialization;
 mod provider_execution;
@@ -158,6 +159,7 @@ pub use candidate_acceptance::{
 };
 pub(crate) use candidate_acceptance::{InfrastructureWaiver, OperatorAcceptance, WaivedGate};
 pub use cook_membership::CookMembership;
+pub use cook_progress::CookProgress;
 pub use cook_workspace_binding::*;
 pub use materialization::{
     LabSourceCheckout, Materialization, ServiceSupervisor, SourceCheckout,

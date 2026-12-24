@@ -7,9 +7,8 @@
   "updated_at":"2026-10-19T14:18:01Z",
   "plan_path":"plan.json",
   "cook_membership":{"cook_id":"cook-publication-fixture"},
-  "metadata":{
-    "cook_progress":{"phase":"terminal", "terminal_status":"failed", "terminal_success":false, "exit_code":1}
-  },
+  "cook_progress":{"current":{"phase":"terminal", "updated_at":"2026-10-19T14:18:01Z"}},
+  "metadata":{},
   "cook_delivery":{
     "delivery":{
       "state":"published",
