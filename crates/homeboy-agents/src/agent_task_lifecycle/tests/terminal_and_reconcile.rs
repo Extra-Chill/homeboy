@@ -1132,11 +1132,12 @@ fn queued_runner_child_reports_fifo_capacity_ownership_before_its_claim() {
     assert!(!record.waiting_for_runner_capacity());
 }
 
+/// An accepted handoff names one run and one job. A snapshot naming another is
+/// refused before anything is written, whatever else the snapshot proves.
 #[test]
-fn terminal_child_projection_rejects_mismatched_persisted_run_identity() {
+fn runner_snapshot_of_another_job_or_run_is_refused_without_mutation() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
-    let lifecycle_store =
-        crate::agent_task_lifecycle::AgentTaskLifecycleStore::new(context.path_roots());
+    let lifecycle_store = AgentTaskLifecycleStore::new(context.path_roots());
     let command = vec!["homeboy".to_string(), "agent-task".to_string()];
     let mut record = record_detached_lab_run_in_store(
         &lifecycle_store,
@@ -1148,17 +1149,70 @@ fn terminal_child_projection_rejects_mismatched_persisted_run_identity() {
             remote_command: &command,
         },
     )
-    .expect("running proxy");
+    .expect("accepted detached handoff");
     let before = record.clone();
-    let mut snapshot = terminal_child_snapshot(&succeeded_aggregate(&test_plan()));
-    snapshot.events[0].data.as_mut().expect("event data")["identity"]["persisted_run_id"] =
-        json!("another-controller-run");
 
-    let error = reconcile_runner_job_snapshot_in_store(&lifecycle_store, &mut record, &snapshot)
-        .expect_err("mismatched child must be rejected");
-    assert_eq!(error.code, ErrorCode::ValidationInvalidArgument);
-    assert_eq!(record, before);
-    assert!(lifecycle_store.read_aggregate(&record.run_id).is_err());
+    let another_job =
+        uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000999").expect("job id");
+    let mut running_job = terminal_child_snapshot(&succeeded_aggregate(&test_plan()));
+    running_job.job.id = another_job;
+    running_job.job.status = homeboy_core::api_jobs::JobStatus::Running;
+    running_job.job.target_runner_id = Some("homeboy-lab".to_string());
+    running_job.events.clear();
+    let mut cancelled_job = pre_provider_cancellation_snapshot();
+    cancelled_job.job.id = another_job;
+    for event in &mut cancelled_job.events {
+        event.job_id = another_job;
+    }
+    let mut child_of_another_run = terminal_child_snapshot(&succeeded_aggregate(&test_plan()));
+    child_of_another_run.events[0]
+        .data
+        .as_mut()
+        .expect("event data")["identity"]["persisted_run_id"] = json!("another-controller-run");
+
+    for (name, snapshot, field) in [
+        ("another running job", running_job, "runner_job_id"),
+        (
+            "another job cancelled before its provider",
+            cancelled_job,
+            "runner_job_id",
+        ),
+        (
+            "terminal child of another run",
+            child_of_another_run,
+            "runner_lifecycle_identity",
+        ),
+    ] {
+        let error = match reconcile_runner_job_snapshot_in_store(
+            &lifecycle_store,
+            &mut record,
+            &snapshot,
+        ) {
+            Ok(()) => panic!("{name}: snapshot must be refused"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, ErrorCode::ValidationInvalidArgument, "{name}");
+        assert_eq!(error.details["field"], field, "{name}");
+        if field == "runner_job_id" {
+            assert!(
+                error.message.contains("does not match controller job"),
+                "{name}: {}",
+                error.message
+            );
+        }
+        assert_eq!(record, before, "{name}");
+        assert_eq!(
+            lifecycle_store
+                .read_record(&record.run_id)
+                .expect("stored run"),
+            before,
+            "{name}"
+        );
+        assert!(
+            lifecycle_store.read_aggregate(&record.run_id).is_err(),
+            "{name}"
+        );
+    }
 }
 
 #[test]
@@ -1953,36 +2007,6 @@ fn stale_snapshot_pre_provider_cancellation_cannot_overwrite_a_concurrent_termin
         stale, stored,
         "the caller adopts the stored terminal record instead of its stale copy"
     );
-}
-
-#[test]
-fn pre_provider_cancellation_rejects_mismatched_job_without_mutating_record() {
-    let context = homeboy_core::test_support::HermeticTestContext::new();
-    let lifecycle_store = AgentTaskLifecycleStore::new(context.path_roots());
-    let command = vec!["homeboy".to_string(), "agent-task".to_string()];
-    let mut record = record_detached_lab_run_in_store(
-        &lifecycle_store,
-        DetachedLabRunRecord {
-            run_id: "cook-14599-mismatched-job",
-            runner_id: "homeboy-lab",
-            runner_job_id: "00000000-0000-0000-0000-000000000123",
-            remote_workspace: "/runner/workspace/homeboy",
-            remote_command: &command,
-        },
-    )
-    .expect("accepted detached handoff");
-    let before = record.clone();
-    let mut snapshot = pre_provider_cancellation_snapshot();
-    snapshot.job.id =
-        uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000999").expect("job id");
-    for event in &mut snapshot.events {
-        event.job_id = snapshot.job.id;
-    }
-
-    reconcile_runner_job_snapshot_in_store(&lifecycle_store, &mut record, &snapshot)
-        .expect_err("mismatched job is rejected");
-    assert_eq!(record, before);
-    assert!(lifecycle_store.read_aggregate(&record.run_id).is_err());
 }
 
 /// A cancellation snapshot that does not prove the provider never started
@@ -4987,26 +5011,37 @@ fn dead_owner_does_not_call_late_provider_success_a_candidate_without_artifact()
 
 // A terminal provider result remains authoritative when the observer exits
 // before importing it. Reconciliation must persist the aggregate once.
+#[cfg(unix)]
 #[test]
-fn ownerless_terminal_provider_results_converge_once() {
+fn terminal_provider_results_converge_once_without_a_live_owner() {
     with_isolated_home(|_| {
         let plan = test_plan();
         let store = test_lifecycle_store();
-        for (provider_state, run_state, task_state, ownership) in [
+        // A released owner is unverifiable; a reaped one is proven dead.
+        for (owner, provider_state, run_state, task_state, ownership) in [
             (
+                "dead",
                 ProviderExecutionState::Failed,
                 RunExecutionState::Failed,
                 ControlPlaneState::Failed,
                 "provider_failed",
             ),
             (
+                "released",
+                ProviderExecutionState::Failed,
+                RunExecutionState::Failed,
+                ControlPlaneState::Failed,
+                "provider_failed",
+            ),
+            (
+                "released",
                 ProviderExecutionState::Cancelled,
                 RunExecutionState::Cancelled,
                 ControlPlaneState::Cancelled,
                 "provider_cancelled",
             ),
         ] {
-            let run_id = format!("provider-{}-no-owner", provider_state.as_str());
+            let run_id = format!("provider-{}-{owner}-owner", provider_state.as_str());
             submit_plan(&plan, Some(&run_id)).expect("submitted");
             mark_running(&run_id).expect("running");
             reserve_provider_execution_in_store(&store, &run_id, &plan.tasks[0], 1)
@@ -5019,9 +5054,24 @@ fn ownerless_terminal_provider_results_converge_once() {
                 provider_state,
             )
             .expect("provider result recorded");
+            let dead_owner = (owner == "dead").then(|| {
+                let mut owner = Command::new("sleep")
+                    .arg("60")
+                    .spawn()
+                    .expect("start foreground owner");
+                let stored = StoredRunOwner::for_test(RunOwnerRole::Provider, owner.id(), None);
+                owner.kill().expect("interrupt foreground owner");
+                owner.wait().expect("reap foreground owner");
+                stored
+            });
             rewrite_record_for_test(&run_id, |record| {
                 record.set_runner_pid_for_test(u32::MAX);
-                record.release_run_owner(&SealedWrite::for_test(), RunOwnerRole::Provider);
+                match &dead_owner {
+                    Some(owner) => record.set_run_owner_for_test(owner.clone()),
+                    None => {
+                        record.release_run_owner(&SealedWrite::for_test(), RunOwnerRole::Provider);
+                    }
+                }
             })
             .expect("interrupted foreground owner fixture");
 
@@ -5031,14 +5081,19 @@ fn ownerless_terminal_provider_results_converge_once() {
                 assert_eq!(record.tasks[0].state(), task_state, "{run_id}");
                 assert_eq!(
                     json!(record.provider_execution().local_ownership)["state"],
-                    ownership
+                    ownership,
+                    "{run_id}"
                 );
-                assert_eq!(record.provider_executions()[0].state, provider_state);
+                assert_eq!(
+                    record.provider_executions()[0].state,
+                    provider_state,
+                    "{run_id}"
+                );
             }
             let aggregate = store
                 .read_aggregate(&run_id)
                 .expect("interrupted-owner aggregate");
-            assert_eq!(aggregate.status(), run_state);
+            assert_eq!(aggregate.status(), run_state, "{run_id}");
             if run_state == RunExecutionState::Failed {
                 assert_eq!(
                     aggregate.outcomes[0].diagnostics[0].class,
@@ -5046,59 +5101,6 @@ fn ownerless_terminal_provider_results_converge_once() {
                 );
             }
         }
-    });
-}
-
-/// The provider result survives a caller interruption even when the original
-/// foreground owner had a verifiable process identity.
-#[cfg(unix)]
-#[test]
-fn interrupted_foreground_owner_converges_terminal_provider_failure() {
-    with_isolated_home(|_| {
-        let plan = test_plan();
-        submit_plan(&plan, Some("provider-failed-owner-dead")).expect("submitted");
-        mark_running("provider-failed-owner-dead").expect("running");
-        reserve_provider_execution_in_store(
-            &test_lifecycle_store(),
-            "provider-failed-owner-dead",
-            &plan.tasks[0],
-            1,
-        )
-        .expect("reserved");
-        record_provider_execution_terminal_in_store(
-            &test_lifecycle_store(),
-            "provider-failed-owner-dead",
-            "task-a",
-            1,
-            ProviderExecutionState::Failed,
-        )
-        .expect("provider failure recorded");
-        let mut owner = Command::new("sleep")
-            .arg("60")
-            .spawn()
-            .expect("start foreground owner");
-        rewrite_record_for_test("provider-failed-owner-dead", |record| {
-            record.set_runner_pid_for_test(u32::MAX);
-            record.set_run_owner_for_test(StoredRunOwner::for_test(
-                RunOwnerRole::Provider,
-                owner.id(),
-                None,
-            ));
-        })
-        .expect("foreground owner fixture");
-        owner.kill().expect("interrupt foreground owner");
-        owner.wait().expect("reap foreground owner");
-
-        let terminal = reconcile_status("provider-failed-owner-dead").expect("reconciled status");
-        assert_eq!(terminal.state(), RunExecutionState::Failed);
-        assert_eq!(
-            terminal
-                .provider_execution()
-                .local_ownership
-                .as_ref()
-                .map(|ownership| ownership.state),
-            Some(LocalProviderOwnershipState::ProviderFailed)
-        );
     });
 }
 
@@ -5247,6 +5249,22 @@ fn record_health_reports_current_records_without_repairing_invalid_snapshots() {
     old_run_schema["agent_task_run"]["schema"] = json!("old-run-schema");
     let mut old_lifecycle_schema = current.clone();
     old_lifecycle_schema["agent_task_run"]["lifecycle"]["schema"] = json!("old-lifecycle-schema");
+    // Every variant the decoder refuses is listed in
+    // `malformed_typed_handoff_variants_fail_closed`.
+    let malformed_handoff = AgentTaskLabHandoff::pending(
+        "homeboy-lab",
+        "invalid".to_string(),
+        "2026-01-01T00:02:00+00:00".to_string(),
+    );
+    let mut stored_malformed_handoff = current.clone();
+    stored_malformed_handoff["agent_task_run"]["lab_handoff"] = json!(malformed_handoff);
+    // The validated writer refuses the same handoff, so only a raw row can hold it (#11446).
+    let refused = lifecycle_store
+        .rewrite_record_for_test("repairable-metadata", |record| {
+            record.set_lab_handoff(&SealedWrite::for_test(), Some(malformed_handoff));
+        })
+        .expect_err("validated writer rejects a malformed handoff");
+    assert_eq!(refused.code, ErrorCode::InternalJsonError);
 
     use AgentTaskRecordHealthReason::{MalformedMetadata, MissingMetadata};
     for (name, metadata, reason) in [
@@ -5261,6 +5279,11 @@ fn record_health_reports_current_records_without_repairing_invalid_snapshots() {
         (
             "old lifecycle schema",
             old_lifecycle_schema,
+            Some(MalformedMetadata),
+        ),
+        (
+            "malformed typed handoff",
+            stored_malformed_handoff,
             Some(MalformedMetadata),
         ),
     ] {

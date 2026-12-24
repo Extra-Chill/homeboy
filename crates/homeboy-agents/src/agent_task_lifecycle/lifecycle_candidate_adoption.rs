@@ -525,7 +525,6 @@ pub fn candidate_adoption_recovery_outcome(
             && record.artifact_refs.is_empty()
             && record.provider_handles().is_empty()
             && record.latest_executor_evidence().is_none()
-            && record.lab_handoff_validation_error().is_none()
             && handoff.runner_job_id.is_none()
             && record.runner_phase().phase.as_deref() == Some("handoff_rejected")
             && record.provider_executions_consumed() == 0
