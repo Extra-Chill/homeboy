@@ -613,11 +613,10 @@ fn attach_provider_activity(value: &mut Value, record: &AgentTaskRunRecord) {
 
 /// The phase the run's timeline shows running when the projected phase is
 /// still its last recorded lifecycle phase (#20632): a Lab-dispatched Cook
-/// keeps `cook_progress.phase = provider_start` while its runner gates.
+/// keeps the `provider_start` phase while its runner gates.
 fn attach_timeline_phase(value: &mut Value, record: &AgentTaskRunRecord) {
-    if value["phase"].as_str().is_none()
-        || value["phase"] != record.metadata["cook_progress"]["phase"]
-    {
+    let phase = value["phase"].as_str();
+    if phase.is_none() || phase != record.cook_progress_phase() {
         return;
     }
     let Ok(store) = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment() else {

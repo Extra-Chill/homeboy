@@ -1145,7 +1145,6 @@ pub(crate) fn cook_uses_explicit_cwd_workspace(options: &CookRequest) -> bool {
 pub(super) fn admit_explicit_cook_workspace_before_provider(
     lifecycle_store: &AgentTaskLifecycleStore,
     options: &CookRequest,
-    run_id: &str,
 ) -> Result<()> {
     if !cook_uses_explicit_cwd_workspace(options)
         || cook_has_provider_execution_in_store(lifecycle_store, &options.identity.cook_id)?
@@ -1189,17 +1188,6 @@ pub(super) fn admit_explicit_cook_workspace_before_provider(
             "reason": "first_provider_admission",
         });
         return Err(error);
-    }
-    if lifecycle_store.record_exists(run_id)? {
-        lifecycle_store.record_metadata_value(
-            run_id,
-            "explicit_cwd_cleanliness_admission",
-            serde_json::json!({
-                "schema": "homeboy/cook-explicit-cwd-cleanliness/v1",
-                "workspace": source,
-                "provider_executions_before_admission": 0,
-            }),
-        )?;
     }
     Ok(())
 }

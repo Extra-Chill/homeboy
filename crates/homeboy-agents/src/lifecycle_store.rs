@@ -1751,6 +1751,7 @@ impl AgentTaskLifecycleStore {
             record.replace_terminal_evidence_of(&SealedWrite(()), stored.as_ref());
             record.replace_provider_execution_of(&SealedWrite(()), stored.as_ref());
             record.replace_materialization_of(&SealedWrite(()), stored.as_ref());
+            record.keep_cook_progress_from(&SealedWrite(()), stored.as_ref());
             let committed = write_record_fenced(
                 self,
                 record,
@@ -1952,6 +1953,7 @@ impl AgentTaskLifecycleStore {
             let evidence = record.terminal_evidence().clone();
             let provider_execution = record.provider_execution().clone();
             let materialization = record.materialization().clone();
+            let progress = record.cook_progress().cloned();
             let mutation = mutate(&mut record).into();
             let changed = if matches!(mutation, RecordMutation::Skip) {
                 None
@@ -1969,6 +1971,8 @@ impl AgentTaskLifecycleStore {
                 Some("only a typed transition can change the provider execution")
             } else if *record.materialization() != materialization {
                 Some("only a typed transition can change the materialization")
+            } else if record.cook_progress() != progress.as_ref() {
+                Some("only a typed transition can change the Cook progress")
             } else {
                 None
             };
@@ -2751,29 +2755,11 @@ fn prepare_record_write(
         }
         record.metadata["client_context"]["requester"] = requester.clone();
     }
-    let run = homeboy_control_plane_contract::RunId::new(&record.run_id).map_err(|error| {
-        Error::validation_invalid_argument(
-            "run_id",
-            error.to_string(),
-            Some(record.run_id.clone()),
-            None,
-        )
-    })?;
-    let receipts = store
-        .control_plane_event_receipt_digests(&run)?
-        .into_iter()
-        .collect();
-    let ledger = store.control_plane_event_stream(&run)?.unwrap_or_default();
     let mut events = if emit_events {
         super::durable_progress::prepared_progress_events(&record, aggregate.as_ref())?
     } else {
         Vec::new()
     };
-    if emit_events {
-        events.extend(super::durable_progress::prepared_unreceipted_action_events(
-            &record, &store, &receipts, &ledger,
-        )?);
-    }
     let transition = guard.and_then(|guard| guard.transition.map(|name| (guard.from, name)));
     if let Some((from, name)) = transition {
         // The transition is the cause; the progress events it produces follow

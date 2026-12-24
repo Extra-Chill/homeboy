@@ -511,7 +511,7 @@ fn live_driver_publication_reads_queued_then_in_progress_not_unattempted() {
             None
         );
 
-        record.metadata["cook_progress"] = json!({ "phase": "finalization" });
+        record.cook_progress_for_test().phase = "finalization".into();
         assert_eq!(
             CookRunState::of(&record).live_publication,
             Some(LivePublication::InProgress)

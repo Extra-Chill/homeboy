@@ -12,112 +12,8 @@ use homeboy_control_plane_contract::{
 use homeboy_core::cook_status::GateVerdict;
 use homeboy_core::observation::PreparedControlPlaneEventAppend;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
 
 const PROMOTION_PROGRESS_OUTPUT_TAIL_MAX_BYTES: usize = 8 * 1024;
-
-pub(crate) fn prepared_unreceipted_action_events(
-    record: &AgentTaskRunRecord,
-    store: &homeboy_core::observation::ObservationStore,
-    receipts: &BTreeSet<String>,
-    ledger: &[homeboy_control_plane_contract::ControlPlaneEvent],
-) -> Result<Vec<PreparedControlPlaneEventAppend>> {
-    let run = RunId::new(&record.run_id).map_err(|error| {
-        Error::validation_invalid_argument(
-            "run_id",
-            error.to_string(),
-            Some(record.run_id.clone()),
-            None,
-        )
-    })?;
-    let mut events = Vec::new();
-    let claims = record
-        .metadata
-        .get("cook_operation_claims")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|claim| {
-            claim["operation_key"]
-                .as_str()
-                .is_some_and(|key| key.starts_with("control-plane-action:"))
-        });
-    for claim in claims {
-        let operation_key = claim["operation_key"].as_str().expect("filtered claim key");
-        // Action ownership outlives the retained event payloads.
-        if let Some((_, effect_id)) = operation_key
-            .strip_prefix("control-plane-action:")
-            .and_then(|key| key.split_once(':'))
-        {
-            if store
-                .control_plane_effect_status(&homeboy_control_plane_contract::EffectId(
-                    effect_id.to_string(),
-                ))?
-                .is_some_and(|effect| effect.intent.resource.run == run)
-            {
-                continue;
-            }
-        }
-        if canonical_action_events_own_operation(operation_key, ledger) {
-            continue;
-        }
-        // New leases have a durable identity; historical claims keep their old
-        // receipt keys so migration does not duplicate already recorded actions.
-        let event_identity = claim["event_identity"]
-            .as_str()
-            .map(|identity| format!("{}\0{operation_key}\0{identity}", record.run_id))
-            .unwrap_or_else(|| operation_key.to_string());
-        let accepted_key =
-            crate::orchestration::action_event_idempotency_key(&event_identity, "action.accepted");
-        if !receipts.contains(&homeboy_engine_primitives::content_hash::sha256_hex(
-            accepted_key.as_bytes(),
-        )) {
-            events.push(prepare_request(
-                &run,
-                record,
-                action_claim_request(
-                    &event_identity,
-                    "action.accepted",
-                    claim["leased_at"].as_str().map(str::to_string),
-                    homeboy_core::redaction::redact_json(&json!({
-                        "operation_key": claim["operation_key"],
-                        "request": claim["intent"],
-                    })),
-                )?,
-            )?);
-        }
-        let Some(result) = claim.get("result") else {
-            continue;
-        };
-        let kind = match result["outcome"].as_str() {
-            Some("already_satisfied") => "action.already_satisfied",
-            Some("failed") => "action.failed",
-            _ => "action.succeeded",
-        };
-        let terminal_key =
-            crate::orchestration::action_event_idempotency_key(&event_identity, kind);
-        if receipts.contains(&homeboy_engine_primitives::content_hash::sha256_hex(
-            terminal_key.as_bytes(),
-        )) {
-            continue;
-        }
-        let mut terminal_data = result.clone();
-        if let Some(data) = terminal_data.as_object_mut() {
-            data.insert("operation_key".to_string(), json!(operation_key));
-        }
-        events.push(prepare_request(
-            &run,
-            record,
-            action_claim_request(
-                &event_identity,
-                kind,
-                claim["completed_at"].as_str().map(str::to_string),
-                homeboy_core::redaction::redact_json(&terminal_data),
-            )?,
-        )?);
-    }
-    Ok(events)
-}
 
 pub(crate) fn prepared_progress_events(
     record: &AgentTaskRunRecord,
@@ -1170,42 +1066,6 @@ fn bounded_event_message(message: String, label: &str, source: &str) -> String {
         message.len(),
         homeboy_engine_primitives::content_hash::sha256_hex(message.as_bytes()),
     )
-}
-
-pub(crate) fn canonical_action_events_own_operation(
-    operation_key: &str,
-    ledger: &[homeboy_control_plane_contract::ControlPlaneEvent],
-) -> bool {
-    let digest = homeboy_engine_primitives::content_hash::sha256_hex(operation_key.as_bytes());
-    ledger.iter().any(|event| {
-        event.kind.starts_with("action.")
-            && event.data.get("operation_digest").and_then(Value::as_str) == Some(digest.as_str())
-    })
-}
-
-fn action_claim_request(
-    operation_key: &str,
-    kind: &str,
-    occurred_at: Option<String>,
-    data: Value,
-) -> Result<ControlPlaneEventAppendRequest> {
-    Ok(ControlPlaneEventAppendRequest {
-        schema: CONTROL_PLANE_EVENT_APPEND_REQUEST_SCHEMA.to_string(),
-        idempotency_key: crate::orchestration::action_event_idempotency_key(operation_key, kind),
-        actor: "controller".to_string(),
-        kind: kind.to_string(),
-        source: ControlPlaneEventSource {
-            component: "control-plane".to_string(),
-            instance: None,
-        },
-        occurred_at,
-        task: None,
-        attempt: None,
-        execution: None,
-        data,
-        artifacts: Vec::new(),
-        evidence: Vec::new(),
-    })
 }
 
 fn progress_request(

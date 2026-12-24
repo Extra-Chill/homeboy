@@ -102,13 +102,6 @@ annotation stream_uri
 annotation terminal_json_result
 annotation unavailable_reason
 annotation visibility
-decisional cook_operation_claims
-decisional cook_progress
-decisional current_phase
-decisional explicit_cwd_cleanliness_admission
-decisional fresh_attempt_workspace_reset
-decisional gate_guided_attempt_workspace
-decisional worktree_provision
 other acceptance AgentTaskPlan
 other agent_task_terminal_state observation::RunRecord
 other artifact AgentTaskArtifact
@@ -173,3 +166,4 @@ other stop_reason AgentTaskOutcome
 other timeout_recovery AgentTaskOutcome
 other workspace AgentTaskRequest
 other workspace_root AgentTaskArtifact
+other worktree_provision AgentTaskRequest

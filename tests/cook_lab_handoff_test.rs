@@ -706,7 +706,7 @@ fn assert_detached_cook_materializes_attempt(force_pressure: bool) {
             let record = lifecycle_store
                 .read_record(&attempt_id)
                 .expect("read queued Cook attempt");
-            if record.metadata["cook_progress"]["phase"] == "queued_local_pressure" {
+            if record.cook_progress_phase() == Some("queued_local_pressure") {
                 break;
             }
             assert!(

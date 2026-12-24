@@ -55,13 +55,13 @@ fn list_active_folds_attempts_into_one_row_per_cook_across_repos() {
             ));
         })
         .unwrap();
-        persist_run(
-            "cook-beta",
-            "beta",
-            beta_url,
-            10,
-            json!({"cook_progress": {"phase": "workspace_base_capture", "phase_started_at": now}}),
-        );
+        persist_run("cook-beta", "beta", beta_url, 10, json!({}));
+        agent_task_lifecycle::rewrite_record_for_test("cook-beta", |record| {
+            let progress = record.cook_progress_for_test();
+            progress.phase = "workspace_base_capture".into();
+            progress.phase_started_at = Some(now.clone());
+        })
+        .unwrap();
 
         let (value, code) = list(&["list", "--active"]).expect("list succeeds");
         assert_eq!(code, 0);

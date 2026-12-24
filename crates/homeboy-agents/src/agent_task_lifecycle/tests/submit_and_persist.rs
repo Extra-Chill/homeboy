@@ -543,18 +543,11 @@ fn a_claimed_handoff_parent_always_carries_the_owner_pid() {
         .start_identity
         .is_some());
     let stored = store.read_record(cook_id).expect("re-read parent");
-    let phase = stored
-        .metadata
-        .get("cook_progress")
-        .cloned()
-        .map(|value| value["phase"].clone())
-        .unwrap_or(Value::Null);
-    assert_ne!(
-        phase,
-        Value::String("detached_handoff_pending".to_string()),
+    assert_eq!(
+        stored.cook_progress_phase(),
+        Some("detached_handoff_claimed"),
         "an ownership claim replaces the unclaimed parking phase"
     );
-    assert_eq!(phase, Value::String("detached_handoff_claimed".to_string()));
 }
 
 #[test]
@@ -1249,13 +1242,11 @@ fn cook_progress_is_durable_across_active_and_terminal_lifecycle_states() {
         Some("fixture provider"),
     )
     .expect("record active progress");
-    assert_eq!(active.metadata["cook_progress"]["phase"], "provider_start");
-    assert_eq!(
-        active.metadata["cook_progress"]["wait_owner"],
-        "provider_execution"
-    );
-    assert!(active.metadata["cook_progress"]["elapsed_ms"].is_u64());
-    assert!(active.metadata["cook_progress"]["phase_started_at"].is_string());
+    let active = active.cook_progress().expect("active progress");
+    assert_eq!(active.phase, "provider_start");
+    assert_eq!(active.wait_owner.as_deref(), Some("provider_execution"));
+    assert!(active.elapsed_ms.is_some());
+    assert!(active.phase_started_at.is_some());
 
     for (phase, owner) in [
         ("queue_admission", "cook_queue"),
@@ -1264,9 +1255,10 @@ fn cook_progress_is_durable_across_active_and_terminal_lifecycle_states() {
     ] {
         let progress = record_cook_progress_in_store(&lifecycle_store, run_id, phase, 1, None)
             .expect("record owning phase");
-        assert_eq!(progress.metadata["cook_progress"]["phase"], phase);
-        assert_eq!(progress.metadata["cook_progress"]["wait_owner"], owner);
-        assert!(progress.metadata["cook_progress"]["elapsed_ms"].is_u64());
+        let progress = progress.cook_progress().expect("owning progress");
+        assert_eq!(progress.phase, phase);
+        assert_eq!(progress.wait_owner.as_deref(), Some(owner));
+        assert!(progress.elapsed_ms.is_some());
     }
 
     let cancelled = cancel_run_in_store(&lifecycle_store, run_id, Some("fixture cancellation"))
@@ -1276,7 +1268,7 @@ fn cook_progress_is_durable_across_active_and_terminal_lifecycle_states() {
         record_cook_progress_in_store(&lifecycle_store, run_id, "terminal", 1, Some("cancelled"))
             .expect("retain terminal progress");
     assert_eq!(terminal.state(), RunExecutionState::Cancelled);
-    assert_eq!(terminal.metadata["cook_progress"]["phase"], "terminal");
+    assert_eq!(terminal.cook_progress_phase(), Some("terminal"));
     let terminal = record_cook_terminal_result_in_store(
         &lifecycle_store,
         run_id,
@@ -1289,9 +1281,6 @@ fn cook_progress_is_durable_across_active_and_terminal_lifecycle_states() {
         RunExecutionState::Cancelled,
         "a no-candidate result does not erase the cancellation that caused it"
     );
-    assert!(terminal.metadata["cook_progress"]
-        .get("terminal_success")
-        .is_none());
     assert_eq!(
         terminal
             .cook_delivery()
@@ -1309,10 +1298,7 @@ fn cook_progress_is_durable_across_active_and_terminal_lifecycle_states() {
         Some("restarted Cook"),
     )
     .expect("retain exact terminal result after restart");
-    assert_eq!(
-        repeated.metadata["cook_progress"],
-        terminal.metadata["cook_progress"]
-    );
+    assert_eq!(repeated.cook_progress(), terminal.cook_progress());
 }
 
 #[test]
@@ -1403,12 +1389,10 @@ fn cook_progress_carries_provider_activity_and_survives_a_failed_probe() {
         })),
     )
     .expect("record sampled progress");
-    assert_eq!(
-        sampled.metadata["cook_progress"]["activity"]["files_changed"],
-        0
-    );
-    let observed_at = sampled.metadata["cook_progress"]["activity_observed_at"].clone();
-    assert!(observed_at.is_string(), "a fresh sample is dated");
+    let sampled = sampled.cook_progress().expect("sampled progress");
+    assert_eq!(sampled.activity.as_ref().unwrap()["files_changed"], 0);
+    let observed_at = sampled.activity_observed_at.clone();
+    assert!(observed_at.is_some(), "a fresh sample is dated");
 
     // A probe that could not read the worktree or the process table is not
     // evidence the provider stopped. The last real sample is carried
@@ -1422,12 +1406,13 @@ fn cook_progress_carries_provider_activity_and_survives_a_failed_probe() {
         Some("still running"),
     )
     .expect("record unsampled progress");
+    let unsampled = unsampled.cook_progress().expect("unsampled progress");
     assert_eq!(
-        unsampled.metadata["cook_progress"]["activity"]["command"],
+        unsampled.activity.as_ref().unwrap()["command"],
         "cargo test -q -p homeboy-agents"
     );
     assert_eq!(
-        unsampled.metadata["cook_progress"]["activity_observed_at"], observed_at,
+        unsampled.activity_observed_at, observed_at,
         "a retained sample keeps the time it was actually observed"
     );
 }
@@ -1459,17 +1444,14 @@ fn cook_write_siblings_persist_progress_and_delivery_evidence() {
         .expect("persist a controller plan into the injected store");
     let progress = record_cook_progress_in_store(&seeded, run_id, "terminal", 1, Some("rooted"))
         .expect("record Cook progress into the injected store");
-    assert_eq!(progress.metadata["cook_progress"]["phase"], "terminal");
-    let terminal = record_cook_terminal_result_in_store(
+    assert_eq!(progress.cook_progress_phase(), Some("terminal"));
+    record_cook_terminal_result_in_store(
         &seeded,
         run_id,
         homeboy_core::cook_status::CookStatus::IntentionalNoChange,
         0,
     )
     .expect("record the terminal Cook result into the injected store");
-    assert!(terminal.metadata["cook_progress"]
-        .get("terminal_success")
-        .is_none());
     record_cook_controller_failure_in_store(&seeded, run_id, &json!({ "reason": "rooted" }))
         .expect("record a controller failure into the injected store");
     record_cook_observer_event_in_store(&seeded, run_id, "terminal", json!({ "code": "rooted" }))
@@ -1501,7 +1483,7 @@ fn cook_write_siblings_persist_progress_and_delivery_evidence() {
     let persisted = seeded
         .read_record(run_id)
         .expect("read the seeded record back");
-    assert_eq!(persisted.metadata["cook_progress"]["phase"], "terminal");
+    assert_eq!(persisted.cook_progress_phase(), Some("terminal"));
     assert_eq!(
         persisted
             .cook_delivery()
@@ -1803,7 +1785,7 @@ fn detached_handoff_siblings_attach_supervision_and_enforce_admission_guards() {
         Some(&DetachedAdmission::PreSupervisor)
     );
     assert!(
-        readmitted.metadata.get("cook_progress").is_none(),
+        readmitted.cook_progress().is_none(),
         "the idempotent branch must answer from the durable parent, not submit a new one"
     );
 

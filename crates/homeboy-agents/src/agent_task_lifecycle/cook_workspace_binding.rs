@@ -126,6 +126,19 @@ pub(crate) fn reject_retired_run_workspace_evidence(
             ],
         )?;
     }
+    // So does the Cook progress.
+    if !record.has_cook_progress() {
+        reject_retired_workspace_evidence(
+            &record.metadata,
+            run_id,
+            &[
+                "cook_progress",
+                "worktree_provision",
+                "cook_operation_claims",
+                "fresh_attempt_workspace_reset",
+            ],
+        )?;
+    }
     Ok(())
 }
 

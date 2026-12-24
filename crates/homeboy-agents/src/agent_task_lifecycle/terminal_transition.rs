@@ -143,7 +143,7 @@ pub enum AgentTaskAdvance {
     /// Project the phase, failure or recovery evidence of the run's runner
     /// without changing run state.
     RunnerPhase,
-    /// Record delivery evidence without changing run state.
+    /// Record Cook progress or delivery evidence without changing run state.
     CookDelivery,
     /// Record `recover`'s takeover from an owner that only waited for
     /// admission, clearing its wait, without changing run state.
@@ -274,6 +274,11 @@ impl AgentTaskAdvance {
             )
         {
             return Some("this transition cannot change the Cook workspace binding");
+        }
+        if prepared.cook_progress() != stored.cook_progress()
+            && !matches!(self, Self::Submit | Self::CookDelivery)
+        {
+            return Some("this transition cannot change the Cook progress");
         }
         if prepared.cook_baseline() != stored.cook_baseline() && self != Self::CookBaseline {
             return Some("this transition cannot change the Cook baseline");
