@@ -143,6 +143,7 @@ fn harvest_candidate_commit_with_bundle(
         .as_ref()
         .map(|attempt| attempt.base_ref.as_str())
         .filter(|start| !start.trim().is_empty());
+    let own_remote_ref = running.request.workspace.own_remote_ref.as_deref();
     let mut harvested_from_source = false;
     let mut replay_conflict = None;
     let root = if git_is_repository(attempt_root)? {
@@ -151,6 +152,7 @@ fn harvest_candidate_commit_with_bundle(
                 attempt_root,
                 base,
                 start,
+                own_remote_ref,
                 run_id,
                 feedback_candidate.as_ref().map(|_| base),
                 commit,
@@ -162,7 +164,7 @@ fn harvest_candidate_commit_with_bundle(
         // The attempt checkout was reaped (#15980). Its committed change set
         // survives in the durable source workspace, so harvest it from there.
         outcome.candidate = keep_replay_conflict(
-            candidate_from_committed_head(source_root, base, start, run_id, commit),
+            candidate_from_committed_head(source_root, base, start, own_remote_ref, run_id, commit),
             &mut replay_conflict,
         )?;
         harvested_from_source = outcome.candidate.is_some();
@@ -230,6 +232,7 @@ fn write_candidate_evidence(evidence: CandidateEvidence<'_>) -> Result<(), Harve
         replay_conflicted,
         bundle,
     } = evidence;
+    let own_remote_ref = running.request.workspace.own_remote_ref.as_deref();
     let Some(candidate) = outcome.candidate.as_ref() else {
         if outcome.status == AgentTaskOutcomeStatus::Succeeded {
             crate::agent_task_provider::record_verified_unchanged_empty_attempt(outcome);
@@ -285,7 +288,7 @@ fn write_candidate_evidence(evidence: CandidateEvidence<'_>) -> Result<(), Harve
     if replay_conflicted {
         outcome.metadata["candidate_harvest_shape"] = serde_json::json!("upstream_replay_conflict");
     } else {
-        let HarvestHead { head, shape } = harvest_head(root, base, start)?;
+        let HarvestHead { head, shape } = harvest_head(root, base, start, own_remote_ref)?;
         match shape {
             HeadShape::Rebased => {
                 outcome.metadata["candidate_harvest_shape"] =
@@ -422,9 +425,9 @@ pub(crate) struct UpstreamAdvance {
 /// (#19697). A commit reachable from a remote-tracking ref (`refs/remotes/*`)
 /// is upstream: attempt checkouts cannot push, so anything a remote already
 /// has was fetched, not authored. Commits only reachable from `head` are the
-/// agent's. A checkout that does push names its own pushed branch as
-/// `own_remote_ref` (`refs/remotes/<push_remote>/<head>`): commits it already
-/// pushed there are its own, not upstream (#20406).
+/// agent's. A Cook that publishes to, or continues, a remote branch names it as
+/// `own_remote_ref` (`refs/remotes/<push_remote>/<head>`): commits already
+/// there are its own, not upstream (#20406, #20678).
 ///
 /// Returns `None` when `floor..head` holds no upstream commit, or when the
 /// agent's commits are rooted on `floor` itself (the agent explicitly merged
@@ -539,7 +542,12 @@ fn pin_conflicted_candidate(root: &Path, run_id: &str, error: HarvestError) -> H
 /// Accept rewritten history only when it still shares history with the base.
 /// A descendant HEAD is checked for upstream commits above `start` (the
 /// attempt's starting commit, else the base).
-fn harvest_head(root: &Path, base: &str, start: Option<&str>) -> Result<HarvestHead, HarvestError> {
+fn harvest_head(
+    root: &Path,
+    base: &str,
+    start: Option<&str>,
+    own_remote_ref: Option<&str>,
+) -> Result<HarvestHead, HarvestError> {
     let head = run_git_trimmed(root, &["rev-parse", "HEAD^{commit}"])?;
     let rebased = !git_is_ancestor(root, base, &head)?;
     if !rebased {
@@ -551,7 +559,7 @@ fn harvest_head(root: &Path, base: &str, start: Option<&str>) -> Result<HarvestH
             }
             _ => base.to_string(),
         };
-        let shape = match upstream_advance(root, &start, &head, None)? {
+        let shape = match upstream_advance(root, &start, &head, own_remote_ref)? {
             Some(advance) => HeadShape::UpstreamAdvanced { start, advance },
             None => HeadShape::Descendant,
         };
@@ -605,10 +613,11 @@ fn candidate_from_committed_head(
     root: &Path,
     base: &str,
     start: Option<&str>,
+    own_remote_ref: Option<&str>,
     run_id: &str,
     commit: Option<&AgentTaskCandidateCommit>,
 ) -> Result<Option<crate::agent_task::AgentTaskCandidate>, HarvestError> {
-    let HarvestHead { head, shape } = harvest_head(root, base, start)?;
+    let HarvestHead { head, shape } = harvest_head(root, base, start, own_remote_ref)?;
     let tree = match &shape {
         HeadShape::UpstreamAdvanced { start, advance } => {
             replay_agent_delta(root, advance, start, &head)
@@ -659,13 +668,14 @@ pub(crate) fn candidate_from_workspace(
     run_id: &str,
     commit: Option<&AgentTaskCandidateCommit>,
 ) -> Result<Option<crate::agent_task::AgentTaskCandidate>, HarvestError> {
-    candidate_from_workspace_with_parent(root, base, None, run_id, None, commit)
+    candidate_from_workspace_with_parent(root, base, None, None, run_id, None, commit)
 }
 
 fn candidate_from_workspace_with_parent(
     root: &Path,
     base: &str,
     start: Option<&str>,
+    own_remote_ref: Option<&str>,
     run_id: &str,
     parent: Option<&str>,
     commit: Option<&AgentTaskCandidateCommit>,
@@ -673,7 +683,7 @@ fn candidate_from_workspace_with_parent(
     if !git_is_repository(root)? {
         return Ok(None);
     }
-    let HarvestHead { head, shape } = harvest_head(root, base, start)?;
+    let HarvestHead { head, shape } = harvest_head(root, base, start, own_remote_ref)?;
     let merged_parents = |parent: &str, head: &str| {
         homeboy_core::git::merged_parents(root, parent, head).map_err(|error| HarvestError::Git {
             command: format!("list merges in {parent}..{head}"),
@@ -737,7 +747,7 @@ fn candidate_from_workspace_with_parent(
         && pending.is_empty()
         && worktree_tree == run_git_trimmed(root, &["rev-parse", "HEAD^{tree}"])?
     {
-        return candidate_from_committed_head(root, base, start, run_id, commit);
+        return candidate_from_committed_head(root, base, start, own_remote_ref, run_id, commit);
     }
     let tree = match &shape {
         HeadShape::UpstreamAdvanced { start, advance } => {
@@ -2706,11 +2716,12 @@ mod committed_harvest_tests {
                 std::fs::write(workspace.join("uncommitted.txt"), "agent work\n").unwrap();
             }
             let result = if case == "clean_rebase" {
-                candidate_from_committed_head(&workspace, &base, None, "rebase-test", None)
+                candidate_from_committed_head(&workspace, &base, None, None, "rebase-test", None)
             } else {
                 candidate_from_workspace_with_parent(
                     &workspace,
                     &base,
+                    None,
                     None,
                     "rebase-test",
                     (case == "feedback_rebase").then_some(base.as_str()),
@@ -2720,7 +2731,14 @@ mod committed_harvest_tests {
             if case == "orphan" {
                 assert!(matches!(result, Err(HarvestError::UnrelatedHead { .. })));
                 assert!(matches!(
-                    candidate_from_committed_head(&workspace, &base, None, "orphan-test", None),
+                    candidate_from_committed_head(
+                        &workspace,
+                        &base,
+                        None,
+                        None,
+                        "orphan-test",
+                        None
+                    ),
                     Err(HarvestError::UnrelatedHead { .. })
                 ));
                 continue;
@@ -3194,7 +3212,12 @@ mod committed_harvest_tests {
         let running = committed_harvest_running_task(temp.path(), &workspace, None, base);
         let mut plan = AgentTaskPlan::new("identity-plan", vec![running.request.clone()]);
         plan.metadata = serde_json::json!({"cook_goal": "# Fix the widget sizing\n\nDetails..."});
-        crate::agent_task_service::record_cook_candidate_commit(&mut plan, &destination, Some(""));
+        crate::agent_task_service::record_cook_candidate_commit(
+            &mut plan,
+            &destination,
+            Some(""),
+            None,
+        );
         // The request crosses to the runner as JSON.
         let carried: AgentTaskRequest =
             serde_json::from_value(serde_json::to_value(&plan.tasks[0]).unwrap()).unwrap();
@@ -3228,7 +3251,7 @@ mod committed_harvest_tests {
         let mut running = committed_harvest_running_task(temp.path(), &workspace, None, base);
         let mut plan = AgentTaskPlan::new("title-plan", vec![running.request.clone()]);
         plan.metadata = serde_json::json!({"cook_goal": "# Cook candidates use the tracker title"});
-        crate::agent_task_service::record_cook_candidate_commit(&mut plan, &workspace, None);
+        crate::agent_task_service::record_cook_candidate_commit(&mut plan, &workspace, None, None);
         running.request = plan.tasks[0].clone();
         let subject = |title: &str| {
             let mut outcome = committed_harvest_preflight_outcome(running.task_id.clone());

@@ -5769,7 +5769,11 @@ fn post_apply_report(
     let gate_feedback_baseline = match candidate.as_ref() {
         Some(crate::agent_task_promotion::AgentTaskPromotionCandidate::Git { .. }) => {
             Some(super::GateFeedbackBaseline {
-                current_diff: candidate_current_diff(worktree_path)?,
+                current_diff: candidate_current_diff(
+                    worktree_path,
+                    outcome.candidate.as_ref(),
+                    options.base_ref.as_deref(),
+                )?,
             })
         }
         _ => None,
@@ -5820,7 +5824,24 @@ fn post_apply_report(
 }
 
 /// Capture the complete candidate delta without changing the destination index.
-fn candidate_current_diff(worktree_path: &Path) -> Result<String> {
+/// A candidate that merged the moved target is diffed from the target it merged,
+/// as its gates are, so the target's commits are not its change (#20678).
+fn candidate_current_diff(
+    worktree_path: &Path,
+    candidate: Option<&crate::agent_task::AgentTaskCandidate>,
+    target_branch: Option<&str>,
+) -> Result<String> {
+    let merged_target = candidate
+        .map(|candidate| {
+            crate::agent_task_service::rebased_gate_base(
+                worktree_path,
+                &candidate.base_sha,
+                &candidate.candidate_sha,
+                target_branch,
+            )
+        })
+        .filter(|base| candidate.is_some_and(|candidate| *base != candidate.base_sha));
+    let diff_base = merged_target.as_deref().unwrap_or("HEAD");
     let index = homeboy_core::git::private_index(worktree_path)?;
     let index_path = index.path().display().to_string();
     for arguments in [vec!["read-tree", "HEAD"], vec!["add", "--all"]] {
@@ -5839,7 +5860,7 @@ fn candidate_current_diff(worktree_path: &Path) -> Result<String> {
     }
     let output = homeboy_core::git::run_git_output_with_env(
         worktree_path,
-        &["diff", "--cached", "--binary", "--full-index", "HEAD"],
+        &["diff", "--cached", "--binary", "--full-index", diff_base],
         "inspect promotion worktree",
         &[("GIT_INDEX_FILE".into(), index_path.clone())],
     )

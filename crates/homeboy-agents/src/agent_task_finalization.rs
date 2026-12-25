@@ -27,6 +27,7 @@ mod reverification;
 mod schemas;
 mod target;
 
+pub(crate) use backend::own_remote_ref;
 pub use backend::RealAgentTaskPrFinalizationBackend;
 pub use reverification::TargetMove;
 pub(crate) use reverification::TargetMoveRefusal;

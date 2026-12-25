@@ -23,7 +23,7 @@ fn publication_route(path: &str) -> Result<super::AgentTaskPublicationRoute> {
 
 /// The remote-tracking ref of the publication branch `head` on its push
 /// remote: commits already pushed there are the candidate's own (#20406).
-pub(super) fn own_remote_ref(path: &str, head: Option<&str>) -> Result<Option<String>> {
+pub(crate) fn own_remote_ref(path: &str, head: Option<&str>) -> Result<Option<String>> {
     match head {
         Some(head) => Ok(Some(format!(
             "refs/remotes/{}/{head}",

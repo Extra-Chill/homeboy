@@ -196,14 +196,18 @@ pub(crate) fn resolve_candidate_tree(workspace: &Path, candidate_sha: &str) -> O
 /// (or, when the candidate's history carries upstream commits above the base,
 /// the base plus only the candidate's own delta, #19697), left as uncommitted
 /// changes so the attempt's candidate is still measured
-/// against the Cook base. A workspace whose tree already is the candidate's
-/// (the candidate committed on the base, or applied uncommitted) is left alone
-/// and `false` is returned. Anything else in the workspace is snapshotted to
+/// against the Cook base. Commits on `own_remote_ref`, the branch the Cook
+/// continues, are its own change, not upstream (#20678). Upstream the candidate
+/// merged itself (#17346) is recorded as the workspace's pending merge, so its
+/// content is not taken for the candidate's change. A workspace whose tree
+/// already is the candidate's (the candidate committed on the base, or applied
+/// uncommitted) is left alone and `false` is returned. Anything else in the workspace is snapshotted to
 /// `refs/homeboy/attempt-reset/<label>` first.
 pub(crate) fn checkout_candidate_on_base(
     workspace: &Path,
     base: &str,
     candidate_sha: &str,
+    own_remote_ref: Option<&str>,
     label: &str,
 ) -> Result<bool> {
     let base_sha = run_git_trimmed(
@@ -234,7 +238,7 @@ pub(crate) fn checkout_candidate_on_base(
         workspace,
         &base_sha,
         &candidate_commit,
-        None,
+        own_remote_ref,
     )
     .map_err(|error| candidate_base_advanced(workspace, error))?;
     let target_tree = match advance.as_ref() {
@@ -247,7 +251,18 @@ pub(crate) fn checkout_candidate_on_base(
         .map_err(|error| candidate_base_advanced(workspace, error))?,
         None => candidate_tree,
     };
+    let keep_merges = |head: &str| -> Result<()> {
+        if advance.is_some() {
+            return Ok(());
+        }
+        let merged = homeboy_core::git::merged_parents(workspace, head, &candidate_commit)?;
+        if merged.is_empty() {
+            return Ok(());
+        }
+        homeboy_core::git::record_pending_merge(workspace, &merged)
+    };
     if workspace_tree(workspace)? == target_tree {
+        keep_merges("HEAD")?;
         return Ok(false);
     }
     let (head, _) = head_and_dirty_paths(workspace)?;
@@ -269,6 +284,7 @@ pub(crate) fn checkout_candidate_on_base(
             None,
         ));
     }
+    keep_merges(&base_sha)?;
     Ok(true)
 }
 
@@ -760,7 +776,17 @@ pub(crate) fn prepare_gate_guided_attempt_workspace(
         "{}-gate-guided",
         run_id.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "-")
     );
-    checkout_candidate_on_base(workspace, &base, &candidate.candidate_sha, &label)
+    let own_remote_ref = crate::agent_task_finalization::own_remote_ref(
+        &workspace.to_string_lossy(),
+        recipe.finalization["head"].as_str(),
+    )?;
+    checkout_candidate_on_base(
+        workspace,
+        &base,
+        &candidate.candidate_sha,
+        own_remote_ref.as_deref(),
+        &label,
+    )
 }
 
 #[cfg(test)]
@@ -911,7 +937,7 @@ mod tests {
         git(&["reset", "-q", "--hard", &base]);
 
         assert!(
-            checkout_candidate_on_base(dir.path(), &base, &candidate, "gate-1").unwrap(),
+            checkout_candidate_on_base(dir.path(), &base, &candidate, None, "gate-1").unwrap(),
             "the candidate is checked out"
         );
 
@@ -931,9 +957,111 @@ mod tests {
         let entangled = git(&["rev-parse", "HEAD"]);
         git(&["reset", "-q", "--hard", &base]);
         let error =
-            checkout_candidate_on_base(dir.path(), &base, &entangled, "gate-2").unwrap_err();
+            checkout_candidate_on_base(dir.path(), &base, &entangled, None, "gate-2").unwrap_err();
         assert_eq!(error.details["failure"], CANDIDATE_BASE_ADVANCED);
         assert_eq!(git(&["rev-parse", "HEAD"]), base);
+    }
+
+    /// #20678: a Cook continuing a pull request (two published commits on an
+    /// older base) retries over whatever its agent did with the moved target.
+    /// The published commits are the Cook's own change; the target's are not.
+    /// An unrelated fetched branch is still upstream.
+    #[test]
+    fn gate_guided_attempt_of_a_continued_pr_holds_the_pr_and_agent_changes_only() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            for (case, steps, expected) in [
+                ("commits", &["commit"][..], "agent.rs\npr1.rs\npr2.rs"),
+                (
+                    "merges then commits",
+                    &["merge", "commit"],
+                    "agent.rs\npr1.rs\npr2.rs",
+                ),
+                (
+                    "commits then merges",
+                    &["commit", "merge"],
+                    "agent.rs\npr1.rs\npr2.rs",
+                ),
+                (
+                    "commits on an unrelated branch",
+                    &["unrelated", "commit"],
+                    "agent.rs",
+                ),
+            ] {
+                let (dir, git) = repo();
+                let remote = tempfile::tempdir().expect("remote");
+                let remote_path = remote.path().to_str().unwrap();
+                let commit = |file: &str| {
+                    std::fs::write(dir.path().join(file), file).unwrap();
+                    git(&["add", "."]);
+                    git(&["commit", "-q", "-m", file]);
+                };
+                git(&["init", "-q", "-b", "main"]);
+                git(&["init", "-q", "--bare", remote_path]);
+                git(&["remote", "add", "origin", remote_path]);
+                commit("base.rs");
+                let base = git(&["rev-parse", "HEAD"]);
+                commit("target.rs");
+                git(&["checkout", "-q", "-b", "unrelated", &base]);
+                commit("unrelated.rs");
+                git(&["checkout", "-q", "-b", "fix/pr", &base]);
+                commit("pr1.rs");
+                commit("pr2.rs");
+                git(&["push", "-q", "origin", "main", "unrelated", "fix/pr"]);
+                for step in steps {
+                    match *step {
+                        "commit" => commit("agent.rs"),
+                        "merge" => {
+                            git(&["merge", "-q", "--no-edit", "origin/main"]);
+                        }
+                        _ => {
+                            git(&["reset", "-q", "--hard", "origin/unrelated"]);
+                        }
+                    }
+                }
+                let candidate = git(&["rev-parse", "HEAD"]);
+                let tree = git(&["rev-parse", "HEAD^{tree}"]);
+                git(&["reset", "-q", "--hard", &base]);
+
+                let recipe = serde_json::from_value(serde_json::json!({
+                    "schema": "homeboy/agent-task-cook-recipe/v1",
+                    "cook_id": "cook-1",
+                    "attempts": [],
+                    "promotion_transport": null,
+                    "gate_policy": null,
+                    "retry_budget": null,
+                    "finalization": { "task_base_sha": base, "head": "fix/pr" },
+                    "source_refs": [],
+                    "runtime_generation": "test",
+                    "sensitive_mappings": [],
+                    "harvest_context": {},
+                }))
+                .expect("recipe");
+                let request = serde_json::from_value(serde_json::json!({
+                    "task_id": "cook-1",
+                    "executor": { "backend": "test" },
+                    "instructions": "fix the gates",
+                    "inputs": { "cook_loop": { "gate_guided_candidate": {
+                        "base_sha": base, "candidate_sha": candidate, "tree_sha": tree,
+                    }}},
+                }))
+                .expect("request");
+                let prepared =
+                    prepare_gate_guided_attempt_workspace(&recipe, &request, dir.path(), "run-2");
+                assert!(prepared.expect(case), "{case}");
+
+                // The candidate the retry hands on, measured as its gates are.
+                assert_eq!(git(&["rev-parse", "HEAD"]), base, "{case}");
+                let retry =
+                    crate::agent_task_candidate_tree::current_workspace_candidate(dir.path())
+                        .expect(case);
+                let from = rebased_gate_base(dir.path(), &base, &retry.candidate_sha, Some("main"));
+                assert_eq!(
+                    git(&["diff", "--name-only", &from, &retry.candidate_sha]),
+                    expected,
+                    "{case}"
+                );
+            }
+        });
     }
 
     #[test]

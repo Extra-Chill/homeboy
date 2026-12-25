@@ -1449,6 +1449,7 @@ fn synthetic_remote_dispatch_plan(
                         "remote_workspace": failure.remote_workspace,
                     }),
                     candidate_commit: None,
+                    own_remote_ref: None,
                 },
                 component_contracts: Vec::new(),
                 policy: AgentTaskPolicy::default(),
