@@ -1507,7 +1507,8 @@ _homeboy_dependency_composer_adds_nothing() {
             )),
             (.autoload | entries[] | .key),
             (.scripts | entries[] | .key | select(test("^(pre|post)-(install|update|autoload)")))
-        ] | length == 0
+        ] as $work
+        | (.require | type == "object" and has("composer/installers")) and ($work | length == 0)
     ' "${dependency_path}/composer.json" >/dev/null 2>&1 || return 1
 
     # Code that loads the generated autoloader still needs the file to exist.

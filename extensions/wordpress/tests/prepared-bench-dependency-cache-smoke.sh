@@ -175,7 +175,8 @@ expected_calls=3
 for manifest in \
     '{"require":{"composer/installers":"~1.0","fixture/library":"^1.0"}}' \
     '{"require":{"composer/installers":"~1.0"},"autoload":{"files":["functions.php"]}}' \
-    '{"scripts":{"post-install-cmd":"php build.php"}}'; do
+    '{"require":{"composer/installers":"~1.0"},"scripts":{"post-install-cmd":"php build.php"}}' \
+    '{"name":"fixture/no-installer"}'; do
     printf '%s\n' "$manifest" > "${INSTALLER_ONLY_DIR}/composer.json"
     homeboy_prepare_validation_dependency_for_wp_codebox_bench "$INSTALLER_ONLY_DIR" "${TMP_ROOT}/artifacts-five" >/dev/null
     expected_calls=$((expected_calls + 1))
