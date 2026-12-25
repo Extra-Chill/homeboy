@@ -11,7 +11,7 @@ use super::persistence::{
     apply_event_retention, job_not_found, lookup_tombstone, timestamp_ms, validate_transition,
     ReplayTombstoneKind,
 };
-use super::store::{JobStore, LocalRunnerJob, RemoteRunnerSubmission, StoredJob};
+use super::store::{JobStore, LocalRunnerJob, RemoteRunnerSubmission, Shared, StoredJob};
 use super::types::{Job, JobEvent, JobEventKind, JobStatus};
 use crate::engine::command::CommandCaptureMetadata;
 use crate::env_materialization_plan::EnvMaterializationPlan;
@@ -728,8 +728,7 @@ impl JobStore {
         job_id: Uuid,
         runner_id: &str,
     ) -> Result<Option<RunnerExecutionEnvelope>> {
-        self.durable_transaction(|inner| {
-            let stored = inner.jobs.get_mut(&job_id).ok_or_else(|| job_not_found(job_id))?;
+        self.durable_job_transaction(job_id, |stored| {
             if stored.job.target_runner_id.as_deref() != Some(runner_id) {
                 return Err(Error::validation_invalid_argument(
                     "runner_id",
@@ -760,7 +759,7 @@ impl JobStore {
             let (envelope, selected_now) = {
                 let remote = stored
                     .remote_runner
-                    .as_mut()
+                    .as_ref()
                     .expect("staged job has remote record");
                 if remote.execution_context_id.is_some()
                     || remote.execution_receipt.is_some()
@@ -775,15 +774,17 @@ impl JobStore {
                     ));
                 }
                 let selected_now = !remote.direct_execution_selected;
-                remote.direct_execution_selected = true;
                 (remote.envelope.clone(), selected_now)
             };
             if selected_now {
+                stored
+                    .remote_runner
+                    .as_mut()
+                    .expect("staged job has remote record")
+                    .direct_execution_selected = true;
                 stored.job.updated_at_ms = timestamp_ms();
-                Self::append_event_already_locked(
-                    self,
-                    inner,
-                    job_id,
+                self.append_event_to(
+                    stored,
                     JobEventKind::Progress,
                     Some("staged direct execution selected".to_string()),
                     Some(serde_json::json!({ "phase": "staged_direct_execution_selected" })),
@@ -806,11 +807,7 @@ impl JobStore {
         metadata: Value,
         path_materialization_plan: Option<PathMaterializationPlan>,
     ) -> Result<(Job, bool)> {
-        self.durable_transaction(|inner| {
-            let stored = inner
-                .jobs
-                .get_mut(&job_id)
-                .ok_or_else(|| job_not_found(job_id))?;
+        self.durable_job_transaction(job_id, |stored| {
             if stored.local_runner.is_some() {
                 return Ok((stored.job.clone(), false));
             }
@@ -886,10 +883,8 @@ impl JobStore {
             stored.job.source_snapshot = source_snapshot;
             stored.job.path_materialization_plan = path_materialization_plan;
             stored.job.updated_at_ms = timestamp_ms();
-            Self::append_event_already_locked(
-                self,
-                inner,
-                job_id,
+            self.append_event_to(
+                stored,
                 JobEventKind::Progress,
                 Some("queued staged execution adopted for direct daemon execution".to_string()),
                 Some(serde_json::json!({
@@ -898,15 +893,7 @@ impl JobStore {
                     "local_execution": metadata,
                 })),
             )?;
-            Ok((
-                inner
-                    .jobs
-                    .get(&job_id)
-                    .expect("adopted job exists")
-                    .job
-                    .clone(),
-                true,
-            ))
+            Ok((stored.job.clone(), true))
         })
     }
 
@@ -922,11 +909,7 @@ impl JobStore {
         let Some(current_lease_id) = self.daemon_lease_id.as_deref() else {
             return Ok(None);
         };
-        self.durable_transaction(|inner| {
-            let stored = inner
-                .jobs
-                .get_mut(&job_id)
-                .ok_or_else(|| job_not_found(job_id))?;
+        self.durable_job_transaction(job_id, |stored| {
             let Some(local) = stored.local_runner.as_ref() else {
                 return Ok(None);
             };
@@ -958,10 +941,8 @@ impl JobStore {
             stored.job.daemon_lease_id = Some(current_lease_id.to_string());
             stored.job.updated_at_ms = timestamp_ms();
             let job = stored.job.clone();
-            Self::append_event_already_locked(
-                self,
-                inner,
-                job_id,
+            self.append_event_to(
+                stored,
                 JobEventKind::Progress,
                 Some("abandoned staged direct pre-worker handoff recovered".to_string()),
                 Some(serde_json::json!({
@@ -1196,7 +1177,7 @@ impl JobStore {
 
         inner.jobs.insert(
             job.id,
-            StoredJob {
+            Shared::from(StoredJob {
                 attached_exec_heartbeat_ms: None,
                 pending_admission_reason: None,
                 pending_execution_envelope: None,
@@ -1209,17 +1190,17 @@ impl JobStore {
                 local_runner: None,
                 local_child: None,
                 daemon_scope: self.daemon_scope.clone(),
-            },
+            }),
         );
         if let (Some(submission_key), Some(fingerprint)) =
             (submission_key.clone(), submission_fingerprint.clone())
         {
             inner.submission_keys.insert(
                 submission_key,
-                RemoteRunnerSubmission {
+                Shared::from(RemoteRunnerSubmission {
                     fingerprint,
                     job_id: job.id,
-                },
+                }),
             );
         }
         let mut evidence = run_ref_metadata.unwrap_or_else(|| serde_json::json!({}));
@@ -1236,7 +1217,7 @@ impl JobStore {
             });
         }
         let sequence = self.next_event_sequence.fetch_add(1, Ordering::SeqCst) + 1;
-        let stored = inner.jobs.get_mut(&job.id).expect("newly inserted job");
+        let stored: &mut StoredJob = inner.jobs.get_mut(&job.id).expect("newly inserted job");
         stored.events.push(JobEvent {
             sequence,
             job_id: job.id,

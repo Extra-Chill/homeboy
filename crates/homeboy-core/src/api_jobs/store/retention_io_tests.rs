@@ -250,11 +250,11 @@ fn event_append_serializes_only_its_own_job() {
             for n in 0..OTHERS {
                 inner.controller_submissions.insert(
                     format!("submission {n}"),
-                    ControllerJobSubmission {
+                    Shared::from(ControllerJobSubmission {
                         fingerprint: "fingerprint".into(),
                         job_id: Uuid::new_v4(),
                         terminal_job: None,
-                    },
+                    }),
                 );
             }
             Ok(())
@@ -281,4 +281,117 @@ fn event_append_serializes_only_its_own_job() {
     let inner = reopened.inner.lock().unwrap();
     assert_eq!(inner.jobs.len(), OTHERS + 1);
     assert_eq!(inner.controller_submissions.len(), OTHERS);
+}
+
+/// About 600 KB of small values, like the checkpoint of a long workflow.
+fn long_checkpoint() -> Value {
+    (0..6_000)
+        .map(|step| {
+            serde_json::json!({
+                "key": format!("step-{step}"),
+                "phase": "succeeded",
+                "output": {"exit_code": 0, "note": "x".repeat(32)},
+            })
+        })
+        .collect()
+}
+
+fn seed_one_long_workflow(path: &Path) -> (Uuid, Vec<Uuid>) {
+    let store = JobStore::open_without_reconciliation(path).unwrap();
+    let large = store.create("controller.workflow").id;
+    store
+        .durable_job_transaction(large, |stored| {
+            stored.controller_job = Some(
+                serde_json::from_value(serde_json::json!({
+                    "job_type": "workflow",
+                    "version": 1,
+                    "request": {},
+                    "public_request": {},
+                    "request_digest": "digest",
+                    "checkpoint": long_checkpoint(),
+                }))
+                .unwrap(),
+            );
+            Ok(())
+        })
+        .unwrap();
+    let small = (0..8).map(|_| store.create("small").id).collect();
+    (large, small)
+}
+
+/// A transaction costs what it changes: one long workflow in the store must
+/// not be copied into every write, and a pass that changes nothing writes and
+/// serializes nothing (#21269).
+#[test]
+fn a_transaction_serializes_only_the_jobs_it_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join(crate::paths::OBSERVATION_DB_FILENAME);
+    let (large, small) = seed_one_long_workflow(&path);
+
+    let store = JobStore::open_without_reconciliation(&path).unwrap();
+    let measure = |transaction: &dyn Fn()| {
+        let rows = sql_store::ROWS_SERIALIZED.get();
+        let generation = sql_store::store_generation_at_path(&path).unwrap();
+        transaction();
+        (
+            sql_store::ROWS_SERIALIZED.get() - rows,
+            sql_store::store_generation_at_path(&path).unwrap() != generation,
+        )
+    };
+    let idle: [(&str, &dyn Fn()); 3] = [
+        ("no-op", &|| store.durable_transaction(|_| Ok(())).unwrap()),
+        ("cancellations", &|| {
+            store.reconcile_controller_cancellations().unwrap()
+        }),
+        ("retention", &|| store.compact_retained_history().unwrap()),
+    ];
+    for (name, pass) in idle {
+        assert_eq!(measure(pass), (0, false), "idle {name} pass");
+    }
+    let one: [(&str, &dyn Fn()); 2] = [
+        ("a changed job", &|| {
+            store
+                .durable_transaction(|inner| {
+                    inner.jobs.get_mut(&small[0]).unwrap().job.stale_reason =
+                        Some("changed".into());
+                    Ok(())
+                })
+                .unwrap()
+        }),
+        ("a new job", &|| {
+            store.create("small");
+        }),
+    ];
+    for (name, change) in one {
+        assert_eq!(measure(change), (1, true), "{name}");
+    }
+
+    // A failed mutation leaves the view and its baseline as they were, so the
+    // next pass has nothing to write.
+    store
+        .durable_transaction(|inner| -> Result<()> {
+            inner.jobs.remove(&large);
+            inner.jobs.get_mut(&small[0]).unwrap().job.stale_reason = None;
+            Err(Error::internal_unexpected("refused"))
+        })
+        .unwrap_err();
+    assert_eq!(measure(idle[0].1), (0, false), "after a failed mutation");
+    store.fail_next_durable_writes(1);
+    store
+        .durable_transaction(|inner| {
+            inner.jobs.remove(&large);
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(measure(idle[0].1), (0, false), "after a failed commit");
+    let reopened = JobStore::open_without_reconciliation(&path).unwrap();
+    for view in [&store, &reopened] {
+        assert_eq!(
+            view.get(small[0]).unwrap().stale_reason.as_deref(),
+            Some("changed")
+        );
+        let inner = view.inner.lock().unwrap();
+        let workflow = inner.jobs[&large].controller_job.as_ref().unwrap();
+        assert_eq!(workflow.checkpoint.as_ref().unwrap(), &long_checkpoint());
+    }
 }
