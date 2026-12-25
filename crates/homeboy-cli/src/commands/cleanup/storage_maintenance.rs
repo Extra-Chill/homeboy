@@ -592,4 +592,200 @@ mod tests {
             drop(driver);
         });
     }
+
+    /// The daemon pass reclaims workspaces another controller dispatched, in a
+    /// root only this host's own job records name. Only a workspace whose job
+    /// settled in this host's ledger past the retention age goes; every other
+    /// one stays, and the inventory says why.
+    #[test]
+    fn retention_reclaims_other_controllers_finished_lab_workspaces() {
+        use homeboy::core::api_jobs::{JobStatus, JobStore};
+
+        struct Case {
+            name: &'static str,
+            /// `None`: the state file names a job this host never ran.
+            job: Option<JobStatus>,
+            settled_hours_ago: u64,
+            policy: &'static str,
+            readable_state: bool,
+            /// `None`: reclaimed. Otherwise part of the reported reason.
+            kept_for: Option<&'static str>,
+        }
+        let case = |name, job, settled_hours_ago, kept_for| Case {
+            name,
+            job,
+            settled_hours_ago,
+            policy: "delete_on_success",
+            readable_state: true,
+            kept_for,
+        };
+        let cases = [
+            case("failed-old", Some(JobStatus::Failed), 48, None),
+            case("succeeded-old", Some(JobStatus::Succeeded), 48, None),
+            case(
+                "active",
+                Some(JobStatus::Running),
+                48,
+                Some("active_runner_job"),
+            ),
+            case(
+                "recent",
+                Some(JobStatus::Failed),
+                1,
+                Some("younger_than_min_age"),
+            ),
+            case("unknown-job", None, 48, Some("runner_job_unknown")),
+            Case {
+                policy: "delete_after_ttl",
+                ..case(
+                    "ttl-running",
+                    Some(JobStatus::Failed),
+                    48,
+                    Some("resource_ttl_unexpired"),
+                )
+            },
+            Case {
+                readable_state: false,
+                ..case(
+                    "unreadable-state",
+                    Some(JobStatus::Failed),
+                    48,
+                    Some("workspace_metadata_invalid"),
+                )
+            },
+        ];
+
+        homeboy::test_support::with_isolated_home(|home| {
+            let workspace_of = |case: &Case| {
+                let root = match case.job {
+                    Some(_) => "other-controller",
+                    None => "third-controller",
+                };
+                home.path()
+                    .join(root)
+                    .join("_lab_workspaces")
+                    .join(case.name)
+            };
+            // The dispatching controller's source path happens to exist here.
+            let source = home.path().join("source");
+            std::fs::create_dir_all(&source).unwrap();
+            let database = homeboy::core::paths::observation_db().unwrap();
+            homeboy::core::observation::ObservationStore::open_initialized().unwrap();
+            let jobs = JobStore::open_without_reconciliation(&database).unwrap();
+            let now_ms = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
+
+            for case in &cases {
+                let workspace = workspace_of(case);
+                let state = workspace.with_file_name(format!("{}-homeboy-state", case.name));
+                std::fs::create_dir_all(&workspace).unwrap();
+                std::fs::write(workspace.join("file.txt"), "work\n").unwrap();
+                std::fs::create_dir_all(&state).unwrap();
+                let run_id = format!("run-{}", case.name);
+                let job_id = match case.job {
+                    None => "00000000-0000-4000-8000-000000000000".to_string(),
+                    Some(status) => {
+                        let id = jobs
+                            .create_local_run_in(&run_id, &workspace, status)
+                            .unwrap()
+                            .id;
+                        if status.is_terminal() {
+                            let settled = now_ms - case.settled_hours_ago * 3_600_000;
+                            rusqlite::Connection::open(&database)
+                                .unwrap()
+                                .execute(
+                                    "UPDATE daemon_jobs SET body =
+                                     json_set(body, '$.job.finished_at_ms', ?1) WHERE job_id = ?2",
+                                    rusqlite::params![settled as i64, id.to_string()],
+                                )
+                                .unwrap();
+                        }
+                        id.to_string()
+                    }
+                };
+                let metadata = serde_json::json!({
+                    "schema": "homeboy/runner-workspace/v1",
+                    "runner_id": "their-name-for-this-host",
+                    "run_id": run_id,
+                    "job_id": job_id,
+                    "local_path": source,
+                    "remote_path": workspace,
+                    "resource_lifecycle": {
+                        "run_id": run_id,
+                        "status": "failed",
+                        "cleanup_policy": case.policy,
+                        "ttl": "P30D",
+                    },
+                });
+                std::fs::write(
+                    state.join("runner-workspace.json"),
+                    if case.readable_state {
+                        metadata.to_string()
+                    } else {
+                        "{".to_string()
+                    },
+                )
+                .unwrap();
+                age_directory(&workspace);
+                age_directory(&state);
+            }
+
+            let policy = cleanup::resolve_cleanup_policy(Default::default()).unwrap();
+            // This one is in a root no job here names; the materialization
+            // registry knows it.
+            homeboy::runner::record_lab_workspace(
+                &workspace_of(cases.iter().find(|case| case.job.is_none()).unwrap())
+                    .display()
+                    .to_string(),
+            );
+
+            let policy = cleanup::resolve_cleanup_policy(Default::default()).unwrap();
+            let inventory: Vec<_> =
+                super::super::remote_lab_workspace_categories(policy, false, None, None)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|category| !category.skipped)
+                    .collect();
+            assert_eq!(inventory.len(), 2, "both roots are listed");
+            assert!(inventory
+                .iter()
+                .any(|root| root.estimated_inodes.is_some_and(|inodes| inodes > 0)));
+            let listed = inventory
+                .iter()
+                .map(|root| root.output["candidates"].to_string())
+                .collect::<String>();
+            let report = inventory
+                .iter()
+                .map(|root| root.output.to_string())
+                .collect::<String>();
+            for case in &cases {
+                assert_eq!(
+                    listed.contains(&format!("/{}\"", case.name)),
+                    case.kept_for.is_none(),
+                    "{}: {report}",
+                    case.name
+                );
+                if let Some(reason) = case.kept_for {
+                    assert!(report.contains(reason), "{}: {report}", case.name);
+                }
+                assert!(workspace_of(case).exists(), "a dry run deletes");
+            }
+
+            register_storage_maintenance();
+            homeboy::core::daemon::storage_maintenance::with_provider(|provider| {
+                provider.reclaim(Instant::now() + Duration::from_secs(60))
+            })
+            .expect("maintenance pass");
+            for case in &cases {
+                assert_eq!(
+                    workspace_of(case).exists(),
+                    case.kept_for.is_some(),
+                    "{}",
+                    case.name
+                );
+            }
+        });
+    }
 }

@@ -2392,7 +2392,7 @@ fn prune_lab_host_root_reclaims_terminal_owner_and_keeps_live_owner() {
             .expect("classify terminal");
         assert_eq!(reclaimable.owner, "run:run-terminal");
         assert_eq!(reclaimable.state, "reclaimable", "{reclaimable:?}");
-        assert_eq!(reclaimable.reason, "terminal_resource_lifecycle");
+        assert_eq!(reclaimable.reason, "terminal_runner_job");
         assert!(reclaimable.inodes.is_some_and(|inodes| inodes > 0));
         let kept =
             crate::classify_workspace(&runner_id, &live, retention_hours).expect("classify live");

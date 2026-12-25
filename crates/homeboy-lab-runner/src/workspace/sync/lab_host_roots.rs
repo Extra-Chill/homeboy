@@ -2,14 +2,16 @@
 //!
 //! A controller names a runner's workspace root in its own runner config; the
 //! runner host only ever sees absolute workspace paths. The runner-side commit
-//! records the parent of each `_lab_workspaces` directory here, so this host's
-//! own `cleanup` inventory and automatic retention can reach them. Each root is
+//! records the parent of each `_lab_workspaces` directory here, and the daemon
+//! job ledger names the workspace each job ran in, so this host's own `cleanup`
+//! inventory and automatic retention can reach every root. Each root is
 //! addressable as a local runner named by [`lab_host_runner_id`].
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use homeboy_core::api_jobs::JobLedgerReader;
 use homeboy_core::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
@@ -79,10 +81,32 @@ pub fn record_lab_workspace(remote_path: &str) {
     }
 }
 
+/// Every root this host knows it holds Lab workspaces in: the registry, plus
+/// roots its daemon jobs ran in before the registry recorded them. An
+/// unreadable ledger adds no root; workspaces in the others report it.
+fn known_roots(data: &Path) -> BTreeSet<String> {
+    let mut roots = read_registry(data).roots;
+    let ledger = homeboy_core::paths::observation_db_in_root(data);
+    roots.extend(
+        JobLedgerReader::open(&ledger)
+            .and_then(|ledger| ledger.lab_workspace_roots())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|root| root.is_dir())
+            .map(|root| root.display().to_string()),
+    );
+    roots
+}
+
 /// Workspace roots this host has materialized Lab workspaces into.
 pub fn lab_host_workspace_roots() -> Result<Vec<String>> {
     let roots = homeboy_core::paths::PathRoots::from_environment()?;
-    Ok(read_registry(roots.data()).roots.into_iter().collect())
+    Ok(known_roots(roots.data()).into_iter().collect())
+}
+
+/// Whether `runner_id` addresses one of this host's own roots.
+pub(super) fn is_lab_host_runner(runner_id: &str) -> bool {
+    runner_id.starts_with(RUNNER_ID_PREFIX)
 }
 
 /// The stable local runner id that addresses one recorded root.
@@ -101,11 +125,10 @@ pub(crate) fn lab_host_runner_in_roots(
     roots: &homeboy_core::paths::PathRoots,
     id: &str,
 ) -> Option<Runner> {
-    if !id.starts_with(RUNNER_ID_PREFIX) {
+    if !is_lab_host_runner(id) {
         return None;
     }
-    let root = read_registry(roots.data())
-        .roots
+    let root = known_roots(roots.data())
         .into_iter()
         .find(|root| lab_host_runner_id(root) == id)?;
     Some(Runner {

@@ -1090,6 +1090,23 @@ fn read_job_bodies<P: rusqlite::Params>(
     Ok(jobs)
 }
 
+/// Daemon-local jobs, active and terminal, whose record contains any of
+/// `needles`. A text prefilter: callers match the decoded fields.
+pub(super) fn read_local_jobs_naming(
+    connection: &Connection,
+    path: &Path,
+    needles: &[&str],
+) -> Result<Vec<StoredJob>> {
+    read_job_bodies(
+        connection,
+        path,
+        "SELECT body FROM daemon_jobs
+         WHERE EXISTS (SELECT 1 FROM json_each(?1) WHERE instr(daemon_jobs.body, value) > 0)
+           AND json_extract(body, '$.local_runner') IS NOT NULL",
+        [serde_json::to_string(needles).expect("needles serialize")],
+    )
+}
+
 /// One read-only batch of job records, without their event histories.
 pub(super) fn read_jobs_readonly(
     connection: &Connection,
