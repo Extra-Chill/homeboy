@@ -1024,6 +1024,7 @@ fn cook_replay_preserves_prepared_base_sha() {
         "https://github.com/example/example/issues/1".to_string(),
         "--base".to_string(),
         "main".to_string(),
+        "--withhold-gate-output".to_string(),
         "--no-finalize".to_string(),
     ]);
     args.prepared_base_sha = Some(sha.to_string());
@@ -1034,6 +1035,7 @@ fn cook_replay_preserves_prepared_base_sha() {
         .any(|arguments| arguments == ["--prepared-base-sha", sha]));
     let replayed = cook_args_from_cli(replay);
     assert_eq!(replayed.prepared_base_sha.as_deref(), Some(sha));
+    assert!(replayed.withhold_gate_output);
 }
 
 #[test]

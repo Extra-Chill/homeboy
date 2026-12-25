@@ -429,9 +429,10 @@ fn preview_dependency_setup(
 fn cook_requested_gates(
     args: &AgentTaskCookArgs,
 ) -> homeboy::agents::agent_task_gate::VerifyGateOptions {
-    let mut gates = args.gates.clone().into();
+    let mut gates: homeboy::agents::agent_task_gate::VerifyGateOptions = args.gates.clone().into();
     args.repro.apply_to(&mut gates);
     args.self_review.apply_to(&mut gates);
+    gates.withhold_gate_output = args.withhold_gate_output;
     gates
 }
 
@@ -1145,6 +1146,9 @@ pub(crate) fn cook_replay_argv(args: &AgentTaskCookArgs) -> Vec<String> {
     }
     if args.publish_incomplete_draft {
         argv.push("--publish-incomplete-draft".to_string());
+    }
+    if args.withhold_gate_output {
+        argv.push("--withhold-gate-output".to_string());
     }
     argv
 }
