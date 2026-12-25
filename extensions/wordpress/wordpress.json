@@ -8,7 +8,7 @@
   "wp_codebox": {
     "minimum_version": "0.21.0",
     "theme_phpunit_minimum_version": "0.64.0",
-    "ref": "v0.62.3"
+    "ref": "v0.64.1"
   },
   "env_provider": {
     "script": "scripts/env-provider.js"
