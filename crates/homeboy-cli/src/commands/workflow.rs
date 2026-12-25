@@ -594,6 +594,7 @@ fn admission_request(
         homeboy_env,
         programs,
         notification_route: homeboy::core::notification_route::current(),
+        cadence_slot: false,
     })
 }
 

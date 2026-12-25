@@ -1001,7 +1001,9 @@ fn recorded_transcripts_reach_workflow_hotspots_idempotently() {
         let report = &state.timing.completed;
         assert!(!report.spans.is_empty());
         for _ in 0..2 {
-            store.record_workflow_timing("fixture", &state).unwrap();
+            store
+                .record_workflow_timing("fixture", false, &state)
+                .unwrap();
         }
         let run = store.get_run(&state.instance).unwrap().unwrap();
         assert_eq!(
@@ -1080,7 +1082,9 @@ fn cook_batch_hotspots_attribute_child_time_once() {
         span.status = PhaseStatus::Ok;
         span
     };
-    store.record_workflow_timing("batch", &state).unwrap();
+    store
+        .record_workflow_timing("batch", false, &state)
+        .unwrap();
     store
         .record_phase_spans(
             &child.id,

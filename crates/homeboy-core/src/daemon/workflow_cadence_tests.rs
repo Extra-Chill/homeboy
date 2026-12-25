@@ -62,6 +62,7 @@ fn template(every: Value, script: &str, cwd: &Path) -> WorkflowJobRequest {
         cwd: cwd.display().to_string(),
         parent: None,
         notification_route: None,
+        cadence_slot: false,
         env,
         homeboy_env: EnvMaterializationPlan::default(),
         programs: BTreeMap::from([("sh".to_string(), "/bin/sh".to_string())]),
@@ -89,6 +90,8 @@ fn cadence(anchor_ms: u64, interval_ms: u64, next_due_ms: u64) -> Cadence {
             last_skipped_at_ms: None,
             last_error: None,
             failing: None,
+            recorded_instance: None,
+            announcement: None,
             watch: None,
         }
     })
@@ -237,6 +240,20 @@ fn wait_terminal(store: &JobStore, instance: &str) {
     }
 }
 
+fn wait_finished(store: &JobStore, instance: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !store
+        .controller_job_for_key(instance)
+        .is_some_and(|job| job.status.is_terminal())
+    {
+        assert!(
+            Instant::now() < deadline,
+            "instance {instance} did not finish"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// A cadence whose instance failed reports it in the list, even though the
 /// slot was admitted and `last_error` is clear (#17234).
 #[test]
@@ -255,17 +272,7 @@ fn the_list_reports_a_failed_last_instance() {
         .unwrap();
         assert_eq!(admit_due(&store, base + 1_000).len(), 1);
         let instance = list().unwrap()[0].last_instance.clone().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !store
-            .controller_job_for_key(&instance)
-            .is_some_and(|job| job.status.is_terminal())
-        {
-            assert!(
-                Instant::now() < deadline,
-                "instance {instance} did not finish"
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        wait_finished(&store, &instance);
 
         let listed = http_list(&store).unwrap()["entities"][0].clone();
         assert_eq!(listed["last_error"], Value::Null);
@@ -483,4 +490,205 @@ fn a_branch_change_starts_exactly_one_instance_after_the_debounce() {
         assert_eq!(listed["last_instance"], instance);
         assert_eq!(listed["changed_at"], Value::Null);
     });
+}
+
+/// The failing streak is what a cadence announces: its start, a changed failed
+/// step, and its end (#21258). Each slot runs steps `a` then `b`, and fails at
+/// the named one, passes, or cannot be admitted. After every slot the store is
+/// reopened with the announcement put back, as a crash after sending leaves
+/// it, and nothing is sent twice.
+#[test]
+fn a_cadence_announces_its_failing_streak_not_each_slot() {
+    const FAILING_A: &str = "Workflow cadence tick is failing at step a";
+    const FAILING_B: &str = "Workflow cadence tick is failing at step b";
+    const BLOCKED: &str = "Workflow cadence tick cannot start its runs";
+    const RECOVERED: &str = "Workflow cadence tick recovered";
+    // (has a route, slots, announcements as [title, failed for, failed runs])
+    type Case = (bool, &'static [&'static str], &'static [[&'static str; 3]]);
+    let cases: &[Case] = &[
+        (
+            true,
+            &["a", "a", "a", "pass", "pass"],
+            &[[FAILING_A, "", ""], [RECOVERED, "6m", "3"]],
+        ),
+        (
+            true,
+            &["a", "b", "b", "pass"],
+            &[
+                [FAILING_A, "", ""],
+                [FAILING_B, "", ""],
+                [RECOVERED, "6m", "3"],
+            ],
+        ),
+        (false, &["a", "a", "blocked", "pass"], &[]),
+        (
+            true,
+            &["pass", "blocked", "blocked", "pass"],
+            &[[BLOCKED, "", ""], [RECOVERED, "4m", "2"]],
+        ),
+        // A streak recorded by an older release has no count and no step.
+        (
+            true,
+            &["a", "older release", "a", "a", "pass"],
+            &[
+                [FAILING_A, "", ""],
+                [FAILING_A, "", ""],
+                [RECOVERED, "6m", ""],
+            ],
+        ),
+    ];
+    for (routed, slots, expected) in cases {
+        with_isolated_home(|home| {
+            register_workflow_job_driver();
+            let delivered = home.path().join("delivered.jsonl");
+            let mut manifest: homeboy_extension_contract::ExtensionManifest =
+                serde_json::from_value(json!({
+                    "name": "Streak transport", "version": "1.0.0",
+                    "notification_transports": [{
+                        "schema": homeboy_extension_contract::notification_transport_config::NOTIFICATION_TRANSPORT_SCHEMA,
+                        "id": "streak.test",
+                        "command": ["sh", "-c", format!(
+                            "printf '%s\\n' \"$HOMEBOY_NOTIFY_PAYLOAD\" >> '{}'; echo '{{\"status\":\"delivered\"}}'",
+                            delivered.display()
+                        )]
+                    }]
+                }))
+                .unwrap();
+            manifest.id = "streak-test".into();
+            crate::config::save(&manifest).unwrap();
+            // A route-less cadence must stay silent even with a default.
+            crate::defaults::save_config(&crate::defaults::HomeboyConfig {
+                notifications: crate::defaults::NotificationConfig {
+                    default_transport: Some("streak.test".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap();
+            let sent = || -> Vec<Value> {
+                std::fs::read_to_string(&delivered)
+                    .unwrap_or_default()
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect()
+            };
+            let open_store = || {
+                JobStore::open_without_reconciliation(crate::paths::observation_db().unwrap())
+                    .unwrap()
+                    .with_daemon_lease("cadence-test".to_string())
+            };
+
+            let mode = home.path().join("mode");
+            let fail_at =
+                |step: &str| format!("[ \"$(cat '{}')\" != {step} ] || exit 3", mode.display());
+            let mut request = template(json!({"interval": "2m"}), &fail_at("a"), home.path());
+            let mut definition = serde_json::to_value(&request.definition).unwrap();
+            definition["steps"] = json!([
+                {"id": "a", "exec": {"program": "sh", "args": ["-c", fail_at("a")]}},
+                {"id": "b", "needs": ["a"], "exec": {"program": "sh", "args": ["-c", fail_at("b")]}}
+            ]);
+            request.definition = WorkflowDefinition::from_value(definition).unwrap();
+            request.definition_digest = request.definition.digest();
+            request.instance = request.definition.instance_id(&request.inputs, None);
+            request.notification_route = routed.then(|| {
+                crate::notification_route::NotificationRoute::new("streak.test", "thread").unwrap()
+            });
+            let base = 1_791_900_000_000;
+            register(request, false, base).unwrap();
+
+            let mut due = base;
+            for slot in *slots {
+                let mut row = list().unwrap().remove(0);
+                if *slot == "older release" {
+                    let mut body = serde_json::to_value(&row).unwrap();
+                    body.as_object_mut().unwrap().remove("recorded_instance");
+                    let failing = body["failing"].as_object_mut().unwrap();
+                    failing.retain(|key, _| {
+                        ["since_slot_ms", "instance", "reason"].contains(&key.as_str())
+                    });
+                    write(&open().unwrap(), &decode(&body.to_string()).unwrap()).unwrap();
+                    continue;
+                }
+                let store = open_store();
+                std::fs::write(&mode, slot).unwrap();
+                // Admission refuses a request without an absolute directory.
+                let cwd = std::mem::replace(&mut row.request.cwd, "relative".into());
+                if *slot == "blocked" {
+                    write(&open().unwrap(), &row).unwrap();
+                }
+                let admitted = admit_due(&store, due + 1_000).remove(0);
+                assert_eq!(admitted["error"].is_string(), *slot == "blocked");
+                if *slot == "blocked" {
+                    let mut row = list().unwrap().remove(0);
+                    row.request.cwd = cwd;
+                    write(&open().unwrap(), &row).unwrap();
+                } else {
+                    let instance = admitted["instance"].as_str().unwrap();
+                    wait_finished(&store, instance);
+                    let run = crate::observation::ObservationStore::open_initialized()
+                        .unwrap()
+                        .get_run(instance)
+                        .unwrap();
+                    let claimed = vec![(instance.to_string(), run)];
+                    assert!(crate::daemon::completion_notifications(claimed).is_empty());
+                }
+                admit_due(&store, due + 2_000);
+
+                let before = sent().len();
+                let mut row = list().unwrap().remove(0);
+                assert_eq!(row.announcement, None, "delivered news is cleared");
+                assert_eq!(row.failing.is_some(), *slot != "pass");
+                if let Some(failure) = row.failing.clone().filter(|failure| failure.announced) {
+                    if before > 0 && sent()[before - 1]["subject"]["id"] == failure.instance {
+                        row.announcement = Some(CadenceAnnouncement {
+                            failure,
+                            recovery: None,
+                        });
+                        write(&open().unwrap(), &row).unwrap();
+                    }
+                }
+                admit_due(&open_store(), due + 3_000);
+                assert_eq!(sent().len(), before, "a replay sends nothing");
+                assert_eq!(list().unwrap()[0].announcement, None);
+                due += 2 * MINUTE;
+            }
+
+            let sent = sent();
+            let fact = |payload: &Value, label: &str| {
+                payload["facts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|fact| fact["label"] == label)
+                    .map_or(String::new(), |fact| {
+                        fact["value"].as_str().unwrap().to_string()
+                    })
+            };
+            let announced: Vec<_> = sent
+                .iter()
+                .map(|payload| {
+                    assert_eq!(fact(payload, "Workflow"), "tick");
+                    let title = payload["title"].as_str().unwrap();
+                    let shown = payload["actions"][0]["command"].as_str().unwrap();
+                    if title == BLOCKED {
+                        assert!(fact(payload, "Reason").contains("must be an absolute path"));
+                        assert_eq!(shown, "homeboy workflow list");
+                    } else {
+                        let instance = payload["subject"]["id"].as_str().unwrap();
+                        assert_eq!(shown, format!("homeboy runs show {instance}"));
+                    }
+                    if title == FAILING_A {
+                        assert_eq!(fact(payload, "Failed step"), "a");
+                        assert!(fact(payload, "Reason").starts_with("step `a` did not succeed"));
+                    }
+                    [
+                        title.to_string(),
+                        fact(payload, "Failed for"),
+                        fact(payload, "Failed runs"),
+                    ]
+                })
+                .collect();
+            assert_eq!(announced, *expected, "{slots:?}");
+        });
+    }
 }

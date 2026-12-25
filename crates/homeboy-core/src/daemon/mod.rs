@@ -2449,12 +2449,14 @@ fn completion_notify_pass(
 /// orphaned records and fold into a single summary (#15853); their per-run
 /// markers were already consumed by the claim, so the summary carries none.
 /// Every other completion, including a lone stale run, keeps its own event.
+/// A cadence slot has none: its cadence announces the failing streak (#21258).
 fn completion_notifications(
-    claimed: Vec<(String, Option<crate::observation::RunRecord>)>,
+    mut claimed: Vec<(String, Option<crate::observation::RunRecord>)>,
 ) -> Vec<(
     crate::notify::NotifyEvent,
     Option<crate::notify_outbox::NotifyOnceMarker>,
 )> {
+    claimed.retain(|(_, run)| !run.as_ref().is_some_and(workflow_notify::is_cadence_slot));
     let is_stale = |run: &Option<crate::observation::RunRecord>| {
         run.as_ref().is_some_and(|run| {
             crate::observation::RunStatus::from_label(&run.status)
