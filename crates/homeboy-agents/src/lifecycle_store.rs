@@ -2611,12 +2611,11 @@ fn prepare_record_write(
     // The store owns the revision: whatever the caller carried, the committed
     // row is one past the stored one. SQL repeats the bump atomically.
     record.revision = stored_revision + 1;
-    let stored_record = existing_metadata
+    let (stored_run, stored_record) = existing_metadata
         .get("agent_task_run")
-        .cloned()
-        .map(serde_json::from_value::<AgentTaskRunRecord>)
-        .transpose()
-        .map_err(|error| Error::internal_json(error.to_string(), None))?;
+        .map(|run| decode_stored_run(&store, run))
+        .transpose()?
+        .unzip();
     // Whole-record annotation and import writes cannot replace sealed promotion state.
     if guard.is_some_and(|guard| !guard.typed_transition) {
         record.keep_promotion_state_from(&SealedWrite(()), stored_record.as_ref());
@@ -2655,7 +2654,6 @@ fn prepare_record_write(
             super::durable_progress::prepared_transition_event(&record, from, name)?,
         );
     }
-    let stored_snapshot = transition.is_none().then(|| existing_metadata.clone());
     let mut metadata_json =
         merge_observation_metadata(existing_metadata, observation_metadata(&record, aggregate)?);
     if !preserve_terminal {
@@ -2681,9 +2679,9 @@ fn prepare_record_write(
     // mirrored aggregate or row projection) cannot invalidate a decision made
     // from that snapshot, so it keeps the stored revision.
     let mut increment = true;
-    if let Some(stored_snapshot) = stored_snapshot {
+    if let Some(stored_run) = stored_run.filter(|_| transition.is_none()) {
         let mut candidate = metadata_json["agent_task_run"].clone();
-        match stored_snapshot.pointer("/agent_task_run/revision") {
+        match stored_run.get("revision") {
             Some(revision) => candidate["revision"] = revision.clone(),
             None => {
                 if let Some(run) = candidate.as_object_mut() {
@@ -2691,7 +2689,7 @@ fn prepare_record_write(
                 }
             }
         }
-        if stored_snapshot.get("agent_task_run") == Some(&candidate) {
+        if stored_run == candidate {
             metadata_json["agent_task_run"] = candidate;
             record.revision = stored_revision;
             increment = false;
@@ -3477,10 +3475,29 @@ fn resolve_run_payloads(store: &ObservationStore, mut run: RunRecord) -> Result<
     Ok(run)
 }
 
+/// [`stored_snapshot`] for the guarded write path: the stored `agent_task_run`
+/// value in the form that decoded, and its record. A rewrite compares itself to
+/// that form, so moving a typed value out of the row does not look like a change.
+fn decode_stored_run(store: &ObservationStore, run: &Value) -> Result<(Value, AgentTaskRunRecord)> {
+    if let Ok(record) = serde_json::from_value(run.clone()) {
+        return Ok((run.clone(), record));
+    }
+    let run = homeboy_core::observation::store::metadata_payloads::resolve_metadata_payload(
+        run,
+        &store.artifact_root()?,
+    )?;
+    let record = serde_json::from_value(run.clone())
+        .map_err(|error| Error::internal_json(error.to_string(), None))?;
+    Ok((run, record))
+}
+
 /// Decode a stored row as is, and follow its payload references only when that
 /// fails: a row over the metadata cap can keep any large value, including one
 /// inside a typed field, as a reference.
-fn stored_snapshot(store: &ObservationStore, run: RunRecord) -> Result<AgentTaskRunRecord> {
+pub(crate) fn stored_snapshot(
+    store: &ObservationStore,
+    run: RunRecord,
+) -> Result<AgentTaskRunRecord> {
     match snapshot_from_run(&run) {
         Ok(record) => Ok(record),
         Err(_) => snapshot_from_run(&resolve_run_payloads(store, run)?),
