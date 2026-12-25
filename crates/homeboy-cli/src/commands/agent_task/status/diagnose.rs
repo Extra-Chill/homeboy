@@ -605,7 +605,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         project_gate_failure(&mut value, Some(failure));
         summarize_failed_gates(&mut value, &record);
         if let Some(plan) = recovery_plan {
-            attach_gate_recovery_action(&mut value, &plan, &recovery_prefix);
+            attach_gate_recovery_action(&mut value, &record, &plan, &recovery_prefix);
             value["recovery_step"] = json!(plan.step);
         }
     } else if let Some(plan) = recovery_plan {
@@ -1011,7 +1011,7 @@ pub(super) fn attach_gate_failure(
     project_gate_failure(value, failure);
     if let Some(plan) = recovery_plan.filter(|_| has_failure) {
         let prefix = agent_task_service::cook_recovery_command_prefix_for_record(record);
-        attach_gate_recovery_action(value, plan, &prefix);
+        attach_gate_recovery_action(value, record, plan, &prefix);
     }
 }
 
@@ -1247,6 +1247,7 @@ pub(super) fn project_gate_failure(value: &mut Value, failure: Option<Value>) {
 
 fn attach_gate_recovery_action(
     value: &mut Value,
+    record: &AgentTaskRunRecord,
     plan: &agent_task_service::CookRecoveryPlan,
     prefix: &str,
 ) {
@@ -1260,6 +1261,12 @@ fn attach_gate_recovery_action(
         &plan.run_id
     };
     let mut action = cook_diagnose_next_action(&plan.step, prefix, id);
+    if let Some(command) = (record.run_id == plan.run_id)
+        .then(|| agent_task_service::timed_out_regate_command(&plan.step, record, id))
+        .flatten()
+    {
+        action.command = command;
+    }
     let mut commands = Vec::new();
     if plan.step == CookRecoveryStep::Regate {
         if let Some(connect) = value["failure"]["next_action"].as_str() {
