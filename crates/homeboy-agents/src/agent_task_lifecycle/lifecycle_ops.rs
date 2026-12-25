@@ -8,8 +8,6 @@ use homeboy_core::daemon::orchestration::WorkIntentReceipt;
 use homeboy_core::process::ProcessStartIdentity;
 
 const DETACHED_COOK_ADMISSION_LEASE_SECONDS: i64 = 30;
-use chrono::DateTime;
-use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 
 pub(crate) const EXPIRED_LAB_HANDOFF_REASON: &str =
@@ -3513,21 +3511,6 @@ pub fn record_cook_supervision_stop_in_store(
 /// Record a Cook's terminal outcome on its latest attempt and write the phase
 /// that outcome settles in the same commit: a Cook that ended without a
 /// candidate (`no_candidate`, `no_changes`) has nothing to recover (#15294).
-pub fn record_cook_terminal_result_in_store(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    run_id: &str,
-    status: CookStatus,
-    exit_code: i32,
-) -> Result<AgentTaskRunRecord> {
-    record_cook_terminal_result_with_reason_in_store(
-        lifecycle_store,
-        run_id,
-        status,
-        exit_code,
-        None,
-    )
-}
-
 pub fn record_cook_terminal_result_with_reason_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     run_id: &str,
@@ -4019,118 +4002,6 @@ pub(crate) fn local_provider_owner_decision(
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct AgentTaskQueuedRunSkip {
-    pub run_id: String,
-    pub submitted_at: Option<String>,
-    pub age_seconds: Option<i64>,
-    pub dispatcher_kind: Option<String>,
-    pub category: String,
-    pub error_code: String,
-    pub summary: String,
-    pub provider_id: Option<String>,
-    pub required_environment_variables: Vec<String>,
-    pub reason: String,
-    pub remediation: String,
-}
-
-#[derive(Debug, Default)]
-pub struct AgentTaskQueuedRunClaim {
-    pub record: Option<AgentTaskRunRecord>,
-    pub skipped: Vec<AgentTaskQueuedRunSkip>,
-    pub inspected: usize,
-    pub admission_limit_reached: bool,
-}
-
-/// A claim call makes bounded, observable admission progress even when old
-/// durable records are malformed: it inspects at most this many queued records
-/// and reports each one it skipped.
-pub const MAX_QUEUE_ADMISSION_RECORDS: usize = 64;
-
-/// The whole claim, taken through one explicitly injected store.
-///
-/// Each step is rooted in `lifecycle_store` rather than the process environment:
-///
-/// * the queue scan reads that store's own observation database, so a claim
-///   never inspects one queue and then wins a run in another,
-/// * the controller-runtime and durable-plan preflight read that store's own
-///   record and run directory,
-/// * the atomic Running transition takes that store's own lifecycle lock through
-///   [`mark_running_in_store`].
-///
-/// The `include` and `preflight` closures belong to the caller and are passed
-/// through unchanged; neither is given a store it did not already have.
-pub fn claim_next_eligible_queued_run_with_preflight_and_filter_and_limit_in_store(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    include: impl Fn(&AgentTaskRunRecord) -> bool,
-    limit: usize,
-    preflight: impl Fn(&AgentTaskRunRecord, &mut AgentTaskPlan) -> Result<()>,
-) -> Result<AgentTaskQueuedRunClaim> {
-    let mut queued: Vec<AgentTaskRunRecord> = lifecycle_store
-        .read_records()?
-        .into_iter()
-        .filter(|record| {
-            record.state() == RunExecutionState::Queued
-                && !is_transport_proxy(record)
-                && !is_unmaterialized_cook_admission(record)
-                && include(record)
-        })
-        .collect();
-    queued.sort_by(|left, right| {
-        left.submitted_at
-            .cmp(&right.submitted_at)
-            .then_with(|| left.run_id.cmp(&right.run_id))
-    });
-
-    let mut skipped = Vec::new();
-    let mut inspected = 0;
-    for record in queued {
-        if inspected == limit {
-            return Ok(AgentTaskQueuedRunClaim {
-                record: None,
-                skipped,
-                inspected,
-                admission_limit_reached: true,
-            });
-        }
-        inspected += 1;
-        let mut plan = match load_controller_plan_in_store(lifecycle_store, &record.run_id) {
-            Ok(plan) => plan,
-            Err(error) => {
-                skipped.push(queue_skip(&record, None, &error));
-                continue;
-            }
-        };
-        if let Err(error) = preflight(&record, &mut plan) {
-            skipped.push(queue_skip(&record, Some(&plan), &error));
-            continue;
-        }
-        // Plan binding and the queued-to-running transition share one config
-        // lock. Preflight is deliberately outside that lock, but its result is
-        // never persisted unless this consumer still owns the queued record.
-        match lifecycle_store.bind_controller_plan_and_claim_queued_run(&record.run_id, &plan)? {
-            Some(claimed) => {
-                return Ok(AgentTaskQueuedRunClaim {
-                    record: Some(claimed),
-                    skipped,
-                    inspected,
-                    admission_limit_reached: false,
-                })
-            }
-            // A concurrent consumer or operator changed the record after
-            // preflight. That normal CAS loss is not a skip.
-            None => continue,
-        }
-    }
-
-    Ok(AgentTaskQueuedRunClaim {
-        record: None,
-        skipped,
-        inspected,
-        admission_limit_reached: false,
-    })
-}
-
 /// Exact outbox child claim: no fleet read, and authorization is repeated under
 /// the same lock as the queued-to-running transition after preflight.
 pub(crate) fn claim_exact_execution_intent_in_store(
@@ -4149,122 +4020,6 @@ pub(crate) fn claim_exact_execution_intent_in_store(
         &plan,
         |current| intent.authorizes(current),
     )
-}
-
-fn queue_skip(
-    record: &AgentTaskRunRecord,
-    plan: Option<&AgentTaskPlan>,
-    error: &Error,
-) -> AgentTaskQueuedRunSkip {
-    let diagnostic = redacted_queue_diagnostic(plan, error);
-    AgentTaskQueuedRunSkip {
-        run_id: record.run_id.clone(),
-        submitted_at: Some(record.submitted_at.clone()),
-        age_seconds: DateTime::parse_from_rfc3339(&record.submitted_at)
-            .ok()
-            .map(|submitted| {
-                (Utc::now() - submitted.with_timezone(&Utc))
-                    .num_seconds()
-                    .max(0)
-            }),
-        dispatcher_kind: plan
-            .and_then(|plan| plan.metadata.pointer("/attempt_dispatch/kind"))
-            .and_then(Value::as_str)
-            .and_then(trusted_dispatcher_kind),
-        category: diagnostic.category.to_string(),
-        error_code: diagnostic.error_code,
-        summary: diagnostic.summary.clone(),
-        provider_id: diagnostic.provider_id.clone(),
-        required_environment_variables: diagnostic.required_environment_variables.clone(),
-        reason: diagnostic.summary,
-        remediation: QUEUE_SKIP_REMEDIATION.to_string(),
-    }
-}
-
-pub(crate) fn trusted_dispatcher_kind(kind: &str) -> Option<String> {
-    matches!(kind, "local" | "lab" | "test-detached").then(|| kind.to_string())
-}
-
-const QUEUE_SKIP_REMEDIATION: &str =
-    "inspect retained diagnostics with: homeboy agent-task diagnose <run-id> --full";
-
-struct RedactedQueueDiagnostic {
-    category: &'static str,
-    error_code: String,
-    summary: String,
-    provider_id: Option<String>,
-    required_environment_variables: Vec<String>,
-}
-
-fn redacted_queue_diagnostic(
-    plan: Option<&AgentTaskPlan>,
-    error: &Error,
-) -> RedactedQueueDiagnostic {
-    let provider_id = plan.and_then(trusted_plan_provider_id);
-    let required_environment_variables = plan
-        .map(trusted_plan_environment_variables)
-        .unwrap_or_default();
-    let (category, summary) = if required_environment_variables.is_empty() {
-        (
-            "queue_admission_preflight_failed",
-            "queued run failed admission preflight",
-        )
-    } else {
-        (
-            "required_environment_preflight_failed",
-            "required environment is unavailable for queued execution",
-        )
-    };
-    RedactedQueueDiagnostic {
-        category,
-        error_code: error.code.as_str().to_string(),
-        summary: summary.to_string(),
-        provider_id,
-        required_environment_variables,
-    }
-}
-
-fn trusted_plan_provider_id(plan: &AgentTaskPlan) -> Option<String> {
-    plan.tasks
-        .first()
-        .and_then(|task| {
-            task.executor
-                .selector
-                .as_deref()
-                .or(Some(&task.executor.backend))
-        })
-        .filter(|value| {
-            !value.is_empty()
-                && value.len() <= 128
-                && value
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-        })
-        .map(str::to_string)
-}
-
-fn trusted_plan_environment_variables(plan: &AgentTaskPlan) -> Vec<String> {
-    let mut names = BTreeSet::new();
-    for name in plan
-        .tasks
-        .iter()
-        .flat_map(|task| task.executor.secret_env.iter())
-        .chain(
-            plan.services
-                .iter()
-                .flat_map(|service| service.secret_env.iter()),
-        )
-    {
-        if name.len() <= 128
-            && !name.is_empty()
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
-        {
-            names.insert(name.clone());
-        }
-    }
-    names.into_iter().take(16).collect()
 }
 
 /// Return the immutable receiver acceptance receipt for one dispatch intent.
@@ -4347,7 +4102,7 @@ pub fn is_controller_local(record: &AgentTaskRunRecord) -> bool {
         && record.lab_handoff().is_none()
 }
 
-/// Whether explicit convergence ([`reconcile_status_with_options`]) may reach the
+/// Whether explicit convergence ([`reconcile_status_in_store`]) may reach the
 /// runner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AgentTaskRunnerProbe {
@@ -4361,7 +4116,7 @@ pub enum AgentTaskRunnerProbe {
     Never,
 }
 
-/// Options for [`reconcile_status_with_options`].
+/// Options for [`reconcile_status_in_store`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AgentTaskStatusOptions {
     pub runner_probe: AgentTaskRunnerProbe,
@@ -4536,18 +4291,6 @@ pub fn reconcile_status(run_id: &str) -> Result<AgentTaskRunRecord> {
     .record)
 }
 
-/// [`reconcile_status`] with explicit control over whether convergence may reach
-/// the runner.
-///
-/// A controller-local record is always answered locally, regardless of options.
-pub fn reconcile_status_with_options(
-    run_id: &str,
-    options: AgentTaskStatusOptions,
-) -> Result<AgentTaskStatusOutcome> {
-    let lifecycle_store = AgentTaskLifecycleStore::from_environment()?;
-    reconcile_status_in_store(&lifecycle_store, run_id, options, false)
-}
-
 /// Resolve a `CandidateRecoverable` latch left behind by a completed
 /// candidate adoption on a record whose own execution never reached a
 /// provider (a genuine pre-execution failure, durably preserved as
@@ -4698,8 +4441,9 @@ pub(crate) fn reconcile_terminal_cook_provider_result_in_store(
     lifecycle_store.read_record(run_id)
 }
 
-/// The shared, store-rooted body of [`reconcile_status`] and
-/// [`reconcile_status_with_options`].
+/// The store-rooted body of [`reconcile_status`], with explicit control over
+/// whether convergence may reach the runner. A controller-local record is always
+/// answered locally, regardless of options.
 ///
 /// Every durable write below names the installation the caller injected; the
 /// expiry path's `LabHandoffLock::lock_in_store` advisory lock is taken on this
@@ -6200,44 +5944,6 @@ pub(crate) fn read_attempt_aggregate(run_id: &str) -> Result<AgentTaskAggregate>
     store::read_aggregate(&sanitize_run_id(run_id))
 }
 
-/// Read the aggregate source against explicitly injected durable lifecycle roots.
-///
-/// This reads like an accessor and is not one. Candidate selection consults the
-/// Cook index, and the `reconcile_status_in_store` below it is the full reconciliation —
-/// two advisory locks and roughly twenty durable write sites. Selecting an
-/// attempt from one home's Cook index, reconciling it into another, and then
-/// serializing a third home's aggregate would answer with bytes no single
-/// installation ever held, without failing while it did (#7505).
-pub fn aggregate_source_in_store(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    run_id: &str,
-) -> Result<String> {
-    let selected_run_id = match cook_index_in_store(lifecycle_store, run_id)
-        .and_then(|_| select_cook_candidate_in_store(lifecycle_store, run_id))
-    {
-        Ok(selection) if selection.incomplete => {
-            return Err(Error::validation_invalid_argument(
-                "cook_id",
-                "candidate selection is incomplete after its bounded recovery window",
-                Some(run_id.to_string()),
-                None,
-            ));
-        }
-        Ok(selection) if !selection.run_id.is_empty() => selection.run_id,
-        _ => run_id.to_string(),
-    };
-    let record = reconcile_status_in_store(
-        lifecycle_store,
-        &selected_run_id,
-        AgentTaskStatusOptions::default(),
-        false,
-    )?
-    .record;
-    // `record.run_id` is already resolved, so this is the store's own exact
-    // read rather than the alias-resolving wrapper.
-    lifecycle_store.aggregate_source(&record.run_id)
-}
-
 pub fn record_cook_attempt_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     cook_id: &str,
@@ -7279,25 +6985,6 @@ pub fn record_promotion_in_store(
         )?;
     }
     Ok(record)
-}
-
-/// Record a verdict against an explicitly rooted store. The thin delegation to
-/// the feedback-bearing sibling mirrors the ambient pair exactly.
-pub fn record_acceptance_verdict_in_store(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    run_id: &str,
-    verdict: AgentTaskAcceptanceVerdict,
-    evidence_refs: Vec<String>,
-    token: String,
-) -> Result<AgentTaskRunRecord> {
-    record_acceptance_verdict_with_feedback_in_store(
-        lifecycle_store,
-        run_id,
-        verdict,
-        evidence_refs,
-        token,
-        None,
-    )
 }
 
 /// Record an authority verdict inside an explicitly rooted store.

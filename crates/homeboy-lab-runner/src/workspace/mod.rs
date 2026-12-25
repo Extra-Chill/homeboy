@@ -14,7 +14,6 @@ mod materializer;
 mod provenance;
 mod pull;
 mod snapshot;
-mod snapshot_provider;
 mod sync;
 mod types;
 mod util;
@@ -73,7 +72,6 @@ pub(crate) use snapshot::{
 #[cfg(test)]
 pub(crate) use snapshot::{workspace_content_hash, workspace_content_manifest_for_policy};
 pub use snapshot::{WorkspaceContentManifest, WorkspaceContentManifestEntry};
-pub use snapshot_provider::register as register_workspace_snapshot_provider;
 pub(crate) use types::{canonical_workspace_path, default_excludes_for, DEFAULT_EXCLUDES};
 pub(crate) use util::{
     parent_remote_path, run_shell_capture, sanitize_path_segment, shell_command_for_runner,

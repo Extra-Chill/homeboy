@@ -1365,55 +1365,6 @@ impl AgentTaskGateEnvironment {
             && self.host_pressure_start.is_none()
             && self.host_pressure_end.is_none()
     }
-
-    pub fn replay_policy(&self) -> AgentTaskGateEnvironmentPolicy {
-        let variables = self
-            .inherited
-            .iter()
-            .map(|variable| (variable.name.clone(), variable.value.clone()))
-            .collect();
-        AgentTaskGateEnvironmentPolicy {
-            timeout_source: None,
-            lab_runner: self.lab_runner.clone(),
-            auto_offload: false,
-            requirements: AgentTaskGateRequirements {
-                host_tools: Vec::new(),
-                secrets: self.declared_secret_env.clone(),
-            },
-            mode: self.mode,
-            variables,
-            preserve: self.preserved.clone(),
-            isolate_home: self
-                .sanitized
-                .iter()
-                .any(|variable| variable.name == "HOME"),
-            isolate_xdg: self
-                .sanitized
-                .iter()
-                .any(|variable| XDG_ENV_VARS.contains(&variable.name.as_str())),
-            hydrate_rust_cache: true,
-            hydrate_dependencies: true,
-            shared_cargo_target: self.cargo_target.as_ref().map(|_| true),
-            admitted_component_id: None,
-            component_cwd: self.component_cwd.clone(),
-            cpu_weights: BTreeMap::new(),
-            base_ref: self.base_ref.clone(),
-            lab_priority: None,
-            data_inputs: self.data_inputs.clone(),
-            extension_inputs: self
-                .extension_inputs
-                .iter()
-                .map(|input| AgentTaskGateExtensionInput {
-                    id: input.id.clone(),
-                    source: input.source.clone(),
-                    identity: Some(input.identity.clone()),
-                    sealed_manifest: None,
-                })
-                .collect(),
-            extension_sources: Vec::new(),
-            named_extensions: Vec::new(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

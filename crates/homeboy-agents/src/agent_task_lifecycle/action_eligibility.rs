@@ -10,13 +10,7 @@ use homeboy_control_plane_contract::{
 /// Every decision projects the one [`CookRunState`] and its legal actions; this
 /// report adds only transport and input preconditions. Mutation commands
 /// revalidate these snapshot decisions under their own locks.
-pub fn lifecycle_action_eligibility(
-    record: &AgentTaskRunRecord,
-    plan: Option<&AgentTaskPlan>,
-) -> ControlPlaneActionEligibilityReport {
-    lifecycle_action_eligibility_fenced(record, plan, false)
-}
-
+///
 /// `fenced` is the Cook index's mission fence ([`super::cook_cancellation_fence`]).
 pub(crate) fn lifecycle_action_eligibility_fenced(
     record: &AgentTaskRunRecord,
@@ -414,7 +408,7 @@ mod tests {
             RunExecutionState::Failed,
             RunExecutionState::Cancelled,
         ] {
-            let report = lifecycle_action_eligibility(&record(state), None);
+            let report = lifecycle_action_eligibility_fenced(&record(state), None, false);
             assert_eq!(report.schema, CONTROL_PLANE_ACTION_ELIGIBILITY_SCHEMA);
             // Naming the contract rather than counting it: a bare length made
             // every legitimate action addition look like a regression without
@@ -847,7 +841,7 @@ mod tests {
         ] {
             let liveness = crate::agent_task_service::liveness_for_record(fixture, now);
             let advertised = decision(
-                &lifecycle_action_eligibility(fixture, None),
+                &lifecycle_action_eligibility_fenced(fixture, None, false),
                 ControlPlaneAction::Reconcile,
             );
             assert_eq!(
@@ -872,7 +866,7 @@ mod tests {
             "",
             serde_json::json!({}),
         );
-        let report = lifecycle_action_eligibility(&record, None);
+        let report = lifecycle_action_eligibility_fenced(&record, None, false);
         let resume = report
             .actions
             .iter()
@@ -898,7 +892,7 @@ mod tests {
         proxy.set_runner_binding_for_test(Some("runner-7"), None);
         proxy.runner_phase_for_test().phase = Some("retry".into());
 
-        let resume = lifecycle_action_eligibility(&proxy, None)
+        let resume = lifecycle_action_eligibility_fenced(&proxy, None, false)
             .actions
             .into_iter()
             .find(|action| action.action == ControlPlaneAction::Recover)
@@ -909,7 +903,8 @@ mod tests {
         );
         assert!(resume.reason.contains("owning runner"));
 
-        let local = lifecycle_action_eligibility(&record(RunExecutionState::Queued), None);
+        let local =
+            lifecycle_action_eligibility_fenced(&record(RunExecutionState::Queued), None, false);
         assert_eq!(
             decision(&local, ControlPlaneAction::Recover),
             ControlPlaneActionAvailability::Available
@@ -922,7 +917,7 @@ mod tests {
         record.set_runner_binding_for_test(Some("runner-7"), Some("job-7"));
         record.set_cook_id_for_test("cook-15732");
 
-        let resume = lifecycle_action_eligibility(&record, None)
+        let resume = lifecycle_action_eligibility_fenced(&record, None, false)
             .actions
             .into_iter()
             .find(|entry| entry.action == ControlPlaneAction::Recover)
@@ -950,7 +945,7 @@ mod tests {
             stale(&mut record);
             assert_eq!(
                 decision(
-                    &lifecycle_action_eligibility(&record, None),
+                    &lifecycle_action_eligibility_fenced(&record, None, false,),
                     ControlPlaneAction::Recover
                 ),
                 ControlPlaneActionAvailability::Unavailable
@@ -962,7 +957,7 @@ mod tests {
         running.set_runner_pid_for_test(std::process::id());
         assert_eq!(
             decision(
-                &lifecycle_action_eligibility(&running, None),
+                &lifecycle_action_eligibility_fenced(&running, None, false,),
                 ControlPlaneAction::Recover
             ),
             ControlPlaneActionAvailability::Unavailable
@@ -983,8 +978,11 @@ mod tests {
             }),
         );
 
-        let report =
-            lifecycle_action_eligibility(&record, Some(&AgentTaskPlan::new("empty", vec![])));
+        let report = lifecycle_action_eligibility_fenced(
+            &record,
+            Some(&AgentTaskPlan::new("empty", vec![])),
+            false,
+        );
 
         assert_eq!(
             decision(&report, ControlPlaneAction::Retry),
@@ -1002,7 +1000,7 @@ mod tests {
         );
         assert_eq!(
             decision(
-                &lifecycle_action_eligibility(&record, None),
+                &lifecycle_action_eligibility_fenced(&record, None, false,),
                 ControlPlaneAction::PlacementUpdate
             ),
             ControlPlaneActionAvailability::Available
@@ -1010,7 +1008,7 @@ mod tests {
         record.set_provider_execution_for_test(ProviderExecutionState::Running);
         assert_eq!(
             decision(
-                &lifecycle_action_eligibility(&record, None),
+                &lifecycle_action_eligibility_fenced(&record, None, false,),
                 ControlPlaneAction::PlacementUpdate
             ),
             ControlPlaneActionAvailability::Unavailable
@@ -1039,7 +1037,7 @@ mod tests {
         ] {
             assert_eq!(
                 decision(
-                    &lifecycle_action_eligibility(&record, None),
+                    &lifecycle_action_eligibility_fenced(&record, None, false,),
                     ControlPlaneAction::Cancel
                 ),
                 ControlPlaneActionAvailability::Available,

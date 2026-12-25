@@ -2,14 +2,14 @@
 //!
 //! The load/save path is gated on `~/.config/homeboy/` (hard to test without
 //! touching real user state), so this module exercises the on-disk record
-//! shape and the snapshot override helpers.
+//! shape.
 
 use std::collections::BTreeMap;
 
 use crate::spec::{LifecycleSnapshotRef, RigResourcesSpec};
 use crate::state::{
-    ComponentSnapshot, LifecycleSnapshotState, MaterializedRigState, RigState, RigStateSnapshot,
-    ServiceState, SharedPathState,
+    ComponentSnapshot, LifecycleSnapshotState, MaterializedRigState, RigState, ServiceState,
+    SharedPathState,
 };
 
 /// The on-disk rig state must survive a write/read cycle with every
@@ -111,92 +111,6 @@ fn test_state_without_lifecycle_snapshots_omits_the_key() {
         !json.contains("lifecycle_snapshots"),
         "empty handle map must not appear on disk: {json}"
     );
-}
-
-fn snapshot_with_component(component_id: &str, path: &str) -> RigStateSnapshot {
-    let mut components = BTreeMap::new();
-    components.insert(
-        component_id.to_string(),
-        ComponentSnapshot {
-            path: path.to_string(),
-            declared_path: None,
-            sha: Some("aaaaaaaa".to_string()),
-            branch: Some("main".to_string()),
-        },
-    );
-    RigStateSnapshot {
-        rig_id: "studio".to_string(),
-        captured_at: "2026-05-04T00:00:00Z".to_string(),
-        components,
-    }
-}
-
-#[test]
-fn set_effective_component_path_records_override_and_preserves_declared() {
-    let mut snapshot = snapshot_with_component("studio", "/Users/user/Developer/studio");
-
-    snapshot.set_effective_component_path(
-        "studio",
-        "/Users/user/Developer/studio@worktree",
-        |path| {
-            assert_eq!(path, "/Users/user/Developer/studio@worktree");
-            (Some("bbbbbbbb".to_string()), Some("feature".to_string()))
-        },
-    );
-
-    let component = snapshot.components.get("studio").expect("component");
-    assert_eq!(component.path, "/Users/user/Developer/studio@worktree");
-    assert_eq!(
-        component.declared_path.as_deref(),
-        Some("/Users/user/Developer/studio")
-    );
-    assert_eq!(component.sha.as_deref(), Some("bbbbbbbb"));
-    assert_eq!(component.branch.as_deref(), Some("feature"));
-}
-
-#[test]
-fn set_effective_component_path_is_noop_when_path_matches() {
-    let mut snapshot = snapshot_with_component("studio", "/Users/user/Developer/studio");
-
-    snapshot.set_effective_component_path("studio", "/Users/user/Developer/studio", |_| {
-        panic!("git lookup must not run when paths already match")
-    });
-
-    let component = snapshot.components.get("studio").expect("component");
-    assert_eq!(component.path, "/Users/user/Developer/studio");
-    assert!(component.declared_path.is_none());
-    assert_eq!(component.sha.as_deref(), Some("aaaaaaaa"));
-    assert_eq!(component.branch.as_deref(), Some("main"));
-}
-
-#[test]
-fn set_effective_component_path_ignores_unknown_component() {
-    let mut snapshot = snapshot_with_component("studio", "/Users/user/Developer/studio");
-
-    snapshot.set_effective_component_path("missing", "/tmp/anywhere", |_| {
-        panic!("git lookup must not run when component is unknown");
-    });
-
-    let component = snapshot.components.get("studio").expect("component");
-    assert_eq!(component.path, "/Users/user/Developer/studio");
-    assert!(component.declared_path.is_none());
-    assert!(!snapshot.components.contains_key("missing"));
-}
-
-#[test]
-fn set_effective_component_path_clears_stale_git_metadata_for_non_repo_path() {
-    let mut snapshot = snapshot_with_component("studio", "/Users/user/Developer/studio");
-
-    snapshot.set_effective_component_path("studio", "/tmp/not-a-repo", |_| (None, None));
-
-    let component = snapshot.components.get("studio").expect("component");
-    assert_eq!(component.path, "/tmp/not-a-repo");
-    assert_eq!(
-        component.declared_path.as_deref(),
-        Some("/Users/user/Developer/studio")
-    );
-    assert!(component.sha.is_none());
-    assert!(component.branch.is_none());
 }
 
 #[test]

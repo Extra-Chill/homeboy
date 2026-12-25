@@ -65,7 +65,7 @@ pub fn run_main_lint_workflow(
     // reached it and rendered identically:
     //
     //   * `changed_files_considered == 0` — the diff was empty. An honest
-    //     green; `Measurement::assess` classifies it `EmptyPopulation`.
+    //     green.
     //   * `changed_files_considered > 0` with zero runs — files changed and no
     //     declared lint route claimed any of them. Usually still honest (a
     //     documentation-only diff), occasionally a route glob that stopped

@@ -315,10 +315,10 @@ mod store_init_tests {
             .expect("start run");
 
         let single = store
-            .record_finding(&sample_finding(&run.id, "style", "src/baz.php"))
+            .record_findings(&[sample_finding(&run.id, "style", "src/baz.php")])
             .expect("record finding");
         let fetched = store
-            .get_finding(&single.id)
+            .get_finding(&single[0].id)
             .expect("get finding")
             .expect("finding exists");
         assert_eq!(fetched.message, "Missing style");
@@ -1454,7 +1454,7 @@ mod referential_integrity_tests {
             .record_artifact(&run.id, "trace-results", &artifact_path)
             .expect("record artifact");
         store
-            .record_finding(&NewFindingRecord {
+            .record_findings(&[NewFindingRecord {
                 run_id: run.id.clone(),
                 tool: "clippy".to_string(),
                 rule: None,
@@ -1465,7 +1465,7 @@ mod referential_integrity_tests {
                 message: "finding".to_string(),
                 fixable: None,
                 metadata_json: serde_json::json!({}),
-            })
+            }])
             .expect("record finding");
         store
             .connection

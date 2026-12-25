@@ -162,17 +162,10 @@ impl ObservationStore {
     /// Files are copied and verified before the SQLite transaction begins. The
     /// rows become visible together at commit; files created for a failed
     /// publication are removed so a retry starts from the same durable state.
-    pub fn publish_run_artifacts_atomically(
-        &self,
-        run: &RunRecord,
-        publications: &[ArtifactPublication],
-    ) -> Result<Vec<ArtifactRecord>> {
-        self.publish_run_artifacts_with_owner(run, publications, |_| Ok(false))
-    }
-
-    /// Attach verified evidence while allowing its caller to retain an existing
-    /// lifecycle owner. Resolve ownership inside the publication transaction,
-    /// after downloads, so concurrent controller progress is never overwritten.
+    ///
+    /// `retain_owner` lets the caller keep an existing lifecycle owner. It runs
+    /// inside the publication transaction, after downloads, so concurrent
+    /// controller progress is never overwritten.
     pub fn publish_run_artifacts_with_owner(
         &self,
         run: &RunRecord,
@@ -2323,21 +2316,23 @@ mod tests {
             };
 
             let error = store
-                .publish_run_artifacts_atomically(
+                .publish_run_artifacts_with_owner(
                     &run,
                     &[
                         publication("first", first.clone()),
                         publication("second", home.path().join("missing.json")),
                     ],
+                    |_| Ok(false),
                 )
                 .expect_err("later source failure rolls back earlier publication");
             assert_eq!(error.code.as_str(), "internal.io_error");
             assert!(store.get_artifact("first").expect("first lookup").is_none());
 
             let published = store
-                .publish_run_artifacts_atomically(
+                .publish_run_artifacts_with_owner(
                     &run,
                     &[publication("first", first), publication("second", second)],
+                    |_| Ok(false),
                 )
                 .expect("retry publishes complete set");
             assert_eq!(published.len(), 2);
@@ -2379,7 +2374,7 @@ mod tests {
             };
 
             store
-                .publish_run_artifacts_atomically(
+                .publish_run_artifacts_with_owner(
                     &run,
                     &[
                         publication("file", file.clone(), ArtifactPublicationType::File),
@@ -2389,6 +2384,7 @@ mod tests {
                             ArtifactPublicationType::Directory,
                         ),
                     ],
+                    |_| Ok(false),
                 )
                 .expect_err("mixed staging failure");
             assert!(store.get_run(&run.id).expect("run lookup").is_none());
@@ -2399,7 +2395,7 @@ mod tests {
                 ..run.clone()
             };
             let directory_records = store
-                .publish_run_artifacts_atomically(
+                .publish_run_artifacts_with_owner(
                     &directory_only,
                     &[ArtifactPublication {
                         expected_sha256: Some(tree_hash.clone()),
@@ -2409,6 +2405,7 @@ mod tests {
                             ArtifactPublicationType::Directory,
                         )
                     }],
+                    |_| Ok(false),
                 )
                 .expect("directory-only publication");
             assert_eq!(directory_records[0].artifact_type, "directory");
@@ -2422,7 +2419,7 @@ mod tests {
                 ..run
             };
             let records = store
-                .publish_run_artifacts_atomically(
+                .publish_run_artifacts_with_owner(
                     &mixed,
                     &[
                         ArtifactPublication {
@@ -2438,6 +2435,7 @@ mod tests {
                             )
                         },
                     ],
+                    |_| Ok(false),
                 )
                 .expect("mixed publication");
             assert_eq!(records.len(), 2);
@@ -2469,7 +2467,7 @@ mod tests {
             let artifact_id = format!("agent-task-{}", "b".repeat(140));
 
             let published = store
-                .publish_run_artifacts_atomically(
+                .publish_run_artifacts_with_owner(
                     &run,
                     &[ArtifactPublication {
                         id: artifact_id,
@@ -2481,6 +2479,7 @@ mod tests {
                         expected_sha256: None,
                         artifact_type: ArtifactPublicationType::File,
                     }],
+                    |_| Ok(false),
                 )
                 .expect("publish oversized private artifact");
 
@@ -3166,7 +3165,7 @@ mod tests {
                 })
                 .expect("import writer");
             store
-                .publish_run_artifacts_atomically(
+                .publish_run_artifacts_with_owner(
                     &run,
                     &[ArtifactPublication {
                         id: "published".to_string(),
@@ -3178,6 +3177,7 @@ mod tests {
                         expected_sha256: None,
                         artifact_type: ArtifactPublicationType::File,
                     }],
+                    |_| Ok(false),
                 )
                 .expect("atomic publication writer");
 

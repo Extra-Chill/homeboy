@@ -409,14 +409,6 @@ fn refresh_verdict() -> homeboy_core::Result<super::VersionCheck> {
     Ok(check)
 }
 
-/// One stateless prefetch pass; see [`ReleasePrefetcher`] for the daemon loop.
-/// This owns no promotion authority and cannot replace the controller.
-pub fn prefetch_release() -> homeboy_core::Result<Option<PathBuf>> {
-    Ok(ReleasePrefetcher::default()
-        .pass()?
-        .map(|(slot, _runners_ok)| slot))
-}
-
 /// Daemon-owned prefetch state: each release is staged at most once per
 /// daemon, and failures back off exponentially instead of re-downloading the
 /// asset every interval. Runs on its own thread, so it never blocks commands.
@@ -450,7 +442,7 @@ impl ReleasePrefetcher {
     /// Refresh a stale verdict, then materialize only a newer release: the
     /// controller slot first, then every configured runner's slot. Returns the
     /// controller slot and whether all runner slots were staged.
-    fn pass(&mut self) -> homeboy_core::Result<Option<(PathBuf, bool)>> {
+    pub(super) fn pass(&mut self) -> homeboy_core::Result<Option<(PathBuf, bool)>> {
         let Some(tag) = newer_release_tag()? else {
             return Ok(None);
         };
@@ -536,7 +528,7 @@ mod tests {
                 assert!(upgrade::check_for_updates_with_runners(&[], false).is_err());
                 assert!(refresh_verdict().is_err());
                 assert!(!path.exists(), "failed refresh must not write a cache");
-                assert!(prefetch_release().is_err());
+                assert!(ReleasePrefetcher::default().pass().is_err());
                 assert!(!path.exists(), "failed prefetch must not write a cache");
                 run_startup_check();
                 assert!(!path.exists(), "startup failure must not write a cache");
@@ -683,7 +675,8 @@ mod tests {
                     fail,
                 }));
                 let _reset = ResetProvider;
-                assert_eq!(prefetch_release().unwrap(), Some(slot));
+                let staged = ReleasePrefetcher::default().pass().unwrap();
+                assert_eq!(staged.map(|(path, _)| path), Some(slot));
                 assert_eq!(*calls.lock().unwrap(), ["v99.0.0"]);
 
                 // The daemon loop stages a release once; failures back off and retry.
@@ -767,7 +760,8 @@ mod tests {
                 }
                 REFRESH_VERDICT.with(|hook| hook.set(Some(refresh)));
                 let _reset = ResetRefresh;
-                assert_eq!(prefetch_release().unwrap(), Some(slot));
+                let staged = ReleasePrefetcher::default().pass().unwrap();
+                assert_eq!(staged.map(|(path, _)| path), Some(slot));
                 let acquisition = std::fs::read_to_string(script).unwrap();
                 assert!(acquisition.contains("v99.0.0"), "{acquisition}");
                 assert!(

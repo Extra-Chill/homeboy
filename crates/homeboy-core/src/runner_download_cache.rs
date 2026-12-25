@@ -207,13 +207,7 @@ pub enum RunnerDownloadOwnership {
 }
 
 impl RunnerDownloadOwnership {
-    /// The single question the cleanup predicate asks, under the default scope.
-    /// Only an explicit `internal_fetch` releases anything.
-    pub fn is_reclaimable(self) -> bool {
-        self.is_reclaimable_in(RunnerDownloadReclaimScope::TaggedInternalOnly)
-    }
-
-    /// [`Self::is_reclaimable`] under an explicitly chosen scope.
+    /// The single question the cleanup predicate asks.
     ///
     /// Exactly one state changes answer between the two scopes:
     /// [`Self::Unrecorded`]. `operator_pull` and `unreadable` are not scoped —

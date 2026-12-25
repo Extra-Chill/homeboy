@@ -98,7 +98,7 @@ mod tests {
 
     fn record_finding(store: &ObservationStore, run_id: &str) {
         store
-            .record_finding(&NewFindingRecord {
+            .record_findings(&[NewFindingRecord {
                 run_id: run_id.to_string(),
                 tool: "lint".to_string(),
                 rule: Some("style".to_string()),
@@ -109,7 +109,7 @@ mod tests {
                 message: "style violation".to_string(),
                 fixable: None,
                 metadata_json: json!({}),
-            })
+            }])
             .expect("finding");
     }
 

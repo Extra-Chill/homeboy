@@ -409,7 +409,7 @@ fn recover_takes_over_a_live_owner_that_only_waits_for_admission() {
         })
     };
     let recover = |record: &AgentTaskRunRecord| {
-        lifecycle_action_eligibility(record, None)
+        lifecycle_action_eligibility_fenced(record, None, false)
             .actions
             .into_iter()
             .find(|entry| entry.action == ControlPlaneAction::Recover)

@@ -1918,11 +1918,12 @@ mod tests {
             (
                 "Cook terminal outcome",
                 |s, r| {
-                    super::super::record_cook_terminal_result_in_store(
+                    super::super::record_cook_terminal_result_with_reason_in_store(
                         s,
                         r,
                         CookStatus::CandidateRecoverable,
                         1,
+                        None,
                     )
                     .map(|_| ())
                 },

@@ -433,6 +433,9 @@ fn isolated_gate_discovers_only_selected_extension_copies_with_replayable_proven
         &[],
     )
     .expect("selected extension gate");
+    let mut pinned = policy.clone();
+    pinned.extension_inputs[0].identity =
+        Some(candidate.environment.extension_inputs[0].identity.clone());
     let baseline = run_gate_command_with_policy_and_runtime_tmpdir_and_environment(
         worktree.path(),
         1,
@@ -440,7 +443,7 @@ fn isolated_gate_discovers_only_selected_extension_copies_with_replayable_proven
         AgentTaskGateVisibility::Visible,
         AgentTaskGateRevealPolicy::FullEvidence,
         Some(worktree.path()),
-        &candidate.environment.replay_policy(),
+        &pinned,
         &[],
     )
     .expect("replayed selected extension gate");
@@ -566,6 +569,9 @@ fn replay_policy_rejects_extension_content_drift_after_candidate_evidence() {
         "drifted content",
     )
     .expect("drifted content");
+    let mut pinned = policy.clone();
+    pinned.extension_inputs[0].identity =
+        Some(candidate.environment.extension_inputs[0].identity.clone());
 
     let error = run_gate_command_with_policy_and_runtime_tmpdir_and_environment(
         worktree.path(),
@@ -574,7 +580,7 @@ fn replay_policy_rejects_extension_content_drift_after_candidate_evidence() {
         AgentTaskGateVisibility::Visible,
         AgentTaskGateRevealPolicy::FullEvidence,
         Some(worktree.path()),
-        &candidate.environment.replay_policy(),
+        &pinned,
         &[],
     )
     .expect_err("replay must reject source content drift");
@@ -663,10 +669,13 @@ fn isolated_gate_shared_closure_runs_rust_inventory_and_tests_and_rejects_drift(
     assert!(home.join(".config/homeboy/extensions/assets").is_dir());
     let original_identity = extension_tree_identity(&rust).unwrap();
     assert_ne!(provenance.identity, original_identity);
-    let replay = candidate.replay_policy();
+    let pinned = [AgentTaskGateExtensionInput {
+        identity: Some(provenance.identity.clone()),
+        ..input.clone()
+    }];
     let baseline_home = runtime.path().join("baseline-home");
     let mut baseline = AgentTaskGateEnvironment::default();
-    materialize_extension_inputs(&mut baseline, &baseline_home, &replay.extension_inputs).unwrap();
+    materialize_extension_inputs(&mut baseline, &baseline_home, &pinned).unwrap();
     assert_eq!(candidate.extension_inputs, baseline.extension_inputs);
     let baseline_output = Command::new("sh")
         .arg(baseline_home.join(".config/homeboy/extensions/rust/scripts/test-runner.sh"))
@@ -686,9 +695,8 @@ fn isolated_gate_shared_closure_runs_rust_inventory_and_tests_and_rejects_drift(
     );
     assert_eq!(extension_tree_identity(&rust).unwrap(), original_identity);
     fs::write(&helper, "run_tests() { return 1; }\n").unwrap();
-    let error =
-        materialize_extension_inputs(&mut baseline, &baseline_home, &replay.extension_inputs)
-            .expect_err("shared content drift must fail before execution");
+    let error = materialize_extension_inputs(&mut baseline, &baseline_home, &pinned)
+        .expect_err("shared content drift must fail before execution");
     assert!(error
         .message
         .contains("no longer matches the candidate gate identity"));
@@ -720,8 +728,12 @@ fn gate_extension_symlinks_survive_sealing_and_materialization() {
         sealed_manifest: None,
     };
     let seal = root.path().join("sealed");
-    let (sealed, expected) =
-        placement::seal_extension_resources(&seal, std::slice::from_ref(&input)).unwrap();
+    let placement::SealedExtensionResources {
+        inputs: sealed,
+        provenance: expected,
+        ..
+    } = placement::seal_extension_resources_with_features(&seal, std::slice::from_ref(&input))
+        .unwrap();
     assert_eq!(
         fs::read_link(Path::new(&sealed[0].source).join(link)).unwrap(),
         Path::new(target)
@@ -758,9 +770,12 @@ fn gate_extension_symlinks_survive_sealing_and_materialization() {
         "{preview_error}"
     );
     assert!(preview_error.message.contains("escapes the input root"));
-    let seal_error =
-        placement::seal_extension_resources(&seal, &gates.gate_environment.extension_inputs)
-            .unwrap_err();
+    let seal_error = placement::seal_extension_resources_with_features(
+        &seal,
+        &gates.gate_environment.extension_inputs,
+    )
+    .err()
+    .unwrap();
     assert_eq!(preview_error.message, seal_error.message);
 
     fs::remove_file(&escape).unwrap();
@@ -2022,5 +2037,5 @@ fn gate_checkout_carries_the_cook_base_as_origin_ref() {
     .expect("gate report");
     assert_eq!(report.status, AgentTaskGateStatus::Succeeded, "{report:?}");
     assert_eq!(git(&["rev-parse", "refs/remotes/origin/main"]), base);
-    assert_eq!(report.environment.replay_policy().base_ref, policy.base_ref);
+    assert_eq!(report.environment.base_ref, policy.base_ref);
 }

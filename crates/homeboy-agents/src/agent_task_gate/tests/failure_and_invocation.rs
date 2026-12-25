@@ -774,19 +774,6 @@ fn lab_gate_request_budgets_inherit_the_declared_supervision_scope() {
     );
 }
 
-/// #16262: a verified-base (inherited-failure) replay of a Lab gate
-/// rebuilds its request from the candidate report's environment. That
-/// replay must still ask the runner to hydrate the baseline workspace, or
-/// the baseline would replay without the dependencies the candidate had.
-#[test]
-fn lab_gate_replay_policy_requests_runner_side_hydration() {
-    let mut environment = AgentTaskGateEnvironment::default();
-    environment.lab_runner = Some("lab".to_string());
-    let policy = environment.replay_policy();
-    assert_eq!(policy.lab_runner.as_deref(), Some("lab"));
-    assert!(policy.hydrate_dependencies);
-}
-
 /// #14731: `homeboy review test` and equivalent portable-Lab-route
 /// commands exit `0` and print the runner-wait marker when they
 /// could not execute under the resolved placement. Reading exit code

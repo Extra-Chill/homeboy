@@ -45,7 +45,7 @@ fn execute_counted(
     calls: &Arc<AtomicUsize>,
     transport: &impl ExecutionStepTransport,
 ) -> homeboy_core::Result<i32> {
-    execute_execution_step(
+    execute_execution_step_reported(
         id,
         Arc::new(CountingExecutor {
             calls: calls.clone(),
@@ -53,6 +53,7 @@ fn execute_counted(
         |_| Ok(None),
         transport,
     )
+    .map(|(_, code)| code)
 }
 
 fn prepare_empty_admission(id: &str) {
@@ -108,19 +109,6 @@ fn execution_step_admission_exact_child_expands_verified_inputs_once_and_stale_i
         )
         .unwrap();
         let intent = current_intent(&store, "step-inputs");
-        assert!(
-            run_next_with_cook_dispatcher(
-                Arc::new(CountingExecutor {
-                    calls: Arc::new(AtomicUsize::new(0))
-                }),
-                |_| Ok(None),
-                None,
-            )
-            .unwrap()
-            .value
-            .is_none(),
-            "the ordinary queue cannot consume an admission parent's empty placeholder plan"
-        );
         struct AdmissionTransport(AtomicUsize);
         impl ExecutionStepTransport for AdmissionTransport {
             fn admission(
@@ -300,10 +288,6 @@ fn execution_step_ordinary_retry_is_atomic_and_exact_executor_is_once_and_stale_
         let initial = current_intent(&store, &retry.run_id);
         let revision = store.read_record(&retry.run_id).unwrap().revision;
         let frozen_plan = store.read_controller_plan(&retry.run_id).unwrap();
-        assert!(store
-            .bind_controller_plan_and_claim_queued_run(&retry.run_id, &frozen_plan)
-            .unwrap()
-            .is_none());
         assert!(agent_task_lifecycle::mark_running(&retry.run_id).is_err());
         assert!(agent_task_lifecycle::submit_plan(&test_plan(), Some(&retry.run_id)).is_err());
         assert_eq!(store.read_record(&retry.run_id).unwrap().revision, revision);
@@ -2637,212 +2621,6 @@ fn run_plan_record_run_id_preparation_preserves_component_worktree_branch_for_di
         assert_eq!(scoped.runs.len(), 1);
         assert_eq!(scoped.runs[0].run_id, "service-materialized-worktree");
         assert_eq!(scoped.runs[0].branch.as_deref(), Some("fix/service-task"));
-    });
-}
-
-/// Give a submitted run a stored plan whose execution budget no longer parses.
-fn persist_malformed_plan(run_id: &str) {
-    let plan_path = homeboy_core::paths::homeboy_data()
-        .expect("data path")
-        .join("agent-task-runs")
-        .join(run_id)
-        .join("plan.json");
-    let mut plan: Value =
-        serde_json::from_slice(&std::fs::read(&plan_path).expect("plan")).expect("plan JSON");
-    plan["options"]["execution_budget"]["version"] = serde_json::json!(999);
-    std::fs::write(&plan_path, serde_json::to_vec(&plan).expect("encode plan"))
-        .expect("persist malformed plan");
-}
-
-#[test]
-fn run_next_skips_each_older_ineligible_record_unclaimed_and_runs_later_work() {
-    with_isolated_home(|_| {
-        const MISSING_SECRET: &str = "__HOMEBOY_TEST_MISSING_SECRET_ENV_RUN_NEXT__";
-        std::env::remove_var(MISSING_SECRET);
-        let mut plan = test_plan();
-        plan.metadata = serde_json::json!({
-            "attempt_dispatch": { "kind": "test-detached" }
-        });
-        plan.tasks[0]
-            .executor
-            .secret_env
-            .push(MISSING_SECRET.to_string());
-        agent_task_lifecycle::submit_plan(&plan, Some("missing-secret")).expect("submitted");
-        for run_id in ["malformed-plan", "stale-identity", "eligible"] {
-            agent_task_lifecycle::submit_plan(&test_plan(), Some(run_id)).expect("submitted");
-        }
-        persist_malformed_plan("malformed-plan");
-        agent_task_lifecycle::rewrite_record_for_test("stale-identity", |record| {
-            record.set_cook_id_for_test("missing-cook-recipe");
-        })
-        .expect("stale Cook identity persisted");
-        let calls = Arc::new(AtomicUsize::new(0));
-
-        let result = run_next_with_cook_dispatcher(
-            Arc::new(CountingExecutor {
-                calls: Arc::clone(&calls),
-            }),
-            |_| Ok(None),
-            None,
-        )
-        .expect("eligible work runs");
-
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            result.value.expect("eligible aggregate").plan_id,
-            "service-plan"
-        );
-        assert_eq!(
-            lifecycle_status("eligible").expect("eligible").state(),
-            RunExecutionState::Succeeded
-        );
-        assert_eq!(result.skipped.len(), 3, "{:?}", result.skipped);
-        for (run_id, category) in [
-            ("missing-secret", "required_environment_preflight_failed"),
-            ("malformed-plan", "queue_admission_preflight_failed"),
-            ("stale-identity", "queue_admission_preflight_failed"),
-        ] {
-            let skip = result
-                .skipped
-                .iter()
-                .find(|skip| skip.run_id == run_id)
-                .unwrap_or_else(|| panic!("{run_id} was not reported as skipped"));
-            assert_eq!(skip.category, category, "{run_id}");
-            let record = agent_task_lifecycle::exact_record(run_id).expect("skipped record");
-            assert_eq!(record.state(), RunExecutionState::Queued, "{run_id}");
-            assert_eq!(
-                record.tasks[0].state(),
-                ControlPlaneState::Queued,
-                "{run_id}"
-            );
-            assert!(record.totals.is_none(), "{run_id}");
-        }
-
-        let secret = result
-            .skipped
-            .iter()
-            .find(|skip| skip.run_id == "missing-secret")
-            .expect("missing secret skip");
-        assert_eq!(secret.dispatcher_kind.as_deref(), Some("test-detached"));
-        assert_eq!(secret.error_code, "validation.invalid_argument");
-        assert_eq!(
-            secret.summary,
-            "required environment is unavailable for queued execution"
-        );
-        assert_eq!(secret.provider_id.as_deref(), Some("service"));
-        assert_eq!(secret.required_environment_variables, vec![MISSING_SECRET]);
-    });
-}
-
-#[test]
-fn run_next_bounds_stale_global_admission_and_reports_skips() {
-    with_isolated_home(|_| {
-        for index in 0..agent_task_lifecycle::MAX_QUEUE_ADMISSION_RECORDS {
-            let run_id = format!("bounded-stale-{index:03}");
-            agent_task_lifecycle::seed_queued_run_for_tests(&test_plan(), Some(&run_id))
-                .expect("stale submitted");
-            persist_malformed_plan(&run_id);
-        }
-        agent_task_lifecycle::submit_plan(&test_plan(), Some("bounded-ready"))
-            .expect("ready work submitted");
-
-        let first = run_next_with_cook_dispatcher(Arc::new(SucceedingExecutor), |_| Ok(None), None)
-            .expect("bounded claim returns");
-        assert!(first.value.is_none());
-        assert_eq!(
-            first.queue_admission.inspected,
-            agent_task_lifecycle::MAX_QUEUE_ADMISSION_RECORDS
-        );
-        assert!(first.queue_admission.limit_reached);
-        assert_eq!(
-            first.skipped.len(),
-            agent_task_lifecycle::MAX_QUEUE_ADMISSION_RECORDS
-        );
-
-        assert_eq!(
-            lifecycle_status("bounded-ready")
-                .expect("ready status")
-                .state(),
-            RunExecutionState::Queued,
-            "work past the admission budget is not claimed by this call"
-        );
-    });
-}
-
-#[test]
-fn run_next_redacts_adversarial_provider_readiness_diagnostics_everywhere() {
-    with_isolated_home(|_| {
-        const LEAKS: [&str; 5] = [
-            "LEAK_READINESS_REASON",
-            "LEAK_REMEDIATION",
-            "LEAK_IDENTITY",
-            "LEAK_COMMAND_OUTPUT",
-            "LEAK_ENV_VALUE",
-        ];
-        let fake = crate::agent_task_provider::test_pi::FakePi::with_probes(
-            "exit 99",
-            "printf 'test-pi\\n'",
-            "printf 'LEAK_READINESS_REASON LEAK_REMEDIATION LEAK_IDENTITY LEAK_COMMAND_OUTPUT LEAK_ENV_VALUE\\n' >&2; exit 1",
-        );
-        let provider = fake.provider();
-        let mut adversarial = test_plan();
-        adversarial.tasks[0].executor = fake.request("adversarial").executor;
-        crate::agent_task_provider::preflight_plan_provider_runtime_readiness_with_providers(
-            &adversarial,
-            &[provider.clone()],
-            &mut crate::agent_task_provider::ProviderRuntimeReadinessCache::default(),
-        )
-        .expect_err("adversarial readiness provider rejects the plan");
-        agent_task_lifecycle::submit_plan(&adversarial, Some("run-next-a-adversarial-readiness"))
-            .expect("adversarial run submitted");
-        agent_task_lifecycle::submit_plan(&test_plan(), Some("run-next-b-eligible"))
-            .expect("eligible run submitted");
-
-        let result = run_next_with_cook_dispatcher_and_queue_preflight(
-            Arc::new(SucceedingExecutor),
-            |_| Ok(None),
-            None,
-            |_, plan| {
-                if plan.tasks[0].executor.backend == "pi" {
-                    crate::agent_task_provider::preflight_plan_provider_runtime_readiness_with_providers(
-                        plan,
-                        &[provider.clone()],
-                        &mut crate::agent_task_provider::ProviderRuntimeReadinessCache::default(),
-                    )
-                } else {
-                    Ok(())
-                }
-            },
-        )
-        .expect("adversarial readiness skip does not block eligible work");
-        let record = lifecycle_status("run-next-a-adversarial-readiness").expect("skipped record");
-        let status = agent_task_lifecycle::reconcile_status("run-next-a-adversarial-readiness")
-            .expect("status projection");
-        let logs = agent_task_lifecycle::logs("run-next-a-adversarial-readiness")
-            .expect("logs projection");
-        let rendered = serde_json::to_string(&serde_json::json!({
-            "record": record,
-            "status": status,
-            "logs": logs,
-            "queue_skips": result.skipped,
-        }))
-        .expect("queue projections serialize");
-
-        assert_eq!(
-            result.value.expect("eligible aggregate").plan_id,
-            "service-plan"
-        );
-        assert_eq!(record.state(), RunExecutionState::Queued);
-        assert_eq!(
-            result.skipped[0].category,
-            "queue_admission_preflight_failed"
-        );
-        for leak in LEAKS {
-            assert!(
-                !rendered.contains(leak),
-                "redacted queue output leaked {leak}"
-            );
-        }
     });
 }
 

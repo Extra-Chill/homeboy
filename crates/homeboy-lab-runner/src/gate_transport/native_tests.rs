@@ -98,7 +98,6 @@ fn full_native_transport() {
     let evidence = std::path::PathBuf::from(std::env::var("HOMEBOY_NATIVE_GATE_EVIDENCE").unwrap());
     let binary = std::env::var("HOMEBOY_NATIVE_GATE_BINARY").unwrap();
     let runner = "native-gate-lab";
-    crate::register_workspace_snapshot_provider();
     crate::register_runner_evidence_provider();
     crate::register_runner_job_preparation_provider();
     crate::enable_production_lab_staging();
@@ -253,7 +252,9 @@ fn full_native_transport() {
         passing.environment.extension_inputs[0].shared_assets[0].source,
         assets.join("shared").display().to_string()
     );
-    let replay = passing.environment.replay_policy();
+    let mut replay = policy.clone();
+    replay.extension_inputs[0].identity =
+        Some(passing.environment.extension_inputs[0].identity.clone());
     let baseline = gate(&candidate, &command, &replay, &supervision, true).unwrap();
     save(&evidence, "baseline-replay.json", &baseline);
     assert_eq!(

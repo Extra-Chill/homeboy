@@ -27,8 +27,9 @@ fn caller_exit_does_not_strand_upgrade_behind_live_cook_pin() {
                 .expect("run disposable Homeboy")
         };
 
-        let pin = homeboy_core::runtime_promotion::pin_cook_generation("live-upgrade-foreign-pin")
-            .expect("hold live foreign Cook generation pin");
+        let pin =
+            homeboy_core::runtime_promotion::try_pin_cook_generation("live-upgrade-foreign-pin")
+                .expect("hold live foreign Cook generation pin");
         let output = invoke(&[
             "upgrade",
             "--method",

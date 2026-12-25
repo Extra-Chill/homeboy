@@ -126,7 +126,6 @@ pub struct LeaseHolder {
     pub fence: i64,
     pub owner: LeaseOwner,
     pub acquired_at_ms: i64,
-    pub renewed_at_ms: i64,
     pub expires_at_ms: i64,
     pub weight: Value,
     pub payload: Value,
@@ -137,13 +136,6 @@ pub enum LeaseAcquire {
     Acquired(LeaseHolder),
     /// Admission refused; these are the live holders it was judged against.
     Contended(Vec<LeaseHolder>),
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum LeaseRenew {
-    Renewed(LeaseHolder),
-    /// The holder token and fence no longer name a live holder.
-    Lost,
 }
 
 /// One appended audit entry.
@@ -243,27 +235,6 @@ impl ObservationStore {
     pub fn acquire_coordination_lease(&self, request: LeaseRequest<'_>) -> Result<LeaseAcquire> {
         self.sync_every_commit()?;
         acquire_lease_at(&self.connection, request, clock_ms() as i64)
-    }
-
-    /// Extend a live holder. The fence must match so a holder that lost and
-    /// re-won the key cannot renew with stale authority.
-    pub fn renew_coordination_lease(
-        &self,
-        namespace: &'static str,
-        key: &str,
-        holder_token: &str,
-        fence: i64,
-        ttl: Duration,
-    ) -> Result<LeaseRenew> {
-        renew_lease_at(
-            &self.connection,
-            namespace,
-            key,
-            holder_token,
-            fence,
-            ttl,
-            clock_ms() as i64,
-        )
     }
 
     /// Release a holder. Returns whether a row was removed.
@@ -578,43 +549,10 @@ fn acquire_lease_at(
         fence,
         owner: request.owner,
         acquired_at_ms: now,
-        renewed_at_ms: now,
         expires_at_ms,
         weight: request.weight.clone(),
         payload: request.payload.clone(),
     }))
-}
-
-fn renew_lease_at(
-    connection: &Connection,
-    namespace: &'static str,
-    key: &str,
-    holder_token: &str,
-    fence: i64,
-    ttl: Duration,
-    now: i64,
-) -> Result<LeaseRenew> {
-    validate_key(namespace, key)?;
-    let expires_at_ms = now.saturating_add(ttl_ms(ttl)?);
-    let tx = begin_control_plane_write(connection, "begin coordination lease renew")?;
-    let updated = tx
-        .execute(
-            "UPDATE coordination_leases
-             SET renewed_at_ms = ?5, expires_at_ms = ?6
-             WHERE namespace = ?1 AND lease_key = ?2 AND holder_token = ?3 AND fence = ?4
-               AND expires_at_ms > ?5",
-            params![namespace, key, holder_token, fence, now, expires_at_ms],
-        )
-        .map_err(sqlite_error("renew coordination lease"))?;
-    if updated == 0 {
-        return Ok(LeaseRenew::Lost);
-    }
-    let holder = holders_on(&tx, namespace, Some(key))?
-        .into_iter()
-        .find(|holder| holder.holder_token == holder_token);
-    tx.commit()
-        .map_err(sqlite_error("commit coordination lease renew"))?;
-    Ok(holder.map_or(LeaseRenew::Lost, LeaseRenew::Renewed))
 }
 
 fn reap_leases_at(
@@ -664,7 +602,7 @@ fn holders_on(
     let mut statement = connection
         .prepare(
             "SELECT namespace, lease_key, holder_token, fence, owner_pid, owner_host,
-                    owner_start_identity_json, acquired_at_ms, renewed_at_ms, expires_at_ms,
+                    owner_start_identity_json, acquired_at_ms, expires_at_ms,
                     weight_json, payload_json
              FROM coordination_leases
              WHERE namespace = ?1 AND (?2 IS NULL OR lease_key = ?2)
@@ -696,10 +634,9 @@ fn holders_on(
                     start_identity,
                 },
                 acquired_at_ms: row.get(7)?,
-                renewed_at_ms: row.get(8)?,
-                expires_at_ms: row.get(9)?,
-                weight: super::parse_metadata(row.get(10)?)?,
-                payload: super::parse_metadata(row.get(11)?)?,
+                expires_at_ms: row.get(8)?,
+                weight: super::parse_metadata(row.get(9)?)?,
+                payload: super::parse_metadata(row.get(10)?)?,
             })
         })
         .map_err(sqlite_error("read coordination leases"))?;

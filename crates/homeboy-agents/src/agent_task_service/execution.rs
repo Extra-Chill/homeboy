@@ -4,10 +4,8 @@
 //! `agent_task_service.rs` god-file.
 
 use crate::agent_task::WorkspaceEvidence;
-use std::collections::HashSet;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -681,168 +679,6 @@ pub(crate) fn run_submitted_with_timeout_and_catalog(
     })
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct AgentTaskRunNextSkip {
-    pub run_id: String,
-    pub submitted_at: Option<String>,
-    pub age_seconds: Option<i64>,
-    pub dispatcher_kind: Option<String>,
-    pub category: String,
-    pub error_code: String,
-    pub summary: String,
-    pub provider_id: Option<String>,
-    pub required_environment_variables: Vec<String>,
-    pub reason: String,
-    pub remediation: String,
-}
-
-#[derive(Debug)]
-pub struct AgentTaskRunNextResult {
-    pub value: Option<AgentTaskAggregate>,
-    pub exit_code: i32,
-    pub skipped: Vec<AgentTaskRunNextSkip>,
-    pub queue_admission: AgentTaskQueueAdmission,
-}
-
-#[derive(Debug, Serialize)]
-pub struct AgentTaskQueueAdmission {
-    pub inspected: usize,
-    pub limit_reached: bool,
-}
-
-pub fn run_next_with_cook_dispatcher(
-    executor: SharedAgentTaskExecutor,
-    dispatcher: impl Fn(
-        &Value,
-    ) -> Result<
-        Option<std::sync::Arc<dyn super::cook::AgentTaskCookAttemptDispatcher>>,
-    >,
-    scoped_run_ids: Option<&HashSet<String>>,
-) -> Result<AgentTaskRunNextResult> {
-    run_next_with_cook_dispatcher_and_queue_preflight(
-        executor,
-        dispatcher,
-        scoped_run_ids,
-        |record, plan| {
-            let placement = queued_cook_placement(record)?;
-            preflight_plan_provider_eligibility(plan, placement.as_ref())
-        },
-    )
-}
-
-pub(crate) fn run_next_with_cook_dispatcher_and_queue_preflight(
-    executor: SharedAgentTaskExecutor,
-    dispatcher: impl Fn(
-        &Value,
-    ) -> Result<
-        Option<std::sync::Arc<dyn super::cook::AgentTaskCookAttemptDispatcher>>,
-    >,
-    scoped_run_ids: Option<&HashSet<String>>,
-    queue_preflight: impl Fn(&AgentTaskRunRecord, &mut AgentTaskPlan) -> Result<()>,
-) -> Result<AgentTaskRunNextResult> {
-    let mut skipped = Vec::new();
-    let mut inspected = 0;
-    if let Some(scoped_run_ids) = scoped_run_ids {
-        let mut scoped_run_ids = scoped_run_ids.iter().collect::<Vec<_>>();
-        scoped_run_ids.sort();
-        for run_id in scoped_run_ids {
-            let record = agent_task_lifecycle::exact_record(run_id)?;
-            let Some(cook_id) = record.cook_id() else {
-                continue;
-            };
-            let Some(claim) = super::claim_continuation_for(cook_id, run_id)? else {
-                continue;
-            };
-            let result =
-                consume_claimed_continuation(claim, executor.clone(), &dispatcher, skipped)?;
-            if result.value.is_some() {
-                return Ok(result);
-            }
-            skipped = result.skipped;
-        }
-    } else {
-        loop {
-            let continuation = super::claim_continuation_with_budget(
-                agent_task_lifecycle::MAX_QUEUE_ADMISSION_RECORDS.saturating_sub(inspected),
-            )?;
-            inspected += continuation.inspected;
-            if continuation.limit_reached {
-                return Ok(AgentTaskRunNextResult {
-                    value: None,
-                    exit_code: 0,
-                    skipped,
-                    queue_admission: AgentTaskQueueAdmission {
-                        inspected,
-                        limit_reached: true,
-                    },
-                });
-            }
-            let Some(claim) = continuation.claim else {
-                break;
-            };
-            let result =
-                consume_claimed_continuation(claim, executor.clone(), &dispatcher, skipped)?;
-            if result.value.is_some() {
-                return Ok(AgentTaskRunNextResult {
-                    queue_admission: AgentTaskQueueAdmission {
-                        inspected,
-                        limit_reached: false,
-                    },
-                    ..result
-                });
-            }
-            skipped = result.skipped;
-        }
-    }
-    let remaining_budget =
-        agent_task_lifecycle::MAX_QUEUE_ADMISSION_RECORDS.saturating_sub(inspected);
-    if remaining_budget == 0 {
-        return Ok(AgentTaskRunNextResult {
-            value: None,
-            exit_code: 0,
-            skipped,
-            queue_admission: AgentTaskQueueAdmission {
-                inspected,
-                limit_reached: true,
-            },
-        });
-    }
-    let claim =
-        agent_task_lifecycle::claim_next_eligible_queued_run_with_preflight_and_filter_and_limit_in_store(
-            &agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?,
-            |record| scoped_run_ids.is_none_or(|run_ids| run_ids.contains(&record.run_id)),
-            remaining_budget,
-            |record, plan| queue_preflight(record, plan),
-        )?;
-    let queue_admission = AgentTaskQueueAdmission {
-        inspected: inspected + claim.inspected,
-        limit_reached: claim.admission_limit_reached,
-    };
-    skipped.extend(claim.skipped.into_iter().map(|skip| AgentTaskRunNextSkip {
-        run_id: skip.run_id,
-        submitted_at: skip.submitted_at,
-        age_seconds: skip.age_seconds,
-        dispatcher_kind: skip.dispatcher_kind,
-        category: skip.category,
-        error_code: skip.error_code,
-        summary: skip.summary,
-        provider_id: skip.provider_id,
-        required_environment_variables: skip.required_environment_variables,
-        reason: skip.reason,
-        remediation: skip.remediation,
-    }));
-    let Some(record) = claim.record else {
-        return Ok(AgentTaskRunNextResult {
-            value: None,
-            exit_code: 0,
-            skipped,
-            queue_admission,
-        });
-    };
-
-    execute_claimed_queue_record(record, executor, dispatcher, skipped, queue_admission)
-}
-
 fn execute_claimed_queue_record(
     record: AgentTaskRunRecord,
     executor: SharedAgentTaskExecutor,
@@ -851,9 +687,7 @@ fn execute_claimed_queue_record(
     ) -> Result<
         Option<std::sync::Arc<dyn super::cook::AgentTaskCookAttemptDispatcher>>,
     >,
-    skipped: Vec<AgentTaskRunNextSkip>,
-    queue_admission: AgentTaskQueueAdmission,
-) -> Result<AgentTaskRunNextResult> {
+) -> Result<i32> {
     if record.cook_id().is_some()
         && (record.retry_of().is_some()
             || record
@@ -869,26 +703,10 @@ fn execute_claimed_queue_record(
             &dispatcher,
             super::CookRuntime::production(executor.clone(), &store, &lifecycle_store),
         )?;
-        let aggregate = agent_task_lifecycle::read_aggregate(&record.run_id).ok();
-        return Ok(AgentTaskRunNextResult {
-            value: aggregate.map(|aggregate| {
-                crate::agent_task_artifacts::reviewer_facing_aggregate(&aggregate)
-            }),
-            exit_code: cook.exit_code,
-            skipped,
-            queue_admission,
-        });
+        return Ok(cook.exit_code);
     }
 
-    let result = run_claimed(record.run_id, executor)?;
-    Ok(AgentTaskRunNextResult {
-        value: Some(crate::agent_task_artifacts::reviewer_facing_aggregate(
-            &result.value,
-        )),
-        exit_code: result.exit_code,
-        skipped,
-        queue_admission,
-    })
+    Ok(run_claimed(record.run_id, executor)?.exit_code)
 }
 
 /// Validate a queued Cook attempt against its durable recipe and return the
@@ -945,17 +763,7 @@ pub(super) fn execute_exact_queued_intent(
             return Ok(exit);
         }
     }
-    Ok(execute_claimed_queue_record(
-        record,
-        executor,
-        dispatcher,
-        Vec::new(),
-        AgentTaskQueueAdmission {
-            inspected: 1,
-            limit_reached: false,
-        },
-    )?
-    .exit_code)
+    execute_claimed_queue_record(record, executor, dispatcher)
 }
 
 pub(super) fn prepare_reserved_cook_retry(
@@ -1107,139 +915,6 @@ fn source_recipe_revision(
     let bytes = serde_json::to_vec(source)
         .map_err(|error| Error::internal_json(error.to_string(), None))?;
     Ok(homeboy_engine_primitives::content_hash::sha256_hex(&bytes))
-}
-
-fn consume_claimed_continuation(
-    claim: super::ClaimedCookContinuation,
-    executor: SharedAgentTaskExecutor,
-    dispatcher: &impl Fn(
-        &Value,
-    ) -> Result<
-        Option<std::sync::Arc<dyn super::cook::AgentTaskCookAttemptDispatcher>>,
-    >,
-    mut skipped: Vec<AgentTaskRunNextSkip>,
-) -> Result<AgentTaskRunNextResult> {
-    let store = super::CookRecipeStore::from_current_data_root()?;
-    let cook_id = claim.continuation().cook_id.clone();
-    let run_id = claim.continuation().run_id.clone();
-    let recipe = match store.load_recipe(&cook_id) {
-        Ok(recipe) => recipe,
-        Err(error) => {
-            super::cook_recipe::settle_continuation(
-                claim,
-                super::cook_recipe::ContinuationDecision::Fail(redacted_continuation_failure(
-                    &error,
-                )),
-            )?;
-            skipped.push(continuation_skip(run_id, None, false, error));
-            return Ok(unclaimed_continuation_result(skipped));
-        }
-    };
-    let dispatcher_value = recipe.promotion_transport.pointer("/attempt_dispatch/kind");
-    let dispatcher_kind = dispatcher_value
-        .and_then(Value::as_str)
-        .and_then(agent_task_lifecycle::trusted_dispatcher_kind);
-    let unsupported_dispatcher_kind = dispatcher_value.is_some() && dispatcher_kind.is_none();
-    if let Err(error) = super::cook_attempt_transport(&recipe, &run_id, None, dispatcher)
-        .and_then(|transport| super::cook_attempt_request(&recipe, &run_id, &transport))
-    {
-        super::cook_recipe::settle_continuation(
-            claim,
-            super::cook_recipe::ContinuationDecision::Fail(redacted_continuation_failure(&error)),
-        )?;
-        skipped.push(continuation_skip(
-            run_id,
-            dispatcher_kind,
-            unsupported_dispatcher_kind,
-            error,
-        ));
-        return Ok(unclaimed_continuation_result(skipped));
-    }
-    let exit_code =
-        store.consume_claimed_with_dispatcher(claim, dispatcher, |cook_id, run_id| {
-            let lifecycle_store =
-                crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
-            super::CookService::advance(
-                cook_id,
-                run_id,
-                dispatcher,
-                super::CookRuntime::production(executor.clone(), &store, &lifecycle_store),
-            )
-            .map(|result| (result.exit_code, result.value.disposition))
-        })?;
-    let latest_run_id = agent_task_lifecycle::cook_index(&cook_id)
-        .map(|index| index.latest_run_id)
-        .unwrap_or(run_id);
-    let aggregate = agent_task_lifecycle::read_aggregate(&latest_run_id).ok();
-    Ok(AgentTaskRunNextResult {
-        value: aggregate
-            .map(|aggregate| crate::agent_task_artifacts::reviewer_facing_aggregate(&aggregate)),
-        exit_code,
-        skipped,
-        queue_admission: AgentTaskQueueAdmission {
-            inspected: 0,
-            limit_reached: false,
-        },
-    })
-}
-
-fn unclaimed_continuation_result(skipped: Vec<AgentTaskRunNextSkip>) -> AgentTaskRunNextResult {
-    AgentTaskRunNextResult {
-        value: None,
-        exit_code: 0,
-        skipped,
-        queue_admission: AgentTaskQueueAdmission {
-            inspected: 0,
-            limit_reached: false,
-        },
-    }
-}
-
-fn redacted_continuation_failure(error: &Error) -> String {
-    format!(
-        "Cook continuation admission failed ({})",
-        error.code.as_str()
-    )
-}
-
-fn continuation_skip(
-    run_id: String,
-    dispatcher_kind: Option<String>,
-    unsupported_dispatcher_kind: bool,
-    error: Error,
-) -> AgentTaskRunNextSkip {
-    let submitted_at = agent_task_lifecycle::exact_record(&run_id)
-        .ok()
-        .map(|record| record.submitted_at);
-    let age_seconds = submitted_at.as_deref().and_then(|submitted_at| {
-        DateTime::parse_from_rfc3339(submitted_at)
-            .ok()
-            .map(|submitted_at| {
-                (Utc::now() - submitted_at.with_timezone(&Utc))
-                    .num_seconds()
-                    .max(0)
-            })
-    });
-    AgentTaskRunNextSkip {
-        remediation: format!(
-            "inspect retained diagnostics with: homeboy agent-task diagnose {run_id} --full"
-        ),
-        run_id,
-        submitted_at,
-        age_seconds,
-        dispatcher_kind,
-        category: if unsupported_dispatcher_kind {
-            "cook_continuation_unsupported_dispatcher"
-        } else {
-            "cook_continuation_preflight_failed"
-        }
-        .to_string(),
-        error_code: error.code.as_str().to_string(),
-        summary: "Cook continuation failed admission preflight".to_string(),
-        provider_id: None,
-        required_environment_variables: Vec::new(),
-        reason: "Cook continuation failed admission preflight".to_string(),
-    }
 }
 
 pub fn resume(

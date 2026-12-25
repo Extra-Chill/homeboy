@@ -24,7 +24,6 @@ const ADMISSION_OWNER_DIR: &str = "admission-owners";
 const COOK_ADMISSION_WAIT_DIR: &str = "cook-admission-waits";
 const PIN_DIR: &str = "pins";
 const DEFAULT_TTL: Duration = Duration::from_secs(30 * 60);
-const PIN_DRAIN_POLL: Duration = Duration::from_millis(100);
 const SUBPROCESS_LEASE_ENV: &str = "HOMEBOY_RUNTIME_PROMOTION_LEASE";
 // Directory creation publishes the lock before its atomically-renamed record.
 // Give concurrent readers a bounded window to observe that publication.
@@ -194,7 +193,7 @@ pub struct RuntimePromotionLease {
     capability: String,
     // Held from reservation through promotion completion. Pin creation takes a
     // shared lock on this inode, so no old-generation cook can slip in while
-    // this promotion waits for already-pinned work to drain.
+    // this promotion is in progress.
     admission_lock: Option<fs::File>,
 }
 
@@ -272,28 +271,6 @@ impl Drop for RuntimeSelectionGuard {
         // A contender that acquires the lock never consults this stale record.
         let _ = fs::remove_file(&self.owner_path);
     }
-}
-
-/// Hold shared controller-selection admission for a read/refresh transaction.
-/// Controller mutation waits on the exclusive side of the same OS lock.
-pub fn protect_runtime_selection_with_status(
-    operation: &str,
-    target: impl Into<String>,
-    owner_status: RuntimePromotionOwnerStatus,
-) -> Result<RuntimeSelectionGuard> {
-    let root = paths::runtime_promotion_dir()?;
-    fs::create_dir_all(&root).map_err(io("create runtime promotion directory"))?;
-    let admission_lock = open_admission_lock(&root)?;
-    admission_lock
-        .lock_shared()
-        .map_err(io("protect runtime selection"))?;
-    publish_selection_guard(
-        operation,
-        target.into(),
-        owner_status,
-        admission_lock,
-        &root,
-    )
 }
 
 /// Try shared controller-selection admission without waiting or mutating
@@ -440,8 +417,7 @@ fn selection_blocker_after_busy(
 /// Acquire the global writer lease. A nested call must retain the same target
 /// and generation. A child process must present the capability explicitly
 /// attached by [`RuntimePromotionLease::authorize_subprocess`]. Cook pins do not
-/// block acquisition; binary-replacing upgrades must drain them under the lease
-/// with [`RuntimePromotionLease::drain_for_binary_replacement`].
+/// block acquisition, and binary-replacing upgrades do not drain them.
 pub fn acquire(operation: &str, target: impl Into<String>) -> Result<RuntimePromotionLease> {
     acquire_in_root(&paths::runtime_promotion_dir()?, operation, target)
 }
@@ -856,22 +832,6 @@ where
 }
 
 impl RuntimePromotionLease {
-    /// Drain mutable Cook pins before replacing a binary. The writer lease
-    /// retains exclusive admission so no new pin can race the replacement.
-    /// Runner/session mutations must not call this.
-    pub fn drain_for_binary_replacement(
-        &self,
-        timeout: Duration,
-        mut progress: impl FnMut(RuntimePromotionWaitEvent),
-    ) -> Result<()> {
-        self.assert_generation()?;
-        wait_for_foreign_generation_pins(
-            self.path.parent().expect("lease root"),
-            self,
-            &mut AdmissionWait::new(Some(timeout), &mut progress),
-        )
-    }
-
     /// Run one nested local operation against a distinct target under this
     /// lease. The authority is thread-local and scoped to `operation`.
     pub fn with_local_targets<T>(
@@ -1040,16 +1000,6 @@ impl RuntimePromotionLease {
         record.expires_at = expiry();
         write_record(&self.path, &record)
     }
-}
-
-/// Pin mutable/unverified execution for the complete Cook lifecycle. Its live
-/// pin blocks replacement until finalization.
-///
-/// Admission waits behind a live promotion owner for as long as that owner is
-/// alive (see [`pin_cook_generation_while_owner_live`]); a controller upgrade
-/// is never a reason to fail the Cook.
-pub fn pin_cook_generation(cook_id: &str) -> Result<RuntimeGenerationPinGuard> {
-    pin_cook_generation_while_owner_live(cook_id, || false, |_| {})
 }
 
 /// Pin a Cook generation, waiting behind a promotion owner (for example a
@@ -1592,13 +1542,6 @@ fn wait_timeout_error(
                 "Retry after the reported owner completes or inspect its status command.",
             ],
         ),
-        "foreign_generation_pins" => (
-            "timed_out_waiting_for_generation_pin",
-            vec![
-                "The pinned runtime operation did not finish before the deadline.",
-                "Retry after the reported pin owner completes.",
-            ],
-        ),
         _ => (
             "timed_out_waiting_for_compatible_owner",
             vec![
@@ -1838,15 +1781,6 @@ fn pin_reclaimable_with(
     )
 }
 
-fn pin_blocks_lease(pin: &RuntimeGenerationPin, lease: &RuntimePromotionLease) -> bool {
-    pin.transaction.as_ref().is_none_or(|transaction| {
-        transaction.owner_pid != lease.owner_pid
-            || transaction.target != lease.target
-            || transaction.generation != lease.generation
-            || transaction.capability != lease.capability
-    })
-}
-
 fn validated_pin_transaction(root: &Path) -> Option<SubprocessLeaseCapability> {
     let lease = read_record(&root.join(LEASE_DIR)).ok()?;
     let local = LOCAL_LEASE_CAPABILITIES.with(|capabilities| {
@@ -1873,44 +1807,6 @@ fn capability_matches_record(
         && capability.capability == lease.capability
         && capability.owner_linux_starttime_ticks == lease.linux_starttime_ticks
         && capability.owner_process_start_identity == lease.process_start_identity
-}
-
-/// A pending promotion holds exclusive admission while existing pins drain.
-/// Cooks take the shared side before publishing a pin, so once this scan finds
-/// no foreign pin the promotion is ahead of all later cook admission.
-fn wait_for_foreign_generation_pins(
-    root: &Path,
-    waiting_lease: &RuntimePromotionLease,
-    admission: &mut AdmissionWait<'_>,
-) -> Result<()> {
-    let pins = root.join(PIN_DIR);
-    if !pins.exists() {
-        return Ok(());
-    }
-    loop {
-        prune_pins(&pins)?;
-        let mut foreign_pins = fs::read_dir(&pins)
-            .map_err(io("read runtime generation pins"))?
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.path())
-            .filter_map(|path| fs::read_to_string(path).ok())
-            .filter_map(|content| serde_json::from_str::<RuntimeGenerationPin>(&content).ok())
-            .filter(|pin| pin_blocks_lease(pin, waiting_lease))
-            .collect::<Vec<_>>();
-        foreign_pins.sort_by(|left, right| {
-            (&left.started_at, left.pid, &left.cook_id).cmp(&(
-                &right.started_at,
-                right.pid,
-                &right.cook_id,
-            ))
-        });
-        let Some(foreign_pin) = foreign_pins.first() else {
-            return Ok(());
-        };
-        let owner = pin_owner_record(foreign_pin);
-        heartbeat_wait(waiting_lease, admission, &owner, "foreign_generation_pins")?;
-        admission.pause(&owner, "foreign_generation_pins", PIN_DRAIN_POLL)?;
-    }
 }
 
 fn wait_for_admission_lock(
@@ -1942,25 +1838,6 @@ fn heartbeat_wait(
         admission.publish(owner, wait_stage);
     }
     Ok(())
-}
-
-fn pin_owner_record(pin: &RuntimeGenerationPin) -> RuntimePromotionLeaseRecord {
-    RuntimePromotionLeaseRecord {
-        schema: "homeboy/runtime-generation-pin/v1".to_string(),
-        pid: pin.pid,
-        operation: "runtime generation pin".to_string(),
-        operation_id: None,
-        status_command: None,
-        target: pin.cook_id.clone(),
-        generation: pin.generation.clone(),
-        compatibility_key: String::new(),
-        started_at: pin.started_at.clone(),
-        linux_starttime_ticks: pin.linux_starttime_ticks,
-        process_start_identity: pin.process_start_identity.clone(),
-        heartbeat_at: String::new(),
-        expires_at: String::new(),
-        capability: String::new(),
-    }
 }
 
 fn admission_lock_owner(lease_path: &Path) -> Result<RuntimePromotionLeaseRecord> {
@@ -2246,7 +2123,7 @@ mod tests {
     fn bounded_admission_deadline_covers_the_os_lock() {
         crate::test_support::with_isolated_home(|_| {
             let root = paths::runtime_promotion_dir().expect("runtime promotion directory");
-            let blocker = protect_runtime_selection_with_status(
+            let blocker = try_protect_runtime_selection_with_status(
                 "controller extension refresh",
                 "active controller",
                 RuntimePromotionOwnerStatus {
@@ -2714,33 +2591,12 @@ mod tests {
     }
 
     #[test]
-    fn pin_exemption_requires_the_exact_transaction_capability() {
-        let record = lease_record();
-        let lease = RuntimePromotionLease {
-            path: PathBuf::new(),
-            primary: false,
-            generation: record.generation.clone(),
-            target: record.target.clone(),
-            compatibility_key: record.compatibility_key.clone(),
-            owner_pid: record.pid,
-            capability: record.capability.clone(),
-            admission_lock: None,
-        };
-        let mut pin = generation_pin(record.pid);
-        assert!(pin_blocks_lease(&pin, &lease));
-        pin.transaction = Some(capability(&record));
-        assert!(!pin_blocks_lease(&pin, &lease));
-        pin.transaction.as_mut().expect("transaction").capability = "other".to_string();
-        assert!(pin_blocks_lease(&pin, &lease));
-    }
-
-    #[test]
     fn transaction_owner_can_publish_a_pin_without_relocking_admission() {
         crate::test_support::with_isolated_home(|_| {
-            let lease = acquire("controller upgrade", "active controller")
+            let _lease = acquire("controller upgrade", "active controller")
                 .expect("acquire exclusive admission");
 
-            let pin = pin_cook_generation("same-transaction-cook")
+            let pin = try_pin_cook_generation("same-transaction-cook")
                 .expect("transaction pin does not self-deadlock");
             let pins = paths::runtime_promotion_dir()
                 .expect("promotion root")
@@ -2754,7 +2610,6 @@ mod tests {
                 serde_json::from_slice(&fs::read(record.path()).expect("read pin record"))
                     .expect("parse pin record");
             assert!(pin_record.transaction.is_some());
-            assert!(!pin_blocks_lease(&pin_record, &lease));
             drop(pin);
         });
     }
@@ -2866,8 +2721,8 @@ mod tests {
     #[test]
     fn duplicate_cook_pins_keep_the_remaining_guard_live() {
         crate::test_support::with_isolated_home(|_| {
-            let first = pin_cook_generation("duplicate-cook").expect("first cook pin");
-            let second = pin_cook_generation("duplicate-cook").expect("second cook pin");
+            let first = try_pin_cook_generation("duplicate-cook").expect("first cook pin");
+            let second = try_pin_cook_generation("duplicate-cook").expect("second cook pin");
             let pins = paths::runtime_promotion_dir()
                 .expect("runtime promotion directory")
                 .join(PIN_DIR);
@@ -2888,29 +2743,7 @@ mod tests {
     }
 
     #[test]
-    fn unrelated_same_process_pin_blocks_promotion() {
-        crate::test_support::with_isolated_home(|_| {
-            let pin = pin_cook_generation("same-process-cook").expect("pin cook generation");
-            let error = acquire_waiting_for_target_with_status(
-                "controller upgrade",
-                "active controller",
-                RuntimePromotionOwnerStatus {
-                    operation_id: "upgrade".to_string(),
-                    status_command: "homeboy self status upgrade".to_string(),
-                },
-                Duration::ZERO,
-                |_| {},
-            )
-            .and_then(|lease| lease.drain_for_binary_replacement(Duration::ZERO, |_| {}))
-            .expect_err("same-process pin is unrelated without an exact capability");
-            assert_eq!(error.code, ErrorCode::RuntimePromotionWaitTimeout);
-            assert_eq!(error.details["wait_stage"], "foreign_generation_pins");
-            drop(pin);
-        });
-    }
-
-    #[test]
-    fn runner_reconnect_ignores_foreign_cook_pins_but_binary_replacement_drains() {
+    fn writer_lease_ignores_foreign_cook_pins_but_serializes_rotations() {
         crate::test_support::with_isolated_home(|_| {
             // Keep the foreign owner alive until we close its pipe, not until
             // a wall-clock delay expires. Use a shell builtin, independent of PATH.
@@ -2948,41 +2781,6 @@ mod tests {
             )
             .expect("runner reconnect must not drain live Cook pins");
             drop(reconnect);
-            let mut events = Vec::new();
-            let error = acquire_waiting_for_target_with_status(
-                "controller upgrade",
-                "active controller",
-                RuntimePromotionOwnerStatus {
-                    operation_id: "upgrade".into(),
-                    status_command: "homeboy self status upgrade".into(),
-                },
-                Duration::ZERO,
-                |_| {},
-            )
-            .and_then(|lease| {
-                lease.drain_for_binary_replacement(Duration::from_millis(25), |event| {
-                    events.push(event)
-                })
-            })
-            .expect_err("binary replacement must drain live Cook pins");
-            assert_eq!(error.code, ErrorCode::RuntimePromotionWaitTimeout);
-            assert_eq!(error.details["wait_stage"], "foreign_generation_pins");
-            assert_eq!(error.details["holder_pid"], foreign_owner.id());
-            assert_eq!(error.details["holder_operation"], "runtime generation pin");
-            assert_eq!(error.details["target"], "foreign-cook");
-            assert_eq!(error.details["holder_generation"], "existing-generation");
-            assert!(!events.is_empty(), "pin draining reports its owner");
-            assert!(events.iter().all(|event| {
-                event.wait_stage == "foreign_generation_pins"
-                    && event.owner_pid == foreign_owner.id()
-                    && event.owner_operation == "runtime generation pin"
-                    && event.target == "foreign-cook"
-                    && event.owner_generation == "existing-generation"
-            }));
-            assert!(
-                !root.join(LEASE_DIR).exists(),
-                "timed-out owner lease is removed"
-            );
 
             let rotation = acquire("runner rotation", "lab")
                 .expect("generation-preserving rotation can acquire the writer lease");
@@ -2996,55 +2794,10 @@ mod tests {
     }
 
     #[test]
-    fn pending_promotion_drains_existing_pins_before_admitting_new_cooks() {
+    fn live_promotion_queues_every_new_cook_until_it_releases_admission() {
         crate::test_support::with_isolated_home(|_| {
-            let mut existing_owner = Command::new("sleep")
-                .arg("30")
-                .spawn()
-                .expect("start existing cook owner");
-            let pins = paths::runtime_promotion_dir()
-                .expect("runtime promotion directory")
-                .join(PIN_DIR);
-            fs::create_dir_all(&pins).expect("create pin directory");
-            fs::write(
-                pins.join("existing-cook.json"),
-                serde_json::to_vec_pretty(&RuntimeGenerationPin {
-                    pid: existing_owner.id(),
-                    cook_id: "existing-attempt".to_string(),
-                    generation: "existing-generation".to_string(),
-                    started_at: now(),
-                    linux_starttime_ticks: None,
-                    process_start_identity: None,
-                    transaction: None,
-                })
-                .expect("serialize existing pin"),
-            )
-            .expect("write existing pin");
-
-            let (draining, draining_result) = std::sync::mpsc::channel();
-            let (promotion_ready, promotion_ready_result) = std::sync::mpsc::channel();
-            let (release_promotion, release_promotion_result) = std::sync::mpsc::channel();
-            let promotion = std::thread::spawn(move || {
-                let lease = acquire("controller replacement", "controller")
-                    .expect("promotion acquires writer lease");
-                lease
-                    .drain_for_binary_replacement(Duration::from_secs(10), |_| {
-                        let _ = draining.send(());
-                    })
-                    .expect("promotion waits for existing pin");
-                promotion_ready
-                    .send(())
-                    .expect("report promotion admission");
-                release_promotion_result
-                    .recv()
-                    .expect("wait to release promotion");
-                drop(lease);
-            });
-
-            draining_result
-                .recv()
-                .expect("promotion reserves cook admission before draining");
-
+            let promotion = acquire("controller replacement", "controller")
+                .expect("promotion acquires writer lease");
             let (new_cook_queued, new_cook_queued_result) = std::sync::mpsc::channel();
             let (new_cook_admitted, new_cook_admitted_result) = std::sync::mpsc::channel();
             let new_cooks = (0..3)
@@ -3079,20 +2832,7 @@ mod tests {
                 "continuous new cook admission stays queued behind the pending promotion"
             );
 
-            existing_owner.kill().expect("stop existing cook owner");
-            existing_owner.wait().expect("reap existing cook owner");
-            promotion_ready_result
-                .recv()
-                .expect("promotion proceeds after old-generation work drains");
-            assert!(
-                new_cook_admitted_result.try_recv().is_err(),
-                "promotion owns admission before the queued cook"
-            );
-
-            release_promotion
-                .send(())
-                .expect("release promotion admission");
-            promotion.join().expect("promotion exits");
+            drop(promotion);
             for _ in 0..3 {
                 new_cook_admitted_result
                     .recv()

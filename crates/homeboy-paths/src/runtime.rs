@@ -146,8 +146,3 @@ pub fn runner_controller_session_file(id: &str, controller_id: &str) -> Result<P
         controller_id,
     ))
 }
-
-/// Preview ingress route declarations (~/.config/homeboy/preview-ingress/routes/).
-pub fn preview_ingress_routes_dir() -> Result<PathBuf> {
-    Ok(homeboy()?.join("preview-ingress").join("routes"))
-}

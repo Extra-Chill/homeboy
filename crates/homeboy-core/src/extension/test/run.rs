@@ -1244,10 +1244,9 @@ fn append_python_json_string(json: &mut String, value: &str) {
 /// the runner started. Absent counts are [`Measurement::unreported`], which is
 /// a different state from a counted zero and reads differently to an operator.
 ///
-/// No population is supplied. The runner does not independently know how many
-/// tests *should* have run (that is what `--filter` and the extension's
-/// selection are for), so a zero here is honestly `ZeroUnits`
-/// rather than a provably broken instrument.
+/// The runner does not independently know how many tests *should* have run (that
+/// is what `--filter` and the extension's selection are for), so a zero here is
+/// `ZeroUnits`, which never renders green.
 fn test_measurement(test_counts: Option<&TestCounts>) -> Measurement {
     match test_counts {
         Some(counts) => Measurement::units(counts.passed + counts.failed),
@@ -1286,7 +1285,7 @@ fn test_run_status(
         Verdict::Fail
     };
     match test_measurement(test_counts).assess().constrain(intended) {
-        Ok(Verdict::Pass) => "passed",
+        Verdict::Pass => "passed",
         // `Unknown` collapses to `"failed"` here, and only here. This status is
         // a published string in the command output envelope that downstream
         // consumers match on, so introducing a fourth value is a breaking
@@ -1296,10 +1295,7 @@ fn test_run_status(
         // `report.rs` carries the distinction that a reader needs -- "test
         // runner reported zero executed tests" versus a timeout versus real
         // failures -- so nothing an operator acts on is lost.
-        Ok(Verdict::Unknown) | Ok(Verdict::Fail) => "failed",
-        // Unreachable on this path: `test_measurement` never establishes a
-        // population, so `Contradicted` cannot be produced. Fail closed.
-        Err(_) => "failed",
+        Verdict::Unknown | Verdict::Fail => "failed",
     }
 }
 
