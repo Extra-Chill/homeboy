@@ -242,6 +242,18 @@ impl std::ops::Deref for AgentTaskExecutorRequest {
 }
 
 impl AgentTaskRequest {
+    /// The task URL this request works on: its workspace's, else its `task`
+    /// source, else its first source.
+    pub(crate) fn task_url(&self) -> Option<&str> {
+        self.workspace.task_url.as_deref().or_else(|| {
+            self.source_refs
+                .iter()
+                .find(|source| source.kind == "task")
+                .or_else(|| self.source_refs.first())
+                .map(|source| source.uri.as_str())
+        })
+    }
+
     pub fn initial_candidate_baseline(&self) -> Option<&InitialCandidateBaseline> {
         self.cook_baseline.as_ref()?.initial_candidate.as_ref()
     }

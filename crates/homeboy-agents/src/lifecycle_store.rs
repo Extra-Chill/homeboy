@@ -646,6 +646,8 @@ impl AgentTaskLifecycleStore {
     }
 
     pub fn read_controller_plan(&self, run_id: &str) -> Result<AgentTaskPlan> {
+        #[cfg(test)]
+        PLAN_READS.with(|reads| reads.set(reads.get() + 1));
         let path = self.controller_plan_path(run_id);
         let plan = read_json(&path).map_err(|error| {
             Error::internal_io(
@@ -1148,12 +1150,7 @@ impl AgentTaskLifecycleStore {
         &self,
         after: Option<ObservationRunCursor>,
         limit: usize,
-    ) -> Result<(
-        Vec<AgentTaskRecordPageRecord>,
-        usize,
-        bool,
-        Option<ObservationRunCursor>,
-    )> {
+    ) -> Result<RecordKeysetPage> {
         self.read_filtered_record_keyset_page(after, limit, false)
     }
 
@@ -1162,23 +1159,13 @@ impl AgentTaskLifecycleStore {
         after: Option<ObservationRunCursor>,
         limit: usize,
         active: bool,
-    ) -> Result<(
-        Vec<AgentTaskRecordPageRecord>,
-        usize,
-        bool,
-        Option<ObservationRunCursor>,
-    )> {
-        let store = self.open_observation_readonly()?;
-        let page = store.list_runs_page(RunListFilter {
-            kind: Some("agent-task".to_string()),
-            status: active.then(|| "running".to_string()),
-            limit: Some(i64::try_from(limit.clamp(1, 101)).expect("bounded page limit")),
+    ) -> Result<RecordKeysetPage> {
+        record_keyset_page_from_observations(
+            &self.open_observation_readonly()?,
             after,
-            ..Default::default()
-        })?;
-        let physical_count = page.runs.len();
-        let records = page_records(&store, page.runs)?;
-        Ok((records, physical_count, page.truncated, page.next_cursor))
+            limit,
+            active,
+        )
     }
 
     pub(crate) fn read_mission_record_page(
@@ -1570,16 +1557,7 @@ impl AgentTaskLifecycleStore {
     }
 
     pub fn read_record_bounded(&self, run_id: &str) -> Result<AgentTaskRunRecord> {
-        let store = self.open_observation_readonly()?;
-        let run = store.get_run(run_id)?.ok_or_else(|| {
-            Error::validation_invalid_argument(
-                "run_id",
-                format!("agent-task run record not found: {run_id}"),
-                Some(run_id.to_string()),
-                None,
-            )
-        })?;
-        snapshot_from_run(&resolve_run_payloads(&store, run)?)
+        record_from_observations(&self.open_observation_readonly()?, run_id)
     }
 
     /// Read the record named by a durable Cook alias or an exact attempt ID.
@@ -2301,6 +2279,18 @@ pub fn record_reads_for_test(run_id: &str) -> usize {
 #[cfg(any(test, feature = "test-support"))]
 pub fn observation_opens_for_test() -> usize {
     OBSERVATION_OPENS.with(Cell::get)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Controller plans this thread has read, so a test can prove a history
+    /// walk does not read one per stored run (#21262).
+    static PLAN_READS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn plan_reads_for_test() -> usize {
+    PLAN_READS.with(Cell::get)
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -3297,6 +3287,51 @@ fn records_with_health(
         }
     }
     Ok((records, health))
+}
+
+/// Read one run's record using an already-open observation store.
+pub(crate) fn record_from_observations(
+    store: &ObservationStore,
+    run_id: &str,
+) -> Result<AgentTaskRunRecord> {
+    let run = store.get_run(run_id)?.ok_or_else(|| {
+        Error::validation_invalid_argument(
+            "run_id",
+            format!("agent-task run record not found: {run_id}"),
+            Some(run_id.to_string()),
+            None,
+        )
+    })?;
+    snapshot_from_run(&resolve_run_payloads(store, run)?)
+}
+
+/// Readable records, physical row count, whether more rows follow, and the
+/// continuation after the page.
+pub(crate) type RecordKeysetPage = (
+    Vec<AgentTaskRecordPageRecord>,
+    usize,
+    bool,
+    Option<ObservationRunCursor>,
+);
+
+/// [`AgentTaskLifecycleStore::read_filtered_record_keyset_page`] using an
+/// already-open observation store.
+pub(crate) fn record_keyset_page_from_observations(
+    store: &ObservationStore,
+    after: Option<ObservationRunCursor>,
+    limit: usize,
+    active: bool,
+) -> Result<RecordKeysetPage> {
+    let page = store.list_runs_page(RunListFilter {
+        kind: Some("agent-task".to_string()),
+        status: active.then(|| "running".to_string()),
+        limit: Some(i64::try_from(limit.clamp(1, 101)).expect("bounded page limit")),
+        after,
+        ..Default::default()
+    })?;
+    let physical_count = page.runs.len();
+    let records = page_records(store, page.runs)?;
+    Ok((records, physical_count, page.truncated, page.next_cursor))
 }
 
 /// Preserve readable rows and their exact observation ordering keys.
