@@ -9,6 +9,8 @@
  * 2. A validation dependency shaped like a theme (style.css with
  *    `Theme Name:` and no plugin header) must be rejected before any recipe is
  *    built or run, naming the dependency, and the run must fail.
+ * 3. A download WP Codebox itself could not complete is infrastructure, while
+ *    an error the candidate can cause is not (Extra-Chill/homeboy#20769).
  *
  * External dependencies
  */
@@ -115,6 +117,40 @@ try {
   assert.notEqual(current.run.status, 0);
   assert.match(current.transcript, /PHPUNIT_ZERO_TESTS cause=recipe_run_failed/);
   assert.match(current.transcript, /recipe error: RuntimeBootError: boot failed/);
+  const genericDiagnosis = JSON.parse(await readFile(path.join(current.publishedFiles, 'phpunit-execution-diagnosis.json'), 'utf8'));
+  assert.equal(genericDiagnosis.category, undefined);
+
+  // Runtime download faults are infrastructure; candidate faults that merely
+  // mention a download or URL, or name a missing one, are not.
+  const pharUrl = 'https://raw.githubusercontent.com/wp-cli/builds/d2dd0416fa396699c7a1fffd6ae2eb7788819a71/phar/wp-cli.phar';
+  const pharFailure = `Could not download "${pharUrl}".`;
+  const phaseError = (phase, message, cause) => ({ name: 'RecipePhaseError', message: `Recipe phase ${phase} failed: ${message}`, code: 'recipe-phase-failed', phase, ...(cause ? { cause } : {}) });
+  const startupAsset = (reason) => `Unable to resolve Playground startup asset wordpress-archive-cache for WordPress 6.9 from https://wordpress.org/wordpress-6.9.zip: ${reason}`;
+  const recipeSource = (reason) => `Failed to download recipe source https://downloads.wordpress.org/plugin/helper.zip: ${reason}, final host downloads.wordpress.org)`;
+  for (const [name, error, infrastructure] of [
+    ['phar-issue-20769', phaseError('materialize_runtime_inputs', `Error when executing the blueprint step #2: ${pharFailure}`), true],
+    ['phar-cause-chain', { name: 'Error', message: 'Runtime unavailable', cause: { name: 'ResourceDownloadError', message: pharFailure, cause: { name: 'TypeError', message: 'fetch failed', cause: { name: 'Error', message: 'read ECONNRESET', code: 'ECONNRESET' } } } }, true],
+    ['phar-v0.64.1', phaseError('materialize_runtime_inputs', `Error when executing the blueprint step #2: Failed to download wp-cli.phar ${pharUrl}: network error: fetch failed (ECONNRESET) (after 4 attempts, final host raw.githubusercontent.com)`), true],
+    ['startup-asset-network', phaseError('runtime_startup', startupAsset('fetch failed')), true],
+    ['recipe-source-unavailable', { name: 'Error', message: recipeSource('HTTP 503 (after 4 attempts') }, true],
+    ['startup-asset-missing', phaseError('runtime_startup', startupAsset('HTTP 404 Not Found')), false],
+    ['recipe-source-missing', { name: 'Error', message: recipeSource('HTTP 404 (after 1 attempt') }, false],
+    ['activation-mentions-download', phaseError('activate_plugins', `Plugin activation failed: PHP Fatal error: Uncaught Exception: ${pharFailure}`), false],
+    ['boot-mentions-network', { name: 'RuntimeBootError', message: 'PHP Fatal error: fetch failed for https://example.test/feed: HTTP 503' }, false],
+  ]) {
+    current = await runScenario(name, { payload: { success: false, executions: [], error } }, [pluginDependency]);
+    assert.notEqual(current.run.status, 0, name);
+    const diagnosis = JSON.parse(await readFile(path.join(current.publishedFiles, 'phpunit-execution-diagnosis.json'), 'utf8'));
+    assert.equal(diagnosis.category, infrastructure ? 'infrastructure' : undefined, name);
+    assert.equal(diagnosis.cause, infrastructure ? 'runtime_download_failed' : 'recipe_run_failed', name);
+    assert.ok(diagnosis.detail.includes(error.message), name);
+    assert.equal(diagnosis.recipe_error.message, error.message, name);
+    assert.equal(diagnosis.recipe_error.code, error.code, name);
+    assert.equal(diagnosis.recipe_error.cause?.message, error.cause?.message, name);
+    if (infrastructure) {
+      assert.match(diagnosis.remediation, /re-gate/, name);
+    }
+  }
 
   // A truly empty payload keeps the existing cause.
   current = await runScenario('empty-payload', { payload: { success: false, executions: [] } }, [pluginDependency]);
