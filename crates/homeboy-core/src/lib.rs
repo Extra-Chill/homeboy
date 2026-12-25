@@ -221,7 +221,6 @@ pub mod validation;
 pub mod validation_progress;
 pub mod workflow;
 pub mod workspace_claim;
-pub mod workspace_snapshot;
 pub mod worktree;
 pub mod worktree_provider;
 

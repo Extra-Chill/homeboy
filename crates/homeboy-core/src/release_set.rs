@@ -170,22 +170,6 @@ impl NormalizedReleaseSet {
             ready,
         }
     }
-
-    /// Runs all validation before invoking a mutation closure. A red comparison
-    /// never calls `mutate`, which makes the boundary directly testable by callers.
-    #[allow(clippy::result_large_err)] // Public result layout is a caller contract.
-    pub fn mutate_if_ready<T>(
-        &self,
-        observations: &[ReleaseSetObservation],
-        mutate: impl FnOnce() -> T,
-    ) -> Result<T, ReleaseSetComparison> {
-        let comparison = self.compare(observations);
-        if comparison.ready {
-            Ok(mutate())
-        } else {
-            Err(comparison)
-        }
-    }
 }
 
 #[cfg(test)]
@@ -299,18 +283,5 @@ mod tests {
             ref_only,
             serde_json::json!([{"id":"a", "ref":"one", "required":true}])
         );
-    }
-
-    #[test]
-    // 4. A red preflight cannot cross the mutation boundary.
-    fn red_preflight_performs_zero_mutations() {
-        let set = ReleaseSetManifest::parse_json(&manifest(serde_json::json!([
-            {"id":"a", "ref":"one"}
-        ])))
-        .expect("manifest");
-        let mut mutations = 0;
-        let result = set.mutate_if_ready(&[], || mutations += 1);
-        assert!(result.is_err());
-        assert_eq!(mutations, 0);
     }
 }

@@ -20,9 +20,10 @@ fn execute_retry_step_fixture(
     }
     let record = agent_task_lifecycle::exact_record(run_id)?;
     let id = record.current_execution_intent_id().unwrap();
-    homeboy::agents::agent_task_service::execute_execution_step(
+    homeboy::agents::agent_task_service::execute_execution_step_reported(
         id, executor, dispatcher, &Transport,
     )
+    .map(|(_, code)| code)
 }
 
 #[derive(Parser)]
@@ -2828,10 +2829,6 @@ fn assert_cook_rearm_queue_ownership(block_capacity: bool) {
                 .contains("Filesystem reserve shortfall"));
             assert!(terminal.totals.is_some());
             assert_eq!(executions.load(Ordering::SeqCst), 0);
-            let (idle, idle_exit) = run_next_queued(Arc::new(CapturingExecutor::default()))
-                .expect("failed admission is not automatically replayed");
-            assert_eq!(idle_exit, 0);
-            assert_eq!(idle["claimed"], false);
             return;
         }
         let queued = execute_retry_step_fixture(
@@ -6200,39 +6197,6 @@ fn controller_proxy_run_resumes_on_its_recorded_runner_workspace() {
 }
 
 #[test]
-fn run_next_leaves_transport_proxy_queued_for_runner_recovery() {
-    with_temp_home(|| {
-        let command = vec!["homeboy".to_string(), "agent-task".to_string()];
-        agent_task_lifecycle::record_lab_offload_planned(
-            homeboy::agents::agent_task_lifecycle::LabOffloadProxyPlan {
-                run_id: "run-cli-queued-proxy",
-                runner_id: "remote-runner-42",
-                remote_workspace: "/runner/workspace/repo",
-                remote_command: &command,
-                durable_plan: None,
-            },
-        )
-        .expect("controller proxy persisted");
-        let executor = Arc::new(CapturingExecutor::default());
-
-        let (_, exit_code) = run_next_queued(executor.clone()).expect("run-next skips proxy");
-
-        assert_eq!(exit_code, 0);
-        assert!(executor
-            .observed_request
-            .lock()
-            .expect("executor lock")
-            .is_none());
-        assert_eq!(
-            agent_task_lifecycle::reconcile_status("run-cli-queued-proxy")
-                .expect("proxy status")
-                .state(),
-            RunExecutionState::Queued
-        );
-    });
-}
-
-#[test]
 fn submit_run_status_reports_terminal_state() {
     with_temp_home(|| {
         let plan = AgentTaskPlan::new(
@@ -7723,50 +7687,6 @@ fn run_plan_fails_fast_when_required_secret_env_is_missing() {
             failed.runner_phase().failure()["provider_executions_consumed"],
             0
         );
-    });
-}
-
-#[test]
-fn run_next_claims_oldest_queued_run_and_leaves_later_runs_queued() {
-    with_temp_home(|| {
-        agent_task_lifecycle::submit_plan(&test_plan(), Some("run-next-a"))
-            .expect("first submitted");
-        agent_task_lifecycle::submit_plan(&test_plan(), Some("run-next-b"))
-            .expect("second submitted");
-        let observed_status = Arc::new(Mutex::new(None));
-
-        let (_value, exit_code) = run_next_queued(Arc::new(InspectingExecutor {
-            run_id: "run-next-a".to_string(),
-            observed_status: Arc::clone(&observed_status),
-        }))
-        .expect("claimed run completed");
-
-        let observed = observed_status
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-            .expect("executor observed claimed status");
-        let first = lifecycle_status("run-next-a").expect("first status");
-        let second = lifecycle_status("run-next-b").expect("second status");
-
-        assert_eq!(exit_code, 0);
-        assert_eq!(observed.state(), RunExecutionState::Running);
-        assert_eq!(first.state(), RunExecutionState::Succeeded);
-        assert_eq!(second.state(), RunExecutionState::Queued);
-    });
-}
-
-#[test]
-fn run_next_returns_unclaimed_when_no_queued_runs_exist() {
-    with_temp_home(|| {
-        let (value, exit_code) = run_next_queued(Arc::new(InspectingExecutor {
-            run_id: "unused".to_string(),
-            observed_status: Arc::new(Mutex::new(None)),
-        }))
-        .expect("run-next checked queue");
-
-        assert_eq!(exit_code, 0);
-        assert_eq!(value["claimed"], false);
     });
 }
 

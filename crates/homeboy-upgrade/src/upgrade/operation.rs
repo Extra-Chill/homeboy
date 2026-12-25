@@ -255,7 +255,6 @@ impl UpgradeOperation {
         self.metadata["promotion_wait"] = json!(event);
         if let Err(error) = self.set_phase_durable(match event.wait_stage {
             "os_lock" => "waiting_for_controller_admission_lock",
-            "foreign_generation_pins" => "waiting_for_foreign_generation_pins",
             _ => "waiting_for_compatible_controller_upgrade",
         }) {
             self.persistence_error.get_or_insert(error);

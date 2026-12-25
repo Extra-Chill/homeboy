@@ -194,16 +194,6 @@ pub struct GitIdentityProof {
 pub fn validate_publication_identity(path: &str) -> crate::error::Result<GitIdentityProof> {
     let author = effective_identity(path, "GIT_AUTHOR_IDENT")?;
     let committer = effective_identity(path, "GIT_COMMITTER_IDENT")?;
-    validate_identities(path, author, committer, None, "effective")
-}
-
-fn validate_identities(
-    path: &str,
-    author: GitIdentity,
-    committer: GitIdentity,
-    commit_sha: Option<String>,
-    scope: &str,
-) -> crate::error::Result<GitIdentityProof> {
     let remote = git_config(path, &["config", "--get", "remote.origin.url"])?;
     let host = transport::remote_host(&remote).ok_or_else(|| {
         identity_error(
@@ -219,8 +209,8 @@ fn validate_identities(
             email: author.email,
             committer_name: committer.name,
             committer_email: committer.email,
-            commit_sha,
-            scope: format!("{scope}_unrestricted"),
+            commit_sha: None,
+            scope: "effective_unrestricted".to_string(),
         });
     };
     if expected.name.trim().is_empty() || expected.email.trim().is_empty() {
@@ -260,72 +250,9 @@ fn validate_identities(
         email: author.email,
         committer_name: committer.name,
         committer_email: committer.email,
-        commit_sha,
-        scope: if scope == "effective" {
-            "repository_local".to_string()
-        } else {
-            format!("{scope}_host_policy")
-        },
+        commit_sha: None,
+        scope: "repository_local".to_string(),
     })
-}
-
-/// Validate the immutable author and committer stored in `HEAD`.
-pub fn validate_committed_publication_identity(
-    path: &str,
-    expected: Option<&GitIdentityProof>,
-) -> crate::error::Result<GitIdentityProof> {
-    let output = git_config(
-        path,
-        &["show", "-s", "--format=%H%n%an%n%ae%n%cn%n%ce", "HEAD"],
-    )?;
-    let mut lines = output.lines();
-    let sha = lines.next().unwrap_or_default().to_string();
-    let author = GitIdentity {
-        name: lines.next().unwrap_or_default().to_string(),
-        email: lines.next().unwrap_or_default().to_string(),
-    };
-    let committer = GitIdentity {
-        name: lines.next().unwrap_or_default().to_string(),
-        email: lines.next().unwrap_or_default().to_string(),
-    };
-    if sha.is_empty()
-        || author.name.is_empty()
-        || author.email.is_empty()
-        || committer.name.is_empty()
-        || committer.email.is_empty()
-    {
-        return Err(identity_error(
-            "HEAD does not contain a complete commit identity",
-            json!({ "remediation": [] }),
-        ));
-    }
-    if let Some(expected) = expected {
-        if author.name != expected.name
-            || author.email != expected.email
-            || committer.name != expected.committer_name
-            || committer.email != expected.committer_email
-        {
-            return Err(identity_error(
-                "committed Git identity differs from the identity validated before commit",
-                json!({
-                    "expected": {
-                        "author": { "name": expected.name, "email": expected.email },
-                        "committer": {
-                            "name": expected.committer_name,
-                            "email": expected.committer_email
-                        }
-                    },
-                    "actual": {
-                        "author": { "name": author.name, "email": author.email },
-                        "committer": { "name": committer.name, "email": committer.email }
-                    },
-                    "commit_sha": sha,
-                    "remediation": []
-                }),
-            ));
-        }
-    }
-    validate_identities(path, author, committer, Some(sha), "commit")
 }
 
 fn effective_identity(path: &str, variable: &str) -> crate::error::Result<GitIdentity> {
@@ -631,68 +558,6 @@ mod identity_tests {
                 }
             });
         }
-    }
-
-    #[test]
-    fn committed_publication_identity_is_bound_to_head_sha() {
-        with_isolated_home(|_| {
-            let temp = identity_test_repo();
-            save_identity_policy();
-            run_identity_git(temp.path(), &["config", "user.name", "Expected Author"]);
-            run_identity_git(
-                temp.path(),
-                &["config", "user.email", "expected@example.test"],
-            );
-            run_identity_git(temp.path(), &["commit", "--allow-empty", "-m", "candidate"]);
-
-            let proof =
-                validate_committed_publication_identity(temp.path().to_str().expect("path"), None)
-                    .expect("committed identity");
-            let head = git_config(temp.path().to_str().expect("path"), &["rev-parse", "HEAD"])
-                .expect("head");
-
-            assert_eq!(proof.commit_sha.as_deref(), Some(head.as_str()));
-            assert_eq!(proof.name, "Expected Author");
-            assert_eq!(proof.committer_name, "Expected Author");
-            assert_eq!(proof.scope, "commit_host_policy");
-        });
-    }
-
-    #[test]
-    fn committed_publication_identity_must_match_validated_intent() {
-        with_isolated_home(|_| {
-            let temp = identity_test_repo();
-            run_identity_git(temp.path(), &["config", "user.name", "Intended Author"]);
-            run_identity_git(
-                temp.path(),
-                &["config", "user.email", "intended@example.test"],
-            );
-            let intended = validate_publication_identity(temp.path().to_str().expect("path"))
-                .expect("prospective identity");
-
-            with_identity_environment(
-                ("Different Author", "different@example.test"),
-                ("Different Committer", "different-committer@example.test"),
-                || run_identity_git(temp.path(), &["commit", "--allow-empty", "-m", "candidate"]),
-            );
-            let error = validate_committed_publication_identity(
-                temp.path().to_str().expect("path"),
-                Some(&intended),
-            )
-            .expect_err("commit identity drift");
-
-            assert!(error
-                .message
-                .contains("differs from the identity validated"));
-            assert_eq!(
-                error.details["actual"]["author"]["name"],
-                "Different Author"
-            );
-            assert!(!error.details["commit_sha"]
-                .as_str()
-                .unwrap_or_default()
-                .is_empty());
-        });
     }
 
     #[test]

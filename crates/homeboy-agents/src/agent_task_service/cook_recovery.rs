@@ -5744,7 +5744,7 @@ mod tests {
         record: &agent_task_lifecycle::AgentTaskRunRecord,
         action: homeboy_control_plane_contract::ControlPlaneAction,
     ) -> homeboy_control_plane_contract::ControlPlaneActionEligibility {
-        agent_task_lifecycle::lifecycle_action_eligibility(record, None)
+        agent_task_lifecycle::lifecycle_action_eligibility_fenced(record, None, false)
             .actions
             .into_iter()
             .find(|entry| entry.action == action)

@@ -772,7 +772,6 @@ fn checkpointed_in_daemon_staging_dispatch_is_preserved_for_resume_after_dead_le
         .reconcile_dead_generation_jobs("lease-live")
         .expect("dead-generation reconciliation must not refuse resumable driver work");
     assert_eq!(diagnostics.preserved_controller_job_ids, vec![job_id]);
-    assert_eq!(diagnostics.terminalized_count(), 0);
     assert!(diagnostics.protected_job_ids.is_empty());
     let job = store.get(job_id).expect("preserved staging dispatch");
     assert_eq!(
@@ -920,8 +919,8 @@ fn dead_generation_recovery_reconciles_unowned_and_historical_jobs_once() {
         .reconcile_dead_generation_jobs("lease-live")
         .expect("replay is idempotent");
 
-    assert_eq!(first.terminalized_count(), 2);
-    assert_eq!(replay.matching_count(), 0);
+    assert_eq!(first.matching_job_ids.len(), 2);
+    assert!(replay.matching_job_ids.is_empty());
     assert_eq!(
         recovery.get(unowned_job.id).expect("unowned").status,
         JobStatus::Failed

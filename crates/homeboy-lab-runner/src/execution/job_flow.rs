@@ -625,7 +625,7 @@ mod tests {
             store
                 .record_cook_attempt("cancelled-observer", 1, retry_id)
                 .unwrap();
-            let pin = runtime_promotion::pin_cook_generation(original_id).unwrap();
+            let pin = runtime_promotion::try_pin_cook_generation(original_id).unwrap();
             // Active exact work stays non-terminal even with a retry alias.
             assert_eq!(
                 observed_agent_task_terminal_job_status(original_id, false),

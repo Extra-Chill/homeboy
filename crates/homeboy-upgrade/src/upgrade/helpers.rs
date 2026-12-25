@@ -3373,7 +3373,7 @@ mod runner_source_upgrade_tests {
             let mut operation = UpgradeOperation::start("homeboy upgrade");
             let operation_id = operation.id().expect("durable operation").to_string();
             let selection_guard =
-                homeboy_core::runtime_promotion::protect_runtime_selection_with_status(
+                homeboy_core::runtime_promotion::try_protect_runtime_selection_with_status(
                     "controller upgrade result",
                     "active controller",
                     homeboy_core::runtime_promotion::RuntimePromotionOwnerStatus {
@@ -3525,7 +3525,7 @@ mod runner_source_upgrade_tests {
             release_owner.join().expect("selection blocker exits");
 
             let selection_owner =
-                homeboy_core::runtime_promotion::protect_runtime_selection_with_status(
+                homeboy_core::runtime_promotion::try_protect_runtime_selection_with_status(
                     "blocking controller selection",
                     "active controller",
                     homeboy_core::runtime_promotion::RuntimePromotionOwnerStatus {
@@ -3564,7 +3564,7 @@ mod runner_source_upgrade_tests {
             let operation_id = operation.id().expect("durable operation").to_string();
             operation.fail_next_terminal_writes(3);
             let selection_guard =
-                homeboy_core::runtime_promotion::protect_runtime_selection_with_status(
+                homeboy_core::runtime_promotion::try_protect_runtime_selection_with_status(
                     "controller upgrade result",
                     "active controller",
                     homeboy_core::runtime_promotion::RuntimePromotionOwnerStatus {
@@ -3597,7 +3597,7 @@ mod runner_source_upgrade_tests {
             let operation_id = operation.id().expect("durable operation").to_string();
             operation.fail_next_terminal_writes(6);
             let selection_guard =
-                homeboy_core::runtime_promotion::protect_runtime_selection_with_status(
+                homeboy_core::runtime_promotion::try_protect_runtime_selection_with_status(
                     "controller upgrade result",
                     "active controller",
                     homeboy_core::runtime_promotion::RuntimePromotionOwnerStatus {

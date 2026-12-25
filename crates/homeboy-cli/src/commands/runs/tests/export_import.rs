@@ -74,7 +74,7 @@ fn export_includes_findings_test_failures_and_trace_spans() {
             .start_run(sample_run("test", "homeboy", "studio", Value::Null))
             .expect("run");
         let lint = store
-            .record_finding(&NewFindingRecord {
+            .record_findings(&[NewFindingRecord {
                 run_id: run.id.clone(),
                 tool: "lint".to_string(),
                 rule: Some("style".to_string()),
@@ -85,10 +85,10 @@ fn export_includes_findings_test_failures_and_trace_spans() {
                 message: "style drift".to_string(),
                 fixable: Some(true),
                 metadata_json: serde_json::json!({ "record_kind": "lint" }),
-            })
+            }])
             .expect("lint finding");
         let failure = store
-            .record_finding(&NewFindingRecord {
+            .record_findings(&[NewFindingRecord {
                 run_id: run.id.clone(),
                 tool: "test".to_string(),
                 rule: Some("assertion".to_string()),
@@ -102,7 +102,7 @@ fn export_includes_findings_test_failures_and_trace_spans() {
                     "record_kind": "failure",
                     "source_sidecar": "test-failures",
                 }),
-            })
+            }])
             .expect("test failure");
         let span = homeboy::core::observation::TraceSpanRecord {
             id: "span-row-boot".to_string(),
@@ -136,8 +136,11 @@ fn export_includes_findings_test_failures_and_trace_spans() {
             read_bundle_test_json(&output.join("findings.json"));
         let test_failures: Vec<RecordedHomeboyFinding> =
             read_bundle_test_json(&output.join("test_failures.json"));
-        assert_eq!(findings, vec![lint.into(), failure.clone().into()]);
-        assert_eq!(test_failures, vec![failure.into()]);
+        assert_eq!(
+            findings,
+            vec![lint[0].clone().into(), failure[0].clone().into()]
+        );
+        assert_eq!(test_failures, vec![failure[0].clone().into()]);
         let spans: Vec<TraceSpanRecord> = read_bundle_test_json(&output.join("trace_spans.json"));
         assert_eq!(spans, vec![span]);
     });
@@ -286,7 +289,7 @@ fn import_into_empty_db_and_reimport_is_idempotent() {
                 })
                 .expect("span");
             store
-                .record_finding(&NewFindingRecord {
+                .record_findings(&[NewFindingRecord {
                     run_id: run.id.clone(),
                     tool: "test".to_string(),
                     rule: Some("assertion".to_string()),
@@ -297,7 +300,7 @@ fn import_into_empty_db_and_reimport_is_idempotent() {
                     message: "assertion failed".to_string(),
                     fixable: None,
                     metadata_json: serde_json::json!({ "record_kind": "failure" }),
-                })
+                }])
                 .expect("finding");
             export_runs(
                 &test_store(),

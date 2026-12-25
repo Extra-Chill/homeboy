@@ -64,18 +64,6 @@ pub enum IncompleteReason {
     Unspecified,
 }
 
-impl IncompleteReason {
-    /// Operator-facing label.
-    pub fn label(self) -> &'static str {
-        match self {
-            IncompleteReason::TimedOut => "timed out",
-            IncompleteReason::Killed => "was killed",
-            IncompleteReason::Truncated => "was truncated",
-            IncompleteReason::Unspecified => "did not finish",
-        }
-    }
-}
-
 /// What the instrument reported about the amount of work it observed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Observed {
@@ -91,31 +79,13 @@ pub enum Observed {
     Unreported,
 }
 
-/// The set of candidate units the instrument was pointed at, when that is known
-/// from a source *other than the instrument itself*.
-///
-/// The independence matters. A broken instrument reporting "I saw zero files"
-/// is indistinguishable from an honest zero unless something else can say how
-/// many files there were. `git diff --name-only` knows the changed set; a
-/// directory walk knows the file count; a release plan knows the asset list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Population {
-    /// Independently established: `n` candidate units existed.
-    Known(u64),
-    /// Not independently established. An observed zero then cannot be told
-    /// apart from a broken instrument, which is exactly why it is not a pass.
-    Unestablished,
-}
-
 /// A single gate's claim about what it measured.
 ///
 /// Build with [`Measurement::units`], [`Measurement::unreported`] or
-/// [`Measurement::advisory`], refine with [`Measurement::against_population`]
-/// and [`Measurement::incomplete`], then call [`Measurement::assess`].
+/// [`Measurement::advisory`], refine with [`Measurement::incomplete`], then call [`Measurement::assess`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Measurement {
     observed: Observed,
-    population: Population,
     completion: RunCompletion,
     advisory: bool,
 }
@@ -125,7 +95,6 @@ impl Measurement {
     pub fn units(units: u64) -> Self {
         Self {
             observed: Observed::Units(units),
-            population: Population::Unestablished,
             completion: RunCompletion::Complete,
             advisory: false,
         }
@@ -135,7 +104,6 @@ impl Measurement {
     pub fn unreported() -> Self {
         Self {
             observed: Observed::Unreported,
-            population: Population::Unestablished,
             completion: RunCompletion::Complete,
             advisory: false,
         }
@@ -154,21 +122,9 @@ impl Measurement {
     pub fn advisory() -> Self {
         Self {
             observed: Observed::Unreported,
-            population: Population::Unestablished,
             completion: RunCompletion::Complete,
             advisory: true,
         }
-    }
-
-    /// Record an independently-known candidate population.
-    ///
-    /// This is what upgrades "I observed zero and cannot say why" from
-    /// [`MeasurementOutcome::Unmeasured`] to either [`MeasurementOutcome::EmptyPopulation`]
-    /// (an honest zero) or [`MeasurementOutcome::Contradicted`] (a provably
-    /// broken instrument). Supply it wherever it is cheaply available.
-    pub fn against_population(mut self, population: u64) -> Self {
-        self.population = Population::Known(population);
-        self
     }
 
     /// Record that the run producing this measurement did not finish.
@@ -187,8 +143,6 @@ impl Measurement {
     ///    a prefix and reading them as a total is #10644's defect.
     /// 3. **Unreported** before zero, because "nothing to read" and "read a
     ///    zero" are different states with different remedies.
-    /// 4. **Zero against a known population** before zero in general, because
-    ///    only the former is provable.
     pub fn assess(&self) -> MeasurementOutcome {
         if self.advisory {
             return MeasurementOutcome::Advisory;
@@ -203,18 +157,9 @@ impl Measurement {
             Observed::Units(units) => units,
         };
         if units > 0 {
-            // Observing more units than the recorded population is not a
-            // green-safety problem — the population is a lower bound supplied
-            // for the zero case — so it is deliberately not an error here.
             return MeasurementOutcome::Measured { units };
         }
-        match self.population {
-            Population::Known(0) => MeasurementOutcome::EmptyPopulation,
-            Population::Known(population) => MeasurementOutcome::Contradicted { population },
-            Population::Unestablished => {
-                MeasurementOutcome::Unmeasured(UnmeasuredReason::ZeroUnits)
-            }
-        }
+        MeasurementOutcome::Unmeasured(UnmeasuredReason::ZeroUnits)
     }
 }
 
@@ -236,16 +181,9 @@ pub enum UnmeasuredReason {
 pub enum MeasurementOutcome {
     /// Positive evidence: a run that finished observed at least one unit.
     Measured { units: u64 },
-    /// The instrument observed zero and an independent source confirms there
-    /// was nothing to observe. An honest zero, and a legitimate `pass`.
-    EmptyPopulation,
     /// No usable evidence, and no way to tell an honest zero from a broken
     /// instrument. `unknown` is the honest verdict; `pass` is forbidden.
     Unmeasured(UnmeasuredReason),
-    /// The instrument observed zero against a population independently known to
-    /// be non-empty. This is not `unknown` — the instrument is provably broken,
-    /// and a broken instrument is a hard error.
-    Contradicted { population: u64 },
     /// Advisory. Constrains nothing, in either direction.
     Advisory,
 }
@@ -256,16 +194,8 @@ impl MeasurementOutcome {
     pub fn permits_pass(&self) -> bool {
         matches!(
             self,
-            MeasurementOutcome::Measured { .. }
-                | MeasurementOutcome::EmptyPopulation
-                | MeasurementOutcome::Advisory
+            MeasurementOutcome::Measured { .. } | MeasurementOutcome::Advisory
         )
-    }
-
-    /// A broken instrument. Neither `pass` nor `unknown` is an honest answer, so
-    /// callers should surface this as an error rather than a verdict.
-    pub fn is_broken_instrument(&self) -> bool {
-        matches!(self, MeasurementOutcome::Contradicted { .. })
     }
 
     /// Constrain an intended verdict to one the measurement can actually
@@ -278,78 +208,13 @@ impl MeasurementOutcome {
     /// here for the same reason #10561 made it one for `EvidenceManifest`: a
     /// gate that could not measure should say so rather than guess in either
     /// direction.
-    ///
-    /// [`MeasurementOutcome::Contradicted`] is the one case that refuses
-    /// outright, because it is the one case where the instrument is *provably*
-    /// broken rather than merely silent.
-    pub fn constrain(&self, intended: Verdict) -> Result<Verdict, MeasurementRefusal> {
-        match self {
-            MeasurementOutcome::Contradicted { population } => Err(MeasurementRefusal {
-                population: *population,
-            }),
-            _ if self.permits_pass() => Ok(intended),
-            // Unmeasured. A gate may still fail for reasons it *did* establish
-            // (a non-zero exit, a parse error); only the green is withheld.
-            MeasurementOutcome::Unmeasured(_) => Ok(match intended {
-                Verdict::Pass => Verdict::Unknown,
-                other => other,
-            }),
-            // Unreachable: every remaining variant permits a pass.
-            _ => Ok(intended),
+    pub fn constrain(&self, intended: Verdict) -> Verdict {
+        match (self, intended) {
+            // A gate may still fail for reasons it *did* establish (a non-zero
+            // exit, a parse error); only the green is withheld.
+            (MeasurementOutcome::Unmeasured(_), Verdict::Pass) => Verdict::Unknown,
+            _ => intended,
         }
-    }
-
-    /// Operator-facing explanation of why a `pass` was withheld, or `None` when
-    /// nothing was withheld.
-    ///
-    /// Phrased as a statement about the *instrument*, not about the code under
-    /// test, so a reader is never misled into debugging their own change.
-    pub fn withheld_pass_reason(&self) -> Option<String> {
-        match self {
-            MeasurementOutcome::Measured { .. }
-            | MeasurementOutcome::EmptyPopulation
-            | MeasurementOutcome::Advisory => None,
-            MeasurementOutcome::Unmeasured(UnmeasuredReason::NoStructuredCounts) => Some(
-                "no structured counts were reported, so there is no evidence this gate measured \
-                 anything; reporting unknown rather than passed (#10685)"
-                    .to_string(),
-            ),
-            MeasurementOutcome::Unmeasured(UnmeasuredReason::ZeroUnits) => Some(
-                "zero units were measured and nothing independently confirms there were none to \
-                 measure; reporting unknown rather than passed (#10685)"
-                    .to_string(),
-            ),
-            MeasurementOutcome::Unmeasured(UnmeasuredReason::RunIncomplete(reason)) => {
-                Some(format!(
-                    "the run {}, so its counts are a prefix rather than a total; reporting unknown \
-                     rather than passed (#10685)",
-                    reason.label()
-                ))
-            }
-            MeasurementOutcome::Contradicted { population } => Some(format!(
-                "measured 0 of {population} candidate unit(s): the instrument is broken, not the \
-                 subject. This is a hard error, not an unknown (#10685)"
-            )),
-        }
-    }
-}
-
-/// Returned when a measurement is provably broken and no verdict may be
-/// rendered from it at all.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MeasurementRefusal {
-    /// The independently-known population the instrument observed zero of.
-    pub population: u64,
-}
-
-impl std::fmt::Display for MeasurementRefusal {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "measured 0 of {} candidate unit(s): a gate that scanned nothing has not passed, it \
-             has not run (#10685)",
-            self.population
-        )
     }
 }
 
@@ -388,16 +253,10 @@ impl ComparedMeasurement {
 
     /// The weaker of the two sides' outcomes.
     ///
-    /// Severity order, worst first: `Contradicted`, `Unmeasured`,
-    /// `EmptyPopulation`/`Measured`, `Advisory`.
+    /// Severity order, worst first: `Unmeasured`, `Measured`, `Advisory`.
     pub fn assess(&self) -> MeasurementOutcome {
         let current = self.current.assess();
         let baseline = self.baseline.assess();
-        for outcome in [current, baseline] {
-            if outcome.is_broken_instrument() {
-                return outcome;
-            }
-        }
         for outcome in [current, baseline] {
             if matches!(outcome, MeasurementOutcome::Unmeasured(_)) {
                 return outcome;
@@ -437,27 +296,6 @@ mod tests {
     }
 
     #[test]
-    fn zero_units_against_a_non_empty_population_is_a_hard_error() {
-        let outcome = Measurement::units(0).against_population(1817).assess();
-        assert_eq!(
-            outcome,
-            MeasurementOutcome::Contradicted { population: 1817 }
-        );
-        assert!(!outcome.permits_pass());
-        assert!(outcome.is_broken_instrument());
-        // #10557: `files_scanned: 0, files_skipped: 1817` rendered green; the
-        // withheld pass must point at the instrument, not at the tree.
-        assert!(outcome
-            .withheld_pass_reason()
-            .expect("a withheld pass must be explained")
-            .contains("instrument is broken"));
-        assert!(outcome.constrain(Verdict::Pass).is_err());
-        // Even an intended *failure* is refused: nothing this instrument says
-        // is trustworthy.
-        assert!(outcome.constrain(Verdict::Fail).is_err());
-    }
-
-    #[test]
     fn an_incomplete_run_is_never_a_pass_however_healthy_its_partial_counts() {
         for reason in [
             IncompleteReason::TimedOut,
@@ -478,20 +316,10 @@ mod tests {
         let killed = Measurement::unreported()
             .incomplete(IncompleteReason::TimedOut)
             .assess();
-        assert_eq!(killed.constrain(Verdict::Pass), Ok(Verdict::Unknown));
+        assert_eq!(killed.constrain(Verdict::Pass), Verdict::Unknown);
     }
 
     // ── The distinctions the invariant depends on ──
-
-    #[test]
-    fn an_independently_confirmed_empty_population_is_an_honest_zero() {
-        let outcome = Measurement::units(0).against_population(0).assess();
-        assert_eq!(outcome, MeasurementOutcome::EmptyPopulation);
-        assert!(
-            outcome.permits_pass(),
-            "a docs-only checkout with no source files has genuinely nothing to audit"
-        );
-    }
 
     #[test]
     fn no_counts_at_all_is_distinct_from_a_counted_zero() {
@@ -503,20 +331,15 @@ mod tests {
             Measurement::units(0).assess(),
             MeasurementOutcome::Unmeasured(UnmeasuredReason::ZeroUnits)
         );
-        assert_ne!(
-            Measurement::unreported().assess().withheld_pass_reason(),
-            Measurement::units(0).assess().withheld_pass_reason(),
-            "the two states have different remedies and must read differently"
-        );
     }
 
     #[test]
     fn unknown_is_the_downgrade_not_fail() {
         let outcome = Measurement::units(0).assess();
-        assert_eq!(outcome.constrain(Verdict::Pass), Ok(Verdict::Unknown));
+        assert_eq!(outcome.constrain(Verdict::Pass), Verdict::Unknown);
         // A gate that established a failure by other means keeps it.
-        assert_eq!(outcome.constrain(Verdict::Fail), Ok(Verdict::Fail));
-        assert_eq!(outcome.constrain(Verdict::Unknown), Ok(Verdict::Unknown));
+        assert_eq!(outcome.constrain(Verdict::Fail), Verdict::Fail);
+        assert_eq!(outcome.constrain(Verdict::Unknown), Verdict::Unknown);
     }
 
     #[test]
@@ -524,9 +347,8 @@ mod tests {
         let outcome = Measurement::units(1819).assess();
         assert_eq!(outcome, MeasurementOutcome::Measured { units: 1819 });
         for intended in [Verdict::Pass, Verdict::Unknown, Verdict::Fail] {
-            assert_eq!(outcome.constrain(intended), Ok(intended));
+            assert_eq!(outcome.constrain(intended), intended);
         }
-        assert!(outcome.withheld_pass_reason().is_none());
     }
 
     // ── Advisory measurements move verdicts in neither direction ──
@@ -541,11 +363,10 @@ mod tests {
         ] {
             let outcome = measurement.assess();
             assert_eq!(outcome, MeasurementOutcome::Advisory);
-            assert!(outcome.withheld_pass_reason().is_none());
             for intended in [Verdict::Pass, Verdict::Unknown, Verdict::Fail] {
                 assert_eq!(
                     outcome.constrain(intended),
-                    Ok(intended),
+                    intended,
                     "an advisory instrument must not move a verdict in either direction"
                 );
             }
@@ -559,31 +380,12 @@ mod tests {
         assert_eq!(compared.assess(), MeasurementOutcome::Measured { units: 3 });
     }
 
-    // ── Branch ordering ──
-
-    #[test]
-    fn incompleteness_outranks_a_contradicted_population() {
-        // A killed run that reports zero against 1817 files is *incomplete*,
-        // not a proven-broken instrument: it never got to look.
-        let outcome = Measurement::units(0)
-            .against_population(1817)
-            .incomplete(IncompleteReason::TimedOut)
-            .assess();
-        assert_eq!(
-            outcome,
-            MeasurementOutcome::Unmeasured(UnmeasuredReason::RunIncomplete(
-                IncompleteReason::TimedOut
-            ))
-        );
-        assert!(!outcome.is_broken_instrument());
-    }
-
     #[test]
     fn a_comparison_reports_the_worst_side_not_the_first() {
-        let compared = ComparedMeasurement::new(
-            Measurement::unreported(),
-            Measurement::units(0).against_population(12),
+        let compared = ComparedMeasurement::new(Measurement::units(3), Measurement::units(0));
+        assert_eq!(
+            compared.assess(),
+            MeasurementOutcome::Unmeasured(UnmeasuredReason::ZeroUnits)
         );
-        assert!(compared.assess().is_broken_instrument());
     }
 }

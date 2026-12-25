@@ -500,12 +500,6 @@ impl ObservationStore {
         Ok(store)
     }
 
-    /// Open the scheduler's scan connection. It is read-only and performs no
-    /// migrations, journal maintenance, or artifact-publication recovery.
-    pub fn open_scheduler_reader() -> Result<Self> {
-        Self::open_readonly()
-    }
-
     /// Scheduler scan connection against injected roots. See
     /// [`ObservationStore::open_initialized_in_roots`] for the rooting contract.
     pub fn open_scheduler_reader_in_roots(roots: &PathRoots) -> Result<Self> {

@@ -97,7 +97,11 @@ fn sealed_gate_resources_round_trip_without_snapshot_filtering() {
         std::os::unix::fs::symlink(target, source.join("node_modules/.bin/tool")).unwrap();
 
         let resources = resource_package(controller.path());
-        let (mut sealed, expected) = placement::seal_extension_resources(
+        let placement::SealedExtensionResources {
+            inputs: mut sealed,
+            provenance: expected,
+            ..
+        } = placement::seal_extension_resources_with_features(
             &resources,
             &[AgentTaskGateExtensionInput {
                 id: "fixture".into(),
@@ -121,9 +125,12 @@ fn sealed_gate_resources_round_trip_without_snapshot_filtering() {
                 .unwrap(),
         );
         sealed[0].source = received.display().to_string();
-        let (_, actual) =
-            placement::seal_extension_resources(&controller.path().join("resealed"), &sealed)
-                .unwrap();
+        let actual = placement::seal_extension_resources_with_features(
+            &controller.path().join("resealed"),
+            &sealed,
+        )
+        .unwrap()
+        .provenance;
         placement::verify_extension_resource_closure(&expected, &actual).unwrap();
         assert_eq!(
             fs::read_link(received.join("node_modules/.bin/tool")).unwrap(),
@@ -134,9 +141,13 @@ fn sealed_gate_resources_round_trip_without_snapshot_filtering() {
         fs::remove_file(received.join("vendor/x/cacert.pem")).unwrap();
         fs::write(received.join(".env.example"), "changed").unwrap();
         let reseal_error = || {
-            placement::seal_extension_resources(&controller.path().join("drifted"), &sealed)
-                .unwrap_err()
-                .message
+            placement::seal_extension_resources_with_features(
+                &controller.path().join("drifted"),
+                &sealed,
+            )
+            .err()
+            .unwrap()
+            .message
         };
         assert!(reseal_error().contains("changed package path 'fixture/.env.example'"));
         fs::write(received.join(".env.example"), "SETTING=example\n").unwrap();

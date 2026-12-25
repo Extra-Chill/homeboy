@@ -1900,7 +1900,8 @@ fn sparse_aggregate_only_remote_dispatch_failure_adds_remote_evidence_refs() {
 
         let loaded = reconcile_status("local-sparse-run").expect("status loaded");
         let artifacts = artifacts("local-sparse-run").expect("artifacts loaded");
-        let raw_aggregate = aggregate_source_in_store(&test_lifecycle_store(), "local-sparse-run")
+        let raw_aggregate = test_lifecycle_store()
+            .aggregate_source("local-sparse-run")
             .expect("aggregate source");
 
         assert_eq!(loaded.tasks[0].task_id, "cook-conductor");
@@ -2221,9 +2222,13 @@ fn controller_local_status_answers_without_any_runner_interaction() {
         let record = submit_plan(&test_plan(), Some("controller-local-status")).expect("submit");
         mark_running(&record.run_id).expect("mark running");
 
-        let outcome =
-            reconcile_status_with_options(&record.run_id, AgentTaskStatusOptions::default())
-                .expect("controller-local status resolves");
+        let outcome = reconcile_status_in_store(
+            &test_lifecycle_store(),
+            &record.run_id,
+            AgentTaskStatusOptions::default(),
+            false,
+        )
+        .expect("controller-local status resolves");
 
         // The whole point of #10418: a known controller-local run must be
         // answerable while the Lab is wedged, so the read must not reach the
@@ -2272,7 +2277,9 @@ fn runner_backed_status_probes_unless_the_caller_opts_out() {
             })
             .expect("detached handoff recorded");
             interactions.store(0, std::sync::atomic::Ordering::SeqCst);
-            let outcome = reconcile_status_with_options(&run_id, options).expect("status resolves");
+            let outcome =
+                reconcile_status_in_store(&test_lifecycle_store(), &run_id, options, false)
+                    .expect("status resolves");
             let probed = expected_skip.is_none();
             assert_eq!(
                 interactions.load(std::sync::atomic::Ordering::SeqCst) > 0,

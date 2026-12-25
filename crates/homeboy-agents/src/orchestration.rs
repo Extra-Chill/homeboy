@@ -10234,9 +10234,10 @@ mod tests {
             // Record writes store no eligibility; plant a stale copy to prove
             // admission derives eligibility from the live record instead.
             let mut report: ControlPlaneActionEligibilityReport =
-                crate::agent_task_lifecycle::lifecycle_action_eligibility(
+                crate::agent_task_lifecycle::lifecycle_action_eligibility_fenced(
                     &record(AGENT_TASK_RUN),
                     None,
+                    false,
                 );
             for entry in &mut report.actions {
                 if entry.action == ControlPlaneAction::Recover {

@@ -46,7 +46,7 @@ fn lab_bundle_run_id_conflicts_are_remapped_idempotently() {
             })
             .expect("span");
         store
-            .record_finding(&NewFindingRecord {
+            .record_findings(&[NewFindingRecord {
                 run_id: run.id.clone(),
                 tool: "test".to_string(),
                 rule: Some("assertion".to_string()),
@@ -57,7 +57,7 @@ fn lab_bundle_run_id_conflicts_are_remapped_idempotently() {
                 message: "assertion failed".to_string(),
                 fixable: None,
                 metadata_json: serde_json::json!({ "record_kind": "failure" }),
-            })
+            }])
             .expect("finding");
 
         let bundle = home.path().join("lab-conflict-bundle");

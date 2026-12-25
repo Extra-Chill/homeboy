@@ -600,7 +600,7 @@ fn unstamped_active_job_fails_on_restart() {
         .reconcile_dead_generation_jobs("lease-live")
         .expect("reconcile dead generations");
 
-    assert_eq!(diagnostics.terminalized_count(), 1);
+    assert_eq!(diagnostics.matching_job_ids.len(), 1);
     assert_eq!(
         store.get(legacy_job.id).expect("legacy job").status,
         JobStatus::Failed
@@ -642,7 +642,7 @@ fn missing_child_identity_is_a_durable_restart_failure() {
         .reconcile_dead_generation_jobs("lease-live")
         .expect("reconcile dead generations");
 
-    assert_eq!(diagnostics.terminalized_count(), 1);
+    assert_eq!(diagnostics.matching_job_ids.len(), 1);
     let reopened = JobStore::open_without_reconciliation(&path).unwrap();
     let failed = reopened.get(job.id).unwrap();
     assert_eq!(failed.status, JobStatus::Failed);

@@ -119,12 +119,13 @@ fn terminal_transition_settles_cook_observations_and_span() {
                     .unwrap();
                 }
             }
-            agent_task_lifecycle::record_cook_terminal_result_in_store(
+            agent_task_lifecycle::record_cook_terminal_result_with_reason_in_store(
                 &store,
                 &attempt,
                 homeboy_core::cook_status::CookStatus::from_status(status)
                     .unwrap_or(homeboy_core::cook_status::CookStatus::ReviewReady),
                 i32::from(!success),
+                None,
             )
             .unwrap();
             let observation = store.open_observation_initialized().unwrap();
