@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.567.3] - 2026-12-25
+
+### Changed
+- delete refusals no stored run can trigger
+
+### Fixed
+- retry a tagged release that never got a build runner
+
 ## [0.567.2] - 2026-12-25
 
 ### Changed
