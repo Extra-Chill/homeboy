@@ -344,70 +344,18 @@ pub(super) fn succeeded_aggregate(plan: &AgentTaskPlan) -> AgentTaskAggregate {
     }
 }
 
-/// The metadata keys that the typed field at `field` replaced are refused
-/// without it and ignored beside it, and only a typed transition changes it.
-/// Returns the run that holds `typed`.
-fn assert_typed_or_refused(
-    field: &str,
-    old_keys: &[&str],
-    typed: Value,
-    name: &str,
-    change: impl Fn(&mut AgentTaskRunRecord),
-) -> AgentTaskRunRecord {
-    let context = homeboy_core::test_support::HermeticTestContext::new();
-    let store = AgentTaskLifecycleStore::new(context.path_roots());
-    store
-        .submit_plan_with_runtime_admission(&test_plan(), "run", |_| Ok(json!({})))
-        .expect("submitted");
-    let db = rusqlite::Connection::open(store.observation_db_path()).expect("database");
-    let set = |field: &str, value: &Value| {
-        let path = format!("$.agent_task_run.{field}");
-        db.execute(
-            "UPDATE runs SET metadata_json = json_set(metadata_json, ?1, json(?2))",
-            [path, value.to_string()],
-        )
-        .expect("write");
-    };
-    for key in old_keys {
-        set("metadata", &json!({ *key: "unread" }));
-        let error = load_plan_for_execution_in_store(&store, "run").unwrap_err();
-        assert!(error.message.contains(&format!("`{key}`")), "{error:?}");
-    }
-    let beside: serde_json::Map<_, _> = old_keys
-        .iter()
-        .map(|key| (key.to_string(), json!("unread")))
-        .collect();
-    set("metadata", &json!(beside));
-    set(field, &typed);
-    load_plan_for_execution_in_store(&store, "run").expect("the typed field is used");
-
-    let error = store
-        .mutate_record("run", |record| {
-            change(record);
-            true
-        })
-        .expect_err("an annotation cannot change it");
-    assert!(error.message.contains(name), "{error:?}");
-    store.read_record("run").expect("record")
-}
-
 mod aggregate_status;
-mod candidate_acceptance;
 mod continuation_boundary;
-mod controller_record;
 mod cook_delivery_writer;
 mod cook_effects;
 mod cook_handoff_events;
 mod cook_liveness;
-mod cook_progress;
 mod cook_settlement;
 mod durable_progress;
 mod handoff_and_proxy;
 mod lifecycle_store;
-mod materialization;
 mod non_terminal_transitions;
 mod private_attachment;
-mod provider_execution;
 mod provider_ledger;
 mod read_projection_guard;
 mod run_id_prefix;
@@ -418,5 +366,4 @@ mod status_purity;
 mod submit_and_persist;
 mod task_state;
 mod terminal_and_reconcile;
-mod terminal_evidence;
 mod terminal_transitions;

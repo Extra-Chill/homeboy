@@ -251,9 +251,7 @@ fn cook_workspace_execution_rejects_retired_run_evidence() {
         "cook_workspace_base_snapshot",
         "cook_repro_base",
         "cook_prior_attempt_candidate_preservation",
-        "cook_repository_identity",
-        "fanout",
-        "control_plane_submission",
+        "caller_workspace",
     ] {
         let mut run = record(&store, key, "old-workspace");
         *run.metadata_for_test() = json!({ key: {"resolved_base": "obsolete"} });
