@@ -32,6 +32,8 @@ pub fn register_runner_exec_recovery_provider() {
 
 /// Read a job's result, or `None` while it has not ended.
 fn read_terminal_job(runner_id: &str, job_id: &str) -> Result<Option<RunnerJobLogSnapshot>> {
+    // A runner that is no longer registered fails here as `RunnerNotFound`.
+    crate::load(runner_id)?;
     let deadline = Instant::now() + READ_DEADLINE;
     let session = crate::persisted_status_until(runner_id, deadline)?
         .session
@@ -85,7 +87,11 @@ fn finish_interrupted_exec(
     let snapshot = match read(runner_id, job_id) {
         Ok(None) => return Ok(()),
         Ok(Some(snapshot)) => Ok(snapshot),
-        Err(error) if error.details["http_status"] == 404 => Err(error),
+        // The job, or its whole runner, is gone. No later read can succeed.
+        Err(error) if error.code == homeboy_core::ErrorCode::RunnerNotFound => {
+            Err("runner_no_longer_registered")
+        }
+        Err(error) if error.details["http_status"] == 404 => Err("daemon_evicted_job"),
         Err(error) => return Err(error),
     };
 
@@ -106,13 +112,7 @@ fn finish_interrupted_exec(
         let run = store.get_run(&run.id)?.unwrap_or_else(|| run.clone());
         let snapshot = match snapshot {
             Ok(snapshot) => snapshot,
-            Err(error) => {
-                return if record_evicted_evidence_loss(&store, &run, &token, job_id)? {
-                    Ok(())
-                } else {
-                    Err(error)
-                };
-            }
+            Err(reason) => return record_evidence_loss(&store, &run, &token, job_id, reason),
         };
         let mut output = recovered_output(&run, &snapshot, runner_id, cwd);
         let exit_code = output.exit_code;
@@ -192,40 +192,23 @@ fn recovered_output(
     }
 }
 
-/// A definite 404 means the runner no longer has the job. When its result was
-/// already seen, or outputs were declared, that evidence is lost for good.
-fn record_evicted_evidence_loss(
+/// Settle a run whose result can never be read again as failed.
+fn record_evidence_loss(
     store: &ObservationStore,
     run: &RunRecord,
     token: &str,
     runner_job_id: &str,
-) -> Result<bool> {
-    let checkpointed = run
-        .metadata_json
-        .pointer("/runner_terminal_projection/state")
-        .and_then(Value::as_str)
-        == Some("terminal_checkpointed");
-    let has_declarations = run
-        .metadata_json
-        .get("runner_exec_artifact_declarations")
-        .and_then(Value::as_object)
-        .is_some_and(|declarations| {
-            declarations
-                .values()
-                .any(|value| value.as_array().is_some_and(|values| !values.is_empty()))
-        });
-    if !checkpointed && !has_declarations {
-        return Ok(false);
-    }
+    reason: &str,
+) -> Result<()> {
     let mut metadata = run.metadata_json.clone();
     metadata["runner_terminal_projection"] = json!({
         "state": "unrecoverable_evidence_loss",
-        "classification": if checkpointed { "daemon_evicted_missing_declared_artifacts" } else { "daemon_evicted_before_terminal_projection" },
+        "classification": reason,
         "runner_id": run.metadata_json["runner_id"],
         "runner_job_id": run.metadata_json["runner_job_id"],
     });
     store.fail_running_runner_exec_recovery_source(&run.id, token, runner_job_id, metadata)?;
-    Ok(true)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -422,7 +405,7 @@ mod tests {
     }
 
     #[test]
-    fn an_evicted_job_settles_only_its_own_lost_evidence() {
+    fn an_evicted_job_settles_unless_its_result_was_already_recorded() {
         with_isolated_home(|home| {
             let cwd = workspace(home.path());
             exec("declared", &job_id(0), &cwd, &["report.txt"]);
@@ -442,16 +425,40 @@ mod tests {
                 }
                 Err(read_error(json!({"http_status": 404})))
             })
-            .expect_err("no declared evidence was lost, so the 404 is reported");
+            .expect("a job that is gone is settled, not retried");
             assert_eq!(read.borrow().len(), 3);
-            let declared = run("declared");
-            assert_eq!(declared.status, RunStatus::Fail.as_str());
-            assert_eq!(
-                declared.metadata_json["runner_terminal_projection"]["classification"],
-                "daemon_evicted_before_terminal_projection"
-            );
+            for run_id in ["declared", "undeclared"] {
+                let lost = run(run_id);
+                assert_eq!(lost.status, RunStatus::Fail.as_str());
+                assert_eq!(
+                    lost.metadata_json["runner_terminal_projection"]["classification"],
+                    "daemon_evicted_job"
+                );
+            }
             assert_eq!(run("settled").status, RunStatus::Pass.as_str());
-            assert_eq!(run("undeclared").status, RunStatus::Running.as_str());
+        });
+    }
+
+    /// Without this a removed runner's runs would be retried forever and keep
+    /// an on-demand daemon alive. A registered runner may still come back.
+    #[test]
+    fn a_removed_runner_settles_its_runs_and_a_disconnected_one_does_not() {
+        with_isolated_home(|home| {
+            let cwd = workspace(home.path());
+            exec("waiting", &job_id(0), &cwd, &[]);
+            orphan("waiting");
+            finish_interrupted_with(KEEP_RUNNING, &read_terminal_job)
+                .expect_err("a registered runner without a session is retried");
+            assert_eq!(run("waiting").status, RunStatus::Running.as_str());
+
+            crate::delete_safe("lab").expect("remove runner");
+            finish_interrupted_with(KEEP_RUNNING, &read_terminal_job).expect("settled");
+            let lost = run("waiting");
+            assert_eq!(lost.status, RunStatus::Fail.as_str());
+            assert_eq!(
+                lost.metadata_json["runner_terminal_projection"]["classification"],
+                "runner_no_longer_registered"
+            );
         });
     }
 
@@ -465,7 +472,8 @@ mod tests {
                 .claim_running_runner_exec_recovery_source("raced", "pass", "token", &job_id(0))
                 .unwrap());
             store().finish_run("raced", RunStatus::Pass, None).unwrap();
-            record_evicted_evidence_loss(&store(), &stale, "token", &job_id(0)).unwrap();
+            record_evidence_loss(&store(), &stale, "token", &job_id(0), "daemon_evicted_job")
+                .unwrap();
             assert_eq!(run("raced").status, RunStatus::Pass.as_str());
         });
     }
