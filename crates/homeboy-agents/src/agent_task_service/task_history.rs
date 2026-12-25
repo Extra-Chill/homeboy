@@ -3,15 +3,17 @@
 
 use super::super::task_cook_reservation::{self, TaskCookReservation, TaskCookReservationLock};
 use super::{
-    decode_page_cursor, discovery_identity, discovery_task_source, encode_page_cursor,
-    is_fixture_runner_record, AgentTaskDiscoveryPageScope, AgentTaskDiscoverySearchStatus,
-    FILTERED_DISCOVERY_PHYSICAL_LIMIT, MAX_AGENT_TASK_DISCOVERY_PAGE_LIMIT,
+    decode_page_cursor, encode_page_cursor, identity_with_plan, indexed_attempt,
+    AgentTaskDiscoveryPageScope, AgentTaskDiscoverySearchStatus, FILTERED_DISCOVERY_PHYSICAL_LIMIT,
+    MAX_AGENT_TASK_DISCOVERY_PAGE_LIMIT,
 };
+use crate::agent_task::AgentTaskRequest;
 use crate::agent_task_lifecycle::{
-    AgentTaskLifecycleStore, AgentTaskRunRecord, CookTerminalOutcome, TaskCookSlice,
+    self, AgentTaskLifecycleStore, AgentTaskRunRecord, CookTerminalOutcome, TaskCookSlice,
 };
+use crate::agent_task_scheduler::AgentTaskPlan;
 use crate::agent_task_service::CookRecipeStore;
-use homeboy_core::observation::RunCursor;
+use homeboy_core::observation::{ObservationStore, RunCursor};
 use homeboy_core::{Error, Result};
 use serde_json::Value;
 
@@ -99,38 +101,41 @@ pub fn task_history(options: AgentTaskHistoryOptions) -> Result<AgentTaskHistory
         .map(|cursor| decode_page_cursor(cursor, &scope))
         .transpose()?;
     let limit = options.limit.clamp(1, MAX_AGENT_TASK_DISCOVERY_PAGE_LIMIT);
-    let recipes = CookRecipeStore::from_current_data_root()?;
+    let reader = HistoryReader::from_environment()?;
     let mut entries = Vec::new();
     // A Cook admitted for this task that has not written its lifecycle record
     // yet is the newest attempt; a duplicate launch follows it (#20791).
     if after.is_none() {
-        let lifecycle = AgentTaskLifecycleStore::from_environment()?;
         let key = pr_url_path(&task_url).to_ascii_lowercase();
-        for (reservation, state) in task_cook_reservation::unrecorded_task_cooks(&lifecycle, &key)?
+        for (reservation, state) in
+            task_cook_reservation::unrecorded_task_cooks(&reader.lifecycle, &key)?
         {
             entries.push(unrecorded_history_entry(reservation, state));
         }
         entries.truncate(limit);
     }
     let mut boundary = None;
-    let has_more = walk_history(after, |record, cursor| {
-        let source = history_task_url(&record, &recipes);
-        let is_match = matches_task_url(source.as_deref(), &task_url)
+    let has_more = reader.walk(after, |record, cursor| {
+        let admitted = reader.admitted_for(&record, |url| matches_task_url(Some(url), &task_url));
+        let is_match = admitted.is_some()
             || matches_task_url(published_pr_url(&record).as_deref(), &task_url)
             || (is_github_pull_request_url(&task_url)
                 && is_detached_root(&record)
                 && matches_task_url(
-                    published_pr_url(&discovery_task_source(&record)).as_deref(),
+                    indexed_attempt(&reader.observations, &record)
+                        .and_then(|attempt| published_pr_url(&attempt))
+                        .as_deref(),
                     &task_url,
                 ));
-        if !is_match || is_fixture_runner_record(&record) {
+        if !is_match || reader.is_fixture(&record) {
             return false;
         }
         // Probe one extra match so the last page never promises an empty page.
         if entries.len() == limit {
             return true;
         }
-        entries.push(history_entry(record, source));
+        let source = admitted.or_else(|| reader.task_url(&record));
+        entries.push(reader.entry(record, source));
         boundary = Some(cursor);
         false
     })?;
@@ -200,9 +205,10 @@ fn unrecorded_history_entry(
 /// Work that merely targets the PR does not qualify.
 pub fn resolve_published_cook_id(pr_url: &str) -> Result<Option<String>> {
     let mut cook = None;
-    walk_history(None, |record, _| {
+    let reader = HistoryReader::from_environment()?;
+    reader.walk(None, |record, _| {
         if matches_task_url(published_pr_url(&record).as_deref(), pr_url)
-            && !is_fixture_runner_record(&record)
+            && !reader.is_fixture(&record)
         {
             cook = Some(cook_id(&record).to_owned());
             return true;
@@ -466,7 +472,7 @@ fn in_flight_task_cooks(
     request: &TaskCookAdmission<'_>,
 ) -> Result<Vec<InFlightTaskCook>> {
     let query = request.task_url.trim();
-    let recipes = CookRecipeStore::from_current_data_root()?;
+    let reader = HistoryReader::from_environment()?;
     let mut seen = std::collections::BTreeSet::new();
     let mut found = Vec::new();
     for reservation in reservations {
@@ -492,17 +498,19 @@ fn in_flight_task_cooks(
             },
         });
     }
-    walk_history(None, |record, _| {
+    reader.walk(None, |record, _| {
         let cook = cook_id(&record).to_owned();
         if request.own_cook_id == Some(cook.as_str())
             || seen.contains(&cook)
-            || is_fixture_runner_record(&record)
-            || !same_task_url(history_task_url(&record, &recipes).as_deref(), query)
+            || reader
+                .admitted_for(&record, |url| same_task_url(url, query))
+                .is_none()
+            || reader.is_fixture(&record)
         {
             return false;
         }
         seen.insert(cook.clone());
-        let slice = slice_identity(&recipes, lifecycle, &cook);
+        let slice = slice_identity(&reader.recipes, lifecycle, &cook);
         if distinct_slice(slice.head.as_deref(), request.head) {
             return false;
         }
@@ -616,8 +624,8 @@ fn concurrent_task_cook_error(task_url: &str, mut existing: Value, differs: &str
 
 /// Task URLs name the same task when their paths match, ignoring query,
 /// fragment, trailing slash and case.
-fn same_task_url(recorded: Option<&str>, query: &str) -> bool {
-    recorded.is_some_and(|recorded| pr_url_path(recorded).eq_ignore_ascii_case(pr_url_path(query)))
+fn same_task_url(recorded: &str, query: &str) -> bool {
+    pr_url_path(recorded).eq_ignore_ascii_case(pr_url_path(query))
 }
 
 pub fn is_github_pull_request_url(url: &str) -> bool {
@@ -642,25 +650,209 @@ fn pr_url_path(url: &str) -> &str {
         .trim_end_matches('/')
 }
 
-/// Walk physical pages in newest-first order with bounded memory. The visit
-/// closure stops the walk at the first match or once a logical page is full.
-fn walk_history(
-    mut after: Option<RunCursor>,
-    mut visit: impl FnMut(AgentTaskRunRecord, RunCursor) -> bool,
-) -> Result<bool> {
-    let store = AgentTaskLifecycleStore::from_environment()?;
-    loop {
-        let (rows, _, truncated, next) =
-            store.read_record_keyset_page(after, FILTERED_DISCOVERY_PHYSICAL_LIMIT)?;
-        for row in rows {
-            if visit(row.record, row.cursor) {
-                return Ok(true);
+/// The durable stores one history walk reads. The observation store is opened
+/// once for the whole walk, not per record (#21262).
+struct HistoryReader {
+    lifecycle: AgentTaskLifecycleStore,
+    observations: ObservationStore,
+    recipes: CookRecipeStore,
+}
+
+impl HistoryReader {
+    fn from_environment() -> Result<Self> {
+        let lifecycle = AgentTaskLifecycleStore::from_environment()?;
+        Ok(Self {
+            observations: lifecycle.open_observation_readonly()?,
+            recipes: CookRecipeStore::for_lifecycle_store(&lifecycle),
+            lifecycle,
+        })
+    }
+
+    /// Walk physical pages in newest-first order with bounded memory. The visit
+    /// closure stops the walk at the first match or once a logical page is full.
+    fn walk(
+        &self,
+        mut after: Option<RunCursor>,
+        mut visit: impl FnMut(AgentTaskRunRecord, RunCursor) -> bool,
+    ) -> Result<bool> {
+        loop {
+            let (rows, _, truncated, next) =
+                agent_task_lifecycle::record_keyset_page_from_observations(
+                    &self.observations,
+                    after,
+                    FILTERED_DISCOVERY_PHYSICAL_LIMIT,
+                    false,
+                )?;
+            for row in rows {
+                if visit(row.record, row.cursor) {
+                    return Ok(true);
+                }
             }
+            if !truncated {
+                return Ok(false);
+            }
+            after = next;
         }
-        if !truncated {
-            return Ok(false);
+    }
+
+    /// The task URL `record` was admitted for, when `matches` accepts it.
+    ///
+    /// The URL the row recorded at submission only rules a run out. A run it
+    /// does not rule out, or a row that recorded none, is answered by
+    /// [`Self::task_url`].
+    fn admitted_for(
+        &self,
+        record: &AgentTaskRunRecord,
+        matches: impl Fn(&str) -> bool,
+    ) -> Option<String> {
+        let current = agent_task_lifecycle::resolve_run_id_in_observations(
+            &self.observations,
+            &record.run_id,
+        );
+        let recorded = match current {
+            Ok(run_id) if run_id == record.run_id => {
+                record.submitted_task_url().map(str::to_string)
+            }
+            Ok(run_id) => self
+                .observations
+                .agent_task_submitted_task_url(&run_id)
+                .unwrap_or_default(),
+            Err(_) => None,
+        };
+        if recorded.is_some_and(|url| !matches(&url)) {
+            return None;
         }
-        after = next;
+        self.task_url(record).filter(|url| matches(url))
+    }
+
+    /// The controller plan of the run `record` stands for.
+    fn plan(&self, record: &AgentTaskRunRecord) -> Option<AgentTaskPlan> {
+        agent_task_lifecycle::resolve_run_id_in_observations(&self.observations, &record.run_id)
+            .and_then(|run_id| self.lifecycle.read_controller_plan(&run_id))
+            .ok()
+    }
+
+    fn is_fixture(&self, record: &AgentTaskRunRecord) -> bool {
+        self.plan(record)
+            .and_then(|plan| agent_task_lifecycle::fixture_runner_provenance(record, &plan))
+            .is_some()
+    }
+
+    fn task_url(&self, record: &AgentTaskRunRecord) -> Option<String> {
+        let planned = |record: &AgentTaskRunRecord| {
+            identity_with_plan(record, self.plan(record).as_ref()).task_url
+        };
+        planned(record).or_else(|| {
+            if let Some(slice) = handoff_slice(record) {
+                return Some(slice.task_url);
+            }
+            // A detached Cook's own plan is a placeholder with no tasks. Follow
+            // its indexed attempt for older Cooks without a retained recipe.
+            if is_detached_root(record) {
+                let attempt = indexed_attempt(&self.observations, record);
+                if let Some(source) = attempt.as_ref().and_then(planned) {
+                    return Some(source);
+                }
+            }
+            let recipe = self.recipes.load_recipe(cook_id(record)).ok()?;
+            recipe
+                .attempts
+                .first()
+                .and_then(|attempt| attempt.plan.tasks.first())
+                .and_then(AgentTaskRequest::task_url)
+                .map(str::to_string)
+                .or_else(|| recipe.source_refs.first().cloned())
+        })
+    }
+
+    /// Project one durable record using its current execution and delivery facts.
+    fn entry(&self, record: AgentTaskRunRecord, task_url: Option<String>) -> AgentTaskHistoryEntry {
+        let attempt = indexed_attempt(&self.observations, &record);
+        let projected = attempt.as_ref().unwrap_or(&record);
+        let state = projected.state();
+        // A Cook mission record can stay non-terminal while its projected attempt
+        // is terminal, so the projection answers when the record does not.
+        let terminal = record
+            .terminal_outcome()
+            .or_else(|| projected.terminal_outcome());
+        let outcome = terminal
+            .as_ref()
+            .and_then(|outcome| serde_json::to_value(outcome).ok())
+            .and_then(|outcome| outcome["kind"].as_str().map(str::to_string))
+            .or_else(|| {
+                serde_json::to_value(state)
+                    .ok()?
+                    .as_str()
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        let failure_class = match &terminal {
+            Some(CookTerminalOutcome::Infrastructure { error_code }) => Some(error_code.clone()),
+            Some(CookTerminalOutcome::GateRefused { .. })
+            | Some(CookTerminalOutcome::Published {
+                refused_gate: Some(_),
+                ..
+            }) => Some("gate_refused".to_string()),
+            Some(CookTerminalOutcome::AgentDeclined) => Some("agent_declined".to_string()),
+            _ => None,
+        };
+        let delivery = record.cook_delivery().delivery();
+        let failure_message = delivery
+            .as_ref()
+            .and_then(|delivery| Some(delivery.blocker.as_ref()?.message.clone()))
+            .or_else(|| {
+                record
+                    .controller_failure()
+                    .map(|failure| failure.message.as_str())
+                    .or_else(|| record.runner_phase().failure()["message"].as_str())
+                    .map(str::to_string)
+            });
+        let pr_url = published_pr_url(&record).or_else(|| published_pr_url(projected));
+        let candidate_head_sha = record
+            .candidate()
+            .map(|candidate| candidate.candidate_sha.clone())
+            .or_else(|| {
+                let delivery = delivery.as_ref()?;
+                delivery
+                    .candidate
+                    .as_ref()
+                    .and_then(|candidate| Some(candidate.candidate.as_ref()?.candidate_sha.clone()))
+                    .or_else(|| delivery.publication.as_ref()?.pushed_sha.clone())
+            });
+        let summary = match (&terminal, &failure_message, &pr_url) {
+            (Some(CookTerminalOutcome::GateRefused { gate }), message, _) => match message {
+                Some(message) => format!("{gate} refused: {message}"),
+                None => format!("{gate} refused"),
+            },
+            (_, Some(message), _) => message.clone(),
+            (_, None, Some(pr)) => format!("{outcome}: {pr}"),
+            _ => outcome.clone(),
+        };
+        let cook_id = cook_id(&record).to_owned();
+        AgentTaskHistoryEntry {
+            steers: record.steers.clone(),
+            kind: if cook_id == record.run_id {
+                "cook"
+            } else {
+                "attempt"
+            },
+            cook_id,
+            task_url,
+            admitted_at: record.submitted_at.clone(),
+            finished_at: record
+                .lifecycle
+                .execution
+                .finished_at
+                .clone()
+                .or_else(|| projected.lifecycle.execution.finished_at.clone()),
+            state,
+            outcome,
+            failure_class,
+            candidate_head_sha,
+            pr_url,
+            summary: summary.chars().take(HISTORY_SUMMARY_MAX_CHARS).collect(),
+            run_id: record.run_id,
+        }
     }
 }
 
@@ -673,36 +865,6 @@ fn is_detached_root(record: &AgentTaskRunRecord) -> bool {
     record.detached_handoff().is_some()
 }
 
-fn history_task_url(record: &AgentTaskRunRecord, recipes: &CookRecipeStore) -> Option<String> {
-    discovery_identity(record).task_url.or_else(|| {
-        if let Some(slice) = handoff_slice(record) {
-            return Some(slice.task_url);
-        }
-        // A detached Cook's own plan is a placeholder with no tasks. Follow
-        // its indexed attempt for older Cooks without a retained recipe.
-        if is_detached_root(record) {
-            let attempt = discovery_task_source(record);
-            if attempt.run_id != record.run_id {
-                if let Some(source) = discovery_identity(&attempt).task_url {
-                    return Some(source);
-                }
-            }
-        }
-        let recipe = recipes.load_recipe(cook_id(record)).ok()?;
-        recipe
-            .attempts
-            .first()
-            .and_then(|attempt| attempt.plan.tasks.first())
-            .and_then(|task| {
-                task.workspace
-                    .task_url
-                    .clone()
-                    .or_else(|| super::task_source_url(task))
-            })
-            .or_else(|| recipe.source_refs.first().cloned())
-    })
-}
-
 pub(in crate::agent_task_service) fn published_pr_url(
     record: &AgentTaskRunRecord,
 ) -> Option<String> {
@@ -712,95 +874,6 @@ pub(in crate::agent_task_service) fn published_pr_url(
         .and_then(|delivery| delivery.publication)
         .filter(|publication| publication.published)
         .and_then(|publication| publication.pr_url)
-}
-
-/// Project one durable record using its current execution and delivery facts.
-fn history_entry(record: AgentTaskRunRecord, task_url: Option<String>) -> AgentTaskHistoryEntry {
-    let projected = discovery_task_source(&record);
-    let state = projected.state();
-    // A Cook mission record can stay non-terminal while its projected attempt
-    // is terminal, so the projection answers when the record does not.
-    let terminal = record
-        .terminal_outcome()
-        .or_else(|| projected.terminal_outcome());
-    let outcome = terminal
-        .as_ref()
-        .and_then(|outcome| serde_json::to_value(outcome).ok())
-        .and_then(|outcome| outcome["kind"].as_str().map(str::to_string))
-        .or_else(|| {
-            serde_json::to_value(state)
-                .ok()?
-                .as_str()
-                .map(str::to_string)
-        })
-        .unwrap_or_default();
-    let failure_class = match &terminal {
-        Some(CookTerminalOutcome::Infrastructure { error_code }) => Some(error_code.clone()),
-        Some(CookTerminalOutcome::GateRefused { .. })
-        | Some(CookTerminalOutcome::Published {
-            refused_gate: Some(_),
-            ..
-        }) => Some("gate_refused".to_string()),
-        Some(CookTerminalOutcome::AgentDeclined) => Some("agent_declined".to_string()),
-        _ => None,
-    };
-    let delivery = record.cook_delivery().delivery();
-    let failure_message = delivery
-        .as_ref()
-        .and_then(|delivery| Some(delivery.blocker.as_ref()?.message.clone()))
-        .or_else(|| {
-            record
-                .controller_failure()
-                .map(|failure| failure.message.as_str())
-                .or_else(|| record.runner_phase().failure()["message"].as_str())
-                .map(str::to_string)
-        });
-    let pr_url = published_pr_url(&record).or_else(|| published_pr_url(&projected));
-    let candidate_head_sha = record
-        .candidate()
-        .map(|candidate| candidate.candidate_sha.clone())
-        .or_else(|| {
-            let delivery = delivery.as_ref()?;
-            delivery
-                .candidate
-                .as_ref()
-                .and_then(|candidate| Some(candidate.candidate.as_ref()?.candidate_sha.clone()))
-                .or_else(|| delivery.publication.as_ref()?.pushed_sha.clone())
-        });
-    let summary = match (&terminal, &failure_message, &pr_url) {
-        (Some(CookTerminalOutcome::GateRefused { gate }), message, _) => match message {
-            Some(message) => format!("{gate} refused: {message}"),
-            None => format!("{gate} refused"),
-        },
-        (_, Some(message), _) => message.clone(),
-        (_, None, Some(pr)) => format!("{outcome}: {pr}"),
-        _ => outcome.clone(),
-    };
-    let cook_id = cook_id(&record).to_owned();
-    AgentTaskHistoryEntry {
-        steers: record.steers.clone(),
-        kind: if cook_id == record.run_id {
-            "cook"
-        } else {
-            "attempt"
-        },
-        cook_id,
-        task_url,
-        admitted_at: record.submitted_at.clone(),
-        finished_at: record
-            .lifecycle
-            .execution
-            .finished_at
-            .clone()
-            .or_else(|| projected.lifecycle.execution.finished_at.clone()),
-        state,
-        outcome,
-        failure_class,
-        candidate_head_sha,
-        pr_url,
-        summary: summary.chars().take(HISTORY_SUMMARY_MAX_CHARS).collect(),
-        run_id: record.run_id,
-    }
 }
 
 #[cfg(test)]
@@ -1229,6 +1302,86 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
+        });
+    }
+
+    fn submit_task_run(run_id: &str, task_url: &str) {
+        let request = serde_json::from_value(serde_json::json!({
+            "schema": "homeboy/agent-task-request/v1",
+            "task_id": "task",
+            "executor": { "backend": "test" },
+            "instructions": "test",
+            "workspace": { "task_url": task_url }
+        }))
+        .expect("task request");
+        let plan = AgentTaskPlan::new("history-plan", vec![request]);
+        crate::agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("submit");
+    }
+
+    /// A detached Cook root, whose own plan has no task, and its attempt.
+    fn detached_cook(cook: &str, task_url: &str) {
+        let store = AgentTaskLifecycleStore::from_environment().unwrap();
+        crate::agent_task_lifecycle::record_detached_cook_handoff_parent_in_store(&store, cook)
+            .unwrap();
+        let attempt = format!("{cook}-attempt-1");
+        submit_task_run(&attempt, task_url);
+        store.record_cook_attempt(cook, 1, &attempt).unwrap();
+    }
+
+    /// Unrelated runs cost a history query no store open and no plan read,
+    /// also past the first physical page; a row that records no task URL is
+    /// still answered from its plan (#21262).
+    #[test]
+    fn history_reads_the_store_once_and_plans_only_for_possible_matches() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            detached_cook("wanted-cook", TASK_18812);
+            submit_task_run("older-run", TASK_18812);
+            AgentTaskLifecycleStore::from_environment()
+                .unwrap()
+                .rewrite_record_for_test("older-run", |record| {
+                    let metadata = record.metadata_for_test().as_object_mut().unwrap();
+                    metadata.remove("activity_context").expect("recorded");
+                    metadata.remove("activity_contexts").expect("recorded");
+                })
+                .unwrap();
+            let measure = |url: &str| {
+                let reads = || {
+                    (
+                        crate::agent_task_lifecycle::observation_opens_for_test(),
+                        crate::agent_task_lifecycle::plan_reads_for_test(),
+                    )
+                };
+                let before = reads();
+                let page = task_history(AgentTaskHistoryOptions {
+                    task_url: url.to_string(),
+                    limit: 10,
+                    cursor: None,
+                })
+                .expect("history");
+                let after = reads();
+                let runs: Vec<_> = page.entries.into_iter().map(|entry| entry.run_id).collect();
+                (runs, after.0 - before.0, after.1 - before.1)
+            };
+            let alone = measure(TASK_18812);
+            assert_eq!(
+                alone.0,
+                ["older-run", "wanted-cook-attempt-1", "wanted-cook"]
+            );
+
+            for n in 0..55 {
+                detached_cook(
+                    &format!("unrelated-{n}"),
+                    &format!(
+                        "https://github.com/Extra-Chill/homeboy/issues/{}",
+                        30000 + n
+                    ),
+                );
+            }
+            assert_eq!(measure(TASK_18812), alone, "unrelated runs add no reads");
+            let (runs, opens, plans) = measure("https://github.com/Extra-Chill/homeboy/issues/1");
+            assert!(runs.is_empty());
+            assert_eq!(opens, alone.1);
+            assert_eq!(plans, 1, "only the row that records no task URL");
         });
     }
 }

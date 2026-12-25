@@ -89,6 +89,13 @@ impl AgentTaskRunRecord {
         self.metadata.0.get(annotation.key())
     }
 
+    /// The first task's URL in the plan this run was submitted with. `None`
+    /// means the row does not say (an older run, or a plan without a task
+    /// URL), not that the run has no task.
+    pub(crate) fn submitted_task_url(&self) -> Option<&str> {
+        self.annotation(RunAnnotation::ActivityContext)?["task_url"].as_str()
+    }
+
     pub fn annotate(&mut self, annotation: RunAnnotation, value: Value) {
         self.metadata
             .object()

@@ -116,6 +116,10 @@ pub struct WorkflowJobRequest {
     /// Resolved at admission, independent of the daemon's environment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notification_route: Option<crate::notification_route::NotificationRoute>,
+    /// Admitted by a cadence for one slot. The cadence announces its streaks,
+    /// so the instance's own completion is not announced.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cadence_slot: bool,
 }
 
 impl WorkflowJobRequest {
@@ -1213,11 +1217,12 @@ fn commit(
 
 /// The instance's run record carries the notification route admitted with the
 /// request, so the daemon's completion notifier announces a stopped chain
-/// through the same outbox as every other run (#18540).
+/// through the same outbox as every other run (#18540). A cadence slot's run is
+/// marked as one instead: its cadence announces it (#21258).
 fn project_timing(request: &WorkflowJobRequest, state: &InstanceState) -> Result<()> {
     crate::notification_route::with_current(request.notification_route.clone(), || {
         let store = crate::observation::ObservationStore::open_initialized()?;
-        store.record_workflow_timing(&request.definition.id, state)?;
+        store.record_workflow_timing(&request.definition.id, request.cadence_slot, state)?;
         if state.status.is_terminal() {
             if let Some(run) = store.get_run(&state.instance)? {
                 super::workflow_notify::announce_cook_attention(&run);
@@ -1229,14 +1234,20 @@ fn project_timing(request: &WorkflowJobRequest, state: &InstanceState) -> Result
 
 impl crate::observation::ObservationStore {
     /// Replay completed attempts only after their checkpoint has committed.
-    pub fn record_workflow_timing(&self, workflow: &str, state: &InstanceState) -> Result<()> {
+    pub fn record_workflow_timing(
+        &self,
+        workflow: &str,
+        cadence_slot: bool,
+        state: &InstanceState,
+    ) -> Result<()> {
         use crate::observation::RunStatus;
         let store = self;
         if store.get_run(&state.instance)?.is_none() {
-            store.start_run_with_id(
-                crate::observation::NewRunRecordBuilder::new("workflow").build(),
-                state.instance.clone(),
-            )?;
+            let mut run = crate::observation::NewRunRecordBuilder::new("workflow");
+            if cadence_slot {
+                run = run.metadata(json!({ WORKFLOW_CADENCE_SLOT_METADATA_KEY: true }));
+            }
+            store.start_run_with_id(run.build(), state.instance.clone())?;
         }
         for (index, span) in state.timing.completed.spans.iter().enumerate() {
             // A reused step's spans belong to the run that did the work.
@@ -1264,7 +1275,7 @@ impl crate::observation::ObservationStore {
                 } else {
                     RunStatus::Fail
                 },
-                workflow_run_metadata(workflow, state),
+                workflow_run_metadata(workflow, cadence_slot, state),
             )?;
         }
         Ok(())
@@ -1274,7 +1285,11 @@ impl crate::observation::ObservationStore {
 /// Record the terminal pass before publishing its notifications. Closing the
 /// pass is the debounce boundary: settlements from different polls are folded
 /// together, and a cause is never announced before its final membership is known.
-fn workflow_run_metadata(workflow: &str, state: &InstanceState) -> Option<Value> {
+fn workflow_run_metadata(
+    workflow: &str,
+    cadence_slot: bool,
+    state: &InstanceState,
+) -> Option<Value> {
     let mut metadata = serde_json::Map::new();
     if state.status != InstanceStatus::Succeeded {
         metadata.extend(
@@ -1287,6 +1302,10 @@ fn workflow_run_metadata(workflow: &str, state: &InstanceState) -> Option<Value>
     let members = workflow_members(state);
     if !members.is_empty() {
         metadata.insert(WORKFLOW_MEMBERS_METADATA_KEY.to_string(), json!(members));
+    }
+    // Terminal metadata replaces what the run started with.
+    if cadence_slot && !metadata.is_empty() {
+        metadata.insert(WORKFLOW_CADENCE_SLOT_METADATA_KEY.to_string(), json!(true));
     }
     (!metadata.is_empty()).then_some(Value::Object(metadata))
 }
@@ -1377,11 +1396,13 @@ pub fn announced_by_live_instance(run_id: &str) -> bool {
             .is_some_and(|job| !job.status.is_terminal())
 }
 
-/// What stopped a chain, recorded on its run for the stop notification: the
-/// first step that settled without succeeding (later steps are usually
-/// cancelled because of it), its attempts, and the first line of its error.
-fn workflow_stop_metadata(workflow: &str, state: &InstanceState) -> Value {
-    let failed = state
+/// Run metadata key marking the run of a cadence's slot.
+pub const WORKFLOW_CADENCE_SLOT_METADATA_KEY: &str = "workflow_cadence_slot";
+
+/// The step that stopped the instance: the first that settled without
+/// succeeding, since later steps are usually cancelled because of it.
+fn failed_step(state: &InstanceState) -> Option<(&String, &crate::workflow::advance::StepState)> {
+    state
         .steps
         .iter()
         .filter(|(_, step)| step.settled() && !step.succeeded())
@@ -1390,7 +1411,20 @@ fn workflow_stop_metadata(workflow: &str, state: &InstanceState) -> Value {
                 step.outcome.as_deref() == Some("cancelled"),
                 step.started_at_ms.unwrap_or(u64::MAX),
             )
-        });
+        })
+}
+
+/// The id of the step that stopped `instance`, from its last checkpoint.
+pub(super) fn instance_failed_step(store: &JobStore, instance: &str) -> Option<String> {
+    let (_, controller) = instance_job(store, instance).ok()?;
+    let state = serde_json::from_value::<InstanceState>(controller.checkpoint?).ok()?;
+    failed_step(&state).map(|(id, _)| id.clone())
+}
+
+/// What stopped a chain, recorded on its run for the stop notification: the
+/// failed step, its attempts, and the first line of its error.
+fn workflow_stop_metadata(workflow: &str, state: &InstanceState) -> Value {
+    let failed = failed_step(state);
     let first_line = |text: &str| text.lines().next().unwrap_or_default().to_string();
     let error = failed
         .and_then(|(_, step)| step.error.as_deref())
