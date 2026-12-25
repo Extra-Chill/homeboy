@@ -102,7 +102,6 @@ impl From<DispatchCoreArgs> for DispatchCoreInputs {
             client_context: args.client_context,
             attempts: args.attempts,
             same_provider_retries: args.same_provider_retries,
-            queue_only: args.queue_only,
             timeout_ms: args.timeout_ms,
             resolved_provider_policy: args.resolved_provider_policy,
             deny_command: args.deny_command,
@@ -136,12 +135,6 @@ pub struct CookRepos {
 }
 
 impl CookRepos {
-    pub fn from_selectors(selectors: impl IntoIterator<Item = String>) -> Self {
-        Self {
-            selectors: selectors.into_iter().collect(),
-        }
-    }
-
     /// The primary repository selector.
     pub fn primary(&self) -> Option<&str> {
         self.selectors.first().map(String::as_str)
@@ -264,78 +257,27 @@ impl From<DispatchArgs> for AgentTaskDispatchCommand {
 mod tests {
     use super::*;
     use crate::test_support::with_isolated_home;
-    use homeboy::agents::agent_task::AgentTaskRequest;
-    use homeboy::agents::agent_task::{AgentTaskOutcome, AgentTaskOutcomeStatus};
     use homeboy::agents::agent_task_dispatch_service;
     use homeboy::agents::agent_task_dispatch_service::ResolvedAgentTaskProviderPolicy;
     use homeboy::agents::agent_task_prompts;
-    use homeboy::agents::agent_task_schedule::AgentTaskExecutionContext;
-    use homeboy::agents::agent_task_schedule::AgentTaskPlan;
-    use homeboy::agents::agent_task_scheduler::AgentTaskExecutorAdapter;
-
-    use std::sync::Arc;
 
     #[test]
-    fn dispatch_adapter_preserves_queue_only_envelope_shape() {
-        with_isolated_home(|_| {
-            let workspace = tempfile::tempdir().expect("workspace");
-
-            let (value, exit_code) = agent_task_dispatch_service::run_dispatch_command(
-                dispatch_args(DispatchArgOverrides {
-                    prompt: Some("Queue this minion.".to_string()),
-                    cwd: Some(workspace.path().display().to_string()),
-                    run_id: Some("dispatch-queued".to_string()),
-                    core: DispatchCoreInputs {
-                        queue_only: true,
-                        ..DispatchCoreInputs::default()
-                    },
-                    ..DispatchArgOverrides::default()
-                })
-                .into(),
-                Arc::new(NoopExecutor),
-            )
-            .expect("dispatch queued");
-
-            assert_eq!(exit_code, 0);
-            assert_eq!(
-                value["schema"],
-                agent_task_dispatch_service::DISPATCH_RESULT_SCHEMA
-            );
-            assert_eq!(value["run_id"], "dispatch-queued");
-            assert_eq!(value["queued"], true);
-            assert_eq!(value["state"], "queued");
-            assert!(value["plan_path"]
-                .as_str()
-                .expect("plan path")
-                .ends_with("plan.json"));
-        });
-    }
-
-    #[test]
-    fn dispatch_adapter_resolves_stored_prompt_reference_before_queueing_plan() {
+    fn dispatch_resolves_stored_prompt_reference_into_the_plan() {
         with_isolated_home(|_| {
             agent_task_prompts::save_prompt("homeboy-7388", "Cook from stored prompt.")
                 .expect("save prompt");
 
-            let (value, exit_code) = agent_task_dispatch_service::run_dispatch_command(
+            let mut request = agent_task_dispatch_service::resolve_dispatch_request(
                 dispatch_args(DispatchArgOverrides {
                     prompt: Some("@prompt:homeboy-7388".to_string()),
                     run_id: Some("dispatch-stored-prompt".to_string()),
-                    core: DispatchCoreInputs {
-                        queue_only: true,
-                        ..DispatchCoreInputs::default()
-                    },
                     ..DispatchArgOverrides::default()
                 })
                 .into(),
-                Arc::new(NoopExecutor),
             )
-            .expect("dispatch queued");
-
-            assert_eq!(exit_code, 0);
-            let plan_path = value["plan_path"].as_str().expect("plan path");
-            let raw = std::fs::read_to_string(plan_path).expect("read queued plan");
-            let plan: AgentTaskPlan = serde_json::from_str(&raw).expect("decode queued plan");
+            .expect("resolved request");
+            let plan = agent_task_dispatch_service::build_controller_dispatch_plan(&mut request)
+                .expect("dispatch plan");
 
             assert_eq!(plan.tasks[0].instructions, "Cook from stored prompt.");
             assert_eq!(
@@ -415,23 +357,6 @@ mod tests {
         assert_eq!(request.secret_env, ["RUNNER_SECRET"]);
     }
 
-    struct NoopExecutor;
-
-    impl AgentTaskExecutorAdapter for NoopExecutor {
-        fn execute(
-            &self,
-            request: AgentTaskRequest,
-            _context: AgentTaskExecutionContext,
-        ) -> AgentTaskOutcome {
-            AgentTaskOutcome {
-                task_id: request.task_id,
-                status: AgentTaskOutcomeStatus::Succeeded,
-                summary: Some("ok".to_string()),
-                ..Default::default()
-            }
-        }
-    }
-
     #[derive(Default)]
     struct DispatchArgOverrides {
         prompt: Option<String>,
@@ -458,7 +383,9 @@ mod tests {
             tasks: Vec::new(),
             cwd: overrides.cwd,
             workspace: overrides.workspace,
-            repo: CookRepos::from_selectors(overrides.repo),
+            repo: CookRepos {
+                selectors: overrides.repo.into_iter().collect(),
+            },
             task_url: overrides.task_url,
             cook,
             required_capabilities: Vec::new(),
@@ -473,7 +400,7 @@ mod tests {
                 client_context: overrides.core.client_context,
                 attempts: overrides.core.attempts,
                 same_provider_retries: overrides.core.same_provider_retries,
-                queue_only: overrides.core.queue_only,
+                queue_only: false,
                 timeout_ms: overrides.core.timeout_ms,
                 resolved_provider_policy: overrides.core.resolved_provider_policy,
                 deny_command: overrides.core.deny_command,

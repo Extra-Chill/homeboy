@@ -41,23 +41,6 @@ impl From<ComponentScriptOutput> for RunnerOutput {
     }
 }
 
-pub fn run_component_scripts(
-    component: &Component,
-    capability: ExtensionCapability,
-    source_path: &Path,
-    passthrough: bool,
-) -> Result<ComponentScriptOutput> {
-    run_component_scripts_with_env_and_timeout(
-        component,
-        capability,
-        source_path,
-        passthrough,
-        &[],
-        &[],
-        None,
-    )
-}
-
 fn run_component_scripts_with_env_and_timeout(
     component: &Component,
     capability: ExtensionCapability,
@@ -186,29 +169,6 @@ pub fn run_component_scripts_with_env(
         extra_env,
         script_args,
         None,
-    )
-}
-
-pub fn run_component_scripts_with_run_dir(
-    component: &Component,
-    capability: ExtensionCapability,
-    source_path: &Path,
-    run_dir: &RunDir,
-    passthrough: bool,
-    extra_env: &[(String, String)],
-    script_args: &[String],
-) -> Result<ComponentScriptOutput> {
-    run_component_scripts_with_run_dir_and_timeout(
-        component,
-        ComponentScriptRunRequest {
-            capability,
-            source_path,
-            run_dir,
-            passthrough,
-            extra_env,
-            script_args,
-            timeout: None,
-        },
     )
 }
 

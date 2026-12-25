@@ -90,17 +90,6 @@ pub struct ArtifactPostprocessReviewerRef {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct ArtifactPostprocessPlanDescription {
-    pub schema: String,
-    pub plan_id: String,
-    pub artifact_root_count: usize,
-    pub action_count: usize,
-    pub reviewer_ref_count: usize,
-    pub required_action_count: usize,
-    pub output_paths: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ArtifactPostprocessResult {
     pub schema: String,
     pub plan_id: String,
@@ -192,25 +181,6 @@ pub fn validate_artifact_postprocess_plan(plan: &ArtifactPostprocessPlan) -> Res
         ));
     }
     Ok(())
-}
-
-pub fn describe_artifact_postprocess_plan(
-    plan: &ArtifactPostprocessPlan,
-) -> Result<ArtifactPostprocessPlanDescription> {
-    validate_artifact_postprocess_plan(plan)?;
-    Ok(ArtifactPostprocessPlanDescription {
-        schema: ARTIFACT_POSTPROCESS_PLAN_SCHEMA.to_string(),
-        plan_id: plan.plan_id.clone(),
-        artifact_root_count: plan.artifact_roots.len(),
-        action_count: plan.actions.len(),
-        reviewer_ref_count: plan.reviewer_refs.len(),
-        required_action_count: plan.actions.iter().filter(|action| action.required).count(),
-        output_paths: plan
-            .actions
-            .iter()
-            .map(|action| action.output.clone())
-            .collect(),
-    })
 }
 
 pub fn run_artifact_postprocess_plan(
@@ -869,45 +839,6 @@ mod tests {
 
         assert_eq!(err.code.as_str(), "validation.invalid_argument");
         assert!(err.message.contains("side_effects"));
-    }
-
-    #[test]
-    fn validates_and_describes_generic_plan_outputs() {
-        let plan = ArtifactPostprocessPlan {
-            schema: ARTIFACT_POSTPROCESS_PLAN_SCHEMA.to_string(),
-            plan_id: "plan-1".to_string(),
-            artifact_roots: vec![ArtifactPostprocessRoot {
-                id: "run-artifacts".to_string(),
-                path: "runner-artifact://run/123/root".to_string(),
-                persisted_ref: Some("runner-artifact://run/123/root".to_string()),
-                manifest_path: Some("homeboy-artifact-manifest.json".to_string()),
-            }],
-            actions: vec![ArtifactPostprocessAction {
-                id: Some("summary".to_string()),
-                helper: "artifact-helper".to_string(),
-                action: "summarize".to_string(),
-                input: Some("${run.artifacts}/raw.json".to_string()),
-                output: "summary/result.json".to_string(),
-                parameters: BTreeMap::new(),
-                required: true,
-                side_effects: vec!["artifact_root_output".to_string()],
-            }],
-            reviewer_refs: vec![ArtifactPostprocessReviewerRef {
-                kind: "artifact_index".to_string(),
-                label: "Artifact index".to_string(),
-                url: "https://artifacts.example.test/runs/123".to_string(),
-            }],
-            metadata: serde_json::json!({ "producer": "test" }),
-        };
-
-        let description = describe_artifact_postprocess_plan(&plan).expect("description");
-
-        assert_eq!(description.schema, ARTIFACT_POSTPROCESS_PLAN_SCHEMA);
-        assert_eq!(description.plan_id, "plan-1");
-        assert_eq!(description.artifact_root_count, 1);
-        assert_eq!(description.action_count, 1);
-        assert_eq!(description.required_action_count, 1);
-        assert_eq!(description.output_paths, vec!["summary/result.json"]);
     }
 
     #[test]

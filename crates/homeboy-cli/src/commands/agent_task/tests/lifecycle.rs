@@ -6267,16 +6267,7 @@ fn submit_run_status_reports_terminal_state() {
                 cook_baseline: None,
             }],
         );
-        let plan_file = tempfile::NamedTempFile::new().expect("plan file");
-        std::fs::write(
-            plan_file.path(),
-            serde_json::to_string(&plan).expect("plan json"),
-        )
-        .expect("write plan");
-        let plan_path = format!("@{}", plan_file.path().display());
-
-        homeboy::agents::agent_task_service::submit_plan_spec(&plan_path, Some("run-cli-terminal"))
-            .expect("submitted");
+        agent_task_lifecycle::submit_plan(&plan, Some("run-cli-terminal")).expect("submitted");
         let (_, run_exit_code) = run_submitted(RunArgs {
             run_id: "run-cli-terminal".to_string(),
             timeout_ms: None,

@@ -2,7 +2,6 @@
 
 use homeboy_error::{Error, Result};
 use regex::Regex;
-use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::hash::Hash;
 
@@ -121,10 +120,6 @@ pub fn identifier_eq(a: &str, b: &str) -> bool {
 
 pub fn normalize_doc_segment(input: &str) -> String {
     input.trim().to_lowercase().replace([' ', '\t'], "-")
-}
-
-pub fn cmp_case_insensitive(a: &str, b: &str) -> Ordering {
-    a.to_lowercase().cmp(&b.to_lowercase())
 }
 
 /// Levenshtein edit distance between two strings.
@@ -321,13 +316,10 @@ mod tests {
     }
 
     #[test]
-    fn identifiers_normalize_and_compare_case_insensitively() {
+    fn identifiers_normalize_and_match_case_insensitively() {
         assert_eq!(normalize_identifier("  HeLLo  "), "hello");
         assert!(identifier_eq("  My-Site ", "my-site"));
         assert_eq!(normalize_doc_segment("  My Topic\tName "), "my-topic-name");
-        let mut values = vec!["b", "A", "c"];
-        values.sort_by(|a, b| cmp_case_insensitive(a, b));
-        assert_eq!(values, vec!["A", "b", "c"]);
     }
 
     #[test]

@@ -13,9 +13,6 @@ command-specific execution results and CLI behavior.
   predicate decides whether a produced result blocks the rest of the plan.
 - `PlanExecutionRun` collects workflow-specific results and whether execution
   stopped early.
-- `executable_plan_step_needs()` returns only execution dependencies. Steps
-  with `needs_kind: display_order` retain stable presentation ordering without
-  blocking independent executable steps.
 
 Release and review workflows use these helpers without projecting their results
 into a separate generic lifecycle envelope.

@@ -26,7 +26,7 @@
 //! # Claiming
 //!
 //! The daemon's run-completion notifier claims a delivery with a conditional
-//! `UPDATE ... WHERE $.notification_delivered IS NULL` — a compare-and-set, so
+//! `UPDATE ... WHERE $.notification_claimed IS NULL` — a compare-and-set, so
 //! two observers racing on the same run produce exactly one notification. This
 //! module does not invent a second claim protocol; it uses the filesystem's
 //! compare-and-set with the same shape. An entry is claimed by atomically
@@ -377,27 +377,6 @@ pub fn dispatch_with_outbox(
         outcome,
         disposition,
     }
-}
-
-/// Queue an event for the drain without attempting it inline.
-///
-/// Returns the entry id, or `None` when the queue could not be written —
-/// which is a dropped notification, never a caller error.
-pub fn enqueue_in_root(
-    config_root: &Path,
-    event: &NotifyEvent,
-    once_marker: Option<NotifyOnceMarker>,
-) -> Option<String> {
-    write_new_entry(
-        config_root,
-        event,
-        once_marker,
-        0,
-        Utc::now(),
-        None,
-        None,
-        false,
-    )
 }
 
 fn enqueue_after_attempt(
@@ -899,7 +878,17 @@ mod tests {
             // An entry already queued (before the transport began skipping)
             // is released by the drain rather than retried.
             let root = ambient_config_root().expect("config root");
-            enqueue_in_root(&root, &event("run-skip-queued"), None).unwrap();
+            write_new_entry(
+                &root,
+                &event("run-skip-queued"),
+                None,
+                0,
+                Utc::now(),
+                None,
+                None,
+                false,
+            )
+            .unwrap();
             let report = drain(Utc::now());
             assert_eq!(report.skipped, 1, "{report:?}");
             assert_eq!(report.retrying + report.dead_lettered, 0);
@@ -1194,7 +1183,17 @@ mod tests {
     fn an_entry_enqueued_in_the_ambient_root_is_the_pending_entry() {
         crate::test_support::with_isolated_home(|_| {
             let root = ambient_config_root().expect("config root");
-            let entry_id = enqueue_in_root(&root, &event("run-left"), None).expect("queued");
+            let entry_id = write_new_entry(
+                &root,
+                &event("run-left"),
+                None,
+                0,
+                Utc::now(),
+                None,
+                None,
+                false,
+            )
+            .expect("queued");
             let queued = pending_entries();
             assert_eq!(queued.len(), 1);
             assert_eq!(queued[0].entry_id, entry_id);

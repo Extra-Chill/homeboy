@@ -263,60 +263,6 @@ impl CookFeedbackStore {
             .collect())
     }
 
-    /// Prepare matching findings without acknowledging provider consumption.
-    /// Candidate mismatches are still made explicit as stale under the same
-    /// lock, while matching findings remain pending across a restart.
-    pub fn prepare_for_candidate(
-        &self,
-        cook_id: &str,
-        candidate_sha: &str,
-    ) -> Result<Vec<CookFeedback>> {
-        self.with_lock(cook_id, || {
-            self.prepare_for_candidate_locked(cook_id, candidate_sha)
-        })
-    }
-
-    fn prepare_for_candidate_locked(
-        &self,
-        cook_id: &str,
-        candidate_sha: &str,
-    ) -> Result<Vec<CookFeedback>> {
-        let mut document = self.load(cook_id)?;
-        let mut consumed = Vec::new();
-        for feedback in &mut document.feedback {
-            if feedback.state != FeedbackState::Pending {
-                continue;
-            }
-            if feedback.candidate_sha != candidate_sha {
-                feedback.state = FeedbackState::Stale;
-                feedback.stale_reason = Some(format!(
-                    "candidate changed before remediation: expected `{}`, got `{candidate_sha}`",
-                    feedback.candidate_sha
-                ));
-                continue;
-            }
-            consumed.push(feedback.clone());
-        }
-        if document
-            .feedback
-            .iter()
-            .any(|feedback| feedback.state == FeedbackState::Stale)
-        {
-            self.persist(&document)?;
-        }
-        Ok(consumed)
-    }
-
-    /// Acknowledge only the findings whose remediation provider invocation has
-    /// been durably observed. The idempotency keys make this restart-safe.
-    pub fn acknowledge(
-        &self,
-        cook_id: &str,
-        prepared: &[CookFeedback],
-    ) -> Result<Vec<CookFeedback>> {
-        self.acknowledge_attempt(cook_id, prepared, None)
-    }
-
     pub fn acknowledge_attempt(
         &self,
         cook_id: &str,
@@ -505,7 +451,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn feedback_is_durable_idempotent_candidate_bound_and_restart_safe() {
+    fn feedback_is_durable_idempotent_and_restart_safe() {
         let root = tempfile::tempdir().expect("temp root");
         let store = CookFeedbackStore::new(root.path().to_path_buf());
         let (first, created) = store
@@ -531,12 +477,6 @@ mod tests {
             .expect("duplicate");
         assert!(!created);
         assert_eq!(duplicate, first);
-        let stale = store
-            .prepare_for_candidate("cook-1", "candidate-b")
-            .expect("stale candidate is explicit");
-        assert!(stale.is_empty());
-        assert_eq!(store.list("cook-1").unwrap()[0].state, FeedbackState::Stale);
-
         let (second, _) = store
             .submit(
                 "cook-1",
@@ -548,19 +488,21 @@ mod tests {
             )
             .expect("second submit");
         let restarted = CookFeedbackStore::new(root.path().to_path_buf());
-        let consumed = restarted
-            .prepare_for_candidate("cook-1", "candidate-b")
-            .expect("consume after restart");
-        assert_eq!(consumed[0].idempotency_key, second.idempotency_key);
+        let pending = restarted.pending("cook-1").expect("pending after restart");
+        assert_eq!(pending, [first, second.clone()]);
         assert_eq!(
             restarted.list("cook-1").unwrap()[1].state,
             FeedbackState::Pending
         );
         let acknowledged = restarted
-            .acknowledge("cook-1", &consumed)
+            .acknowledge_attempt("cook-1", &pending[1..], None)
             .expect("acknowledge provider invocation");
         assert_eq!(acknowledged[0].text, second.text);
         assert_eq!(acknowledged[0].state, FeedbackState::Consumed);
+        assert_eq!(
+            restarted.list("cook-1").unwrap()[0].state,
+            FeedbackState::Pending
+        );
         assert_eq!(
             restarted.list("cook-1").unwrap()[1].state,
             FeedbackState::Consumed
@@ -586,10 +528,7 @@ mod tests {
             store.list("cook-2").unwrap()[0].state,
             FeedbackState::Superseded
         );
-        assert!(store
-            .prepare_for_candidate("cook-2", "candidate")
-            .unwrap()
-            .is_empty());
+        assert!(store.pending("cook-2").unwrap().is_empty());
     }
 }
 

@@ -26,8 +26,8 @@ pub enum MetricChange {
     Missing,
 }
 
-/// One comparison payload, including missing/report-only metrics and optional
-/// distribution evidence. All comparison surfaces render this superset.
+/// One comparison payload, including missing/report-only metrics. All
+/// comparison surfaces render this superset.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct MetricDelta {
     pub name: String,
@@ -45,14 +45,6 @@ pub struct MetricDelta {
     pub regression_threshold: Option<f64>,
     pub change: MetricChange,
     pub gated: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub regression_test: Option<RegressionTest>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub baseline_samples: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub current_samples: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub statistic: Option<f64>,
 }
 
 impl MetricDelta {
@@ -153,10 +145,6 @@ impl MetricPolicy {
             regression_threshold: self.percent,
             change,
             gated: self.direction.is_some(),
-            regression_test: None,
-            baseline_samples: None,
-            current_samples: None,
-            statistic: None,
         }
     }
 }
@@ -205,124 +193,4 @@ impl Verdict {
             CohortStatus::InsufficientSamples
         }
     }
-}
-
-impl MetricPolicy {
-    pub fn compare_distribution(
-        &self,
-        name: &str,
-        baseline: &[f64],
-        current: &[f64],
-        test: RegressionTest,
-    ) -> Option<MetricDelta> {
-        if baseline.is_empty() || current.is_empty() {
-            return None;
-        }
-        let mut result = self.compare(name, Some(median(baseline)), Some(median(current)));
-        let direction = self.direction?;
-        let statistic = match test {
-            RegressionTest::PointDelta => None,
-            RegressionTest::MannWhitneyU => {
-                Some(mann_whitney_worse_z(baseline, current, direction))
-            }
-            RegressionTest::KolmogorovSmirnov => {
-                Some(kolmogorov_smirnov_worse_d(baseline, current, direction))
-            }
-        };
-        let significant = match test {
-            RegressionTest::PointDelta => true,
-            RegressionTest::MannWhitneyU => statistic.is_some_and(|z| z > 1.645),
-            RegressionTest::KolmogorovSmirnov => statistic.is_some_and(|d| {
-                d > kolmogorov_smirnov_critical_value(baseline.len(), current.len())
-            }),
-        };
-        if result.regressed() && !significant {
-            result.change = MetricChange::Unchanged;
-        }
-        result.regression_test = Some(test);
-        result.baseline_samples = Some(baseline.len());
-        result.current_samples = Some(current.len());
-        result.statistic = statistic;
-        Some(result)
-    }
-}
-fn median(values: &[f64]) -> f64 {
-    let mut sorted = values.to_vec();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    let mid = sorted.len() / 2;
-    if sorted.len().is_multiple_of(2) {
-        (sorted[mid - 1] + sorted[mid]) / 2.0
-    } else {
-        sorted[mid]
-    }
-}
-
-fn worse_scale(value: f64, direction: Direction) -> f64 {
-    match direction {
-        Direction::LowerIsBetter => value,
-        Direction::HigherIsBetter => -value,
-    }
-}
-
-fn mann_whitney_worse_z(
-    baseline_samples: &[f64],
-    current_samples: &[f64],
-    direction: Direction,
-) -> f64 {
-    let mut u = 0.0;
-    for current in current_samples {
-        let current = worse_scale(*current, direction);
-        for baseline in baseline_samples {
-            let baseline = worse_scale(*baseline, direction);
-            if current > baseline {
-                u += 1.0;
-            } else if current == baseline {
-                u += 0.5;
-            }
-        }
-    }
-    let n1 = baseline_samples.len() as f64;
-    let n2 = current_samples.len() as f64;
-    let mean = n1 * n2 / 2.0;
-    let variance = n1 * n2 * (n1 + n2 + 1.0) / 12.0;
-    if variance == 0.0 {
-        0.0
-    } else {
-        (u - mean) / variance.sqrt()
-    }
-}
-
-fn kolmogorov_smirnov_worse_d(
-    baseline_samples: &[f64],
-    current_samples: &[f64],
-    direction: Direction,
-) -> f64 {
-    let mut points: Vec<f64> = baseline_samples
-        .iter()
-        .chain(current_samples.iter())
-        .map(|value| worse_scale(*value, direction))
-        .collect();
-    points.sort_by(|a, b| a.total_cmp(b));
-    points.dedup_by(|a, b| a == b);
-
-    let n1 = baseline_samples.len() as f64;
-    let n2 = current_samples.len() as f64;
-    let baseline: Vec<f64> = baseline_samples
-        .iter()
-        .map(|value| worse_scale(*value, direction))
-        .collect();
-    let current: Vec<f64> = current_samples
-        .iter()
-        .map(|value| worse_scale(*value, direction))
-        .collect();
-
-    points.into_iter().fold(0.0, |max_d, point| {
-        let f_baseline = baseline.iter().filter(|value| **value <= point).count() as f64 / n1;
-        let f_current = current.iter().filter(|value| **value <= point).count() as f64 / n2;
-        max_d.max(f_baseline - f_current)
-    })
-}
-
-fn kolmogorov_smirnov_critical_value(n1: usize, n2: usize) -> f64 {
-    1.36 * (((n1 + n2) as f64) / ((n1 * n2) as f64)).sqrt()
 }

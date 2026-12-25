@@ -55,10 +55,9 @@ pub use records::{
     finding_records_from_homeboy_findings, finding_records_from_lint,
     ArtifactCleanupCandidateRecord, ArtifactCleanupFilter, ArtifactRecord, ArtifactViewerLink,
     FindingListFilter, FindingRecord, MissionCursor, MissionPage, MissionRecord, NewFindingRecord,
-    NewRunRecord, NewRunRecordBuilder, NewTraceRunRecord, NewTraceRunRecordBuilder,
-    NewTraceSpanRecord, NewTraceSpanRecordBuilder, RecordedHomeboyFinding, RunCursor,
-    RunEvidenceCommands, RunListFilter, RunPage, RunRecord, RunStatus, TraceRunRecord,
-    TraceSpanRecord, OWNERLESS_RUNNING_STALE_THRESHOLD_MINUTES, RUNNING_HEARTBEAT_STALE_MINUTES,
+    NewRunRecord, NewRunRecordBuilder, RecordedHomeboyFinding, RunCursor, RunEvidenceCommands,
+    RunListFilter, RunPage, RunRecord, RunStatus, TraceSpanRecord,
+    OWNERLESS_RUNNING_STALE_THRESHOLD_MINUTES, RUNNING_HEARTBEAT_STALE_MINUTES,
 };
 pub use run_failure_causes::{nested_failure_causes_from_run_detail, RunFailureCause};
 pub use store::coordination;

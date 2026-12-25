@@ -66,7 +66,7 @@ pub(crate) use dispatch::{global_runner_error, run, run_markdown, RunsMarkdown};
 pub(crate) use find::render_summary as render_find_summary;
 pub use handlers::list_runs;
 pub(crate) use types::RunsArtifactShowArgs;
-pub use types::{RunsArgs, RunsOutput, HOSTED_BLUEPRINT_VIEWER};
+pub use types::{RunsArgs, RunsOutput};
 #[cfg(test)]
 pub(crate) use watch::poll_once_for_test;
 

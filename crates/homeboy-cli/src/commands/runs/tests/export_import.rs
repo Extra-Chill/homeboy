@@ -104,15 +104,17 @@ fn export_includes_findings_test_failures_and_trace_spans() {
                 }),
             })
             .expect("test failure");
-        let span = store
-            .record_trace_span(
-                homeboy::core::observation::NewTraceSpanRecordBuilder::new(&run.id, "boot", "ok")
-                    .duration_ms(Some(12.5))
-                    .from_event(Some("start"))
-                    .to_event(Some("ready"))
-                    .build(),
-            )
-            .expect("span");
+        let span = homeboy::core::observation::TraceSpanRecord {
+            id: "span-row-boot".to_string(),
+            run_id: run.id.clone(),
+            span_id: "boot".to_string(),
+            status: "ok".to_string(),
+            duration_ms: Some(12.5),
+            from_event: Some("start".to_string()),
+            to_event: Some("ready".to_string()),
+            metadata_json: serde_json::json!({}),
+        };
+        store.import_trace_span(&span).expect("span");
         let output = home.path().join("findings-bundle");
 
         let (result, _) = export_runs(
@@ -272,14 +274,16 @@ fn import_into_empty_db_and_reimport_is_idempotent() {
                 .record_artifact(&run.id, "trace_results", &artifact_path)
                 .expect("artifact record");
             store
-                .record_trace_span(
-                    homeboy::core::observation::NewTraceSpanRecordBuilder::new(
-                        &run.id, "first", "ok",
-                    )
-                    .duration_ms(Some(1.0))
-                    .to_event(Some("done"))
-                    .build(),
-                )
+                .import_trace_span(&homeboy::core::observation::TraceSpanRecord {
+                    id: "span-row-first".to_string(),
+                    run_id: run.id.clone(),
+                    span_id: "first".to_string(),
+                    status: "ok".to_string(),
+                    duration_ms: Some(1.0),
+                    from_event: None,
+                    to_event: Some("done".to_string()),
+                    metadata_json: serde_json::json!({}),
+                })
                 .expect("span");
             store
                 .record_finding(&NewFindingRecord {

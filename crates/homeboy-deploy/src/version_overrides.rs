@@ -741,7 +741,7 @@ pub(super) fn deploy_override_template_vars(
 
 /// Build template variables and run `post:deploy` hooks remotely via SSH.
 ///
-/// This is a convenience wrapper around `hooks::run_hooks_remote` that builds
+/// This is a convenience wrapper around `hooks::run_hooks_remote_with_project` that builds
 /// the standard deploy template variables and runs hooks non-fatally (failures
 /// are logged but do not abort the deploy).
 pub(super) fn run_post_deploy_hooks(

@@ -181,30 +181,6 @@ fn annotate_stored_record(
 /// The fence stops future work only. Candidates that already exist keep their
 /// state and stay reachable through `recover --regate` and publication; see
 /// [`preserved_cook_candidates_in_store`].
-pub fn fence_cook_mission_in_store(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    cook_id: &str,
-    reason: Option<&str>,
-) -> Result<bool> {
-    fence_cook_mission_as_in_store(lifecycle_store, cook_id, "controller", reason)
-}
-
-pub(crate) fn fence_cook_mission_as_in_store(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    cook_id: &str,
-    actor: &str,
-    reason: Option<&str>,
-) -> Result<bool> {
-    let fenced = persist_cook_cancellation_fence(lifecycle_store, cook_id, actor, reason)?;
-    if let Some(error) = stop_cook_processes_in_store(lifecycle_store, cook_id)
-        .into_values()
-        .next()
-    {
-        return Err(error);
-    }
-    Ok(fenced)
-}
-
 pub(crate) fn persist_cook_cancellation_fence(
     lifecycle_store: &AgentTaskLifecycleStore,
     cook_id: &str,

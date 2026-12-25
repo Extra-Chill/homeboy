@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use serde::{Deserialize, Serialize};
 
 /// Generic, ecosystem-agnostic markers that indicate a runner failed because of
@@ -122,26 +120,6 @@ pub struct RunnerStepFilter {
 }
 
 impl RunnerStepFilter {
-    /// Returns true if a step should run under current filter settings.
-    pub fn should_run(&self, step_name: &str) -> bool {
-        let step_name = step_name.trim();
-        if step_name.is_empty() {
-            return true;
-        }
-
-        let selected = csv_set(self.step.as_deref());
-        if !selected.is_empty() && !selected.contains(step_name) {
-            return false;
-        }
-
-        let skipped = csv_set(self.skip.as_deref());
-        if skipped.contains(step_name) {
-            return false;
-        }
-
-        true
-    }
-
     /// Convert filter to env vars understood by extension scripts.
     pub fn to_env_pairs(&self) -> Vec<(String, String)> {
         let mut env = Vec::new();
@@ -155,42 +133,9 @@ impl RunnerStepFilter {
     }
 }
 
-fn csv_set(value: Option<&str>) -> HashSet<String> {
-    value
-        .unwrap_or_default()
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn step_filter_applies_csv_selection_then_skip() {
-        let filter = |step: Option<&str>, skip: Option<&str>| RunnerStepFilter {
-            step: step.map(str::to_string),
-            skip: skip.map(str::to_string),
-        };
-        for (filter, step_name, expected) in [
-            (filter(None, None), "lint", true),
-            (filter(Some("lint, test,,"), None), "test", true),
-            (filter(Some("lint,test"), None), "deploy", false),
-            (filter(None, Some("lint")), "lint", false),
-            (filter(None, Some("lint")), "test", true),
-            (filter(Some("lint,test"), Some("test")), "lint", true),
-            (filter(Some("lint,test"), Some("test")), "test", false),
-        ] {
-            assert_eq!(
-                filter.should_run(step_name),
-                expected,
-                "{filter:?} {step_name}"
-            );
-        }
-    }
 
     #[test]
     fn step_filter_exports_env_read_by_extension_scripts() {

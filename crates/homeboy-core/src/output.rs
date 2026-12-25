@@ -283,15 +283,6 @@ impl BatchResult {
             error: Some(error),
         });
     }
-
-    pub fn outcome_totals(&self) -> OutcomeTotals {
-        OutcomeTotals {
-            total: self.items.len(),
-            succeeded: (self.created + self.updated) as usize,
-            failed: self.errors as usize,
-            skipped: self.skipped as usize,
-        }
-    }
 }
 
 // ============================================================================
@@ -669,15 +660,6 @@ mod tests {
                 result.errors
             ),
             (1, 1, 1, 1)
-        );
-        assert_eq!(
-            result.outcome_totals(),
-            OutcomeTotals {
-                total: 4,
-                succeeded: 2,
-                failed: 1,
-                skipped: 1,
-            }
         );
         assert_eq!(result.exit_code(), 1);
     }

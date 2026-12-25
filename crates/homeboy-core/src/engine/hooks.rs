@@ -92,19 +92,6 @@ pub fn resolve_hooks_with_project(
     resolve_hooks_with_extensions_and_project(component, &manifests, project_hooks, event)
 }
 
-/// Resolve hooks from manifests the caller has already loaded and validated.
-///
-/// Does not merge in deploy-target (project) hooks. Use
-/// [`resolve_hooks_with_extensions_and_project`] where a deploy target is
-/// available.
-pub fn resolve_hooks_with_extensions(
-    component: &Component,
-    extensions: &[ExtensionManifest],
-    event: HookEvent,
-) -> Result<Vec<String>> {
-    resolve_hooks_with_extensions_and_project(component, extensions, None, event)
-}
-
 /// Resolve hooks from manifests the caller has already loaded and validated,
 /// merging in deploy-target-scoped hooks declared on the project (or another
 /// deploy-target-scoped hook map) between extension and component hooks.
@@ -222,25 +209,6 @@ pub fn run_commands(
     })
 }
 
-/// Run all hooks for a given event remotely via SSH.
-///
-/// Resolves hooks from extensions and the component, expands template variables
-/// (using `{{key}}` syntax), then executes each command on the remote server.
-/// Uses the same resolution order as `run_hooks` (extension hooks first, then
-/// component hooks).
-///
-/// Does not merge in deploy-target (project) hooks. Use
-/// [`run_hooks_remote_with_project`] where a deploy target is available.
-pub fn run_hooks_remote(
-    ssh_client: &SshClient,
-    component: &Component,
-    event: HookEvent,
-    failure_mode: HookFailureMode,
-    vars: &HashMap<String, String>,
-) -> Result<HookRunResult> {
-    run_hooks_remote_with_project(ssh_client, component, None, event, failure_mode, vars)
-}
-
 /// Run all hooks for a given event remotely via SSH, also merging in
 /// deploy-target-scoped hooks declared on the project (or another
 /// deploy-target-scoped hook map).
@@ -266,7 +234,7 @@ pub fn run_hooks_remote_with_project(
 /// Run a deploy-target-scoped event (e.g. `HookEvent::PostDeployProject`)
 /// remotely via SSH.
 ///
-/// Unlike `run_hooks_remote`/`run_hooks_remote_with_project`, this does not
+/// Unlike `run_hooks_remote_with_project`, this does not
 /// resolve or merge component or extension hooks — a deploy-target-scoped
 /// event is not tied to any one component, and (by design) extensions cannot
 /// declare it. Only `target_hooks` (the project's own `hooks` map) is
@@ -288,7 +256,7 @@ pub fn run_project_scoped_hooks_remote(
 
 /// Run a list of commands remotely via SSH.
 ///
-/// This is the low-level remote executor. Use `run_hooks_remote` for the full
+/// This is the low-level remote executor. Use `run_hooks_remote_with_project` for the full
 /// resolve+expand+execute flow.
 pub(crate) fn run_commands_remote(
     ssh_client: &SshClient,
@@ -471,8 +439,13 @@ mod tests {
                 crate::extension::catalog::load_extension("alpha").unwrap(),
             ];
             assert_eq!(
-                resolve_hooks_with_extensions(&component, &manifests, HookEvent::PreVersionBump)
-                    .unwrap(),
+                resolve_hooks_with_extensions_and_project(
+                    &component,
+                    &manifests,
+                    None,
+                    HookEvent::PreVersionBump
+                )
+                .unwrap(),
                 vec!["echo alpha", "echo zebra"]
             );
 
@@ -482,9 +455,10 @@ mod tests {
                 .unwrap()
                 .insert("missing".to_string(), ScopedExtensionConfig::default());
             assert!(resolve_hooks(&component, HookEvent::PreVersionBump).is_err());
-            assert!(resolve_hooks_with_extensions(
+            assert!(resolve_hooks_with_extensions_and_project(
                 &component,
                 &manifests,
+                None,
                 HookEvent::PreVersionBump
             )
             .is_err());

@@ -10,7 +10,6 @@ use clap::{Args, Subcommand};
 use serde::Serialize;
 use serde_json::Value;
 
-use homeboy::core::artifact_links::ArtifactViewerDescriptor;
 use homeboy::core::artifacts::{ArtifactPreviewEntrypoint, MatrixArtifactSummary};
 use homeboy::core::cleanup::CleanupPolicy;
 use homeboy::core::observation::evidence_report::DirectoryArtifactPublicationGuidance;
@@ -44,17 +43,6 @@ use crate::commands::utils::response::{
 };
 
 pub(super) const DEFAULT_LIMIT: i64 = 20;
-
-/// Command-layer artifact viewer for hosted blueprint artifacts.
-///
-/// The viewer is an ecosystem-specific presentation concern, so it lives in the
-/// command layer (which composes ecosystem integrations) rather than in core,
-/// which stays agnostic and only owns the generic [`ArtifactViewerDescriptor`].
-pub const HOSTED_BLUEPRINT_VIEWER: ArtifactViewerDescriptor = ArtifactViewerDescriptor::new(
-    "hosted-blueprint",
-    "https://example.com/blueprint-viewer/",
-    "blueprint-url",
-);
 
 #[derive(Args, Clone)]
 pub struct RunsArgs {

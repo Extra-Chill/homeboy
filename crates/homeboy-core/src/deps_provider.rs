@@ -2602,7 +2602,6 @@ esac
                 extension_path,
                 script_path: "deps.sh".to_string(),
                 settings: Vec::new(),
-                accepted_setting_keys: Vec::new(),
             },
         };
 

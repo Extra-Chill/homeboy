@@ -1,34 +1,23 @@
 //! Core service for durable agent-task dispatch.
 //!
 //! The CLI adapter owns clap parsing and JSON rendering. This service owns the
-//! typed dispatch request, plan construction, and provider preflight. Durable
+//! typed dispatch request, model-override acknowledgement, and plan
+//! construction. Provider admission belongs to the run paths; durable
 //! submission, running transitions, and scheduler invocation belong to
 //! [`crate::agent_task_submission_service`].
 
-use homeboy_lifecycle_contract::RunExecutionState;
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::agent_task_builtin_backend::BUILTIN_DEFAULT_BACKEND;
-use crate::agent_task_dispatch_plan::{
-    build_dispatch_plan, build_dispatch_plan_with_provider_requirements,
-    preflight_dispatch_provider_secrets,
-};
-use crate::agent_task_lifecycle::AgentTaskRunRecord;
+use crate::agent_task_dispatch_plan::build_dispatch_plan;
 use crate::agent_task_provider::{
     default_backend, resolve_provider_for_backend, AgentTaskProviderCatalog,
 };
 use crate::agent_task_scheduler::{
-    AgentTaskAggregate, AgentTaskPlan, AgentTaskProviderRotationPolicy, AgentTaskRetryPolicy,
-    SharedAgentTaskExecutor,
-};
-use crate::agent_task_service::AgentTaskRunResult;
-use crate::agent_task_submission_service::{
-    prepared_submission_request, submit_prepared_plan, PreparedAgentTaskSubmission,
+    AgentTaskPlan, AgentTaskProviderRotationPolicy, AgentTaskRetryPolicy,
 };
 use homeboy_core::{Error, Result};
-
-pub const DISPATCH_RESULT_SCHEMA: &str = "homeboy/agent-task-dispatch/v1";
 
 // `ResolvedAgentTaskProviderPolicy` is a plain data struct that lives in the
 // leaf `agent_task_schedule` module (beside its `AgentTaskProviderRotationPolicy`
@@ -54,8 +43,8 @@ pub enum BackendSelectionSource {
 }
 
 /// The effective backend plus where it came from and whether it overrides the
-/// configured default. Attached to the dispatch report and rendered as a
-/// pre-dispatch summary by the command adapter (#5685).
+/// configured default. An explicit CLI backend narrows the configured
+/// rotation to that backend (#5685).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BackendSelection {
     /// The backend that will actually be dispatched.
@@ -90,7 +79,7 @@ pub enum AgentTaskModelSelectionReason {
 
 /// Dispatch inputs shared verbatim across the dispatch arg, command, and request
 /// carriers (and their test override fixtures). Factored into one struct so the
-/// `[attempts, client_context, provider_config, queue_only, tasks_json]` group
+/// `[attempts, client_context, provider_config, tasks_json]` group
 /// is declared once instead of duplicated across every dispatch carrier (#5187).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DispatchCoreInputs {
@@ -109,8 +98,6 @@ pub struct DispatchCoreInputs {
     /// fund Cook gate and review-form remediation and are never derived from a
     /// rotation chain.
     pub same_provider_retries: Option<u32>,
-    /// Persist the run for a daemon/runner but do not execute immediately.
-    pub queue_only: bool,
     /// Optional provider wall-clock timeout in milliseconds.
     pub timeout_ms: Option<u64>,
     /// Internal Lab handoff input, compiled on the controller.
@@ -167,86 +154,6 @@ pub struct AgentTaskInitialProviderRoute {
 
 /// A runner sends its controller this report, and the controller may be older
 /// than a typed field it holds.
-fn serve_record<S: serde::Serializer>(
-    record: &AgentTaskRunRecord,
-    serializer: S,
-) -> std::result::Result<S::Ok, S::Error> {
-    let mut record = serde_json::to_value(record).map_err(serde::ser::Error::custom)?;
-    homeboy_core::observation::store::run_exchange::serve_run_to_older_controllers(&mut record);
-    record.serialize(serializer)
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct AgentTaskDispatchReport {
-    pub schema: &'static str,
-    pub run_id: String,
-    pub plan_id: String,
-    pub state: RunExecutionState,
-    pub plan_path: String,
-    pub task_count: usize,
-    pub queued: bool,
-    /// Effective backend selection + source, mirrored into the report so logs and
-    /// status metadata record the override decision (#5685).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub backend_selection: Option<BackendSelection>,
-    #[serde(serialize_with = "serve_record")]
-    pub record: AgentTaskRunRecord,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub aggregate: Option<AgentTaskAggregate>,
-}
-
-pub fn dispatch(
-    request: AgentTaskDispatchRequest,
-    executor: SharedAgentTaskExecutor,
-) -> Result<AgentTaskRunResult<AgentTaskDispatchReport>> {
-    let catalog = AgentTaskProviderCatalog::discover();
-    dispatch_with_provider_catalog(request, executor, &catalog)
-}
-
-fn dispatch_with_provider_catalog(
-    request: AgentTaskDispatchRequest,
-    executor: SharedAgentTaskExecutor,
-    catalog: &AgentTaskProviderCatalog,
-) -> Result<AgentTaskRunResult<AgentTaskDispatchReport>> {
-    let mut readiness_cache = crate::agent_task_provider::ProviderRuntimeReadinessCache::default();
-    require_model_override_acknowledgement(&request)?;
-    let backend_selection = request.backend_selection.clone();
-    let plan = build_dispatch_plan_with_provider_requirements(&request, |backend, selector| {
-        catalog.provider_requires_cwd_git_checkout(backend, selector)
-    })?;
-    let execution_plan = match crate::agent_task_provider::admit_plan_provider_dispatchability(
-        &plan,
-        catalog,
-        &mut readiness_cache,
-        None,
-    ) {
-        Ok(plan) => {
-            validate_selected_execution_plan(&plan)?;
-            plan
-        }
-        Err(error) if error.retryable == Some(true) => {
-            return Err(record_retryable_dispatch_admission_failure(
-                &plan,
-                request.run_id.as_deref(),
-                error,
-            ));
-        }
-        Err(error) => {
-            preflight_dispatch_provider_secrets(&plan)?;
-            return Err(error);
-        }
-    };
-    // The admitted plan retains the complete route chain while binding execution
-    // to the selected route and its forward-only rotation cursor.
-    run_dispatch_plan(
-        execution_plan,
-        request.run_id.as_deref(),
-        request.core.queue_only,
-        backend_selection,
-        executor,
-    )
-}
-
 /// An explicit model is a spend-affecting selection when configured model
 /// routes exist. Keep this check before provider admission so an unacknowledged
 /// override cannot probe or invoke a paid provider.
@@ -361,121 +268,6 @@ pub fn require_model_override_acknowledgement(request: &AgentTaskDispatchRequest
     error.details["acknowledgement_flag"] =
         Value::String("--acknowledge-model-override".to_string());
     Err(error)
-}
-
-/// Validate the reachable provider routes needed to dispatch this request.
-pub fn preflight_dispatch_provider_admission(
-    request: &AgentTaskDispatchRequest,
-    catalog: &AgentTaskProviderCatalog,
-) -> Result<()> {
-    let mut readiness_cache = crate::agent_task_provider::ProviderRuntimeReadinessCache::default();
-    require_model_override_acknowledgement(request)?;
-    let plan = build_dispatch_plan_with_provider_requirements(request, |backend, selector| {
-        catalog.provider_requires_cwd_git_checkout(backend, selector)
-    })?;
-    let plan = match crate::agent_task_provider::admit_plan_provider_dispatchability(
-        &plan,
-        catalog,
-        &mut readiness_cache,
-        None,
-    ) {
-        Ok(plan) => plan,
-        Err(error) => {
-            preflight_dispatch_provider_secrets(&plan)?;
-            crate::agent_task_provider::preflight_plan_provider_dispatchability_without_runtime(
-                &plan,
-                catalog,
-                &mut crate::agent_task_provider::ProviderRuntimeReadinessCache::default(),
-            )?;
-            return Err(error);
-        }
-    };
-    // `plan` is the admission-derived selected route (fixture/gate bypass
-    // already applied). Re-deriving dispatchability from scratch here would
-    // drop that bypass and hard-fail a route admission just approved (#13974).
-    preflight_dispatch_provider_secrets(&plan)
-}
-
-fn validate_selected_execution_plan(plan: &AgentTaskPlan) -> Result<()> {
-    // Admission already checked dispatchability; validate task secret material.
-    preflight_dispatch_provider_secrets(plan)
-}
-
-/// A retryable admission denial is still a denied execution. Materialize the
-/// submitted plan and terminal pre-execution diagnostic rather than letting a
-/// scheduler reservation choose a fresh route from the original plan.
-fn record_retryable_dispatch_admission_failure(
-    plan: &AgentTaskPlan,
-    requested_run_id: Option<&str>,
-    mut error: Error,
-) -> Error {
-    let result = (|| {
-        let request = crate::agent_task_submission_service::prepared_submission_request(
-            requested_run_id,
-            false,
-            "homeboy-typed-dispatch",
-        )?;
-        let submitted = crate::agent_task_submission_service::reject_prepared_plan(
-            &request,
-            crate::agent_task_submission_service::PreparedAgentTaskSubmission::new(plan.clone()),
-            "admit_plan_provider_dispatchability",
-            &error,
-        )?;
-        error.details["run_id"] = serde_json::json!(submitted.run_id);
-        Ok(())
-    })();
-    if let Err(record_error) = result {
-        return record_error;
-    }
-    error
-}
-
-fn run_dispatch_plan(
-    execution_plan: AgentTaskPlan,
-    requested_run_id: Option<&str>,
-    queue_only: bool,
-    backend_selection: Option<BackendSelection>,
-    executor: SharedAgentTaskExecutor,
-) -> Result<AgentTaskRunResult<AgentTaskDispatchReport>> {
-    let outcome = submit_prepared_plan(
-        &prepared_submission_request(requested_run_id, queue_only, "homeboy-dispatch")?,
-        PreparedAgentTaskSubmission::new(execution_plan),
-        executor,
-    )?;
-    let record = if queue_only {
-        outcome.submitted
-    } else {
-        outcome.record
-    };
-    Ok(AgentTaskRunResult {
-        value: dispatch_report(
-            *record,
-            outcome.aggregate,
-            outcome.acknowledgement.queued,
-            backend_selection,
-        ),
-        exit_code: outcome.exit_code,
-    })
-}
-
-fn dispatch_report(
-    record: AgentTaskRunRecord,
-    aggregate: Option<AgentTaskAggregate>,
-    queued: bool,
-    backend_selection: Option<BackendSelection>,
-) -> AgentTaskDispatchReport {
-    AgentTaskDispatchReport {
-        schema: DISPATCH_RESULT_SCHEMA,
-        run_id: record.run_id.clone(),
-        plan_id: record.plan_id.clone(),
-        state: record.state(),
-        plan_path: record.plan_path.clone(),
-        task_count: record.tasks.len(),
-        queued,
-        backend_selection,
-        record,
-        aggregate,
-    }
 }
 
 /// Command-surface inputs for a dispatch/cook invocation. The CLI adapter maps
@@ -749,30 +541,6 @@ pub fn resolve_dispatch_request_with_default(
     })
 }
 
-/// Run a dispatch invocation end to end: resolve the request, dispatch it through
-/// the scheduler, and adapt the report into a JSON value plus process exit code.
-pub fn run_dispatch_command(
-    command: AgentTaskDispatchCommand,
-    executor: SharedAgentTaskExecutor,
-) -> Result<(Value, i32)> {
-    let catalog = AgentTaskProviderCatalog::discover();
-    run_dispatch_command_with_provider_catalog(command, executor, &catalog)
-}
-
-pub fn run_dispatch_command_with_provider_catalog(
-    command: AgentTaskDispatchCommand,
-    executor: SharedAgentTaskExecutor,
-    catalog: &AgentTaskProviderCatalog,
-) -> Result<(Value, i32)> {
-    let request = resolve_dispatch_request(command)?;
-    let result = dispatch_with_provider_catalog(request, executor, catalog)?;
-    Ok((command_json_value(result.value)?, result.exit_code))
-}
-
-fn command_json_value<T: Serialize>(value: T) -> Result<Value> {
-    serde_json::to_value(value).map_err(|error| Error::internal_json(error.to_string(), None))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -956,10 +724,18 @@ mod tests {
                     ),
                 ))
             };
-            let result = dispatch_with_provider_catalog(request.clone(), executor(), &catalog)
-                .expect("execute configured rotation");
-            assert_eq!(result.exit_code, 0, "{:?}", result.value.aggregate);
-            assert!(result.value.record.state().is_terminal());
+            let run = |run_id: &str, request: &AgentTaskDispatchRequest| {
+                let plan = build_controller_dispatch_plan(&mut request.clone())?;
+                crate::agent_task_lifecycle::submit_plan(&plan, Some(run_id))?;
+                crate::agent_task_service::run_submitted_with_timeout_and_catalog(
+                    run_id.to_string(),
+                    None,
+                    executor(),
+                    &catalog,
+                )
+            };
+            let result = run("rotated", &request).expect("execute configured rotation");
+            assert_eq!(result.exit_code, 0, "{:?}", result.value);
             let attempted = || {
                 std::fs::read_to_string(&capture)
                     .unwrap()
@@ -971,7 +747,8 @@ mod tests {
 
             let mut capped = request.clone();
             capped.core.attempts = Some(1);
-            let error = dispatch_with_provider_catalog(capped, executor(), &catalog)
+            let error = run("capped", &capped)
+                .map(|_| ())
                 .expect_err("a cap cannot suppress configured fallback");
             assert_eq!(error.details["field"], "max-provider-executions");
             assert_eq!(
@@ -984,25 +761,20 @@ mod tests {
             let policy = request.core.resolved_provider_policy.as_mut().unwrap();
             policy.model = request.model.clone();
             policy.rotation_starts_with_first_entry = false;
-            let error = dispatch_with_provider_catalog(request.clone(), executor(), &catalog)
+            let error = require_model_override_acknowledgement(&request)
                 .expect_err("a model pin needs confirmation");
             assert_eq!(error.details["confirmation_required"], true);
-            assert_eq!(
-                attempted().len(),
-                2,
-                "unconfirmed pin starts no provider process"
-            );
 
             request.core.acknowledge_model_override = true;
             request.core.attempts = Some(1);
-            let pinned = dispatch_with_provider_catalog(request, executor(), &catalog)
-                .expect("execute confirmed model pin");
+            require_model_override_acknowledgement(&request).expect("the pin is confirmed");
+            let pinned = run("pinned", &request).expect("execute confirmed model pin");
             assert_ne!(
                 pinned.exit_code, 0,
                 "the unavailable pinned model cannot use fallback"
             );
             assert_eq!(attempted(), ["test/model", "test/fallback", "test/model"]);
-            let plan = crate::agent_task_lifecycle::load_controller_plan(&pinned.value.run_id)
+            let plan = crate::agent_task_lifecycle::load_controller_plan("pinned")
                 .expect("read persisted pin");
             assert_eq!(
                 plan.metadata["model_override_confirmation"]["acknowledged"],
@@ -1037,22 +809,11 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_refuses_override_before_fixture_executor_is_reached() {
+    fn any_unacknowledged_model_override_requires_confirmation() {
         for model in ["operator-model", "configured-model", "fallback-model"] {
-            let mut request = model_override_request(model, false);
-            request.backend = "fixture".to_string();
-            request
-                .core
-                .resolved_provider_policy
-                .as_mut()
-                .expect("resolved policy")
-                .backend = "fixture".to_string();
-            let error = dispatch_with_provider_catalog(
-                request,
-                Arc::new(NeverRunExecutor),
-                &AgentTaskProviderCatalog::default(),
-            )
-            .expect_err("unacknowledged override must stop before execution");
+            let request = model_override_request(model, false);
+            let error = require_model_override_acknowledgement(&request)
+                .expect_err("unacknowledged override must stop before execution");
 
             assert_eq!(
                 error.details["schema"],
@@ -1073,7 +834,9 @@ mod tests {
     }
 
     #[test]
-    fn generic_preflight_admits_a_ready_fallback_when_primary_credentials_are_missing() {
+    fn unready_pinned_model_fails_admission_instead_of_binding_the_configured_fallback() {
+        // An acknowledged explicit model that is unready fails admission instead
+        // of binding the configured fallback (#15837, #15409, #15018).
         // Preflight materializes provider refs under the home. The ambient home
         // is whichever one a parallel test isolated last, and it vanishes when
         // that test exits (#14832).
@@ -1088,7 +851,7 @@ mod tests {
             providers: vec![fake.provider()],
             ..Default::default()
         };
-        let request = AgentTaskDispatchRequest {
+        let mut request = AgentTaskDispatchRequest {
             prompt: Some("run".to_string()),
             prompt_is_literal: false,
             tasks: Vec::new(),
@@ -1099,13 +862,14 @@ mod tests {
             task_url: None,
             backend: "pi".to_string(),
             selector: Some("pi.agent-task-executor".to_string()),
-            model: None,
+            model: Some("test/model".to_string()),
             required_capabilities: Vec::new(),
             secret_env: Vec::new(),
             concurrency: 1,
             run_id: None,
             task_id: None,
             core: DispatchCoreInputs {
+                acknowledge_model_override: true,
                 resolved_provider_policy: Some(ResolvedAgentTaskProviderPolicy {
                     backend: "pi".to_string(),
                     selector: Some("pi.agent-task-executor".to_string()),
@@ -1128,17 +892,15 @@ mod tests {
             backend_selection: None,
         };
 
-        preflight_dispatch_provider_admission(&request, &catalog)
-            .expect("the generic path admits the reachable fallback");
-
-        // The same unready primary, pinned by an acknowledged explicit model,
-        // fails admission instead of binding the configured fallback
-        // (#15837, #15409, #15018).
-        let mut pinned = request;
-        pinned.model = Some("test/model".to_string());
-        pinned.core.acknowledge_model_override = true;
-        let error = preflight_dispatch_provider_admission(&pinned, &catalog)
-            .expect_err("a pinned model is never substituted by a rotation entry");
+        let plan = build_controller_dispatch_plan(&mut request).expect("pinned plan");
+        crate::agent_task_lifecycle::submit_plan(&plan, Some("unready-pin")).expect("submit");
+        let error = crate::agent_task_service::run_submitted_with_timeout_and_catalog(
+            "unready-pin".to_string(),
+            None,
+            Arc::new(NeverRunExecutor),
+            &catalog,
+        )
+        .expect_err("a pinned model is never substituted by a rotation entry");
         assert!(
             format!("{} {:?} {}", error.message, error.hints, error.details).contains("test/model"),
             "the failure names the unavailable pinned model: {} {}",
@@ -1148,83 +910,7 @@ mod tests {
     }
 
     #[test]
-    fn queued_dispatch_persists_the_admitted_fallback_binding() {
-        homeboy_core::test_support::with_isolated_home(|_| {
-            let fake = crate::agent_task_provider::test_pi::FakePi::with_probes(
-                "exit 99",
-                "printf 'test-pi\\n'",
-                "printf 'test fallback\\n'",
-            );
-            let catalog = AgentTaskProviderCatalog {
-                providers: vec![fake.provider()],
-                ..Default::default()
-            };
-            configure_fake_pi(&fake);
-            let run_id = format!("queued-fallback-{}", uuid::Uuid::new_v4());
-            let request = AgentTaskDispatchRequest {
-                prompt: Some("run".to_string()),
-                prompt_is_literal: false,
-                tasks: Vec::new(),
-                cwd: None,
-                workspace: None,
-                repo: None,
-                component: None,
-                task_url: None,
-                backend: "pi".to_string(),
-                selector: Some("pi.agent-task-executor".to_string()),
-                model: None,
-                required_capabilities: Vec::new(),
-                secret_env: Vec::new(),
-                concurrency: 1,
-                run_id: Some(run_id.clone()),
-                task_id: None,
-                core: DispatchCoreInputs {
-                    queue_only: true,
-                    resolved_provider_policy: Some(ResolvedAgentTaskProviderPolicy {
-                        backend: "pi".to_string(),
-                        selector: Some("pi.agent-task-executor".to_string()),
-                        model: Some("test/model".to_string()),
-                        rotation: Some(AgentTaskProviderRotationPolicy {
-                            entries: vec![
-                                crate::agent_task_scheduler::AgentTaskProviderRotationEntry {
-                                    model: Some("test/fallback".to_string()),
-                                    ..Default::default()
-                                },
-                            ],
-                            ..Default::default()
-                        }),
-                        rotation_starts_with_first_entry: false,
-                        retry: Default::default(),
-                        liveness_timeout_ms: None,
-                    }),
-                    ..Default::default()
-                },
-                backend_selection: None,
-            };
-
-            let result =
-                dispatch_with_provider_catalog(request, Arc::new(NeverRunExecutor), &catalog)
-                    .expect("queue admitted fallback");
-            assert!(result.value.queued);
-            let plan = crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
-                .expect("lifecycle store")
-                .read_controller_plan(&run_id)
-                .expect("queued controller plan");
-
-            assert_eq!(plan.tasks[0].executor.model(), Some("test/fallback"));
-            assert_eq!(
-                plan.tasks[0]
-                    .provider_readiness_routing
-                    .as_ref()
-                    .and_then(|routing| routing.next_rotation_index),
-                Some(1)
-            );
-            assert_eq!(plan.options.rotation.as_ref().unwrap().entries.len(), 1);
-        });
-    }
-
-    #[test]
-    fn retryable_direct_admission_denial_never_runs_or_rederives_a_route() {
+    fn retryable_submitted_admission_denial_never_runs_or_rederives_a_route() {
         homeboy_core::test_support::with_isolated_home(|_| {
             let fake = crate::agent_task_provider::test_pi::FakePi::with_probes(
                 "exit 99",
@@ -1288,16 +974,21 @@ mod tests {
             policy.model = request.model.clone();
             policy.rotation.as_mut().unwrap().entries[0].selector = request.selector.clone();
             policy.rotation.as_mut().unwrap().entries[0].model = Some("test/fallback".to_string());
-            let error =
-                dispatch_with_provider_catalog(request, Arc::new(NeverRunExecutor), &catalog)
-                    .expect_err("temporary route unavailability denies direct dispatch");
+            let plan = build_controller_dispatch_plan(&mut request).expect("plan");
+            crate::agent_task_lifecycle::submit_plan(&plan, Some(&run_id)).expect("submit");
+            let error = crate::agent_task_service::run_submitted_with_timeout_and_catalog(
+                run_id.clone(),
+                None,
+                Arc::new(NeverRunExecutor),
+                &catalog,
+            )
+            .expect_err("temporary route unavailability denies the submitted run");
             let record = crate::agent_task_lifecycle::reconcile_status(&run_id)
                 .expect("durable admission failure");
             let persisted = crate::agent_task_lifecycle::load_plan(&run_id)
                 .expect("unadmitted plan remains inspectable");
 
             assert_eq!(error.retryable, Some(true));
-            assert_eq!(error.details["run_id"], run_id);
             assert_ne!(
                 record.lifecycle.execution.state,
                 homeboy_core::run_lifecycle_record::RunExecutionState::Running

@@ -1594,9 +1594,10 @@ fn claim_family_siblings_skip_expire_and_notify() {
     assert!(budgeted.record.is_none());
     assert!(budgeted.skipped.is_empty());
 
-    let scoped = claim_next_eligible_queued_run_with_preflight_and_filter_in_store(
+    let scoped = claim_next_eligible_queued_run_with_preflight_and_filter_and_limit_in_store(
         &seeded,
         |_| false,
+        MAX_QUEUE_ADMISSION_RECORDS,
         |_, _| unreachable!("preflight cannot run for a record outside the caller's scope"),
     )
     .expect("an empty scope is not an error");
@@ -1605,14 +1606,19 @@ fn claim_family_siblings_skip_expire_and_notify() {
     assert!(scoped.skipped.is_empty());
 
     // A failing preflight is the branch that skips.
-    let claim = claim_next_eligible_queued_run_with_preflight_in_store(&seeded, |_, _| {
-        Err(homeboy_core::Error::validation_invalid_argument(
-            "preflight",
-            "fixture preflight refuses admission",
-            None,
-            None,
-        ))
-    })
+    let claim = claim_next_eligible_queued_run_with_preflight_and_filter_and_limit_in_store(
+        &seeded,
+        |_| true,
+        MAX_QUEUE_ADMISSION_RECORDS,
+        |_, _| {
+            Err(homeboy_core::Error::validation_invalid_argument(
+                "preflight",
+                "fixture preflight refuses admission",
+                None,
+                None,
+            ))
+        },
+    )
     .expect("scan the injected store's queue");
     assert!(claim.record.is_none());
     assert!(!claim.admission_limit_reached);
@@ -1633,9 +1639,14 @@ fn claim_family_siblings_skip_expire_and_notify() {
     );
 
     // A skip writes nothing, so the record stays queued: the next scan of that
-    // same store, with the default preflight, claims it.
-    let rescan =
-        claim_next_eligible_queued_run_in_store(&seeded).expect("rescan the injected store");
+    // same store, with a passing preflight, claims it.
+    let rescan = claim_next_eligible_queued_run_with_preflight_and_filter_and_limit_in_store(
+        &seeded,
+        |_| true,
+        MAX_QUEUE_ADMISSION_RECORDS,
+        |_, _| Ok(()),
+    )
+    .expect("rescan the injected store");
     assert_eq!(
         rescan
             .record
@@ -1643,9 +1654,6 @@ fn claim_family_siblings_skip_expire_and_notify() {
             .run_id,
         queued_run_id
     );
-    assert!(claim_next_queued_run_in_store(&seeded)
-        .expect("the thin claim delegate shares the injected store")
-        .is_none());
 
     // The Cook notification claim is an `O_EXCL` marker file, not a record
     // write, so it is checked at the path each store owns.

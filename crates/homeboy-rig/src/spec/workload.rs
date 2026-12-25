@@ -45,13 +45,6 @@ impl WorkloadSpec {
         &self.artifact_postprocess
     }
 
-    pub fn trace_phase_preset(&self, name: &str) -> Option<&[String]> {
-        self.trace
-            .trace_phase_presets
-            .get(name)
-            .map(|phases| phases.as_slice())
-    }
-
     pub fn trace_span_metadata(&self) -> &HashMap<String, TraceSpanMetadata> {
         &self.trace.trace_span_metadata
     }

@@ -503,12 +503,6 @@ fn filesystem_identity(path: &Path) -> Result<String> {
 }
 
 impl CapacityReserve {
-    /// No reserve. Only a measured zero is then treated as a problem.
-    pub const NONE: Self = Self {
-        bytes: 0,
-        inodes: 0,
-    };
-
     pub fn from_retention(retention: &RetentionConfig) -> Self {
         Self {
             bytes: retention.shared_store_reserve_bytes,
@@ -809,7 +803,10 @@ mod tests {
         let preflight = preflight_from_budget(
             budget(Some(0), Some(500_000)),
             "build",
-            CapacityReserve::NONE,
+            CapacityReserve {
+                bytes: 0,
+                inodes: 0,
+            },
         );
 
         assert_eq!(preflight.status, CapacityStatus::Exhausted);
@@ -1133,7 +1130,14 @@ mod tests {
     /// that is fine.
     #[test]
     fn probing_a_real_path_does_not_block_a_healthy_machine() {
-        let preflight = preflight_capacity(Path::new("/"), "root", CapacityReserve::NONE);
+        let preflight = preflight_capacity(
+            Path::new("/"),
+            "root",
+            CapacityReserve {
+                bytes: 0,
+                inodes: 0,
+            },
+        );
 
         assert_ne!(preflight.status, CapacityStatus::Exhausted);
     }

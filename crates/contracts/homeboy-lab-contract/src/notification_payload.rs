@@ -116,18 +116,8 @@ impl NotifySubject {
         }
     }
 
-    pub fn with_component(mut self, component: impl Into<String>) -> Self {
-        self.component = Some(component.into());
-        self
-    }
-
     pub fn with_parent(mut self, parent_id: impl Into<String>) -> Self {
         self.parent_id = Some(parent_id.into());
-        self
-    }
-
-    pub fn with_attempt(mut self, attempt: u32) -> Self {
-        self.attempt = Some(attempt);
         self
     }
 
@@ -255,17 +245,6 @@ impl NotifyAttachment {
             role: None,
         }
     }
-
-    pub fn with_group(mut self, group_id: impl Into<String>, role: impl Into<String>) -> Self {
-        self.group_id = Some(group_id.into());
-        self.role = Some(role.into());
-        self
-    }
-
-    pub fn with_media_type(mut self, media_type: impl Into<String>) -> Self {
-        self.media_type = Some(media_type.into());
-        self
-    }
 }
 
 /// The structured half of a notification.
@@ -353,14 +332,6 @@ impl NotifyPayload {
 
     pub fn with_link(mut self, link: NotifyLink) -> Self {
         self.links.push(link);
-        self
-    }
-
-    pub fn with_attachments(
-        mut self,
-        attachments: impl IntoIterator<Item = NotifyAttachment>,
-    ) -> Self {
-        self.attachments.extend(attachments);
         self
     }
 
@@ -496,10 +467,11 @@ mod tests {
     fn cook_payload() -> NotifyPayload {
         NotifyPayload::new(
             NotifyEventKind::NeedsAttention,
-            NotifySubject::new("agent_task_cook", "cook-abc")
-                .with_component("homeboy")
-                .with_attempt(2)
-                .with_phase("promotion"),
+            NotifySubject {
+                component: Some("homeboy".to_string()),
+                attempt: Some(2),
+                ..NotifySubject::new("agent_task_cook", "cook-abc").with_phase("promotion")
+            },
         )
         .with_fact("Status", "failed")
         .with_optional_fact("Stop reason", Some("gate_failed"))
@@ -563,14 +535,18 @@ mod tests {
 
     #[test]
     fn bounded_payload_preserves_complete_payload_and_attachment_metadata() {
-        let payload = cook_payload().with_attachments([NotifyAttachment::new(
-            "visual_source",
-            "artifact",
-            "file:///tmp/source.png",
-            "homeboy runs artifact get run-1 visual_source",
-        )
-        .with_group("visual_compare_27", "source")
-        .with_media_type("image/png")]);
+        let mut payload = cook_payload();
+        payload.attachments = vec![NotifyAttachment {
+            group_id: Some("visual_compare_27".to_string()),
+            role: Some("source".to_string()),
+            media_type: Some("image/png".to_string()),
+            ..NotifyAttachment::new(
+                "visual_source",
+                "artifact",
+                "file:///tmp/source.png",
+                "homeboy runs artifact get run-1 visual_source",
+            )
+        }];
         let (json, truncated) = payload.serialize_bounded().expect("bounded payload");
         assert!(!truncated);
         assert!(json.len() <= NOTIFY_PAYLOAD_MAX_BYTES);
@@ -601,21 +577,22 @@ mod tests {
 
     #[test]
     fn oversized_payload_is_bounded_but_keeps_identity_and_actions() {
-        let attachments = (0..5_000).map(|index| {
-            NotifyAttachment::new(
+        let attachments = (0..5_000).map(|index| NotifyAttachment {
+            group_id: Some("visual_compare".to_string()),
+            role: Some("diff".to_string()),
+            ..NotifyAttachment::new(
                 format!("artifact-{index}"),
                 "artifact",
                 format!("file:///tmp/artifact-{index}.png"),
                 format!("homeboy runs artifact get run-1 artifact-{index}"),
             )
-            .with_group("visual_compare", "diff")
         });
-        let payload = NotifyPayload::new(
+        let mut payload = NotifyPayload::new(
             NotifyEventKind::Completed,
             NotifySubject::new("run", "run-1"),
         )
-        .with_action(NotifyAction::new("show", "homeboy runs show run-1"))
-        .with_attachments(attachments);
+        .with_action(NotifyAction::new("show", "homeboy runs show run-1"));
+        payload.attachments = attachments.collect();
 
         let (json, truncated) = payload.serialize_bounded().expect("bounded payload");
         assert!(truncated);

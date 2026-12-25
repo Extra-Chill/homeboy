@@ -1014,7 +1014,16 @@ mod tests {
                 "continuing"
             );
 
-            crate::agent_task_lifecycle::fence_cook_mission_in_store(&store, cook, None).unwrap();
+            crate::agent_task_lifecycle::persist_cook_cancellation_fence(
+                &store,
+                cook,
+                "controller",
+                None,
+            )
+            .unwrap();
+            assert!(
+                crate::agent_task_lifecycle::stop_cook_processes_in_store(&store, cook).is_empty()
+            );
 
             admit(None).expect("a fenced Cook no longer holds its task URL");
             let record = store.read_record(cook).unwrap();

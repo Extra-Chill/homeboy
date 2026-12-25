@@ -14,7 +14,6 @@ pub use homeboy_core::lifecycle::{
     LifecycleContract, LifecyclePhaseContract, LifecyclePhaseKind, LifecyclePhaseResult,
     LifecyclePhaseStatus, LifecycleResultMetadata, LifecycleSnapshotRef,
 };
-use homeboy_extension_contract::{BenchGate, BenchGateOp};
 
 mod check;
 mod dependencies;
@@ -631,34 +630,6 @@ pub struct BenchMetricGateCondition {
     pub lte: Option<f64>,
 }
 
-impl BenchMetricGateCondition {
-    pub fn to_gates(&self, metric: &str) -> Vec<BenchGate> {
-        let mut gates = Vec::new();
-        if let Some(value) = self.equals {
-            gates.push(BenchGate {
-                metric: metric.to_string(),
-                op: BenchGateOp::Eq,
-                value,
-            });
-        }
-        if let Some(value) = self.gte {
-            gates.push(BenchGate {
-                metric: metric.to_string(),
-                op: BenchGateOp::Gte,
-                value,
-            });
-        }
-        if let Some(value) = self.lte {
-            gates.push(BenchGate {
-                metric: metric.to_string(),
-                op: BenchGateOp::Lte,
-                value,
-            });
-        }
-        gates
-    }
-}
-
 /// Shared trace phase-preset configuration.
 ///
 /// The `{ trace_phase_presets, trace_span_metadata, trace_default_phase_preset }`
@@ -816,41 +787,6 @@ fn merge_defaults_map<T: Clone>(target: &mut HashMap<String, T>, defaults: &Hash
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_to_gates() {
-        let condition = BenchMetricGateCondition {
-            equals: Some(1.0),
-            gte: Some(0.5),
-            lte: Some(2.0),
-        };
-
-        let gates = condition.to_gates("native_block_quality_pass");
-
-        assert_eq!(gates.len(), 3);
-        assert!(gates.iter().any(|gate| {
-            gate.metric == "native_block_quality_pass"
-                && gate.op == BenchGateOp::Eq
-                && gate.value == 1.0
-        }));
-        assert!(gates.iter().any(|gate| {
-            gate.metric == "native_block_quality_pass"
-                && gate.op == BenchGateOp::Gte
-                && gate.value == 0.5
-        }));
-        assert!(gates.iter().any(|gate| {
-            gate.metric == "native_block_quality_pass"
-                && gate.op == BenchGateOp::Lte
-                && gate.value == 2.0
-        }));
-        assert!(BenchMetricGateCondition {
-            equals: None,
-            gte: None,
-            lte: None,
-        }
-        .to_gates("metric")
-        .is_empty());
-    }
 
     #[test]
     fn test_trace_probes() {

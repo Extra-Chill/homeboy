@@ -538,29 +538,6 @@ fn is_git_checkout(path: &std::path::Path) -> bool {
     .unwrap_or(false)
 }
 
-/// Reject a dispatch whose task secrets cannot be resolved.
-pub fn preflight_dispatch_provider_secrets(plan: &AgentTaskPlan) -> Result<()> {
-    let mut names = Vec::new();
-    for task in &plan.tasks {
-        for name in &task.executor.secret_env {
-            if !names.contains(name) {
-                names.push(name.clone());
-            }
-        }
-    }
-
-    crate::agent_task_secrets::validate_secret_env(&names).map_err(|error| {
-        Error::validation_invalid_argument(
-            "secret_env",
-            error.message,
-            None,
-            Some(vec![
-                "Configure provider credentials with Homeboy's agent-task secret config or run `homeboy agent-task providers --secret-env <ENV>` to inspect redacted readiness.".to_string(),
-            ]),
-        )
-    })
-}
-
 fn resolve_dispatch_workspace(
     request: &AgentTaskDispatchRequest,
 ) -> Result<Option<DispatchWorkspaceTarget>> {
@@ -761,17 +738,10 @@ fn dispatch_client_context(request: &AgentTaskDispatchRequest) -> Result<Value> 
 mod tests {
     use super::*;
     use crate::agent_task::AgentCommandPolicyMode;
-    use crate::agent_task::{AgentTaskOutcome, AgentTaskOutcomeStatus};
-    use crate::agent_task_dispatch_service::{
-        dispatch, DispatchCoreInputs, DISPATCH_RESULT_SCHEMA,
-    };
-    use crate::agent_task_lifecycle::{self as lifecycle};
+    use crate::agent_task_dispatch_service::DispatchCoreInputs;
     use crate::agent_task_prompts;
-    use crate::agent_task_scheduler::{AgentTaskExecutionContext, AgentTaskExecutorAdapter};
     use homeboy_core::test_support::with_isolated_home;
-    use homeboy_lifecycle_contract::RunExecutionState;
     use std::collections::HashMap;
-    use std::sync::Arc;
 
     #[test]
     fn managed_worktree_refuses_repository_global_stash_and_guides_safe_recovery() {
@@ -1727,61 +1697,6 @@ mod tests {
     }
 
     #[test]
-    fn queue_only_returns_durable_run_without_executing() {
-        with_isolated_home(|_| {
-            let workspace = tempfile::tempdir().expect("workspace");
-
-            let result = dispatch(
-                dispatch_request(DispatchRequestOverrides {
-                    prompt: Some("Queue this minion.".to_string()),
-                    cwd: Some(workspace.path().display().to_string()),
-                    run_id: Some("dispatch-queued".to_string()),
-                    core: DispatchCoreInputs {
-                        queue_only: true,
-                        ..DispatchCoreInputs::default()
-                    },
-                    ..DispatchRequestOverrides::default()
-                }),
-                Arc::new(NoopExecutor),
-            )
-            .expect("dispatch queued");
-
-            assert_eq!(result.exit_code, 0);
-            assert_eq!(result.value.schema, DISPATCH_RESULT_SCHEMA);
-            assert_eq!(result.value.run_id, "dispatch-queued");
-            assert!(result.value.queued);
-            assert_eq!(result.value.state, RunExecutionState::Queued);
-            assert!(result.value.plan_path.ends_with("plan.json"));
-            assert!(result.value.aggregate.is_none());
-        });
-    }
-
-    #[test]
-    fn dispatch_preflights_missing_secret_env_before_submitting() {
-        with_isolated_home(|_| {
-            let missing = format!(
-                "HOMEBOY_TEST_DISPATCH_MISSING_SECRET_{}",
-                std::process::id()
-            );
-            std::env::remove_var(&missing);
-
-            let err = dispatch(
-                dispatch_request(DispatchRequestOverrides {
-                    prompt: Some("Cook with missing provider auth.".to_string()),
-                    secret_env: vec![missing.clone()],
-                    run_id: Some("dispatch-missing-secret".to_string()),
-                    ..DispatchRequestOverrides::default()
-                }),
-                Arc::new(NoopExecutor),
-            )
-            .expect_err("missing secret should fail before submit");
-
-            assert!(err.to_string().contains(&missing));
-            assert!(lifecycle::status("dispatch-missing-secret").is_err());
-        });
-    }
-
-    #[test]
     fn git_checkout_provider_requires_a_git_cwd() {
         let workspace = tempfile::tempdir().expect("workspace");
         let request = dispatch_request(DispatchRequestOverrides {
@@ -2061,23 +1976,6 @@ mod tests {
         assert!(error.message.contains("sample-component"));
     }
 
-    struct NoopExecutor;
-
-    impl AgentTaskExecutorAdapter for NoopExecutor {
-        fn execute(
-            &self,
-            request: AgentTaskRequest,
-            _context: AgentTaskExecutionContext,
-        ) -> AgentTaskOutcome {
-            AgentTaskOutcome {
-                task_id: request.task_id,
-                status: AgentTaskOutcomeStatus::Succeeded,
-                summary: Some("ok".to_string()),
-                ..Default::default()
-            }
-        }
-    }
-
     #[derive(Default)]
     struct DispatchRequestOverrides {
         prompt: Option<String>,
@@ -2125,7 +2023,6 @@ mod tests {
                 client_context: overrides.core.client_context,
                 attempts: overrides.core.attempts,
                 same_provider_retries: overrides.core.same_provider_retries,
-                queue_only: overrides.core.queue_only,
                 timeout_ms: overrides.core.timeout_ms,
                 resolved_provider_policy: overrides.core.resolved_provider_policy,
                 deny_command: overrides.core.deny_command,
