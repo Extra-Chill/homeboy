@@ -4,6 +4,17 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.569.0] - 2026-12-25
+
+### Added
+- log a daily storage line with recorded category sizes
+
+### Changed
+- finish interrupted runner execs from one daemon pass
+
+### Fixed
+- keep runs with referenced command arguments writable
+
 ## [0.568.2] - 2026-12-25
 
 ### Fixed
