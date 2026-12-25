@@ -30,7 +30,7 @@ use crate::error::{Error, Result};
 /// One active job's recovery verdict. `R` is what the caller reads from a
 /// linked run's persisted terminal result.
 struct ActiveJobRecovery<R> {
-    stored: StoredJob,
+    stored: Shared<StoredJob>,
     restart: RestartDisposition,
     linked_run_id: Option<String>,
     linked_run_state: Option<DaemonLinkedDurableRunState>,
@@ -204,7 +204,7 @@ impl JobStore {
             })
             .into_iter()
             .map(|recovery| {
-                let job = recovery.stored.job;
+                let job = recovery.stored.job.clone();
                 DaemonActiveJobRecoveryEvidence {
                     job_id: job.id,
                     operation: job.operation,
@@ -250,7 +250,7 @@ impl JobStore {
         // Copy the active in-scope jobs and release the store before reading
         // linked durable runs: that reads other stores and is slow, and
         // holding the store across it stalls every request (#18197).
-        let active: Vec<StoredJob> = {
+        let active: Vec<Shared<StoredJob>> = {
             let inner = self.inner.lock().expect("job store mutex poisoned");
             inner
                 .jobs
@@ -272,7 +272,7 @@ impl JobStore {
         };
         let linked_run_ids: BTreeSet<String> = active
             .iter()
-            .filter_map(stored_job_durable_run_id)
+            .filter_map(|stored| stored_job_durable_run_id(stored))
             .collect();
         let linked_run_ids: Vec<&str> = linked_run_ids.iter().map(String::as_str).collect();
         let linked_runs: HashMap<String, (DaemonLinkedDurableRunState, Option<R>)> =
@@ -468,7 +468,7 @@ impl JobStore {
                 let linked_durable_run = inner
                     .jobs
                     .get(job_id)
-                    .and_then(stored_job_durable_run_id)
+                    .and_then(|stored| stored_job_durable_run_id(stored))
                     .map(|run_id| {
                         let state =
                             super::super::agent_task_terminal_recovery::linked_durable_run_state(
@@ -577,6 +577,7 @@ impl JobStore {
             };
             let job_id = candidate.job.id;
             let now = timestamp_ms();
+            // A candidate pruned since the scan is skipped, not an error.
             self.durable_transaction(|inner| {
                 let Some(stored) = inner.jobs.get_mut(&job_id) else {
                     return Ok(());
