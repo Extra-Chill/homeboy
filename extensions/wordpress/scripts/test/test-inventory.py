@@ -187,9 +187,11 @@ def host_test_path(project, plugin_slug, sandbox_path):
             continue
         return Path(source).joinpath(sandbox_path[len(target):].lstrip("/"))
 
-    plugin_root = f"/wordpress/wp-content/plugins/{plugin_slug}/"
-    if sandbox_path.startswith(plugin_root):
-        return project / sandbox_path[len(plugin_root):]
+    # The component is mounted as a plugin or, for a theme, as a theme.
+    for kind in ("plugins", "themes"):
+        component_root = f"/wordpress/wp-content/{kind}/{plugin_slug}/"
+        if sandbox_path.startswith(component_root):
+            return project / sandbox_path[len(component_root):]
 
     fail(f"discovered PHPUnit file has no declared host mount: {sandbox_path}")
 

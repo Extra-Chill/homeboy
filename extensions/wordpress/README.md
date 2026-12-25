@@ -122,7 +122,8 @@ A component needs:
 - `tests/` directory with PHPUnit tests (default discovery: `*Test.php`
   suffix or `test-*` prefix, recursive).
 - A plugin header (`Plugin Name:`) or theme `style.css` with `Theme Name:`
-  — the runner detects which is which.
+  — the runner detects which is which. Theme runs need WP Codebox 0.64.0 or
+  newer; see [Theme under test](docs/TESTING.md#theme-under-test).
 
 The test runner emits a structured log at
 `<component>/.pg-test-result.txt` with `STAGE_BEGIN` / `STAGE_OK` /

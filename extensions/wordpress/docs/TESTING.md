@@ -287,6 +287,38 @@ The recipe options retain the target mount in either mode. The bundled WP
 Codebox pin supports project bootstraps that need the project Composer
 and PHPUnit classes to be available before the bootstrap runs.
 
+### Theme under test
+
+A component whose `style.css` declares `Theme Name:`, and that has no root PHP
+file with a `Plugin Name:` header, runs as a theme. The adapter passes
+`componentType: "theme"` to WP Codebox, which mounts the theme at
+`/wordpress/wp-content/themes/<slug>` and activates it. WordPress then loads
+`functions.php` once, in its normal place. Default paths, declared suites,
+changed-file scope, `wp_codebox_source_subpath` and multisite follow the theme
+directory.
+
+- The theme is never listed in `extra_plugins` or `dependencyMounts`. Validation
+  dependencies and extra plugins stay plugins and load before the theme.
+- Theme runs need WP Codebox 0.64.0 or newer
+  (`wp_codebox.theme_phpunit_minimum_version` in `wordpress.json`), which is newer
+  than the version the extension installs. Select one with `wp_codebox_bin` or
+  `HOMEBOY_WP_CODEBOX_BIN`. An older version fails with
+  `WP_CODEBOX_THEME_UNSUPPORTED` before a recipe is built. Plugin runs keep the
+  regular minimum.
+- A child theme needs its parent mounted:
+
+  ```json
+  {"wp_codebox_phpunit_mounts": [{"source": "/path/to/parent", "target": "/wordpress/wp-content/themes/parent"}]}
+  ```
+
+- In managed mode `activation.target_load_mode` is `theme_activation`. In project
+  bootstrap mode (`project_bootstrap`) the theme is only mounted, and the
+  project's bootstrap must activate it.
+- The theme is mounted read-write, so WP Codebox leaves its `.pg-test-result.txt`
+  log in the theme checkout.
+- A theme as a validation dependency is still refused
+  (`PHPUNIT_THEME_DEPENDENCY_UNSUPPORTED`).
+
 ### Harness plugins (`wp_codebox_extra_plugins`)
 
 A test-only plugin that must shape the environment before anything activates
@@ -320,7 +352,7 @@ pass:
 
 | `cause` | Meaning |
 | --- | --- |
-| `target_component_not_mounted` | No entry file for the plugin under review was loaded |
+| `target_component_not_mounted` | The plugin's entry file, or the theme under review, was never loaded |
 | `activation_failed` | Activation raised a throwable before discovery |
 | `bootstrap_failed` | A bootstrap stage failed before any test ran |
 | `changed_file_filter_mismatch` | The changed-file scope matched no discovered test file |
