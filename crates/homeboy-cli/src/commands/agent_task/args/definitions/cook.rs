@@ -64,6 +64,12 @@ pub struct CookOptionValues {
     /// Publish a non-empty candidate as a draft PR when every attempt fails a deterministic gate.
     #[arg(long)]
     pub publish_incomplete_draft: bool,
+    /// Keep the output of every gate, --verify and --repro included, out of
+    /// what Homeboy publishes to the forge. The pull request still lists gate
+    /// names, results and durations and names the Cook that retains the
+    /// output. The agent, `status`, `diagnose` and retained logs still get it.
+    #[arg(long)]
+    pub withhold_gate_output: bool,
     /// Start the Cook only after this prerequisite: a pull request URL
     /// (satisfied when merged), an issue URL (satisfied when closed as
     /// completed), or a Homeboy run or Cook id (satisfied when it succeeds).
@@ -1039,6 +1045,8 @@ impl From<VerifyGateArgs> for VerifyGateOptions {
             test_execution_plan: None,
             input_sources: args.input_sources,
             private_gate_reveal: args.private_gate_reveal,
+            // Cook-only; the Cook builders set it from `CookOptionValues`.
+            withhold_gate_output: false,
             execution_policy: match args.gate_execution_policy.as_str() {
                 "continue-all" => AgentTaskGateExecutionPolicy::ContinueAll,
                 _ => AgentTaskGateExecutionPolicy::OrderedFailFast,

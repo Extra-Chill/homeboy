@@ -858,6 +858,7 @@ pub(super) fn run_preflight_cook_execution(
             let mut gates = args.dispatch.cook.values.gates.into();
             args.dispatch.cook.values.repro.apply_to(&mut gates);
             args.dispatch.cook.values.self_review.apply_to(&mut gates);
+            gates.withhold_gate_output = args.dispatch.cook.values.withhold_gate_output;
             // Keep auto intent on the durable gate policy, even when the
             // provider itself was admitted on the controller.
             gates.gate_environment.auto_offload = linked_components.is_none()

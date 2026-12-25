@@ -4292,6 +4292,8 @@ fn cook_review_dossier_with_stores_and_review_form(
                 }
             })
             .collect(),
+        // Finalization settles this from the recipe for every publication.
+        gate_output_withheld_by: None,
         self_review: recorded_self_review(lifecycle_store, successful_run_id, promotion),
         changed_public_contracts: Vec::new(),
         public_contract_evidence: None,
