@@ -1281,10 +1281,6 @@ impl AgentTaskRunRecord {
         }
     }
 
-    pub(crate) fn has_candidate_acceptance(&self) -> bool {
-        self.candidate_acceptance.is_some()
-    }
-
     /// What ending or recovering the run left behind; empty when nothing is
     /// recorded.
     pub fn terminal_evidence(&self) -> &super::TerminalEvidence {
@@ -1428,14 +1424,6 @@ impl AgentTaskRunRecord {
         if self.cook_progress().is_none() {
             self.cook_progress = stored.and_then(|stored| stored.cook_progress.clone());
         }
-    }
-
-    pub(crate) fn has_cook_progress(&self) -> bool {
-        self.cook_progress.is_some()
-    }
-
-    pub(crate) fn has_cook_delivery(&self) -> bool {
-        self.cook_delivery.is_some()
     }
 
     /// Load the promotion report this copy of the record holds only by

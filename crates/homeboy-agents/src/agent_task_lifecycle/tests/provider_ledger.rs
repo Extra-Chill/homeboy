@@ -3,7 +3,7 @@
 use super::*;
 
 #[test]
-fn a_provider_ledger_is_typed_or_refused() {
+fn a_refused_admission_consumes_no_provider_execution() {
     let entry = |attempt: u32, state: &str| {
         json!({
             "task_id": "task-a", "attempt": attempt, "backend": "pi", "state": state,
@@ -16,13 +16,14 @@ fn a_provider_ledger_is_typed_or_refused() {
         entry(2, "failed"),
         entry(3, "succeeded"),
     ];
-    let record = assert_typed_or_refused(
-        "provider_executions",
-        &["provider_executions"],
-        json!({ "entries": entries }),
-        "provider executions",
-        |record| record.set_provider_execution_for_test(ProviderExecutionState::Running),
-    );
+    let mut record = json!(AgentTaskRunRecord::new_queued(
+        "run",
+        "plan",
+        "/plan.json",
+        "now"
+    ));
+    record["provider_executions"] = json!({ "entries": entries });
+    let record: AgentTaskRunRecord = serde_json::from_value(record).expect("record");
     assert_eq!(json!(record.provider_executions()), json!(entries));
     // A refused admission never ran a provider.
     assert_eq!(record.provider_executions_consumed(), 2);

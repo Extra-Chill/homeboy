@@ -704,7 +704,7 @@ fn submission_identity(
         .submission()
         .and_then(|submission| submission.control_plane.as_ref())
     else {
-        // A run whose old binding could not be read is not an unbound run.
+        // A run that still holds the retired layout is not an unbound run.
         agent_task_lifecycle::reject_retired_run_workspace_evidence(existing, &existing.run_id)?;
         return Ok(SubmissionIdentity {
             idempotency_key: request.idempotency_key.clone(),
@@ -1148,8 +1148,7 @@ mod tests {
             .expect("queued submission");
             agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
                 record.submission_for_test().control_plane = None;
-                record.metadata_for_test()["control_plane_submission"] =
-                    json!({"plan_sha256": "retired"});
+                record.metadata_for_test()["caller_workspace"] = json!("retired");
             })
             .expect("retired row");
 
