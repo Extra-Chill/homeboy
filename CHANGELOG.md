@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.566.7] - 2026-12-25
+
+### Changed
+- delete 60 public items nothing calls
+
+### Fixed
+- recover opens the pull request after a failed publication pushed the branch
+
 ## [0.566.6] - 2026-12-24
 
 ### Changed
