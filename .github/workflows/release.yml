@@ -13,6 +13,10 @@
 
 name: Release
 
+# A run's inputs are not readable through the API, so a recovery names its tag
+# here for `.github/release-tag-recovery.sh`. Empty keeps GitHub's default name.
+run-name: ${{ inputs.release_tag && format('Release {0}', inputs.release_tag) || '' }}
+
 permissions:
   actions: write
   contents: write
@@ -1465,8 +1469,9 @@ jobs:
 
       # A tag left without a release (for example, a build whose hosted runner
       # was never acquired) is recovered by the documented tag dispatch. Only a
-      # push run dispatches it, once, so a recovery that fails again stays
-      # failed for a person to inspect. This run stays red either way.
+      # push run dispatches it here, once. If that recovery also gets no runner,
+      # the hourly sweep in release-integrity.yml dispatches another; any other
+      # failure waits for a person to inspect. This run stays red either way.
       - name: Dispatch tag recovery
         if: ${{ failure() && inputs.release_tag == '' }}
         env:
