@@ -3335,6 +3335,7 @@ impl JobStore {
         let worker_store = self.clone();
         let liveness = LocalChildWorkerLiveness::register(self, job_id);
         let handle = thread::spawn(move || {
+            let _cpu = crate::daemon::self_report::ThreadGroup::Jobs.enter();
             // Held for the worker's whole life, including unwinding, so the
             // reconciler expires this reservation only once the worker is gone.
             let _liveness = liveness;
@@ -3825,6 +3826,7 @@ impl JobStore {
         let worker_store = self.clone();
 
         let handle = thread::spawn(move || {
+            let _cpu = crate::daemon::self_report::ThreadGroup::Jobs.enter();
             if start_before_run && worker_store.start(job_id).is_err() {
                 return;
             }

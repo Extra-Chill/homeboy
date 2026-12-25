@@ -63,7 +63,11 @@ The daemon also logs its own cost there:
 - Every five minutes, a `usage` line for that interval: CPU as a percentage of
   one core, current RSS, storage bytes read and written, requests served, and
   live jobs. Reaped children are not counted, and a value the platform does not
-  report is left out.
+  report is left out. On Linux the line ends with the same CPU split by thread
+  group: `request_cpu_percent` (accepting and answering requests),
+  `job_cpu_percent` (job supervisors and workers), `orchestration_cpu_percent`
+  (the orchestration tick and work intent delivery), and `other_cpu_percent`
+  for the rest, including helper threads that a group's threads start.
 - A `slow request` line for a request that took more than one second, with ids
   replaced by `:id` and the query dropped. Job watches and artifact downloads
   are excluded, and each route is logged at most once every five minutes.

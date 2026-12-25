@@ -4,8 +4,9 @@
 use crate::api_jobs::JobStore;
 use crate::process_io::{self, ProcessIo};
 use std::collections::HashMap;
+use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// How often usage is reported, and how long a slow route stays quiet after
@@ -16,6 +17,101 @@ const SLOW_REQUEST: Duration = Duration::from_secs(1);
 static REQUESTS: AtomicU64 = AtomicU64::new(0);
 static SLOW_REQUESTS: LazyLock<Mutex<SlowRequests>> = LazyLock::new(Default::default);
 
+/// The parts of the daemon whose CPU is reported on its own. Threads in no
+/// group, and any helper threads a group's threads start, are the remainder.
+#[derive(Clone, Copy)]
+pub(crate) enum ThreadGroup {
+    Requests,
+    Jobs,
+    Orchestration,
+}
+
+/// Usage-line fields, in [`ThreadGroup`] order.
+const GROUP_FIELDS: [&str; 3] = [
+    "request_cpu_percent",
+    "job_cpu_percent",
+    "orchestration_cpu_percent",
+];
+
+type GroupCpu = [Duration; GROUP_FIELDS.len()];
+
+static THREAD_CPU: LazyLock<Mutex<ThreadCpu>> = LazyLock::new(Default::default);
+
+/// CPU time by group: a total for threads that have left, and the clocks of
+/// those still running, which only the reporter reads.
+#[derive(Default)]
+struct ThreadCpu {
+    left: GroupCpu,
+    running: HashMap<libc::clockid_t, RunningThread>,
+}
+
+struct RunningThread {
+    group: ThreadGroup,
+    cpu_at_entry: Duration,
+}
+
+impl ThreadGroup {
+    /// Count the calling thread's CPU in this group until the guard drops.
+    /// Called once, at the top of a thread's body.
+    pub(crate) fn enter(self) -> ThreadGroupGuard {
+        let clock = process_io::thread_cpu_clock();
+        if let Some((clock, cpu_at_entry)) =
+            clock.and_then(|clock| Some((clock, process_io::thread_cpu_time(clock)?)))
+        {
+            let thread = RunningThread {
+                group: self,
+                cpu_at_entry,
+            };
+            thread_cpu().running.insert(clock, thread);
+        }
+        ThreadGroupGuard {
+            clock,
+            _not_send: PhantomData,
+        }
+    }
+}
+
+/// Stays on the thread that entered, so its clock is valid while registered.
+pub(crate) struct ThreadGroupGuard {
+    clock: Option<libc::clockid_t>,
+    _not_send: PhantomData<*const ()>,
+}
+
+impl Drop for ThreadGroupGuard {
+    fn drop(&mut self) {
+        let Some(clock) = self.clock else { return };
+        let mut cpu = thread_cpu();
+        if let Some(thread) = cpu.running.remove(&clock) {
+            let used = thread.used(clock).unwrap_or_default();
+            cpu.left[thread.group as usize] += used;
+        }
+    }
+}
+
+impl RunningThread {
+    fn used(&self, clock: libc::clockid_t) -> Option<Duration> {
+        Some(process_io::thread_cpu_time(clock)?.saturating_sub(self.cpu_at_entry))
+    }
+}
+
+fn thread_cpu() -> MutexGuard<'static, ThreadCpu> {
+    THREAD_CPU
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// CPU time each group has used so far, where thread clocks are available.
+fn group_cpu() -> Option<GroupCpu> {
+    process_io::thread_cpu_clock()?;
+    // A thread leaves under this lock, so every registered clock is live.
+    let cpu = thread_cpu();
+    let mut groups = cpu.left;
+    for (clock, thread) in &cpu.running {
+        groups[thread.group as usize] += thread.used(*clock)?;
+    }
+    Some(groups)
+}
+
 pub(super) fn count_request() {
     REQUESTS.fetch_add(1, Ordering::Relaxed);
 }
@@ -24,6 +120,7 @@ pub(super) fn count_request() {
 pub(super) struct UsageReporter {
     started: Instant,
     cpu: Option<Duration>,
+    group_cpu: Option<GroupCpu>,
     io: Option<ProcessIo>,
     requests: u64,
 }
@@ -33,6 +130,7 @@ impl UsageReporter {
         Self {
             started: Instant::now(),
             cpu: process_io::cpu_time_self(),
+            group_cpu: group_cpu(),
             io: ProcessIo::read_self(),
             requests: REQUESTS.load(Ordering::Relaxed),
         }
@@ -56,10 +154,14 @@ impl UsageReporter {
     /// A value this platform cannot report is left out, never shown as zero.
     fn line(&self, now: &Self, rss_bytes: Option<u64>, live_jobs: usize) -> String {
         let interval = now.started.duration_since(self.started).as_secs_f64();
+        let percent = |cpu: Duration| cpu.as_secs_f64() / interval * 100.0;
+        let cpu = self
+            .cpu
+            .zip(now.cpu)
+            .map(|(before, after)| after.saturating_sub(before));
         let mut line = format!("homeboy daemon: usage interval_s={interval:.0}");
-        if let (Some(before), Some(after)) = (self.cpu, now.cpu) {
-            let percent = after.saturating_sub(before).as_secs_f64() / interval * 100.0;
-            line += &format!(" cpu_percent={percent:.1}");
+        if let Some(cpu) = cpu {
+            line += &format!(" cpu_percent={:.1}", percent(cpu));
         }
         if let Some(rss) = rss_bytes {
             line += &format!(" rss_bytes={rss}");
@@ -72,7 +174,20 @@ impl UsageReporter {
             );
         }
         let requests = now.requests - self.requests;
-        line + &format!(" requests={requests} live_jobs={live_jobs}")
+        line += &format!(" requests={requests} live_jobs={live_jobs}");
+        if let (Some(before), Some(after)) = (self.group_cpu, now.group_cpu) {
+            let mut grouped = Duration::ZERO;
+            for (field, (before, after)) in GROUP_FIELDS.iter().zip(before.iter().zip(after)) {
+                let used = after.saturating_sub(*before);
+                grouped += used;
+                line += &format!(" {field}={:.1}", percent(used));
+            }
+            if let Some(cpu) = cpu {
+                let other = cpu.saturating_sub(grouped);
+                line += &format!(" other_cpu_percent={:.1}", percent(other));
+            }
+        }
+        line
     }
 }
 
@@ -222,24 +337,73 @@ mod tests {
         let mut before = UsageReporter {
             started: Instant::now(),
             cpu: Some(Duration::from_secs(10)),
+            group_cpu: Some([1, 2, 3].map(Duration::from_secs)),
             io: Some(io(100, 200)),
             requests: 5,
         };
         let mut after = UsageReporter {
             started: before.started + REPORT_INTERVAL,
             cpu: Some(Duration::from_secs(40)),
+            group_cpu: Some([10, 8, 6].map(Duration::from_secs)),
             io: Some(io(150, 1_200)),
             requests: 12,
         };
         assert_eq!(
             before.line(&after, Some(4_096), 3),
             "homeboy daemon: usage interval_s=300 cpu_percent=10.0 rss_bytes=4096 \
-             read_bytes=50 write_bytes=1000 requests=7 live_jobs=3"
+             read_bytes=50 write_bytes=1000 requests=7 live_jobs=3 \
+             request_cpu_percent=3.0 job_cpu_percent=2.0 orchestration_cpu_percent=1.0 \
+             other_cpu_percent=4.0"
         );
-        (before.io, after.cpu) = (None, None);
+        (before.io, after.cpu, after.group_cpu) = (None, None, None);
         assert_eq!(
             before.line(&after, None, 3),
             "homeboy daemon: usage interval_s=300 requests=7 live_jobs=3"
         );
+    }
+
+    /// Lower bounds only: other tests in this process may run grouped threads.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn usage_line_counts_group_threads_that_exit_or_keep_running() {
+        fn burn_cpu() {
+            let clock = process_io::thread_cpu_clock().unwrap();
+            let start = process_io::thread_cpu_time(clock).unwrap();
+            while process_io::thread_cpu_time(clock).unwrap() - start < Duration::from_millis(200) {
+                std::hint::spin_loop();
+            }
+        }
+        let before = UsageReporter::start();
+        std::thread::spawn(|| {
+            let _cpu = ThreadGroup::Jobs.enter();
+            burn_cpu();
+        })
+        .join()
+        .unwrap();
+        let (burned, wait_burned) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let running = std::thread::spawn(move || {
+            let _cpu = ThreadGroup::Requests.enter();
+            burn_cpu();
+            burned.send(()).unwrap();
+            let _ = released.recv();
+        });
+        wait_burned.recv().unwrap();
+        let mut after = UsageReporter::start();
+        // 200 ms of CPU in a one-second interval is 20 percent of a core.
+        after.started = before.started + Duration::from_secs(1);
+        let line = before.line(&after, None, 0);
+        drop(release);
+        running.join().unwrap();
+
+        for field in ["job_cpu_percent=", "request_cpu_percent="] {
+            let percent: f64 = line
+                .split(' ')
+                .find_map(|value| value.strip_prefix(field))
+                .unwrap_or_else(|| panic!("{field} missing: {line}"))
+                .parse()
+                .unwrap();
+            assert!(percent >= 20.0, "{line}");
+        }
     }
 }
