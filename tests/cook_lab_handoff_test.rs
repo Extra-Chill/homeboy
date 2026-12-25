@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use homeboy::agents::agent_task_lifecycle::{self, AgentTaskLifecycleStore};
 use homeboy_core::api_jobs::JobStore;
-use homeboy_core::observation::{ObservationStore, RunListFilter};
+use homeboy_core::observation::ObservationStore;
 use homeboy_core::test_support::{bounded_output, HermeticTestContext, TestBinary};
 
 #[path = "cli_binary/submitted_cook.rs"]
@@ -1574,102 +1574,6 @@ fn no_runner_lab_or_local_cook_reaches_local_execution() {
             == Some("Succeeded"),
         "routing did not reach local Cook execution: {stdout}"
     );
-}
-
-/// Historical runner recovery belongs to `runner exec`, never an unrelated
-/// Cook admission. This invokes the actual detached Cook command path so the
-/// ownership boundary remains observable.
-#[test]
-fn detached_cook_admission_does_not_schedule_unrelated_recovery_records() {
-    let context = HermeticTestContext::new();
-    let (_checkout_guard, checkout) = homeboy_core::test_support::shared_committed_git_repo_fixture(
-        "detached-recovery-admission",
-    );
-    let (_task_handle, task_worktree) = native_task_worktree(
-        &context,
-        "detached-recovery-admission",
-        &checkout,
-        "admission",
-    );
-    std::fs::write(
-        context.config_dir().join("homeboy.json"),
-        r#"{"retention":{"reconstructable_artifact_reserve_bytes":0}}"#,
-    )
-    .expect("disable host-capacity admission for fixture worktree");
-    let database = homeboy_core::paths::observation_db_in_root(&context.data_dir());
-    let store = ObservationStore::open_initialized_at(&database).expect("open fixture store");
-    for index in 0..100 {
-        store
-            .start_run_with_id(
-                homeboy::core::observation::NewRunRecordBuilder::new("runner_execution")
-                    .cwd_path(Path::new("/workspace"))
-                    .metadata(serde_json::json!({
-                        "kind": "runner_exec",
-                        "runner_id": "unavailable-runner",
-                        "runner_job_id": format!("stale-job-{index}"),
-                    }))
-                    .build(),
-                format!("stale-runner-exec-{index}"),
-            )
-            .expect("seed stale runner execution");
-    }
-    drop(store);
-
-    let mut command = context.command(TestBinary::HomeboyFixture);
-    command
-        .env("HOMEBOY_COOK_DETACH_HANDOFF_TIMEOUT_MS", "30000")
-        .args([
-            "--placement",
-            "local",
-            "agent-task",
-            "cook",
-            "--backend",
-            "fixture",
-            "--prompt",
-            "admit despite stale runner records",
-            "--base",
-            "main",
-            "--repo",
-            "detached-recovery-admission",
-            "--cwd",
-            task_worktree.to_str().expect("task worktree path"),
-            "--to-worktree",
-            task_worktree.to_str().expect("task worktree path"),
-            "--verify",
-            "true",
-            "--max-attempts",
-            "1",
-            "--no-finalize",
-        ]);
-    let started = Instant::now();
-    let output = bounded_output(command);
-    // The handoff itself is capped at thirty seconds above. Leave enough room for
-    // concurrent controller-runtime pins in this integration binary; this
-    // bound detects recovery blocking rather than host-local fixture startup.
-    assert!(
-        started.elapsed() < Duration::from_secs(60),
-        "Cook admission must not wait for stale daemon recovery"
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(output.status.success(), "{stdout}");
-    let receipt: serde_json::Value = serde_json::from_str(&stdout).expect("launch receipt");
-    assert_eq!(receipt["state"], "queued", "{stdout}");
-
-    let store = ObservationStore::open_initialized_at(&database).expect("reopen fixture store");
-    assert!(store
-        .list_runs(RunListFilter {
-            kind: Some("runner_exec_recovery".to_string()),
-            ..RunListFilter::default()
-        })
-        .expect("list recovery owners")
-        .is_empty());
-    assert!(store
-        .list_runs(RunListFilter {
-            kind: Some("runner_exec_recovery_child".to_string()),
-            ..RunListFilter::default()
-        })
-        .expect("list recovery children")
-        .is_empty());
 }
 
 /// Launching the same Cook for a task URL twice is idempotent: both launches

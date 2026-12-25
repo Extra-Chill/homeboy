@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use homeboy_agents::agent_task_lifecycle::AgentTaskLifecycleStore;
 use homeboy_core::api_jobs::RunnerJobLogSnapshot;
-use homeboy_core::observation::ArtifactRecord;
+use homeboy_core::observation::{ArtifactRecord, RunRecord, RunStatus};
 use homeboy_core::runner_execution_envelope::RunnerExecutionRecord;
 use homeboy_core::{Error, Result};
 
@@ -397,6 +397,66 @@ fn persist_execution_output(
             execution_record,
         )?;
     }
+    let declared = DeclaredOutputs {
+        artifacts: request.artifact_outputs.clone(),
+        artifact_dirs: request.artifact_dir_outputs.clone(),
+        summaries: request.summary_outputs.clone(),
+    };
+    if output.is_in_flight() && !declared.is_empty() {
+        // The job has not written its outputs yet. The daemon finishes it.
+        return Ok(());
+    }
+    finish_execution(
+        lifecycle_store,
+        run_id,
+        &declared,
+        output,
+        exit_code,
+        &|| Ok(()),
+    )
+}
+
+/// The runner-side outputs a runner exec promised to retain.
+pub(super) struct DeclaredOutputs {
+    artifacts: Vec<String>,
+    artifact_dirs: Vec<String>,
+    summaries: Vec<String>,
+}
+
+impl DeclaredOutputs {
+    /// The declarations recorded on the run before its job was submitted.
+    pub(super) fn recorded(run: &RunRecord) -> Self {
+        let recorded = |key: &str| {
+            run.metadata_json["runner_exec_artifact_declarations"][key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|value| value.as_str().map(str::to_string))
+                .collect()
+        };
+        Self {
+            artifacts: recorded("artifacts"),
+            artifact_dirs: recorded("artifact_dirs"),
+            summaries: recorded("summaries"),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.artifacts.is_empty() && self.artifact_dirs.is_empty() && self.summaries.is_empty()
+    }
+}
+
+/// Record an ended runner exec: terminal checkpoint, declared outputs, artifact
+/// refs, then the terminal result. Attached and interrupted execs both finish
+/// here. `before_promotion` runs before each output is copied and can stop it.
+pub(super) fn finish_execution(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    run_id: &str,
+    declared: &DeclaredOutputs,
+    output: &mut RunnerExecOutput,
+    exit_code: i32,
+    before_promotion: &dyn Fn() -> Result<()>,
+) -> Result<()> {
     if let (Some(job), Some(events)) = (output.job.as_ref(), output.job_events.as_ref()) {
         homeboy_agents::agent_task_lifecycle::record_runner_exec_terminal_checkpoint_in_store(
             lifecycle_store,
@@ -407,28 +467,59 @@ fn persist_execution_output(
             },
         )?;
     }
-    let artifacts = promote_declarations(
-        lifecycle_store,
-        run_id,
-        output,
+    // Only a running row is bound to this job, so only its promotions are of
+    // this job's outputs. Running a finished or direct exec again under the same
+    // run ID promotes again.
+    let resumed = match output.job {
+        Some(_) => lifecycle_store
+            .open_observation_maintained()?
+            .get_run(run_id)?
+            .filter(|run| run.status == RunStatus::Running.as_str()),
+        None => None,
+    };
+    let promote = |kind: &str, declarations: &[String], promote: Promote| {
+        let mut records = Vec::new();
+        for declaration in declarations {
+            if resumed.as_ref().is_some_and(|run| {
+                homeboy_agents::agent_task_lifecycle::runner_exec_declaration_is_promoted(
+                    run,
+                    kind,
+                    declaration,
+                )
+            }) {
+                continue;
+            }
+            before_promotion()?;
+            let promoted = promote(
+                lifecycle_store,
+                run_id,
+                output,
+                std::slice::from_ref(declaration),
+            )?;
+            homeboy_agents::agent_task_lifecycle::record_runner_exec_declaration_promotion_in_store(
+                lifecycle_store,
+                run_id,
+                kind,
+                declaration,
+                &promoted,
+            )?;
+            records.extend(promoted);
+        }
+        Ok::<_, Error>(records)
+    };
+    let artifacts = promote(
         "artifact",
-        &request.artifact_outputs,
+        &declared.artifacts,
         crate::promote_runner_exec_artifacts_in_store,
     )?;
-    let artifact_dirs = promote_declarations(
-        lifecycle_store,
-        run_id,
-        output,
+    let artifact_dirs = promote(
         "artifact_dir",
-        &request.artifact_dir_outputs,
+        &declared.artifact_dirs,
         crate::promote_runner_exec_artifact_dirs_in_store,
     )?;
-    let summaries = promote_declarations(
-        lifecycle_store,
-        run_id,
-        output,
+    let summaries = promote(
         "summary",
-        &request.summary_outputs,
+        &declared.summaries,
         crate::promote_runner_exec_summaries_in_store,
     )?;
     let promoted_artifacts = artifacts
@@ -488,30 +579,5 @@ fn persist_execution_output(
     Ok(())
 }
 
-fn promote_declarations(
-    store: &AgentTaskLifecycleStore,
-    run_id: &str,
-    output: &RunnerExecOutput,
-    kind: &str,
-    declarations: &[String],
-    promote: impl Fn(
-        &AgentTaskLifecycleStore,
-        &str,
-        &RunnerExecOutput,
-        &[String],
-    ) -> Result<Vec<ArtifactRecord>>,
-) -> Result<Vec<ArtifactRecord>> {
-    let mut records = Vec::new();
-    for declaration in declarations {
-        let promoted = promote(store, run_id, output, std::slice::from_ref(declaration))?;
-        homeboy_agents::agent_task_lifecycle::record_runner_exec_declaration_promotion_in_store(
-            store,
-            run_id,
-            kind,
-            declaration,
-            &promoted,
-        )?;
-        records.extend(promoted);
-    }
-    Ok(records)
-}
+type Promote =
+    fn(&AgentTaskLifecycleStore, &str, &RunnerExecOutput, &[String]) -> Result<Vec<ArtifactRecord>>;

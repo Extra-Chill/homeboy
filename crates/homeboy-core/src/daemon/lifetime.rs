@@ -395,16 +395,22 @@ fn observe_lifetime(
     let scope = super::daemon_scope_for_state_path(state_path);
     let active_jobs = super::JobStore::active_count_at_path(observation_db, Some(&scope))
         .map_or(true, |count| count > 0);
-    let pending_admission = || {
+    // Work in the store that only a running daemon finishes.
+    let pending_store_work = || {
         crate::observation::ObservationStore::open_readonly_at(observation_db)
-            .and_then(|store| store.has_pending_unmaterialized_cook_admission())
+            .and_then(|store| {
+                Ok(store.has_pending_unmaterialized_cook_admission()?
+                    || !store.list_runner_exec_recovery_candidates(1)?.is_empty())
+            })
             .unwrap_or(true)
     };
     let binary_replaced = running_executable_replaced();
     LifetimeObservation {
         state_dir_removed: state_dir_removed(state_path),
         own_lease,
-        busy: active_jobs || pending_admission() || launcher.is_some_and(LauncherIdentity::is_live),
+        busy: active_jobs
+            || pending_store_work()
+            || launcher.is_some_and(LauncherIdentity::is_live),
         binary_replaced,
         last_request: *LAST_CONTROLLER_REQUEST
             .lock()
@@ -729,7 +735,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pending_unmaterialized_cook_admission_keeps_the_daemon_busy_until_it_materializes() {
+    fn store_work_only_a_daemon_finishes_keeps_it_busy_until_it_settles() {
         use crate::observation::{ObservationStore, RunRecord};
         let temp = tempfile::tempdir().unwrap();
         let state_path = temp.path().join("daemon").join("state.json");
@@ -765,6 +771,25 @@ mod tests {
             .upsert_imported_run(&admission("succeeded", "materialized"))
             .unwrap();
         assert!(!observe(), "a materialized admission no longer needs it");
+
+        let exec = |status: &str| RunRecord {
+            id: "detached-exec".to_string(),
+            kind: "runner_execution".to_string(),
+            started_at: "2026-10-04T13:05:28Z".to_string(),
+            status: status.to_string(),
+            cwd: Some("/workspace".to_string()),
+            metadata_json: serde_json::json!({
+                "kind": "runner_exec",
+                "runner_id": "lab",
+                "runner_job_id": "job",
+                "homeboy_run_owner": { "pid": u32::MAX },
+            }),
+            ..RunRecord::default()
+        };
+        store.upsert_imported_run(&exec("running")).unwrap();
+        assert!(observe(), "an interrupted runner exec waits on this daemon");
+        store.upsert_imported_run(&exec("pass")).unwrap();
+        assert!(!observe(), "a finished runner exec no longer needs it");
     }
 
     #[test]

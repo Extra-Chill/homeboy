@@ -111,6 +111,7 @@ where
             stop,
         )
     });
+    helpers.spawn("runner-exec-recovery", runner_exec_recovery::spawn);
     if let (Some(idle), Some(flag)) = (owned_lifetime, shutdown.as_ref()) {
         helpers.spawn("daemon-lifetime", |stop| {
             lifetime::spawn_lifetime_monitor(

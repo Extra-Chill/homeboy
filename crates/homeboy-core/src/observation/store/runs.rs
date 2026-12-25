@@ -68,6 +68,22 @@ const PENDING_UNMATERIALIZED_COOK_ADMISSION_QUERY: &str = r#"
     )
 "#;
 
+/// Running runner execs that no unexpired source claim covers. The daemon
+/// lifetime monitor asks this every second, so it reads running rows only.
+const RUNNER_EXEC_RECOVERY_CANDIDATES_QUERY: &str = r#"
+    SELECT id, kind, component_id, started_at, finished_at, status, command, cwd,
+           homeboy_version, git_sha, rig_id, metadata_json
+    FROM runs INDEXED BY idx_runs_status_started_at_desc
+    WHERE kind = 'runner_execution' AND status = 'running'
+      AND json_extract(metadata_json, '$.kind') = 'runner_exec'
+      AND json_type(metadata_json, '$.runner_id') = 'text'
+      AND json_type(metadata_json, '$.runner_job_id') = 'text'
+      AND cwd IS NOT NULL
+      AND (json_type(metadata_json, '$.runner_exec_source_lease.expires_at_ms') IS NOT 'integer'
+           OR json_extract(metadata_json, '$.runner_exec_source_lease.expires_at_ms') < ?1)
+    ORDER BY started_at DESC, id DESC
+"#;
+
 /// The daemon job bound to a runner-exec source: the row's own binding, the
 /// accepted Lab handoff, or the agent-task run's typed runner binding.
 const RUNNER_SOURCE_JOB_ID: &str = "COALESCE(json_extract(metadata_json, '$.runner_job_id'), json_extract(metadata_json, '$.agent_task_run.lab_handoff.runner_job_id'), json_extract(metadata_json, '$.agent_task_run.runner_binding.job_id'))";
@@ -506,38 +522,6 @@ impl ObservationStore {
         Ok(store)
     }
 
-    /// Scheduler scan connection against injected roots. See
-    /// [`ObservationStore::open_initialized_in_roots`] for the rooting contract.
-    pub fn open_scheduler_reader_in_roots(roots: &PathRoots) -> Result<Self> {
-        Self::open_readonly_in_roots(roots)
-    }
-
-    /// Open the scheduler's bounded claim connection. It performs no startup
-    /// maintenance; callers use it only for short durable claim transitions.
-    pub fn open_scheduler_writer() -> Result<Self> {
-        Self::open_scheduler_writer_inner(database_path()?, None)
-    }
-
-    /// Scheduler claim connection against injected roots. See
-    /// [`ObservationStore::open_initialized_in_roots`] for the rooting contract.
-    pub fn open_scheduler_writer_in_roots(roots: &PathRoots) -> Result<Self> {
-        Self::open_scheduler_writer_inner(
-            crate::paths::observation_db_in_root(roots.data()),
-            Some(roots.clone()),
-        )
-    }
-
-    fn open_scheduler_writer_inner(path: PathBuf, roots: Option<PathRoots>) -> Result<Self> {
-        let connection = schema::open_bounded_writer_connection(&path)?;
-        schema::reject_unsupported_store(&connection, &path)?;
-        Ok(Self {
-            connection,
-            path,
-            readonly: false,
-            roots,
-        })
-    }
-
     /// Open an existing observation database without any initialization work.
     /// Metadata readers use this so they never contend for the global writer
     /// lock merely to inspect a persisted run.
@@ -720,102 +704,6 @@ impl ObservationStore {
         self.start_run_with_context_id_and_mission(run, context, Some(id), Some(mission_id))
     }
 
-    /// Atomically claim a singleton running run. A live lease leaves the
-    /// existing owner untouched; an expired lease is taken over in the same
-    /// SQLite statement, so a crash between observation and replacement cannot
-    /// create two workers.
-    pub fn claim_expiring_singleton_run(
-        &self,
-        mut run: NewRunRecord,
-        id: String,
-        owner_token: &str,
-        lease_expires_at_ms: i64,
-    ) -> Result<Option<RunRecord>> {
-        let _payload_guard = self.metadata_payload_lock(false)?;
-        validate_required("kind", &run.kind)?;
-        validate_required("id", &id)?;
-        validate_required("owner_token", owner_token)?;
-        run.metadata_json["owner_token"] = serde_json::Value::String(owner_token.to_string());
-        run.metadata_json["lease_expires_at_ms"] = serde_json::json!(lease_expires_at_ms);
-        let context = run
-            .run_context
-            .clone()
-            .with_missing_from(RunContext::subprocess_compatibility_from_env());
-        let metadata_json =
-            self.serialize_with_payloads(&with_run_context_metadata(run.metadata_json, &context))?;
-        let started_at = chrono::Utc::now().to_rfc3339();
-        let now = chrono::Utc::now().timestamp_millis();
-        let rows = execute_with_retry(&self.connection, "claim expiring singleton run", || {
-            self.connection.execute(
-                r#"
-                INSERT INTO runs(id, kind, component_id, started_at, status, command, cwd, homeboy_version, git_sha, rig_id, metadata_json)
-                VALUES (?1, ?2, ?3, ?4, 'running', ?5, ?6, ?7, ?8, ?9, ?10)
-                ON CONFLICT DO UPDATE SET
-                    started_at = excluded.started_at,
-                    finished_at = NULL,
-                    status = 'running',
-                    metadata_json = excluded.metadata_json
-                WHERE runs.kind = excluded.kind AND (
-                    runs.status != 'running'
-                    OR COALESCE(CAST(json_extract(runs.metadata_json, '$.lease_expires_at_ms') AS INTEGER), 0) < ?11
-                )
-                "#,
-                params![id, run.kind, run.component_id, started_at, run.command, run.cwd,
-                    run.homeboy_version, run.git_sha, run.rig_id, metadata_json, now],
-            )
-        })?;
-        if rows == 0 {
-            return Ok(None);
-        }
-        let claimed = self.get_run(&id)?;
-        Ok(claimed
-            .filter(|record| record.metadata_json["owner_token"].as_str() == Some(owner_token)))
-    }
-
-    /// Renew a singleton lease only for its exact live owner token.
-    pub fn renew_running_run_lease(
-        &self,
-        run_id: &str,
-        owner_token: &str,
-        lease_expires_at_ms: i64,
-    ) -> Result<bool> {
-        let rows = execute_with_retry(&self.connection, "renew running run lease", || {
-            self.connection.execute(
-                "UPDATE runs SET metadata_json = json_set(metadata_json, '$.lease_expires_at_ms', ?1) WHERE id = ?2 AND status = 'running' AND json_extract(metadata_json, '$.owner_token') = ?3",
-                params![lease_expires_at_ms, run_id, owner_token],
-            )
-        })?;
-        Ok(rows == 1)
-    }
-
-    /// Terminalize a leased singleton only when its ownership token still
-    /// matches. A worker revived after a stale-owner takeover cannot overwrite
-    /// the replacement owner's outcome.
-    pub fn finish_running_run_with_owner_token(
-        &self,
-        run_id: &str,
-        owner_token: &str,
-        status: RunStatus,
-        metadata_json: serde_json::Value,
-    ) -> Result<bool> {
-        let _payload_guard = self.metadata_payload_lock(false)?;
-        let metadata_json = self.serialize_with_payloads(&metadata_json)?;
-        let finished_at = chrono::Utc::now().to_rfc3339();
-        let rows = execute_with_retry(&self.connection, "finish leased running run", || {
-            self.connection.execute(
-                "UPDATE runs SET finished_at = ?1, status = ?2, metadata_json = ?3 WHERE id = ?4 AND status = 'running' AND json_extract(metadata_json, '$.owner_token') = ?5",
-                params![
-                    finished_at,
-                    status.as_str(),
-                    metadata_json,
-                    run_id,
-                    owner_token,
-                ],
-            )
-        })?;
-        Ok(rows == 1)
-    }
-
     /// Atomically terminalize a generic runner-exec attempt only while it has
     /// not crossed the durable runner-job handoff boundary. `json_set` preserves
     /// metadata written by a concurrent accepted-handoff binder.
@@ -840,18 +728,18 @@ impl ObservationStore {
         Ok(rows == 1)
     }
 
-    /// Claim a running runner-exec source for one child identity. The child
-    /// token fences later source terminalization after a retry or takeover.
+    /// Claim a running runner-exec source for one owner. The token fences later
+    /// source terminalization after a retry or takeover.
     pub fn claim_running_runner_exec_recovery_source(
         &self,
         run_id: &str,
-        child_id: &str,
-        child_token: &str,
+        owner_id: &str,
+        source_token: &str,
         runner_job_id: &str,
     ) -> Result<bool> {
         let claim = serde_json::to_string(&serde_json::json!({
-            "owner_id": child_id,
-            "source_token": child_token,
+            "owner_id": owner_id,
+            "source_token": source_token,
             "runner_job_id": runner_job_id,
             "expires_at_ms": chrono::Utc::now().timestamp_millis() + 30_000,
         }))
@@ -911,13 +799,13 @@ impl ObservationStore {
         Ok(rows == 1)
     }
 
-    /// Terminalize evidence loss only for the child that still owns this exact
-    /// running source/job identity. A stale child cannot overwrite a retry or a
+    /// Terminalize evidence loss only for the claim that still owns this exact
+    /// running source/job identity. A stale claim cannot overwrite a retry or a
     /// concurrently settled source record.
     pub fn fail_running_runner_exec_recovery_source(
         &self,
         run_id: &str,
-        child_token: &str,
+        source_token: &str,
         runner_job_id: &str,
         metadata_json: serde_json::Value,
     ) -> Result<bool> {
@@ -930,7 +818,7 @@ impl ObservationStore {
             || {
                 self.connection.execute(
                 &format!("UPDATE runs SET finished_at = ?1, status = 'fail', metadata_json = ?2 WHERE id = ?3 AND status = 'running' AND {RUNNER_SOURCE_JOB_ID} = ?4 AND json_extract(metadata_json, '$.runner_exec_source_lease.source_token') = ?5"),
-                params![finished_at, metadata_json, run_id, runner_job_id, child_token],
+                params![finished_at, metadata_json, run_id, runner_job_id, source_token],
             )
             },
         )?;
@@ -964,30 +852,6 @@ impl ObservationStore {
             "UPDATE runs SET metadata_json = json_remove(metadata_json, '$.runner_exec_source_lease') WHERE id = ?1 AND status = 'running' AND json_extract(metadata_json, '$.runner_exec_source_lease.source_token') = ?2",
             params![run_id, token],
         )
-            },
-        )?;
-        Ok(rows == 1)
-    }
-
-    /// Persist a retryable recovery blocker only while this child still owns the
-    /// source lease. The replacement metadata deliberately releases the lease
-    /// so a later, bounded retry can make progress.
-    pub fn defer_running_runner_exec_recovery_source(
-        &self,
-        run_id: &str,
-        child_token: &str,
-        metadata_json: serde_json::Value,
-    ) -> Result<bool> {
-        let _payload_guard = self.metadata_payload_lock(false)?;
-        let metadata_json = self.serialize_with_payloads(&metadata_json)?;
-        let rows = execute_with_retry(
-            &self.connection,
-            "defer claimed runner recovery source",
-            || {
-                self.connection.execute(
-                "UPDATE runs SET metadata_json = ?1 WHERE id = ?2 AND status = 'running' AND json_extract(metadata_json, '$.runner_exec_source_lease.source_token') = ?3",
-                params![metadata_json, run_id, child_token],
-            )
             },
         )?;
         Ok(rows == 1)
@@ -2152,50 +2016,25 @@ impl ObservationStore {
         Ok(run_page_from_probe(runs, limit, 0))
     }
 
-    /// Eligible runner-exec recovery sources, optionally restricted to one child
-    /// source given as `(run id, lease token)`. Eligibility applies before the
-    /// limit so unrelated running rows cannot starve recovery. A child also
-    /// accepts the unexpired lease the scheduler granted to its own token.
+    /// Interrupted runner execs, newest first. Eligibility applies before the
+    /// limit so unrelated running rows cannot starve recovery.
     ///
     /// A source whose recorded owner process is still alive is in flight, not
     /// interrupted: its controller is still polling the daemon job and will
     /// project the terminal result itself. Its foreground source lease can
     /// lapse between polls, so the lease alone does not prove abandonment.
-    /// Excluding live owners here keeps the startup scheduler and the recovery
-    /// child on one definition of "interrupted"; a source whose owner died
-    /// (or that predates owner metadata) stays eligible.
-    pub fn list_runner_exec_recovery_candidates(
-        &self,
-        source: Option<(&str, &str)>,
-        limit: i64,
-    ) -> Result<Vec<RunRecord>> {
-        let mut statement = self.connection.prepare(
-            r#"
-            SELECT id, kind, component_id, started_at, finished_at, status, command, cwd,
-                   homeboy_version, git_sha, rig_id, metadata_json
-            FROM runs
-            WHERE kind = 'runner_execution' AND status = 'running'
-              AND (?1 IS NULL OR id = ?1)
-              AND json_extract(metadata_json, '$.kind') = 'runner_exec'
-              AND json_type(metadata_json, '$.runner_id') = 'text'
-              AND json_type(metadata_json, '$.runner_job_id') = 'text'
-              AND cwd IS NOT NULL
-              AND (json_type(metadata_json, '$.runner_exec_source_lease.expires_at_ms') IS NOT 'integer'
-                   OR json_extract(metadata_json, '$.runner_exec_source_lease.expires_at_ms') < ?2
-                   OR json_extract(metadata_json, '$.runner_exec_source_lease.source_token') = ?3)
-              AND COALESCE(json_extract(metadata_json, '$.runner_exec_recovery.phase'), '') != 'blocked'
-            ORDER BY started_at DESC, id DESC
-            "#,
-        ).map_err(sqlite_error("prepare runner-exec recovery candidates"))?;
+    /// A source whose owner died (or that predates owner metadata) is eligible.
+    pub fn list_runner_exec_recovery_candidates(&self, limit: i64) -> Result<Vec<RunRecord>> {
+        // A read-only open of a missing store has none of the store's indexes.
+        if self.connection.path().is_none_or(str::is_empty) {
+            return Ok(Vec::new());
+        }
+        let mut statement = self
+            .connection
+            .prepare(RUNNER_EXEC_RECOVERY_CANDIDATES_QUERY)
+            .map_err(sqlite_error("prepare runner-exec recovery candidates"))?;
         let rows = statement
-            .query_map(
-                params![
-                    source.map(|(id, _)| id),
-                    chrono::Utc::now().timestamp_millis(),
-                    source.map(|(_, token)| token)
-                ],
-                row_to_run_record,
-            )
+            .query_map([chrono::Utc::now().timestamp_millis()], row_to_run_record)
             .map_err(sqlite_error("query runner-exec recovery candidates"))?;
         // Owner liveness is a process check, so it filters the lazily stepped
         // rows before the limit rather than in SQL after it.
@@ -3071,6 +2910,12 @@ mod tests {
                 "idx_runs_status_started_at_desc",
             ),
             (
+                "interrupted runner execs",
+                RUNNER_EXEC_RECOVERY_CANDIDATES_QUERY,
+                vec![Integer(0)],
+                "idx_runs_status_started_at_desc",
+            ),
+            (
                 "running runs",
                 ACTIVE_RUNS_QUERY,
                 vec![text("running"), Integer(1000)],
@@ -3166,7 +3011,8 @@ mod tests {
                      INSERT INTO control_plane_event_appends(run_id, idempotency_digest, request_digest, event_id, sequence, created_at) VALUES ('task-live', printf('%064d', 1), printf('%064d', 1), 'task-live:1', 1, 'now');
                      INSERT INTO control_plane_work_intents(id, run_id, kind, version, payload_json, created_at) VALUES ('intent-live', 'task-live', 'test', 1, '{}', 'now');
                      INSERT INTO daemon_jobs(job_id, status, active, created_at_ms, updated_at_ms, body) VALUES ('job-live', 'running', 1, 0, 0, '{}');
-                     INSERT INTO step_terminal_deliveries(job_id, payload) VALUES ('job-live', '{}');",
+                     INSERT INTO step_terminal_deliveries(job_id, payload) VALUES ('job-live', '{}');
+                     INSERT INTO runs(id, kind, started_at, status, cwd, metadata_json) VALUES ('exec-live', 'runner_execution', 'now', 'running', '/workspace', '{\"kind\":\"runner_exec\",\"runner_id\":\"lab\",\"runner_job_id\":\"job\"}');",
                 )
                 .unwrap();
             let measure = |store: &ObservationStore| {
@@ -4313,32 +4159,6 @@ mod tests {
                 plan.contains("SEARCH runs USING INDEX sqlite_autoindex_runs_1 (id>? AND id<?)"),
                 "{plan}"
             );
-        });
-    }
-
-    #[test]
-    fn singleton_claim_reads_back_its_exact_id_among_many_running_rows() {
-        with_isolated_home(|_| {
-            let store = ObservationStore::open_initialized().expect("store");
-            for index in 0..100 {
-                store
-                    .start_run_with_id(
-                        crate::observation::NewRunRecordBuilder::new("recovery-child").build(),
-                        format!("other-running-child-{index}"),
-                    )
-                    .expect("other running child");
-            }
-            let claimed = store
-                .claim_expiring_singleton_run(
-                    crate::observation::NewRunRecordBuilder::new("recovery-child").build(),
-                    "target-child".to_string(),
-                    "target-token",
-                    chrono::Utc::now().timestamp_millis() + 60_000,
-                )
-                .expect("claim")
-                .expect("target claim");
-            assert_eq!(claimed.id, "target-child");
-            assert_eq!(claimed.metadata_json["owner_token"], "target-token");
         });
     }
 }

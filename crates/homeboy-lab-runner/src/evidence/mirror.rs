@@ -793,47 +793,33 @@ pub fn runner_job_log_snapshot_for_session(
     })
 }
 
-/// Read both job resources under one absolute recovery-owner deadline.
-pub fn runner_job_log_snapshot_for_session_until(
+/// Read an ended job and its event log under one deadline. `None` while the job
+/// has not ended; its log is then not read at all.
+pub(crate) fn terminal_job_snapshot_until(
     session: &crate::RunnerSession,
     job_id: &str,
     deadline: Instant,
-) -> Result<RunnerJobLogSnapshot> {
-    let remaining = || {
-        deadline
-            .checked_duration_since(Instant::now())
-            .ok_or_else(|| {
-                Error::validation_invalid_argument(
-                    "recovery_budget",
-                    "runner-exec recovery owner deadline expired",
-                    None,
-                    None,
-                )
-            })
+) -> Result<Option<RunnerJobLogSnapshot>> {
+    let get = |path: String| {
+        crate::execution::daemon_api_get_for_session_with_timeout(
+            session,
+            &path,
+            deadline.saturating_duration_since(Instant::now()),
+        )
     };
-    let job_data = crate::execution::daemon_api_get_for_session_with_timeout(
-        session,
-        &format!("/jobs/{job_id}"),
-        remaining()?,
-    )?;
-    let events_data = crate::execution::daemon_api_get_for_session_with_timeout(
-        session,
-        &format!("/jobs/{job_id}/events"),
-        remaining()?,
-    )?;
-    let job_body = canonical_daemon_body(&job_data, "daemon job response")?;
-    let events_body = canonical_daemon_body(&events_data, "daemon job events response")?;
-    Ok(RunnerJobLogSnapshot {
-        job: serde_json::from_value(job_body["job"].clone()).map_err(|error| {
-            Error::internal_json(error.to_string(), Some("parse daemon job".to_string()))
-        })?,
-        events: serde_json::from_value(events_body["events"].clone()).map_err(|error| {
-            Error::internal_json(
-                error.to_string(),
-                Some("parse daemon job events".to_string()),
-            )
-        })?,
-    })
+    let data = get(format!("/jobs/{job_id}"))?;
+    let body = canonical_daemon_body(&data, "daemon job response")?;
+    let job: Job = serde_json::from_value(body["job"].clone())
+        .map_err(|err| Error::internal_json(err.to_string(), Some("parse daemon job".into())))?;
+    if !job.status.is_terminal() {
+        return Ok(None);
+    }
+    let data = get(format!("/jobs/{job_id}/events"))?;
+    let body = canonical_daemon_body(&data, "daemon job events response")?;
+    let events = serde_json::from_value(body["events"].clone()).map_err(|err| {
+        Error::internal_json(err.to_string(), Some("parse daemon job events".into()))
+    })?;
+    Ok(Some(RunnerJobLogSnapshot { job, events }))
 }
 
 fn fetch_daemon_job(runner_id: &str, job_id: &str) -> Result<Job> {

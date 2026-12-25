@@ -1185,6 +1185,8 @@ homeboy runner job logs <runner-id> <job-id> --follow
 homeboy runner job cancel <runner-id> <job-id>
 ```
 
+The controller daemon records the result once the job ends, including declared `--artifact`, `--artifact-dir` and `--summary` outputs. A detached exec starts that daemon if it is not running. The daemon checks every 30 seconds, also picks up execs whose controller process died, and stays up while any are unfinished. A runner it cannot reach changes nothing; the next check tries again. If the runner was removed, or no longer has the job, the run is recorded as failed because its result cannot be read again.
+
 Every runner job is process-tree-isolated under the runner daemon, and when the job's root process exits the runner deterministically terminates and reaps all remaining descendants before reporting terminal evidence. Backgrounding inside the command, including `nohup` and `setsid`, does not survive this cleanup:
 
 ```sh
