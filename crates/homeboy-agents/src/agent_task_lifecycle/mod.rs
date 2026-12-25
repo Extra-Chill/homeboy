@@ -136,13 +136,14 @@ pub use lifecycle_candidate_adoption::*;
 pub use lifecycle_ops::*;
 pub use lifecycle_record_ops::cook_attempt_run_id;
 pub use lifecycle_runner_projection::*;
-#[cfg(test)]
-pub(crate) use lifecycle_store::records_decoded_during_for_test;
 pub use lifecycle_store::{cook_index_from_observations, AgentTaskLifecycleStore, RecordMutation};
 #[cfg(any(test, feature = "test-support"))]
 pub use lifecycle_store::{observation_opens_for_test, record_reads_for_test};
+#[cfg(test)]
+pub(crate) use lifecycle_store::{plan_reads_for_test, records_decoded_during_for_test};
 pub(crate) use lifecycle_store::{
-    run_state_from_observations, AgentTaskRecordPageRecord, SealedWrite,
+    record_from_observations, record_keyset_page_from_observations, run_state_from_observations,
+    AgentTaskRecordPageRecord, SealedWrite,
 };
 pub use lifecycle_transport_proxy::*;
 pub use logs_projection::*;

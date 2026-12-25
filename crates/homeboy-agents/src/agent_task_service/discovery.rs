@@ -762,10 +762,21 @@ pub(super) struct DiscoveryIdentity {
 /// Materialized plans are the primary identity source. Before Cook creates a
 /// task, its immutable admission binding is the only durable task identity.
 pub(super) fn discovery_identity(record: &AgentTaskRunRecord) -> DiscoveryIdentity {
-    let plan = agent_task_lifecycle::load_controller_plan(&record.run_id).ok();
+    identity_with_plan(
+        record,
+        agent_task_lifecycle::load_controller_plan(&record.run_id)
+            .ok()
+            .as_ref(),
+    )
+}
+
+/// [`discovery_identity`] for a caller that already read the run's plan.
+fn identity_with_plan(
+    record: &AgentTaskRunRecord,
+    plan: Option<&crate::agent_task_scheduler::AgentTaskPlan>,
+) -> DiscoveryIdentity {
     let first_task = plan.as_ref().and_then(|plan| plan.tasks.first());
     let plan_repo = plan
-        .as_ref()
         .and_then(|plan| plan.group_key.clone())
         .or_else(|| first_task.and_then(|task| task.group_key.clone()))
         .or_else(|| first_task.and_then(|task| task.workspace.component_id.clone()))
@@ -774,8 +785,8 @@ pub(super) fn discovery_identity(record: &AgentTaskRunRecord) -> DiscoveryIdenti
         .and_then(|task| task.workspace.root.clone())
         .or_else(|| record.remote_workspace().map(str::to_owned));
     let plan_task_url = first_task
-        .and_then(|task| task.workspace.task_url.clone())
-        .or_else(|| first_task.and_then(task_source_url));
+        .and_then(AgentTaskRequest::task_url)
+        .map(str::to_string);
     let binding = record
         .unmaterialized_admission()
         .map(|admission| &admission.binding);
@@ -1155,19 +1166,24 @@ fn age_minutes(timestamp: Option<&str>, now: chrono::DateTime<chrono::Utc>) -> O
 }
 
 fn discovery_task_source(record: &AgentTaskRunRecord) -> AgentTaskRunRecord {
-    // Discovery already holds the physical row. Only an indexed Cook alias
-    // pointing elsewhere requires another record read; ordinary histories must
-    // not reopen and decode every snapshot a second time.
     agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
-        .and_then(|store| {
-            let index = store.read_cook_index(&record.run_id)?;
-            if index.latest_run_id == record.run_id {
-                Ok(record.clone())
-            } else {
-                store.read_record_bounded(&index.latest_run_id)
-            }
-        })
-        .unwrap_or_else(|_| record.clone())
+        .and_then(|store| store.open_observation_readonly())
+        .ok()
+        .and_then(|observations| indexed_attempt(&observations, record))
+        .unwrap_or_else(|| record.clone())
+}
+
+/// The current attempt a Cook's `record` stands for, when its index names a
+/// different, readable run. Discovery already holds the physical row, so only
+/// that alias requires another record read.
+fn indexed_attempt(
+    observations: &homeboy_core::observation::ObservationStore,
+    record: &AgentTaskRunRecord,
+) -> Option<AgentTaskRunRecord> {
+    let current =
+        agent_task_lifecycle::resolve_run_id_in_observations(observations, &record.run_id).ok()?;
+    (current != record.run_id)
+        .then(|| agent_task_lifecycle::record_from_observations(observations, &current).ok())?
 }
 
 fn discovery_run(
@@ -1304,14 +1320,6 @@ fn discovery_counts(tasks: &[agent_task_lifecycle::AgentTaskRunTask]) -> AgentTa
         }
     }
     counts
-}
-
-fn task_source_url(task: &AgentTaskRequest) -> Option<String> {
-    task.source_refs
-        .iter()
-        .find(|source| source.kind == "task")
-        .or_else(|| task.source_refs.first())
-        .map(source_uri)
 }
 
 pub(super) fn source_uri(source: &AgentTaskSourceRef) -> String {

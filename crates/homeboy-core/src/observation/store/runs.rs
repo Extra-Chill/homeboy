@@ -159,6 +159,13 @@ pub struct AgentTaskRunStateRow {
     pub has_aggregate: bool,
 }
 
+/// The task URL an agent-task run recorded at submission, by its primary key.
+const AGENT_TASK_SUBMITTED_TASK_URL_QUERY: &str = "
+    SELECT json_extract(metadata_json, '$.agent_task_run.metadata.activity_context.task_url')
+    FROM runs
+    WHERE id = ?1
+";
+
 /// One run by its primary key.
 const GET_RUN_QUERY: &str = r#"
     SELECT id, kind, component_id, started_at, finished_at, status, command, cwd,
@@ -1724,6 +1731,17 @@ impl ObservationStore {
                     .optional()
             })
             .map_err(|error| self.read_error("read agent-task run state", error))
+    }
+
+    /// The task URL an agent-task run's row recorded at submission, read without
+    /// decoding the record. `None` when the row is missing or records none.
+    pub fn agent_task_submitted_task_url(&self, run_id: &str) -> Result<Option<String>> {
+        validate_required("run_id", run_id)?;
+        self.connection
+            .prepare_cached(AGENT_TASK_SUBMITTED_TASK_URL_QUERY)
+            .and_then(|mut query| query.query_row([run_id], |row| row.get(0)).optional())
+            .map(Option::flatten)
+            .map_err(|error| self.read_error("read agent-task submitted task URL", error))
     }
 
     /// Follow a durable resource alias and read its run in one query.
