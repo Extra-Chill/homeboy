@@ -34,9 +34,10 @@ pub use checkout_trees::{
 };
 mod automatic_retention;
 pub use automatic_retention::{
-    begin_automatic_retention_pass, run_automatic_cargo_retention,
+    begin_automatic_retention_pass, measured_category_sizes, run_automatic_cargo_retention,
     run_automatic_runtime_temp_retention, AutomaticRetentionKind, AutomaticRetentionOutput,
-    AutomaticRetentionPass, RuntimeTempRetentionOutput, AUTOMATIC_RETENTION_NAMESPACE,
+    AutomaticRetentionPass, MeasuredCategorySize, RuntimeTempRetentionOutput,
+    AUTOMATIC_RETENTION_NAMESPACE,
 };
 pub mod degraded;
 pub use degraded::{

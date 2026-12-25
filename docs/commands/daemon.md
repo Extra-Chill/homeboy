@@ -67,6 +67,17 @@ The daemon also logs its own cost there:
 - A `slow request` line for a request that took more than one second, with ids
   replaced by `:id` and the query dropped. Job watches and artifact downloads
   are excluded, and each route is logged at most once every five minutes.
+- A `storage` line one minute after start and then once a day, for the
+  filesystem that holds the Homeboy data directory: total and free bytes and
+  inodes, then `<category>_bytes` and `<category>_age_s` (seconds since it was
+  measured) for each cleanup category with a recorded size, and
+  `remainder_bytes`, the used bytes no category accounts for. The line never
+  measures anything itself. The sizes are what the last complete automatic
+  retention pass left in place for `shared_cargo_targets`, `runtime_tmp`
+  (managed runs only), `leaked_test_homes`, and `release_artifacts`. A category
+  that has no recorded size, or is on another filesystem, is left out and any
+  bytes it holds here stay in the remainder. Compare lines from different days
+  to see what grew.
 
 `termination.json` holds the last termination evidence: `classification`
 (`clean_stop` or `unexpected_exit`), `observed_at`, `lease_id`, `pid`,

@@ -179,6 +179,8 @@ pub struct LeakedTestHomeRoot {
     pub skip_reason: Option<String>,
     pub matched_count: usize,
     pub matched_size_bytes: u64,
+    /// Matched bytes this pass left in place.
+    pub retained_size_bytes: u64,
 }
 
 /// One isolated test home found under a temp root.
@@ -275,6 +277,7 @@ pub fn cleanup_leaked_test_homes(
             skip_reason: None,
             matched_count: 0,
             matched_size_bytes: 0,
+            retained_size_bytes: 0,
         };
         if truncated {
             report.skip_reason =
@@ -339,6 +342,14 @@ pub fn cleanup_leaked_test_homes(
                 retained_size_bytes = retained_size_bytes.saturating_add(entry.size_bytes);
             }
         }
+    }
+
+    for root in &mut reported_roots {
+        root.retained_size_bytes = entries
+            .iter()
+            .filter(|entry| !entry.removed && entry.path.parent() == Some(root.path.as_path()))
+            .map(|entry| entry.size_bytes)
+            .sum();
     }
 
     let inspected_count = entries.len();

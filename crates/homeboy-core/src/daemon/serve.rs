@@ -90,6 +90,7 @@ where
     helpers.spawn("health-snapshot-updater", |stop| {
         spawn_health_updater(job_store.clone(), stop)
     });
+    helpers.spawn("storage-reporter", storage_report::spawn);
     helpers.spawn("runner-consumer-sampler", |stop| {
         std::thread::spawn(move || runner_consumers::sample_loop(stop))
     });

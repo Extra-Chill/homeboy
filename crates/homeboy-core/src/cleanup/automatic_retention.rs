@@ -7,7 +7,7 @@
 //! proceeds without waiting on an age heuristic.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -106,6 +106,32 @@ struct AutomaticRetentionState {
     remote_workspace_cursors: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     repo_artifacts_cursor: Option<super::ArtifactCleanupCursor>,
+    /// What each cleanup category still held after its last complete
+    /// measurement. An incomplete pass keeps the previous one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    category_sizes: BTreeMap<String, MeasuredCategorySize>,
+}
+
+/// The size of one cleanup category, as a retention pass last measured it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MeasuredCategorySize {
+    pub measured_unix_ms: u64,
+    /// Bytes left in place under each root, because roots of one category can
+    /// be on different filesystems.
+    pub bytes_by_root: BTreeMap<String, u64>,
+}
+
+/// Every category size the retention passes have recorded, by category name. A
+/// category that was never completely measured is absent.
+pub fn measured_category_sizes(
+    store: &ObservationStore,
+) -> Result<BTreeMap<String, MeasuredCategorySize>> {
+    Ok(store
+        .coordination_records(AUTOMATIC_RETENTION_NAMESPACE)?
+        .into_iter()
+        .filter_map(|record| serde_json::from_value::<AutomaticRetentionState>(record.payload).ok())
+        .flat_map(|state| state.category_sizes)
+        .collect())
 }
 
 /// One admitted retention pass. It holds the kind's exclusive running lease
@@ -148,6 +174,17 @@ impl AutomaticRetentionPass {
     /// Save the repo-artifact position, or clear it when the sweep is complete.
     pub fn set_repo_artifacts_cursor(&mut self, cursor: Option<super::ArtifactCleanupCursor>) {
         self.state.repo_artifacts_cursor = cursor;
+    }
+
+    /// Keep a complete measurement of what `category` still holds.
+    pub fn set_category_size(&mut self, category: &str, bytes_by_root: BTreeMap<String, u64>) {
+        self.state.category_sizes.insert(
+            category.to_string(),
+            MeasuredCategorySize {
+                measured_unix_ms: homeboy_engine_primitives::clock::now_ms(),
+                bytes_by_root,
+            },
+        );
     }
 
     /// Record the pass outcome and release the running lease.
@@ -260,7 +297,7 @@ fn run_automatic_cargo_retention_in(
 ) -> Result<AutomaticRetentionOutput> {
     let kind = AutomaticRetentionKind::CargoTarget;
     let base = output_base(retention, kind);
-    let Some(pass) = begin_automatic_retention_pass(store, kind, now)? else {
+    let Some(mut pass) = begin_automatic_retention_pass(store, kind, now)? else {
         return Ok(base);
     };
 
@@ -279,6 +316,14 @@ fn run_automatic_cargo_retention_in(
         cargo_targets.applied_count == 0,
         cargo_targets.continuation_required,
     );
+    // The storage status inventories every store again after the removals.
+    pass.set_category_size(
+        "shared_cargo_targets",
+        BTreeMap::from([(
+            cargo_targets.storage.root.clone(),
+            cargo_targets.storage.managed_bytes,
+        )]),
+    );
     pass.finish(status, cargo_targets.next_cursor.clone())?;
     Ok(AutomaticRetentionOutput {
         status,
@@ -295,20 +340,44 @@ fn run_automatic_runtime_temp_retention_in(
 ) -> Result<AutomaticRetentionOutput> {
     let kind = AutomaticRetentionKind::RuntimeTemp;
     let base = output_base(retention, kind);
-    let Some(pass) = begin_automatic_retention_pass(store, kind, now)? else {
+    let Some(mut pass) = begin_automatic_retention_pass(store, kind, now)? else {
         return Ok(base);
     };
+    let whole_walk = pass.cursor().is_none();
     let runtime_tmp = cleanup_runtime_tmp_retention(retention, pass.cursor(), deadline)?;
     let status = pass_status(
         runtime_tmp.reclaimed_bytes == 0,
         runtime_tmp.continuation_required,
     );
+    // A resumed or cut-short walk saw only part of the root, and a spent
+    // budget leaves entries unmeasured.
+    if whole_walk
+        && !runtime_tmp.continuation_required
+        && deadline.is_none_or(|deadline| SystemTime::now() < deadline)
+    {
+        pass.set_category_size("runtime_tmp", retained_runtime_bytes(&runtime_tmp));
+    }
     pass.finish(status, runtime_tmp.next_cursor.clone())?;
     Ok(AutomaticRetentionOutput {
         status,
         runtime_tmp: Some(runtime_tmp),
         ..base
     })
+}
+
+/// Allocated bytes of the managed runs the pass left in place, by root. The
+/// walk does not measure unmanaged entries it keeps.
+fn retained_runtime_bytes(output: &RuntimeTempRetentionOutput) -> BTreeMap<String, u64> {
+    let mut bytes_by_root = BTreeMap::from([(output.root.clone(), 0)]);
+    for row in &output.cleanup.rows {
+        if row.owner_id.is_none() || row.action == "removed" {
+            continue;
+        }
+        if let Some(root) = Path::new(&row.path).parent() {
+            *bytes_by_root.entry(root.display().to_string()).or_default() += row.allocated_bytes;
+        }
+    }
+    bytes_by_root
 }
 
 fn pass_status(no_progress: bool, continuation_required: bool) -> &'static str {
@@ -417,7 +486,6 @@ fn write_state(
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::Path;
     use std::sync::{Arc, Barrier, Mutex, OnceLock};
 
     use super::*;
