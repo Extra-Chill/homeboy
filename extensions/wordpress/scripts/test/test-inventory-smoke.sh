@@ -149,6 +149,16 @@ assert [test["id"] for test in doc["tests"]] == ["custom-suite/behavior-spec.php
 print("PASS: configured PHPUnit root defines canonical inventory membership; explicit [] selects no standalone smokes")
 PY
 
+# A theme under test is discovered under themes/ and maps back the same way.
+theme_discovery="${WORKDIR}/theme-discovery.json"
+sed 's#/wp-content/plugins/#/wp-content/themes/#g' "$default_discovery" > "$theme_discovery"
+cp "$default_discovery" "${WORKDIR}/plugin-discovery.json"
+cp "$theme_discovery" "$default_discovery"
+run_producer "${WORKDIR}/theme.json" > /dev/null || fail "theme inventory failed"
+cp "${WORKDIR}/plugin-discovery.json" "$default_discovery"
+cmp -s "$inventory" "${WORKDIR}/theme.json" || fail "theme paths do not map to the same inventory members"
+printf 'PASS: theme sandbox paths map to component files\n'
+
 # Determinism: identical input must produce an identical document, or a shard
 # plan cannot be replayed.
 run_producer "${WORKDIR}/again.json" > "${WORKDIR}/again.out" || fail "second runner run exited non-zero"

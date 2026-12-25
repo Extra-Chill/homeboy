@@ -26,6 +26,7 @@ import { createPhpunitSuiteResults, readPhpunitSuiteResults } from '../lib/phpun
 const recordSuiteResults = createPhpunitSuiteResults(process.env.HOMEBOY_TEST_RESULTS_FILE);
 const require = createRequire(import.meta.url);
 const { formatWpCodeboxPreflightFailure, preflightWpCodeboxCommand } = require('../../lib/wp-codebox-runtime-selection.js');
+const { theme_phpunit_minimum_version: themeMinimumVersion } = require('../../wordpress.json').wp_codebox;
 
 // Diagnostic codes that describe a managed runtime service which never became
 // usable, so nothing downstream of it could have run. `teardown-failed` is
@@ -77,6 +78,10 @@ let wpCodeboxCommandCache;
 const NATIVE_MARIADB_CAPABILITY = 'runtime-service:mysql:native:mariadb';
 const RUNTIME_SERVICE_CAPABILITIES_SCHEMA = 'wp-codebox/runtime-service-capabilities/v1';
 const slug = process.env.HOMEBOY_COMPONENT_ID || process.env.COMPONENT_ID || path.basename(requestedComponentPath);
+// A theme under test is mounted and activated by WP Codebox itself, never as a
+// recipe plugin. Dependencies and extra plugins are always plugins.
+const componentIsTheme = await isThemeShapedDirectory(pluginSourceDirectory);
+const componentSandboxDirectory = componentIsTheme ? `/wordpress/wp-content/themes/${slug}` : sandboxPluginDirectory(slug);
 // Where a declared suite executes. `sandbox` runs it inside WP Codebox;
 // `host` runs it against the component checkout with the project's own
 // PHPUnit, which is what components with WordPress-free unit suites otherwise
@@ -98,7 +103,7 @@ const hasPhpunitDeclaration = Boolean(defaultPhpunitConfig) || phpunitSuites.som
 const [defaultSuite] = phpunitSuites;
 let defaultProfile;
 if (!defaultSuite.name && configuredBootstrapMode === 'auto') {
-  defaultProfile = await resolvePhpunitProfile(settings, pluginSourceDirectory, slug, defaultSuite.config);
+  defaultProfile = await resolvePhpunitProfile(settings, pluginSourceDirectory, defaultSuite.config);
   if (defaultProfile.environment === 'standalone-php') {
     // A config discovered on disk is optional when PHPUnit is missing. A
     // legacy explicit config still requests a test run.
@@ -141,7 +146,7 @@ if (!activeSuite) {
 // ships tests just runs, and one that does not fails immediately with a named
 // cause instead of a shape-of-success zero.
 const managedDefaultSuiteMount = await synthesizeManagedDefaultSuite(activeSuite, pluginSourceDirectory, settings, slug, invocationDirectory);
-const phpunitProfile = defaultProfile || await resolvePhpunitProfile(settings, pluginSourceDirectory, slug, activeSuite.config);
+const phpunitProfile = defaultProfile || await resolvePhpunitProfile(settings, pluginSourceDirectory, activeSuite.config);
 const phpunitBootstrap = resolvePhpunitBootstrap(settings, phpunitProfile);
 const topology = await resolveWordPressTopology(settings, pluginSourceDirectory);
 const databaseService = resolveDatabaseService(settings, process.env);
@@ -273,6 +278,9 @@ try {
   if (!runtimePreflight.ready) {
     throw new Error(formatWpCodeboxPreflightFailure(runtimePreflight, 'runtime'));
   }
+  if (componentIsTheme) {
+    requireThemeComponentSupport(runtimePreflight.selected.version);
+  }
   // Every other WordPress test backend announces itself (standalone-php,
   // node-test, package-script, and the core-dev wp-codebox runner). ca924281
   // replaced this runner's shell implementation with the Node adapter and the
@@ -280,7 +288,7 @@ try {
   // logs do not say what executed them.
   if (!discoveryOnly) {
     process.stdout.write('Running PHPUnit tests via WP Codebox...\n');
-    process.stdout.write(`  Plugin: ${slug} (${pluginSourceDirectory})\n`);
+    process.stdout.write(`  ${componentIsTheme ? 'Theme' : 'Plugin'}: ${slug} (${pluginSourceDirectory})\n`);
     process.stdout.write('  Backend: wp-codebox\n');
   }
   await writeFile(optionsPath, `${JSON.stringify(options)}\n`);
@@ -354,7 +362,7 @@ async function runAdditionalSuite(suite) {
   const suiteDirectory = await mkdtemp(path.join(tmpdir(), 'homeboy-wp-codebox-phpunit-suite-'));
   const suiteArtifacts = path.join(artifacts, `wp-codebox-phpunit.${process.pid}.${suite.name}`);
   try {
-    const profile = await resolvePhpunitProfile(settings, pluginSourceDirectory, slug, suite.config);
+    const profile = await resolvePhpunitProfile(settings, pluginSourceDirectory, suite.config);
     const bootstrap = resolvePhpunitBootstrap(settings, profile);
     const suiteActivationPlan = recipeActivationPlan(bootstrap.mode);
     const suiteOptions = clean({
@@ -811,7 +819,7 @@ async function resolveWordPressTopology(configuration, pluginDirectory) {
   if (configuration.wp_codebox_multisite !== undefined) {
     return { multisite: truthy(configuration.wp_codebox_multisite), source: 'setting' };
   }
-  return { multisite: await pluginRequiresNetwork(pluginDirectory), source: 'plugin-header' };
+  return { multisite: await pluginRequiresNetwork(pluginDirectory), source: componentIsTheme ? 'default' : 'plugin-header' };
 }
 async function pluginRequiresNetwork(pluginDirectory) {
   if (typeof pluginDirectory !== 'string' || pluginDirectory === '') {
@@ -973,20 +981,22 @@ function recipeActivationPlan(bootstrapMode) {
     role: 'target', source: root, sourceSubpath: subpath, sourceRoot: subpath ? root : undefined,
     slug, activate: bootstrapMode === 'managed',
   };
-  const entries = [
-    ...dependencies.map(({ source, slug, composer }) => ({ role: 'validation-dependency', source, slug, composer, activate: true })),
-    target,
-  ];
+  const dependencyEntries = dependencies.map(({ source, slug, composer }) => ({ role: 'validation-dependency', source, slug, composer, activate: true }));
+  // Dependencies load first for a theme too: core loads functions.php after
+  // plugins. Only the plugin entries of the recipe exclude the theme.
+  const loadOrder = [...dependencyEntries, target];
+  const managedLoadMode = componentIsTheme ? 'theme_activation' : 'recipe_activation';
   return {
     target,
-    entries,
-    order: entries.filter(({ activate }) => activate).map(({ role, slug }) => ({ role, slug })),
-    targetLoadMode: target.activate ? 'recipe_activation' : 'project_bootstrap',
+    pluginEntries: componentIsTheme ? dependencyEntries : loadOrder,
+    order: loadOrder.filter(({ activate }) => activate).map(({ role, slug }) => ({ role, slug })),
+    targetLoadMode: target.activate ? managedLoadMode : 'project_bootstrap',
   };
 }
 function recipePluginOptions(plan) {
   return {
-    extra_plugins: [...plan.entries.map(({ role, ...plugin }) => clean(plugin)), ...extraPlugins],
+    ...(componentIsTheme ? { componentType: 'theme', pluginSource: pluginSourceDirectory } : {}),
+    extra_plugins: [...plan.pluginEntries.map(({ role, ...plugin }) => clean(plugin)), ...extraPlugins],
     dependencyMounts: plan.target.activate ? managedDependencyMounts() : undefined,
   };
 }
@@ -995,7 +1005,8 @@ function recipePluginOptions(plan) {
 // and activation plan. Declared must-use extra plugins load first (they shape
 // the environment every plugin activates into), then other extra plugins and
 // validation dependencies, and the target comes last, matching the recipe
-// phase's activation contract. The target stays listed so it is mounted.
+// phase's activation contract. A plugin target stays listed so it is mounted;
+// WP Codebox mounts and activates a theme target through `componentType`.
 function managedDependencyMounts() {
   const muPlugins = extraPlugins.filter((plugin) => plugin.loadAs === 'mu-plugin');
   const plugins = extraPlugins.filter((plugin) => plugin.loadAs !== 'mu-plugin');
@@ -1003,7 +1014,7 @@ function managedDependencyMounts() {
     ...muPlugins.map((plugin) => sandboxPluginDirectory(plugin.slug)),
     ...plugins.map((plugin) => sandboxPluginDirectory(plugin.slug)),
     ...dependencies.map(({ sandboxDirectory }) => sandboxDirectory),
-    sandboxPluginDirectory(slug),
+    ...(componentIsTheme ? [] : [componentSandboxDirectory]),
   ])];
 }
 function managedPreloadFiles(bootstrapMode, preloadFiles) {
@@ -1063,7 +1074,7 @@ function sandboxTestPath(hostRelative, mounts) {
   if (relativeToPlugin === '' || relativeToPlugin.startsWith('..') || path.isAbsolute(relativeToPlugin)) {
     return null;
   }
-  return `${sandboxPluginDirectory(slug)}/${relativeToPlugin.split(path.sep).join('/')}`;
+  return `${componentSandboxDirectory}/${relativeToPlugin.split(path.sep).join('/')}`;
 }
 // The suite's declared test membership, read from its own PHPUnit config:
 // <file> entries exactly, <directory> entries by containment with their
@@ -1315,6 +1326,26 @@ function nativeMariaDbDiagnostics(descriptor) {
     lines.push(`${label} diagnostic collection failed`);
   }
   return lines.join('\n');
+}
+// An older WP Codebox ignores `componentType` and would test the theme as a
+// plugin, so require the command argument that implements it.
+function requireThemeComponentSupport(version) {
+  const [command, ...prefix] = wpCodeboxCommand();
+  const result = spawnSync(command, [...prefix, 'commands', '--json'], {
+    cwd: componentPath,
+    env: environmentWithoutDatabaseAdministration(),
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  const catalog = result.status === 0 ? json(result.stdout, null) : null;
+  if (!Array.isArray(catalog?.commands)) {
+    const reason = result.error?.message || (result.stderr || '').trim().slice(0, 500) || `exit ${result.status}, no command catalog`;
+    throw new Error(`WP_CODEBOX_THEME_SUPPORT_UNKNOWN: could not read "wp-codebox commands --json" to check that WP Codebox ${version} can test the theme '${slug}': ${reason}`);
+  }
+  const phpunit = catalog.commands.find((entry) => entry?.id === 'wordpress.phpunit');
+  if (!phpunit?.acceptedArgs?.some((argument) => argument?.name === 'component-type')) {
+    throw new Error(`WP_CODEBOX_THEME_UNSUPPORTED: '${slug}' is a WordPress theme, and WP Codebox ${version} (${command} ${prefix.join(' ')}) cannot run a theme's PHPUnit suite: its wordpress.phpunit command has no component-type argument. Theme runs need WP Codebox ${themeMinimumVersion} or newer; select one with the wp_codebox_bin setting or HOMEBOY_WP_CODEBOX_BIN.`);
+  }
 }
 function requireDatabaseServiceCapability(service) {
   if (!service?.requiredCapability) {
@@ -2002,14 +2033,22 @@ async function phpunitExecutionDiagnosis(artifactDirectory, results, execution, 
   const executed = Number.isInteger(summary.total) ? summary.total : 0;
   const markers = stageLog === null
     ? []
-    : stageLog.split('\n').filter((line) => /^(STAGE_FAIL|STAGE_FATAL|STAGE_DIE|NO_TEST_FILES|DISCOVERY:|SCOPED_TEST_FILES|PLUGIN_DETECTED|THEME_DETECTED|PLUGIN_ACTIVATE|NOTICE:no plugin entry file)/.test(line.trim()));
+    : stageLog.split('\n').filter((line) => /^(STAGE_FAIL|STAGE_FATAL|STAGE_DIE|NO_TEST_FILES|DISCOVERY:|SCOPED_TEST_FILES|PLUGIN_DETECTED|THEME_DETECTED|THEME_LOAD|PLUGIN_ACTIVATE|NOTICE:no plugin entry file)/.test(line.trim()));
   const has = (pattern) => markers.some((line) => pattern.test(line));
   const scoped = markers.map((line) => line.match(/^SCOPED_TEST_FILES requested=(\d+) matched=(\d+)/)).find(Boolean);
   const discovery = markers.map((line) => line.match(/^DISCOVERY:.*\bfound=(\d+)/)).find(Boolean);
 
+  const targetActivated = componentIsTheme
+    ? has(new RegExp(`^THEME_LOAD ${escapeRegExp(slug)}(\\s|$)`))
+    : has(new RegExp(`^PLUGIN_ACTIVATE(_OK)? ${escapeRegExp(slug)}/`));
+  // A project bootstrap activates the theme itself, so the runner logs nothing
+  // about it there and a missing marker is not evidence of a missing mount.
+  const targetNotLoaded = componentIsTheme
+    ? plan.target.activate && !targetActivated
+    : has(/^NOTICE:no plugin entry file/) || !has(/^(PLUGIN_DETECTED|THEME_DETECTED)/);
   const activation = {
     target_load_mode: plan.targetLoadMode,
-    target: { slug, source: root, source_subpath: subpath || null, activate: plan.target.activate, activated: has(new RegExp(`^PLUGIN_ACTIVATE(_OK)? ${escapeRegExp(slug)}/`)) },
+    target: { slug, source: root, source_subpath: subpath || null, activate: plan.target.activate, activated: targetActivated },
     validation_dependencies: dependencies.map(({ slug: dependencySlug, source }) => ({
       slug: dependencySlug,
       source,
@@ -2155,8 +2194,12 @@ async function phpunitExecutionDiagnosis(artifactDirectory, results, execution, 
         remediation: 'Inspect artifact://files/phpunit-output.log and logs/recipe-run.stderr.log for a runtime or recipe-level failure.',
       };
     }
-    if (has(/^NOTICE:no plugin entry file/) || !has(/^(PLUGIN_DETECTED|THEME_DETECTED)/)) {
-      return {
+    if (targetNotLoaded) {
+      return componentIsTheme ? {
+        cause: 'target_component_not_mounted',
+        detail: `The sandbox never loaded the theme under review (${slug}); its mount or style.css header is missing.`,
+        remediation: 'Confirm wp_codebox_source_root/wp_codebox_source_subpath resolve to the theme directory, and that a child theme mounts its parent through wp_codebox_phpunit_mounts.',
+      } : {
         cause: 'target_component_not_mounted',
         detail: `The sandbox never loaded an entry file for the component under review (${slug}); its mount or plugin header is missing.`,
         remediation: 'Confirm wp_codebox_source_root/wp_codebox_source_subpath resolve to a directory containing the plugin entry file.',
@@ -2635,21 +2678,23 @@ async function synthesizeManagedDefaultSuite(suite, pluginDirectory, configurati
       + `Declare wp_codebox_phpunit_config or wp_codebox_phpunit_suites, or add PHPUnit tests under ${MANAGED_DEFAULT_SUITE_TEST_DIRECTORY}/ so the managed runner has something to execute.`,
     );
   }
-  const sandboxRoot = sandboxPluginDirectory(componentSlug);
   const configFileName = 'wp-codebox-managed-phpunit-default.xml';
   const hostConfigPath = path.join(workDirectory, configFileName);
+  // A theme is mounted read-write from its checkout, where mounting a file
+  // inside it leaves an empty placeholder behind. Keep its config outside.
+  const sandboxConfigPath = componentIsTheme ? `/${configFileName}` : `${componentSandboxDirectory}/${configFileName}`;
+  const sandboxTestDirectory = componentIsTheme ? `${componentSandboxDirectory}/${MANAGED_DEFAULT_SUITE_TEST_DIRECTORY}` : MANAGED_DEFAULT_SUITE_TEST_DIRECTORY;
   await writeFile(hostConfigPath, [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<phpunit>',
     '  <testsuites>',
     '    <testsuite name="default">',
-    `      <directory suffix="Test.php">${MANAGED_DEFAULT_SUITE_TEST_DIRECTORY}</directory>`,
+    `      <directory suffix="Test.php">${sandboxTestDirectory}</directory>`,
     '    </testsuite>',
     '  </testsuites>',
     '</phpunit>',
     '',
   ].join('\n'));
-  const sandboxConfigPath = `${sandboxRoot}/${configFileName}`;
   // Mutates the shared suite object so every later consumer -- the recipe
   // profile, the artifact provenance -- sees exactly the same config a
   // declared suite would carry. `readSuiteMembership` still treats this
@@ -2768,8 +2813,7 @@ async function inferSuiteEnvironment(config, pluginDirectory) {
   }
 }
 
-async function resolvePhpunitProfile(configuration, pluginDirectory, pluginSlug, configOverride) {
-  const sandboxRoot = sandboxPluginDirectory(pluginSlug);
+async function resolvePhpunitProfile(configuration, pluginDirectory, configOverride) {
   let configured = '';
   if (typeof configOverride === 'string' && configOverride !== '') {
     configured = configOverride;
@@ -2781,11 +2825,11 @@ async function resolvePhpunitProfile(configuration, pluginDirectory, pluginSlug,
   if (configured) {
     hostConfig = path.isAbsolute(configured) ? configured : path.join(pluginDirectory, configured);
   } else if (defaultPhpunitConfig) {
-    config = `${sandboxRoot}/${defaultPhpunitConfig}`;
+    config = `${componentSandboxDirectory}/${defaultPhpunitConfig}`;
     hostConfig = path.join(pluginDirectory, defaultPhpunitConfig);
   }
-  const testRoot = configuration.wp_codebox_phpunit_test_root || `${sandboxRoot}/tests`;
-  const cwd = configuration.wp_codebox_phpunit_cwd || sandboxRoot;
+  const testRoot = configuration.wp_codebox_phpunit_test_root || `${componentSandboxDirectory}/tests`;
+  const cwd = configuration.wp_codebox_phpunit_cwd || componentSandboxDirectory;
   let environment = 'wordpress-integration';
   let bootstrap = '';
   if (hostConfig) {
@@ -2823,7 +2867,7 @@ function phpunitAutoloadOptions(mode) {
   // Do not let the harness polyfills pin PHPUnit classes before the project
   // autoloader runs. Keep the empty string even though clean() drops it.
   return mode === 'project' && projectPhpunit
-    ? { autoloadFile: '', projectAutoloadFile: `${sandboxPluginDirectory(slug)}/vendor/autoload.php` }
+    ? { autoloadFile: '', projectAutoloadFile: `${componentSandboxDirectory}/vendor/autoload.php` }
     : { autoloadFile: '/wp-codebox-vendor/autoload.php', projectAutoloadFile: undefined };
 }
 async function persistRecipeEvidence(artifactDirectory, recipeOptions, generatedRecipePath, profile, plan) {
