@@ -52,7 +52,11 @@ pub(crate) fn current_workspace_candidate(
     let commit = if tree == head_tree {
         head.clone()
     } else {
-        commit_on(root, &head, &tree)?
+        // A merge pending on the checkout stays a merge: as a plain commit the
+        // merged commits' content would become the candidate's own change.
+        let mut parents = vec![head.clone()];
+        parents.extend(homeboy_core::git::pending_merge(root)?);
+        commit_with_parents(root, &parents, &tree)?
     };
     Ok(crate::agent_task::AgentTaskCandidate {
         excluded_dependency_paths: 0,
@@ -64,21 +68,24 @@ pub(crate) fn current_workspace_candidate(
 
 /// An unreferenced commit of `tree` on `parent`.
 pub(crate) fn commit_on(root: &Path, parent: &str, tree: &str) -> Result<String> {
-    run_git_trimmed(
-        root,
-        &[
-            "-c",
-            "user.name=Homeboy",
-            "-c",
-            "user.email=homeboy@localhost",
-            "commit-tree",
-            tree,
-            "-p",
-            parent,
-            "-m",
-            "homeboy: current Cook baseline",
-        ],
-    )
+    commit_with_parents(root, &[parent.to_string()], tree)
+}
+
+fn commit_with_parents(root: &Path, parents: &[String], tree: &str) -> Result<String> {
+    let mut args = vec![
+        "-c",
+        "user.name=Homeboy",
+        "-c",
+        "user.email=homeboy@localhost",
+        "commit-tree",
+        tree,
+        "-m",
+        "homeboy: current Cook baseline",
+    ];
+    for parent in parents {
+        args.extend(["-p", parent]);
+    }
+    run_git_trimmed(root, &args)
 }
 
 /// The tree `git add --all` would commit in `root`, built in a private index

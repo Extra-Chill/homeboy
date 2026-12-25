@@ -1291,6 +1291,7 @@ pub(super) fn materialize_pending_cook_workspace(
         &mut options.identity.initial_plan,
         &target,
         Some(options.finalization.commit_message.as_str()),
+        options.finalization.head.as_deref(),
     );
     for task in &mut options.identity.initial_plan.tasks {
         task.workspace.root = Some(target.display().to_string());
@@ -1559,14 +1560,22 @@ pub(super) fn cook_remote_identity(url: &str) -> Option<String> {
 
 /// Record on every task the author and message its candidate commit is written
 /// under: the identity configured in `destination` (the controller's checkout)
-/// and a subject derived from the task. The request carries it to the runner,
-/// so harvest there writes the same commit.
+/// and a subject derived from the task, plus the remote-tracking ref of the
+/// Cook's branch `head`, whose commits are the task's own. The request carries
+/// both to the runner, so harvest there decides and writes the same.
 pub fn record_cook_candidate_commit(
     plan: &mut AgentTaskPlan,
     destination: &Path,
     explicit_message: Option<&str>,
+    head: Option<&str>,
 ) {
     let goal = plan.metadata["cook_goal"].as_str().map(str::to_string);
+    // An unresolvable publication route is publication's to refuse; a Cook
+    // that never publishes still runs.
+    let own_remote_ref =
+        crate::agent_task_finalization::own_remote_ref(&destination.to_string_lossy(), head)
+            .ok()
+            .flatten();
     for task in &mut plan.tasks {
         task.workspace.candidate_commit =
             Some(crate::agent_task::AgentTaskCandidateCommit::resolve(
@@ -1575,6 +1584,7 @@ pub fn record_cook_candidate_commit(
                 goal.as_deref(),
                 task.workspace.task_url.as_deref(),
             ));
+        task.workspace.own_remote_ref.clone_from(&own_remote_ref);
     }
 }
 

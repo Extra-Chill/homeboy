@@ -241,6 +241,11 @@ pub struct AgentTaskWorkspace {
     /// the controller in the destination checkout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_commit: Option<super::AgentTaskCandidateCommit>,
+    /// The remote-tracking ref of the branch the task publishes to, resolved
+    /// on the controller. Commits already there (an existing pull request's)
+    /// are the task's own, so harvest never counts them as upstream (#20678).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_remote_ref: Option<String>,
 }
 
 impl Default for AgentTaskWorkspace {
@@ -258,6 +263,7 @@ impl Default for AgentTaskWorkspace {
             attempt: None,
             materialization: Value::Null,
             candidate_commit: None,
+            own_remote_ref: None,
         }
     }
 }

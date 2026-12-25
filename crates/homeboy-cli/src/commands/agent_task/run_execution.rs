@@ -1289,6 +1289,7 @@ pub(crate) fn compile_cook_plan(
             &mut plan,
             Path::new(workspace),
             args.commit_message.as_deref(),
+            args.head.as_deref(),
         );
     }
     if !args.provider_evidence_inputs.is_empty() {
