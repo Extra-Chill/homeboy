@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// The run's sealed progress record. Once a run has it, it stays, empty or
-/// not, so progress a resumed Cook cleared cannot be taken for progress an
-/// older process dropped.
+/// not, so progress a resumed Cook cleared cannot be taken for progress that
+/// could not be read.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct RecordedCookProgress {
     #[serde(default, skip_serializing_if = "Option::is_none")]

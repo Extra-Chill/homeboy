@@ -485,7 +485,6 @@ impl ObservationStore {
             readonly: false,
             roots,
         };
-        store.migrate_lifecycle_payloads()?;
         if maintain_artifacts {
             static RECONCILED_PATHS: std::sync::OnceLock<
                 std::sync::Mutex<std::collections::HashSet<PathBuf>>,
@@ -530,6 +529,7 @@ impl ObservationStore {
 
     fn open_scheduler_writer_inner(path: PathBuf, roots: Option<PathRoots>) -> Result<Self> {
         let connection = schema::open_bounded_writer_connection(&path)?;
+        schema::reject_unsupported_store(&connection, &path)?;
         Ok(Self {
             connection,
             path,
@@ -554,27 +554,6 @@ impl ObservationStore {
             crate::paths::observation_db_in_root(roots.data()),
             Some(roots.clone()),
         )
-    }
-
-    /// Open an existing lifecycle store, applying pending payload repair before
-    /// returning a read-only handle. Empty and already repaired stores do not
-    /// take a writer lock or run startup artifact maintenance.
-    pub fn open_lifecycle_reader_in_roots(roots: &PathRoots) -> Result<Self> {
-        let store = Self::open_readonly_in_roots(roots)?;
-        if super::cook_scheduler_migration::needs_repair(&store.connection).map_err(|error| {
-            schema::read_store_error(&store.path, "check lifecycle payload version", error)
-        })? && schema::is_current_schema(&store.connection)?
-        {
-            let connection = schema::open_bounded_writer_connection(&store.path)?;
-            Self {
-                connection,
-                path: store.path.clone(),
-                readonly: false,
-                roots: store.roots.clone(),
-            }
-            .migrate_lifecycle_payloads()?;
-        }
-        Ok(store)
     }
 
     /// Open the store read-only at an explicit database path.
@@ -606,7 +585,7 @@ impl ObservationStore {
             });
         }
         let connection = schema::open_readonly_connection(&path)?;
-        schema::reject_newer_schema(&connection, &path)?;
+        schema::reject_unsupported_store(&connection, &path)?;
         Ok(Self {
             connection,
             path,
@@ -2118,7 +2097,7 @@ impl ObservationStore {
             .expect("bounded run query limit");
         let states = serde_json::to_string(select.continuation_states)
             .map_err(|error| crate::Error::internal_json(error.to_string(), None))?;
-        // Read-only callers also work on v32 ledgers that have not been opened
+        // Read-only callers also work on stores that have not been opened
         // by the daemon yet. Do not take a writer lock on their behalf.
         let indexed = select
             .continuation_states
@@ -2959,7 +2938,7 @@ mod tests {
 
             let store = ObservationStore::open_initialized().unwrap();
             record_terminal_history(&store, 0, 100);
-            // An existing v32 store is readable before daemon startup installs
+            // An existing store is readable before daemon startup installs
             // the index; installing it must not change the candidate set.
             let pending = AgentTaskOrchestrationCandidates {
                 continuation_states: &["pending"],

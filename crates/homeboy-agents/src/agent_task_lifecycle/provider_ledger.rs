@@ -10,8 +10,8 @@ use super::{AgentTaskRunRecord, SealedWrite};
 use crate::agent_task_provider::AgentTaskProviderLaunchContext;
 
 /// The run's sealed ledger. Once a run has it, it stays, empty or not, so a
-/// ledger a resubmission restarted cannot be taken for one an older process
-/// dropped.
+/// ledger a resubmission restarted cannot be taken for one that could not
+/// be read.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct ProviderExecutionLedger {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

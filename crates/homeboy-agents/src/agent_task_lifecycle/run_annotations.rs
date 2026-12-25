@@ -1,7 +1,7 @@
 //! Diagnostic, provenance and presentation notes stored on a run record.
 //!
 //! [`RunAnnotation`] is the only list of keys this build can write. Stored
-//! keys it does not name (older runs, keys kept for older processes) are read
+//! keys it does not name (older runs) are read
 //! and written back unchanged. State that decides anything belongs in a typed
 //! record field instead. The two that still live in this JSON, the notification route
 //! and the runner's resource-guard stop, have no enum entry: they are sealed
@@ -67,8 +67,7 @@ impl RunAnnotations {
     }
 }
 
-/// A submission always stores an object, which is where `run_exchange` puts the
-/// fields it serves to older controllers.
+/// A submission always stores an object.
 impl FromIterator<(RunAnnotation, Value)> for RunAnnotations {
     fn from_iter<T: IntoIterator<Item = (RunAnnotation, Value)>>(annotations: T) -> Self {
         Self(Value::Object(

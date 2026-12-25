@@ -69,9 +69,14 @@ pub(crate) fn project_terminal_runner_record(
     let (Some(runner_id), Some(job_id)) = (record.runner_id(), record.runner_job_id()) else {
         return Ok(false);
     };
-    let evidence = RunnerJobExecutionContext::served_evidence(value).ok_or_else(|| {
-        Error::internal_unexpected("terminal runner record has no durable execution context")
-    })?;
+    super::reject_run_from_older_runner(value, &record.run_id)?;
+    let evidence = remote
+        .provider_execution()
+        .execution_context
+        .as_ref()
+        .ok_or_else(|| {
+            Error::internal_unexpected("terminal runner record has no durable execution context")
+        })?;
     let context = RunnerJobExecutionContext::from_evidence_record(evidence)?.assertion();
     let identity_matches = source.id == record.run_id
         && remote.run_id == record.run_id

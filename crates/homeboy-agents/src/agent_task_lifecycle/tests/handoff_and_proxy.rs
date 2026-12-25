@@ -455,34 +455,60 @@ fn durable_terminal_run_rejects_unbound_or_tampered_evidence_without_mutating_st
     });
 }
 
-/// A runner older than the typed provider execution serves its execution context
-/// in run metadata. The controller still settles the run.
+/// A runner too old for the typed fields serves their values in run metadata.
+/// The controller refuses the run rather than reading them as empty.
 #[test]
-fn a_run_served_by_an_older_runner_settles() {
+fn a_run_served_by_an_older_runner_is_refused() {
     with_isolated_home(|_| {
         let mut record = accepted_detached_handoff("older-runner");
         let store = test_lifecycle_store();
-        let mut source = retained_terminal_run(&record);
-        let run = &mut source.metadata_json["agent_task_run"];
-        let evidence = run["runner_observation"]["provider_execution"]["execution_context"].take();
-        assert!(evidence.is_object());
-        run["runner_observation"]
-            .as_object_mut()
-            .unwrap()
-            .remove("provider_execution");
-        run["metadata"]["runner_execution_context"] = evidence;
-        assert!(
+        let retained = retained_terminal_run(&record);
+        let mut project = |source: &homeboy_core::observation::RunRecord| {
             super::super::lifecycle_runner_projection::project_terminal_runner_record_in_store(
                 &store,
                 &mut record,
-                &source
+                source,
             )
-            .unwrap()
-        );
+        };
+        let old = [
+            ("provider_executions", "provider_executions", json!([])),
+            (
+                "cook_controller_failure",
+                "controller_record",
+                json!({ "message": "refused" }),
+            ),
+            (
+                "client_context",
+                "controller_record",
+                json!({ "requester": "sample:user:1" }),
+            ),
+        ];
+        for (key, field, value) in &old {
+            let mut source = retained.clone();
+            let run = &mut source.metadata_json["agent_task_run"];
+            run.as_object_mut().unwrap().remove(*field);
+            run["metadata"][*key] = value.clone();
+            let error = project(&source).unwrap_err();
+            assert!(error.message.contains(&format!("`{key}`")), "{error:?}");
+        }
+        let mut source = retained.clone();
+        let run = &mut source.metadata_json["agent_task_run"];
+        run["runner_observation"]["provider_execution"]["execution_context"].take();
+        assert!(project(&source).is_err());
         assert_eq!(
-            store.read_record(&record.run_id).unwrap().state(),
-            RunExecutionState::Failed
+            store.read_record("older-runner").unwrap().state(),
+            RunExecutionState::Running
         );
+
+        // Beside their typed fields the old keys are ignored.
+        let mut source = retained;
+        let run = &mut source.metadata_json["agent_task_run"];
+        run["provider_executions"] = json!({});
+        run["controller_record"] = json!({});
+        for (key, _, value) in old {
+            run["metadata"][key] = value;
+        }
+        assert!(project(&source).unwrap());
     });
 }
 
@@ -2255,6 +2281,27 @@ fn remote_dispatch_failure_preserves_structured_outcome_details() {
             "record": remote_record,
             "aggregate": aggregate,
         });
+        let mut older = envelope.clone();
+        let run = older["record"].as_object_mut().unwrap();
+        run.remove("provider_executions");
+        run.insert("metadata".into(), json!({ "provider_executions": [] }));
+        let error = record_remote_dispatch_failure(
+            AgentTaskRemoteDispatchFailure {
+                identity: RunDispatchIdentity {
+                    run_id: "older-run",
+                    runner_id: "lab-a",
+                },
+                local_command: Vec::new(),
+                remote_command: Vec::new(),
+                remote_workspace: "/runner/workspace/repo",
+                stdout: "",
+                stderr: "",
+                exit_code: 1,
+            },
+            &older,
+        )
+        .expect_err("a runner too old for the typed fields is refused");
+        assert!(error.message.contains("`provider_executions`"), "{error:?}");
 
         let record = record_remote_dispatch_failure(
             AgentTaskRemoteDispatchFailure {

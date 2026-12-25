@@ -6,7 +6,7 @@ use serde_json::Value;
 /// What the controller last recorded about the provider execution behind a run.
 /// Part of the run's runner observation and changed only through a typed
 /// transition. Once a run has it, it stays, empty or not, so a cleared value
-/// cannot be taken for one an older process dropped.
+/// cannot be taken for one that could not be read.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProviderExecution {
     #[serde(default, skip_serializing_if = "Option::is_none")]

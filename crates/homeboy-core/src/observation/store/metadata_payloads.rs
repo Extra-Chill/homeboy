@@ -1,6 +1,5 @@
 //! Content-addressed payloads for run metadata: runner evidence, known Cook
 //! payloads above the threshold, and values needed to stay under the row cap.
-use super::cook_scheduler_migration::inline_reference;
 use super::*;
 use rusqlite::OptionalExtension;
 use serde_json::Value;
@@ -125,6 +124,15 @@ pub fn resolve_aggregate_runner_evidence(aggregate: &mut Value, root: &Path) -> 
     *aggregate = resolve_metadata_payload(aggregate, root)?;
     for metadata in aggregate_outcome_metadata(aggregate) {
         resolve_runner_evidence(metadata, root)?;
+    }
+    Ok(())
+}
+
+fn inline_reference(store: &ObservationStore, value: &mut Value) -> Result<()> {
+    if value.get(REFERENCE).is_some() {
+        if let Some(payload) = load_metadata_reference(value, &store.artifact_root()?)? {
+            *value = (*payload).clone();
+        }
     }
     Ok(())
 }
@@ -382,10 +390,7 @@ pub fn resolve_metadata_payload(value: &Value, root: &Path) -> Result<Value> {
 }
 
 /// Load just the referenced node, leaving any nested references intact.
-pub(super) fn load_metadata_reference(
-    value: &Value,
-    root: &Path,
-) -> Result<Option<std::sync::Arc<Value>>> {
+fn load_metadata_reference(value: &Value, root: &Path) -> Result<Option<std::sync::Arc<Value>>> {
     if let Some(reference) = value.get(REFERENCE) {
         let sha = reference
             .get("sha256")
@@ -420,9 +425,8 @@ impl ObservationStore {
         }
         Ok(file)
     }
-    /// Both the write path and migration canonicalize evidence here. Capped
-    /// rows may have structural references along the path to the preview.
-    pub(super) fn rewrite_run_runner_evidence(&self, document: &mut Value) -> Result<bool> {
+    /// The write path canonicalizes evidence here. Capped rows may have structural references along the path to the preview.
+    fn rewrite_run_runner_evidence(&self, document: &mut Value) -> Result<bool> {
         let Some(aggregate) = document.get_mut("agent_task_aggregate") else {
             return Ok(false);
         };
@@ -461,7 +465,7 @@ impl ObservationStore {
     /// Keep one proof on a persisted finalization report. Other receipt kinds
     /// (such as preflight blockers) do not use this proof contract. `owner` is
     /// the object that holds `cook_delivery`.
-    pub(super) fn rewrite_finalization_receipt(&self, owner: &mut Value) -> Result<bool> {
+    fn rewrite_finalization_receipt(&self, owner: &mut Value) -> Result<bool> {
         let mut receipt = owner;
         for key in ["cook_delivery", "artifacts", "finalization"] {
             let Some(child) = receipt.get_mut(key) else {

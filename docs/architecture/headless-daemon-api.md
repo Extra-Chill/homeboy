@@ -220,22 +220,21 @@ caller-owned `submission_key`; a body without one is refused with a
 `admission_lease_protocol: 1` and returns a renewable token-bearing lease. It is
 not the sandbox-agent contract.
 
-The daemon durable job store is the observation store
-(`homeboy-v32.sqlite` under the Homeboy data directory). Stop older Homeboy
-processes before upgrading: the first initialized open upgrades schema v32 to
-v33 in place, preserving daemon jobs and run history. Read-only opens do not
-perform the upgrade. Development builds (anything other than a clean checkout
-of the release tag) refuse this migration, and later in-place row repairs, on
-the operator's store unless `HOMEBOY_ALLOW_DEV_STORE_MIGRATION=1` is set. That
-is the default store, or inside a Cook attempt the controller's store. For development and testing, point
+The daemon durable job store is the observation store (`homeboy-v32.sqlite`
+under the Homeboy data directory). Homeboy opens only a store at schema v33 and
+data version 15. It refuses an older store without changing it. A store at
+schema v32, or at v33 with an older data version, must be opened once with
+Homeboy 0.566.8, which converts it and keeps daemon jobs and run history;
+otherwise move it aside. Opening a store drops triggers that this version does
+not declare. Development builds (anything other than a clean checkout of the
+release tag) leave them on the operator's store unless
+`HOMEBOY_ALLOW_DEV_STORE_MIGRATION=1` is set. That is the default store, or
+inside a Cook attempt the controller's store. For development and testing, point
 `HOMEBOY_DATA_DIR` at an isolated directory instead. If the store is newer than
 the binary, upgrade the binary; keep the store and its history intact. The
-schema change needs temporary free disk space; run
-[`cleanup compact-store`](../commands/cleanup.md#homeboy-cleanup-compact-store)
-offline to return the freed pages to the filesystem. The ledger keeps
-bounded per-job events and supports restart recovery for queued staged jobs. It
-is operational state, not a durable audit archive; important evidence should
-still be persisted as Homeboy observations or artifacts.
+ledger keeps bounded per-job events and supports restart recovery for queued
+staged jobs. It is operational state, not a durable audit archive; important
+evidence should still be persisted as Homeboy observations or artifacts.
 
 Restart behavior:
 

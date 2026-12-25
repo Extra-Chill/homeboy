@@ -462,7 +462,7 @@ pub fn unrecorded_cook_admission_status(cook_id: &str) -> Result<Option<Value>> 
             .into_iter()
             .find(|reservation| reservation.cook_id == cook_id)
         {
-            let observations = lifecycle.open_observation_without_repair()?;
+            let observations = lifecycle.open_observation_readonly()?;
             return Ok(match reservation_state(&observations, &reservation, now)? {
                 ReservationState::Recorded => None,
                 state => Some(unrecorded_status(&reservation, state)),
@@ -484,7 +484,7 @@ pub(super) fn unrecorded_task_cooks(
     if reservations.is_empty() {
         return Ok(Vec::new());
     }
-    let observations = lifecycle.open_observation_without_repair()?;
+    let observations = lifecycle.open_observation_readonly()?;
     let mut unrecorded = Vec::new();
     for reservation in reservations {
         let state = reservation_state(&observations, &reservation, now)?;
@@ -505,7 +505,7 @@ pub(crate) fn settle_task_cook_reservations(lifecycle: &AgentTaskLifecycleStore)
     if files.is_empty() {
         return Ok(());
     }
-    let observations = lifecycle.open_observation_without_repair()?;
+    let observations = lifecycle.open_observation_readonly()?;
     for path in files {
         if let Some(lock) = TaskCookReservationLock::try_acquire_path(path)? {
             if let Err(error) = lock.settle(lifecycle, &observations) {
