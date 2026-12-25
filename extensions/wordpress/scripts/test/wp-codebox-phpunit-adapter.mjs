@@ -2133,6 +2133,15 @@ async function phpunitExecutionDiagnosis(artifactDirectory, results, execution, 
           recipe_error: recipeError,
         };
       }
+      if (isRuntimeDownloadFailure(recipeError)) {
+        return {
+          cause: 'runtime_download_failed',
+          category: 'infrastructure',
+          detail: `WP Codebox could not download a file its runtime needs, so PHPUnit never started (${recipeError.name}): ${recipeError.message}`,
+          remediation: 'Restore network access from the gate environment to the URL named in the error, then re-gate the same candidate; no code change is needed. artifact://files/recipe-run-steps.json retains the structured error.',
+          recipe_error: recipeError,
+        };
+      }
       const validation = recipeError.name === 'RecipeValidationError';
       const issues = recipeError.issues.map((issue) => `[${issue.code || 'issue'}] ${issue.path || '$'}: ${issue.message || ''}`.trim());
       return {
@@ -2400,6 +2409,7 @@ function recipeRunError(payload) {
   if (typeof error === 'string') {
     return { name: 'Error', message: redactSecrets(error), issues: [] };
   }
+  const cause = recipeRunError({ error: error.cause });
   const text = (value) => (typeof value === 'string' ? redactSecrets(value) : undefined);
   return {
     name: text(error.name) || 'Error',
@@ -2409,7 +2419,30 @@ function recipeRunError(payload) {
       path: text(issue.path),
       message: text(issue.message),
     })),
+    ...(text(error.code) ? { code: text(error.code) } : {}),
+    ...(cause ? { cause } : {}),
   };
+}
+// The download errors WP Codebox raises for itself, matched from the start of
+// the message (after its own phase and blueprint-step prefixes) so that text a
+// candidate prints, which may quote any URL, never matches. The wp-cli.phar URL
+// belongs to the runtime, so every failure to fetch it counts. A recipe can
+// choose a source URL or WordPress version, so those count only when the
+// reason is a network error, HTTP 429 or HTTP 5xx, not a 404.
+function isRuntimeDownloadFailure(recipeError) {
+  const shapes = [
+    /^Could not download "https?:\/\/[^"\s]+\/wp-cli\.phar"/,
+    /^Failed to download wp-cli\.phar https?:\/\/\S+: /,
+    /^Failed to download recipe source https?:\/\/\S+: (?:network error: |HTTP (?:429|5\d\d) )/,
+    /^Unable to resolve Playground startup asset \S+ for WordPress \S+ from https?:\/\/\S+: (?:fetch failed$|HTTP (?:429|5\d\d)\b)/,
+  ];
+  for (let error = recipeError; error; error = error.cause) {
+    const message = error.message.replace(/^Recipe phase \w+ failed: /, '').replace(/^Error when executing the blueprint step #\d+: /, '');
+    if (shapes.some((shape) => shape.test(message))) {
+      return true;
+    }
+  }
+  return false;
 }
 function extractRecipeRunJson(stdout) {
   const candidates = [];
