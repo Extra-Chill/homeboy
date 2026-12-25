@@ -1839,6 +1839,60 @@ mod remote_base_tests {
                 None,
                 Expect::Published(Some(PublicationBaseMove::SkippedForPrCi)),
             ),
+            // #21285: `--moved-target pr-checks` runs no gate for a clean
+            // replay of a green candidate, and changes nothing else.
+            (
+                "pr-checks",
+                Move::MainOverlap,
+                None,
+                Expect::Published(Some(PublicationBaseMove::SkippedForPrCi)),
+            ),
+            (
+                "pr-checks, conflict",
+                Move::MainConflict,
+                None,
+                Expect::Refused {
+                    code: Code::BaseConflict,
+                    cause: Some("target_move.conflict"),
+                    paths: &["shared.txt"],
+                },
+            ),
+            (
+                "pr-checks, contained",
+                Move::HeadContains,
+                None,
+                Expect::Refused {
+                    code: Code::ResolvedExternally,
+                    cause: Some("target_move.contained"),
+                    paths: &[],
+                },
+            ),
+            (
+                "pr-checks, rewritten",
+                Move::MainRewritten,
+                None,
+                Expect::Refused {
+                    code: Code::Gate(GateVerdict::GateFailed),
+                    cause: Some("target_move.red"),
+                    paths: &[],
+                },
+            ),
+            (
+                "red candidate, pr-checks",
+                Move::MainOverlap,
+                None,
+                Expect::Published(Some(PublicationBaseMove::NotReverified)),
+            ),
+            (
+                "blocked candidate, pr-checks",
+                Move::MainOverlap,
+                None,
+                Expect::Refused {
+                    code: Code::Gate(GateVerdict::GateFailed),
+                    cause: Some("target_move.red"),
+                    paths: &[],
+                },
+            ),
             (
                 "retry on local",
                 Move::MainOverlap,
@@ -2068,7 +2122,10 @@ mod remote_base_tests {
                     "Observed acceptance check".into(),
                 )),
                 "CI skip" => Some(PublicationReverificationSkip::PrCi),
-                _ => None,
+                _ if name.contains("pr-checks") => {
+                    crate::agent_task_gate::MovedTargetPolicy::PrChecks.reverification_skip()
+                }
+                _ => crate::agent_task_gate::MovedTargetPolicy::Reverify.reverification_skip(),
             };
             let mut proof = successful_gate_proof();
             proof.promotion.target.path = Some(options.path.clone());
@@ -2193,9 +2250,10 @@ mod remote_base_tests {
                         );
                         assert!(body.contains("Observed acceptance check"), "{body}");
                     }
-                    if name == "CI skip" {
+                    if base_move == Some(PublicationBaseMove::SkippedForPrCi) {
+                        assert_eq!(report.proof.gates, original_gates, "{name}");
                         assert!(
-                            body.contains("infrastructure blocked; deferred to required PR CI"),
+                            body.contains("re-verified: skipped (deferred to required PR CI)"),
                             "{body}"
                         );
                     }

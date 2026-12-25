@@ -638,20 +638,12 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
             TargetMove::Skipped {
                 commit,
                 changed_files: replayed_files,
+                base_move,
             } => {
                 published_sha = commit;
                 changed_files = replayed_files;
                 intent.changed_files.clone_from(&changed_files);
-                let move_kind = match &options.reverification_skip {
-                    Some(PublicationReverificationSkip::OperatorEvidence(_)) => {
-                        PublicationBaseMove::SkippedWithOperatorEvidence
-                    }
-                    Some(PublicationReverificationSkip::PrCi) => {
-                        PublicationBaseMove::SkippedForPrCi
-                    }
-                    None => PublicationBaseMove::NotReverified,
-                };
-                Some(move_kind)
+                Some(base_move)
             }
             // Only a manual finalization publishes past a refusal; it reports
             // the drift it did not reconcile, as before.
@@ -1415,9 +1407,7 @@ pub(crate) fn reverification_label(base_move: PublicationBaseMove, tip: &str) ->
         PublicationBaseMove::SkippedWithOperatorEvidence => {
             "skipped (infrastructure blocked; operator evidence supplied)".to_string()
         }
-        PublicationBaseMove::SkippedForPrCi => {
-            "skipped (infrastructure blocked; deferred to required PR CI)".to_string()
-        }
+        PublicationBaseMove::SkippedForPrCi => "skipped (deferred to required PR CI)".to_string(),
         PublicationBaseMove::NotReverified => "no".to_string(),
     };
     format!("target now {tip}, re-verified: {reverified}")

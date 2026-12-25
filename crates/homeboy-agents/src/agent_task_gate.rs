@@ -168,6 +168,9 @@ pub struct VerifyGateOptions {
     /// forge. The agent, `status`, `diagnose` and retained logs keep it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub withhold_gate_output: bool,
+    /// Who judges a green candidate replayed onto a target that moved.
+    #[serde(default, skip_serializing_if = "MovedTargetPolicy::is_default")]
+    pub moved_target: MovedTargetPolicy,
     /// Ordered gates stop after the first failure unless exhaustive verification
     /// is explicitly requested. Persist this policy with Cook recipes.
     #[serde(default)]
@@ -218,6 +221,54 @@ pub struct VerifyGateOptions {
     /// their linked pull requests in this declared order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linked_components: Option<crate::agent_task_linked_components::AgentTaskLinkedComponents>,
+}
+
+/// Who judges a green candidate whose publication target moved onto its files.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum MovedTargetPolicy {
+    /// The Cook re-runs its gates on the replay.
+    #[default]
+    Reverify,
+    /// The pull request's checks judge the replay; the Cook does not wait.
+    PrChecks,
+}
+
+impl MovedTargetPolicy {
+    pub const VALUES: [&'static str; 2] = ["reverify", "pr-checks"];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Reverify => "reverify",
+            Self::PrChecks => "pr-checks",
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The re-verification skip this policy authorizes at publication.
+    pub(crate) fn reverification_skip(
+        self,
+    ) -> Option<crate::agent_task_finalization::PublicationReverificationSkip> {
+        (self == Self::PrChecks)
+            .then_some(crate::agent_task_finalization::PublicationReverificationSkip::CookPolicy)
+    }
+}
+
+impl std::str::FromStr for MovedTargetPolicy {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value {
+            "reverify" => Ok(Self::Reverify),
+            "pr-checks" => Ok(Self::PrChecks),
+            other => Err(format!(
+                "unknown moved-target policy `{other}`; expected `reverify` or `pr-checks`"
+            )),
+        }
+    }
 }
 
 /// Private sources intentionally retain only path-independent metadata.
@@ -1030,6 +1081,7 @@ impl Default for VerifyGateOptions {
             input_sources: Vec::new(),
             private_gate_reveal: default_private_gate_reveal(),
             withhold_gate_output: false,
+            moved_target: MovedTargetPolicy::default(),
             execution_policy: AgentTaskGateExecutionPolicy::OrderedFailFast,
             gate_timeout_seconds: default_gate_timeout_seconds(),
             gate_heartbeat_interval_seconds: default_gate_heartbeat_interval_seconds(),

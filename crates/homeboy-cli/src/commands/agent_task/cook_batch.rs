@@ -1921,12 +1921,13 @@ mod tests {
         for (flag, expected) in [(None, None), (Some("high"), Some("high"))] {
             let mut argv = vec!["--repo", "scratch", "--verify", "true"];
             argv.push("--withhold-gate-output");
+            argv.extend(["--moved-target", "pr-checks"]);
             if let Some(lane) = flag {
                 argv.extend(["--priority", lane]);
             }
             argv.extend(ISSUES);
             let definition = compile(&parse(&argv), Placement::Auto, None).unwrap();
-            super::super::super::workflow::validate(&definition).expect("both are live cook flags");
+            super::super::super::workflow::validate(&definition).expect("live cook flags");
             let child = definition.steps[2].cook.as_ref().unwrap();
             assert_eq!(
                 child.get("priority").and_then(|value| value.as_str()),
@@ -1934,6 +1935,7 @@ mod tests {
                 "{flag:?}"
             );
             assert_eq!(child.get("withhold-gate-output"), Some(&json!(true)));
+            assert_eq!(child.get("moved-target"), Some(&json!("pr-checks")));
         }
     }
 
