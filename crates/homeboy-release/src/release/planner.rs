@@ -528,7 +528,7 @@ mod tests {
     ///
     /// This test pins down the round-trip: build the same shape of error
     /// that `validate_working_tree_fail_fast` would produce, push it through
-    /// `ValidationCollector::finish_if_errors`, and assert the dirty file
+    /// `ValidationCollector::finish`, and assert the dirty file
     /// hints survive in the resulting JSON details.
     #[test]
     fn head_plan_allows_only_the_matching_scoped_release_notes_path() {

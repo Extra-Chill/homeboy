@@ -54,22 +54,6 @@ impl ObservationStore {
         Ok(records)
     }
 
-    pub fn record_finding(&self, finding: &NewFindingRecord) -> Result<FindingRecord> {
-        validate_required("finding.run_id", &finding.run_id)?;
-        validate_required("finding.tool", &finding.tool)?;
-        validate_required("finding.message", &finding.message)?;
-        if self.get_run(&finding.run_id)?.is_none() {
-            return Err(Error::validation_invalid_argument(
-                "finding.run_id",
-                format!("referenced run record not found: {}", finding.run_id),
-                Some(finding.run_id.clone()),
-                None,
-            ));
-        }
-
-        self.insert_finding_unchecked(finding)
-    }
-
     fn insert_finding_unchecked(&self, finding: &NewFindingRecord) -> Result<FindingRecord> {
         let id = Uuid::new_v4().to_string();
         let created_at = chrono::Utc::now().to_rfc3339();
@@ -294,16 +278,16 @@ mod tests {
             let run = store.start_run(new_run()).expect("start");
             let other = store.start_run(new_run()).expect("other run");
             store
-                .record_finding(&new_finding(&other.id, "unrelated"))
+                .record_findings(&[new_finding(&other.id, "unrelated")])
                 .expect("other finding");
 
             let single = store
-                .record_finding(&new_finding(&run.id, "security"))
+                .record_findings(&[new_finding(&run.id, "security")])
                 .expect("finding");
             let batch = store
                 .record_findings(&[new_finding(&run.id, "i18n"), new_finding(&run.id, "perf")])
                 .expect("findings");
-            assert_eq!(single.rule.as_deref(), Some("security"));
+            assert_eq!(single[0].rule.as_deref(), Some("security"));
             assert_eq!(batch.len(), 2);
 
             let mut rules: Vec<_> = store

@@ -338,16 +338,6 @@ impl AgentTaskLifecycleStore {
     /// Bind a preflighted controller plan only while this consumer atomically
     /// claims the exact queued record. A losing consumer must not overwrite the
     /// winner's route or its now-running record.
-    pub(crate) fn bind_controller_plan_and_claim_queued_run(
-        &self,
-        run_id: &str,
-        plan: &AgentTaskPlan,
-    ) -> Result<Option<AgentTaskRunRecord>> {
-        self.bind_controller_plan_and_claim_queued_run_when(run_id, plan, |record| {
-            record.execution_scheduling().is_none()
-        })
-    }
-
     pub(crate) fn bind_controller_plan_and_claim_queued_run_when(
         &self,
         run_id: &str,

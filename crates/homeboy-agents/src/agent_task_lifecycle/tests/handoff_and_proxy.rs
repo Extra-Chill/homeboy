@@ -2192,15 +2192,6 @@ fn cook_index_keeps_repeated_attempts_unique_with_stable_latest_alias() {
             .latest_run_id,
         second_run_id
     );
-
-    let raw = aggregate_source_in_store(&lifecycle_store, "cook-issue-6978")
-        .expect("latest aggregate resolves");
-    assert_eq!(
-        raw,
-        lifecycle_store
-            .aggregate_source(&second_run_id)
-            .expect("second attempt aggregate")
-    );
 }
 
 #[test]
@@ -2294,7 +2285,8 @@ fn remote_dispatch_failure_preserves_structured_outcome_details() {
         let loaded = reconcile_status("local-run").expect("status loaded");
         let log = logs("local-run").expect("logs loaded");
         let artifacts = artifacts("local-run").expect("artifacts loaded");
-        let raw_aggregate = aggregate_source_in_store(&test_lifecycle_store(), "local-run")
+        let raw_aggregate = test_lifecycle_store()
+            .aggregate_source("local-run")
             .expect("aggregate source");
 
         assert_eq!(record.run_id, "local-run");

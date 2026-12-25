@@ -904,11 +904,11 @@ pub(crate) fn current_augmented_command_contract() -> clap::Command {
 /// Split out of [`CliRuntime::run_from_args`] so the set of registrations is a
 /// named, callable list instead of an inline sequence no test could reach. An
 /// omission here is silent at runtime — a boxed provider registry with an empty
-/// slot dispatches to its no-op — so `register_all_providers` exists to give the
-/// completeness test the exact startup wiring the binary performs.
+/// slot dispatches to its no-op — so the completeness test calls this and
+/// [`register_startup_providers_after_reconcile`], the wiring the binary performs.
 ///
 /// Order is load-bearing and preserved verbatim from the original inline block.
-pub(crate) fn register_startup_providers_before_reconcile() {
+pub fn register_startup_providers_before_reconcile() {
     // Register the config-level artifact_root resolver before any command runs
     // so paths::artifact_root() can honor global config without paths depending
     // on the defaults layer (breaks the paths <-> defaults dependency cycle).
@@ -956,7 +956,7 @@ pub(crate) fn register_startup_providers_before_reconcile() {
 /// Takes the agent-task config rather than loading it so the completeness test
 /// can drive the full registration sequence without touching the ambient home
 /// directory.
-fn register_startup_providers_after_reconcile(
+pub fn register_startup_providers_after_reconcile(
     agent_task: &crate::core::defaults::AgentTaskConfig,
 ) -> Result<(), crate::core::error::Error> {
     // Register the runner daemon-exec driver so the daemon's /exec endpoint
@@ -1021,10 +1021,6 @@ fn register_startup_providers_after_reconcile(
     crate::runner::set_gate_runner_resolver(
         crate::commands::agent_task::gate_contract::declared_lab_gate_runner,
     );
-    // Register the workspace-snapshot provider so core's hygiene subsystem
-    // can materialize an isolated validation-dependency workspace without
-    // depending on runner behavior.
-    crate::runner::register_workspace_snapshot_provider();
     // Register the orchestration service behind daemon HTTP control-plane
     // routes without making core depend on the agent-task subsystem.
     crate::agents::orchestration::register();
@@ -1083,21 +1079,6 @@ fn register_startup_providers_after_reconcile(
     });
 
     Ok(())
-}
-
-/// Every provider registration the CLI performs at startup, in the exact order
-/// [`CliRuntime::run_from_args`] performs them.
-///
-/// `run_from_args` calls the two halves separately because it interleaves a
-/// terminal-run reconcile between them. This is the entry point the
-/// registration-completeness test drives; keeping it as the sole other caller is
-/// what makes "every declared provider registry is populated afterwards" a
-/// meaningful assertion about the real binary.
-pub fn register_all_providers(
-    agent_task: &crate::core::defaults::AgentTaskConfig,
-) -> Result<(), crate::core::error::Error> {
-    register_startup_providers_before_reconcile();
-    register_startup_providers_after_reconcile(agent_task)
 }
 
 impl CliRuntime {

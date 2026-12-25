@@ -64,27 +64,6 @@ impl ValidationCollector {
             _ => Err(Error::validation_multiple_errors(self.errors)),
         }
     }
-
-    /// Bail out immediately if any errors have been collected so far.
-    ///
-    /// Use this between validation stages to fail fast before running expensive
-    /// or output-heavy checks (lint, test, builds) that would drown out the
-    /// real reason the operation was blocked.
-    ///
-    /// On error, drains the collector and returns the same shape that
-    /// [`Self::finish`] would have returned — so existing error-handling code
-    /// (CLI envelopes, JSON output, exit codes) treats early-exit and
-    /// end-of-pipeline failures identically.
-    pub fn finish_if_errors(&mut self) -> Result<()> {
-        if self.errors.is_empty() {
-            return Ok(());
-        }
-        let drained: Vec<_> = std::mem::take(&mut self.errors);
-        match drained.len() {
-            1 => Err(single_error_to_invalid_argument(&drained[0])),
-            _ => Err(Error::validation_multiple_errors(drained)),
-        }
-    }
 }
 
 /// Convert a single collected validation error back into an [`Error`].
@@ -116,45 +95,30 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// `finish` and `finish_if_errors` must return identical shapes so CLI
-    /// envelopes treat early-exit and end-of-pipeline failures alike.
+    /// CLI envelopes read these shapes, so they must not drift.
     #[test]
-    fn both_finish_paths_return_the_same_error_shapes() {
-        let finishes: [fn(ValidationCollector) -> Result<()>; 2] = [
-            |collector| collector.finish(),
-            |mut collector| collector.finish_if_errors(),
-        ];
-        for finish in finishes {
-            assert!(finish(ValidationCollector::new()).is_ok());
+    fn finish_reports_one_error_verbatim_and_combines_several() {
+        assert!(ValidationCollector::new().finish().is_ok());
 
-            // A single error without context keeps the field/problem shape.
-            let mut v = ValidationCollector::new();
-            v.push("field", "problem", None);
-            let err = finish(v).unwrap_err();
-            assert_eq!(err.details["field"], "field");
-            assert_eq!(err.details["problem"], "problem");
-
-            // A single error's structured context (e.g. release dirty-file
-            // lists) is preserved verbatim for JSON consumers.
-            let context = json!({ "files": ["target/foo.rs", "Cargo.lock"] });
-            let mut v = ValidationCollector::new();
-            v.push("working_tree", "Uncommitted changes", Some(context.clone()));
-            assert_eq!(finish(v).unwrap_err().details, context);
-
-            // Multiple errors surface as one structured validation error.
-            let mut v = ValidationCollector::new();
-            v.push("a", "first", None);
-            v.push("b", "second", None);
-            let err = finish(v).unwrap_err();
-            assert!(err.message.to_lowercase().contains("validation"));
-        }
-    }
-
-    #[test]
-    fn finish_if_errors_drains_the_collector_for_reuse() {
+        // A single error without context keeps the field/problem shape.
         let mut v = ValidationCollector::new();
-        v.push("field_a", "problem a", None);
-        assert!(v.finish_if_errors().is_err());
-        assert!(v.finish_if_errors().is_ok());
+        v.push("field", "problem", None);
+        let err = v.finish().unwrap_err();
+        assert_eq!(err.details["field"], "field");
+        assert_eq!(err.details["problem"], "problem");
+
+        // A single error's structured context (e.g. release dirty-file
+        // lists) is preserved verbatim for JSON consumers.
+        let context = json!({ "files": ["target/foo.rs", "Cargo.lock"] });
+        let mut v = ValidationCollector::new();
+        v.push("working_tree", "Uncommitted changes", Some(context.clone()));
+        assert_eq!(v.finish().unwrap_err().details, context);
+
+        // Multiple errors surface as one structured validation error.
+        let mut v = ValidationCollector::new();
+        v.push("a", "first", None);
+        v.push("b", "second", None);
+        let err = v.finish().unwrap_err();
+        assert!(err.message.to_lowercase().contains("validation"));
     }
 }

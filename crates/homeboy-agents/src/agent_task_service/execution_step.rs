@@ -1560,15 +1560,6 @@ pub fn load_execution_intent(
     Ok(intent)
 }
 
-pub fn execute_execution_step(
-    id: &str,
-    executor: crate::agent_task_scheduler::SharedAgentTaskExecutor,
-    dispatcher: impl Fn(&Value) -> Result<Option<Arc<dyn super::AgentTaskCookAttemptDispatcher>>>,
-    transport: &impl ExecutionStepTransport,
-) -> Result<i32> {
-    execute_execution_step_reported(id, executor, dispatcher, transport).map(|(_, code)| code)
-}
-
 /// Run one execution step and return the report its mode produced with the
 /// exit code. Recovery and admission steps return a report (`Value::Null`
 /// otherwise): its declared failure is the cause the execution-step child must

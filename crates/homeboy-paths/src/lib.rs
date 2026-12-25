@@ -1699,10 +1699,6 @@ mod config_root_tests {
             runner_session_file("runner").unwrap(),
             PathBuf::from("/tmp/hb-path-root/runner-sessions/runner.json")
         );
-        assert_eq!(
-            preview_ingress_routes_dir().unwrap(),
-            PathBuf::from("/tmp/hb-path-root/preview-ingress/routes")
-        );
     }
 
     /// Tier 1: `HOMEBOY_CONFIG_ROOT` is used verbatim as the complete config

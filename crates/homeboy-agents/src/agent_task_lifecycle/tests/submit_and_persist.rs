@@ -238,7 +238,7 @@ fn concurrent_queue_consumers_bind_only_the_winning_preflight_plan() {
             scope.spawn(move || {
                 barrier.wait();
                 store
-                    .bind_controller_plan_and_claim_queued_run(run_id, &plan)
+                    .bind_controller_plan_and_claim_queued_run_when(run_id, &plan, |_| true)
                     .expect("atomic queue claim")
                     .is_some()
             })
@@ -1216,11 +1216,12 @@ fn terminal_cook_releases_its_detached_baseline_without_dropping_the_candidate_r
     assert!(live_cook_baseline_paths(&store)
         .unwrap()
         .contains(&baseline.canonicalize().unwrap()));
-    record_cook_terminal_result_in_store(
+    record_cook_terminal_result_with_reason_in_store(
         &store,
         run_id,
         homeboy_core::cook_status::CookStatus::GreenNoFinalize,
         0,
+        None,
     )
     .unwrap();
     assert!(!baseline.exists());
@@ -1276,11 +1277,12 @@ fn cook_progress_is_durable_across_active_and_terminal_lifecycle_states() {
             .expect("retain terminal progress");
     assert_eq!(terminal.state(), RunExecutionState::Cancelled);
     assert_eq!(terminal.cook_progress_phase(), Some("terminal"));
-    let terminal = record_cook_terminal_result_in_store(
+    let terminal = record_cook_terminal_result_with_reason_in_store(
         &lifecycle_store,
         run_id,
         homeboy_core::cook_status::CookStatus::NoCandidate,
         1,
+        None,
     )
     .expect("record terminal Cook result");
     assert_eq!(
@@ -1344,11 +1346,12 @@ fn terminal_cook_report_preserves_each_attempts_lifecycle_status() {
     )
     .unwrap();
     record_cook_progress_in_store(&store, second, "terminal", 2, Some("published")).unwrap();
-    record_cook_terminal_result_in_store(
+    record_cook_terminal_result_with_reason_in_store(
         &store,
         second,
         homeboy_core::cook_status::CookStatus::ReviewReady,
         1,
+        None,
     )
     .unwrap();
 
@@ -1452,11 +1455,12 @@ fn cook_write_siblings_persist_progress_and_delivery_evidence() {
     let progress = record_cook_progress_in_store(&seeded, run_id, "terminal", 1, Some("rooted"))
         .expect("record Cook progress into the injected store");
     assert_eq!(progress.cook_progress_phase(), Some("terminal"));
-    record_cook_terminal_result_in_store(
+    record_cook_terminal_result_with_reason_in_store(
         &seeded,
         run_id,
         homeboy_core::cook_status::CookStatus::IntentionalNoChange,
         0,
+        None,
     )
     .expect("record the terminal Cook result into the injected store");
     record_cook_controller_failure_in_store(&seeded, run_id, &json!({ "reason": "rooted" }))
@@ -1522,36 +1526,20 @@ fn cook_write_siblings_persist_progress_and_delivery_evidence() {
 }
 
 #[test]
-fn claim_family_siblings_skip_expire_and_notify() {
+fn claim_family_siblings_expire_and_notify() {
     let seeded_context = homeboy_core::test_support::HermeticTestContext::new();
     let seeded =
         crate::agent_task_lifecycle::AgentTaskLifecycleStore::new(seeded_context.path_roots());
 
-    let queued_run_id = "rooted-claim-queued";
     let handoff_cook_id = "rooted-claim-detached-parent";
     let notification_cook_id = "rooted-claim-notification";
     let plan = test_plan();
 
     {
         let lifecycle_store = &seeded;
-        for run_id in [queued_run_id, handoff_cook_id] {
-            lifecycle_store
-                .submit_plan_with_runtime_admission(&plan, run_id, |_| Ok(json!({})))
-                .expect("submit the queue");
-            // Remove the admission-supplied runtime pin rather than leaving a
-            // malformed one. With no pin at all the preflight fails on the
-            // record itself without materializing runtime state.
-            lifecycle_store
-                .mutate_record(run_id, |record| {
-                    record
-                        .metadata_for_test()
-                        .as_object_mut()
-                        .unwrap()
-                        .remove(homeboy_core::controller_runtime::CONTROLLER_RUNTIME_METADATA_KEY)
-                        .is_some()
-                })
-                .expect("strip the controller runtime pin");
-        }
+        lifecycle_store
+            .submit_plan_with_runtime_admission(&plan, handoff_cook_id, |_| Ok(json!({})))
+            .expect("submit the detached parent");
         lifecycle_store
             .rewrite_record_for_test(handoff_cook_id, |record| {
                 record.detached_handoff_for_test().deadline =
@@ -1573,86 +1561,9 @@ fn claim_family_siblings_skip_expire_and_notify() {
                 .join("notification.json")
         };
 
-    // Expire the detached parent first so it is terminal, and therefore no
-    // longer queued, before the queue scan below runs.
     assert!(
         expire_detached_cook_admission_in_store(&seeded, handoff_cook_id)
             .expect("expire the detached admission lease in the injected store")
-    );
-
-    // A budget of zero is refused before anything is inspected, and a scope
-    // that matches nothing inspects nothing.
-    let budgeted = claim_next_eligible_queued_run_with_preflight_and_filter_and_limit_in_store(
-        &seeded,
-        |_| true,
-        0,
-        |_, _| unreachable!("preflight cannot run inside an exhausted admission budget"),
-    )
-    .expect("exhausted budget is not an error");
-    assert!(budgeted.admission_limit_reached);
-    assert_eq!(budgeted.inspected, 0);
-    assert!(budgeted.record.is_none());
-    assert!(budgeted.skipped.is_empty());
-
-    let scoped = claim_next_eligible_queued_run_with_preflight_and_filter_and_limit_in_store(
-        &seeded,
-        |_| false,
-        MAX_QUEUE_ADMISSION_RECORDS,
-        |_, _| unreachable!("preflight cannot run for a record outside the caller's scope"),
-    )
-    .expect("an empty scope is not an error");
-    assert_eq!(scoped.inspected, 0);
-    assert!(scoped.record.is_none());
-    assert!(scoped.skipped.is_empty());
-
-    // A failing preflight is the branch that skips.
-    let claim = claim_next_eligible_queued_run_with_preflight_and_filter_and_limit_in_store(
-        &seeded,
-        |_| true,
-        MAX_QUEUE_ADMISSION_RECORDS,
-        |_, _| {
-            Err(homeboy_core::Error::validation_invalid_argument(
-                "preflight",
-                "fixture preflight refuses admission",
-                None,
-                None,
-            ))
-        },
-    )
-    .expect("scan the injected store's queue");
-    assert!(claim.record.is_none());
-    assert!(!claim.admission_limit_reached);
-    assert_eq!(
-        claim.inspected, 1,
-        "the scan must see the injected store's own queue; an ambient observation \
-         database holds none of these records and would inspect nothing"
-    );
-    assert_eq!(claim.skipped.len(), 1);
-    assert_eq!(claim.skipped[0].run_id, queued_run_id);
-    assert_eq!(
-        claim.skipped[0].category,
-        "queue_admission_preflight_failed"
-    );
-    assert_eq!(
-        claim.skipped[0].error_code,
-        ErrorCode::ValidationInvalidArgument.as_str()
-    );
-
-    // A skip writes nothing, so the record stays queued: the next scan of that
-    // same store, with a passing preflight, claims it.
-    let rescan = claim_next_eligible_queued_run_with_preflight_and_filter_and_limit_in_store(
-        &seeded,
-        |_| true,
-        MAX_QUEUE_ADMISSION_RECORDS,
-        |_, _| Ok(()),
-    )
-    .expect("rescan the injected store");
-    assert_eq!(
-        rescan
-            .record
-            .expect("the skipped record is claimable again")
-            .run_id,
-        queued_run_id
     );
 
     // The Cook notification claim is an `O_EXCL` marker file, not a record
@@ -1696,10 +1607,6 @@ fn claim_family_siblings_skip_expire_and_notify() {
     }
 
     // The positive: every coordinating write is durable in the store handed in.
-    let claimed = seeded
-        .read_record(queued_run_id)
-        .expect("read the scanned queue's record back");
-    assert_ne!(claimed.state(), RunExecutionState::Queued);
     let expired = seeded
         .read_record(handoff_cook_id)
         .expect("read the detached parent back");
@@ -2090,12 +1997,13 @@ fn run_outcome_siblings_record_placement_and_acceptance() {
         .expect("bind the provider process in the injected store");
 
     let _verifier = AcceptanceVerifierTestGuard::install(Box::new(RootedAcceptanceVerifier));
-    let accepted = record_acceptance_verdict_in_store(
+    let accepted = record_acceptance_verdict_with_feedback_in_store(
         &seeded,
         run_id,
         AgentTaskAcceptanceVerdict::Accepted,
         vec!["review://rooted/1".to_string()],
         "rooted-token".to_string(),
+        None,
     )
     .expect("record the authority verdict into the injected store");
     assert_eq!(

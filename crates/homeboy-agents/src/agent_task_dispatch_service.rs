@@ -42,20 +42,12 @@ pub enum BackendSelectionSource {
     Builtin,
 }
 
-/// The effective backend plus where it came from and whether it overrides the
-/// configured default. An explicit CLI backend narrows the configured
-/// rotation to that backend (#5685).
+/// Where the effective backend came from. An explicit CLI backend narrows the
+/// configured rotation to that backend (#5685).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BackendSelection {
-    /// The backend that will actually be dispatched.
-    pub backend: String,
     /// Where the selection came from.
     pub source: BackendSelectionSource,
-    /// The configured default backend, when any policy declares one.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub default_backend: Option<String>,
-    /// True when an explicit `--backend` differs from the configured default.
-    pub overrides_default: bool,
 }
 
 /// The initial model decision persisted with a dispatch plan. This avoids
@@ -481,7 +473,7 @@ pub fn resolve_dispatch_request_with_default(
     let submitted_policy = command.core.resolved_provider_policy.clone();
     let (backend, source) = match command.backend.clone() {
         Some(backend) => (backend, BackendSelectionSource::Cli),
-        None => match config_default.clone() {
+        None => match config_default {
             Some(backend) => (backend, BackendSelectionSource::Config),
             // Discovery always declares Pi. Injected catalogs without Pi use
             // the normal unknown-backend resolution error later.
@@ -492,18 +484,7 @@ pub fn resolve_dispatch_request_with_default(
         },
     };
 
-    let overrides_default = source == BackendSelectionSource::Cli
-        && config_default
-            .as_deref()
-            .map(|default| default != backend.as_str())
-            .unwrap_or(false);
-
-    let backend_selection = Some(BackendSelection {
-        backend: backend.clone(),
-        source,
-        default_backend: config_default,
-        overrides_default,
-    });
+    let backend_selection = Some(BackendSelection { source });
 
     Ok(AgentTaskDispatchRequest {
         prompt: command.prompt,
@@ -1018,32 +999,19 @@ mod tests {
 
     #[test]
     fn backend_selection_is_attributed_to_its_source() {
-        // (cli backend, configured default, selected backend, source, overrides default)
+        // (cli backend, configured default, selected backend, source)
         let cases = [
-            (None, None, "pi", BackendSelectionSource::Builtin, false),
+            (None, None, "pi", BackendSelectionSource::Builtin),
             (
                 Some("claude-code"),
                 Some("pi"),
                 "claude-code",
                 BackendSelectionSource::Cli,
-                true,
             ),
-            (
-                Some("pi"),
-                Some("pi"),
-                "pi",
-                BackendSelectionSource::Cli,
-                false,
-            ),
-            (
-                None,
-                Some("pi"),
-                "pi",
-                BackendSelectionSource::Config,
-                false,
-            ),
+            (Some("pi"), Some("pi"), "pi", BackendSelectionSource::Cli),
+            (None, Some("pi"), "pi", BackendSelectionSource::Config),
         ];
-        for (cli, default, backend, source, overrides_default) in cases {
+        for (cli, default, backend, source) in cases {
             let request = resolve_dispatch_request_with_default(command_with_backend(cli), || {
                 default.map(str::to_string)
             })
@@ -1051,13 +1019,7 @@ mod tests {
 
             assert_eq!(request.backend, backend, "{cli:?}/{default:?}");
             let selection = request.backend_selection.expect("selection");
-            assert_eq!(selection.backend, backend, "{cli:?}/{default:?}");
             assert_eq!(selection.source, source, "{cli:?}/{default:?}");
-            assert_eq!(
-                selection.overrides_default, overrides_default,
-                "{cli:?}/{default:?}"
-            );
-            assert_eq!(selection.default_backend.as_deref(), default);
         }
     }
 

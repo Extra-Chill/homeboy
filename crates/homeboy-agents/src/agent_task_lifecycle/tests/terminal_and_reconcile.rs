@@ -3626,12 +3626,13 @@ fn acceptance_is_created_after_green_promotion_and_persists_verifier_provenance(
     );
 
     let _verifier = AcceptanceVerifierTestGuard::install(Box::new(FixtureAcceptanceVerifier));
-    let accepted = record_acceptance_verdict_in_store(
+    let accepted = record_acceptance_verdict_with_feedback_in_store(
         &lifecycle_store,
         "acceptance-lifecycle",
         AgentTaskAcceptanceVerdict::Accepted,
         vec!["review://fixture/7".to_string()],
         "fixture-token".to_string(),
+        None,
     )
     .expect("acceptance recorded");
     let acceptance = accepted.acceptance().expect("acceptance record");
@@ -3668,12 +3669,13 @@ fn acceptance_is_created_after_green_promotion_and_persists_verifier_provenance(
     assert_eq!(restarted.signature.as_deref(), Some("fixture-signature"));
     assert_eq!(restarted.key_id.as_deref(), Some("fixture-key"));
 
-    let replay = record_acceptance_verdict_in_store(
+    let replay = record_acceptance_verdict_with_feedback_in_store(
         &lifecycle_store,
         "acceptance-lifecycle",
         AgentTaskAcceptanceVerdict::Accepted,
         vec!["review://fixture/7".to_string()],
         "fixture-token".to_string(),
+        None,
     )
     .expect("idempotent acceptance replay");
     assert!(replay.acceptance().expect("acceptance").history.is_empty());
@@ -3714,12 +3716,13 @@ fn acceptance_rejects_a_promotion_that_changes_during_authority_verification() {
         run_id: run_id.to_string(),
     }));
 
-    let error = record_acceptance_verdict_in_store(
+    let error = record_acceptance_verdict_with_feedback_in_store(
         &lifecycle_store,
         run_id,
         AgentTaskAcceptanceVerdict::Accepted,
         vec!["review://fixture/7".to_string()],
         "fixture-token".to_string(),
+        None,
     )
     .expect_err("stale verdict must not apply");
     assert!(error.message.contains("candidate changed"));
@@ -3812,12 +3815,13 @@ fn rejection_allows_one_repair_and_restart_revalidates_before_finalization() {
         applied_acceptance_promotion("candidate-b", "base-a"),
     )
     .expect("replacement promotion invalidates rejection");
-    let accepted = record_acceptance_verdict_in_store(
+    let accepted = record_acceptance_verdict_with_feedback_in_store(
         &lifecycle_store,
         run_id,
         AgentTaskAcceptanceVerdict::Accepted,
         vec!["review://fixture/acceptance".to_string()],
         "fixture-token".to_string(),
+        None,
     )
     .expect("acceptance recorded");
     let acceptance = accepted.acceptance().cloned().expect("acceptance");
@@ -3860,12 +3864,13 @@ fn acceptance_invalidates_a_dirty_candidate_replacement_at_the_same_head() {
     )
     .expect("clean promotion recorded");
     let _verifier = AcceptanceVerifierTestGuard::install(Box::new(FixtureAcceptanceVerifier));
-    record_acceptance_verdict_in_store(
+    record_acceptance_verdict_with_feedback_in_store(
         &lifecycle_store,
         run_id,
         AgentTaskAcceptanceVerdict::Accepted,
         vec!["review://fixture/7".to_string()],
         "fixture-token".to_string(),
+        None,
     )
     .expect("clean candidate accepted");
 
@@ -3973,11 +3978,9 @@ fn aggregate_only_remote_dispatch_failure_preserves_lab_outcome_details() {
         let log = logs("conductor-full-loop-proof-retry2-20260611").expect("logs loaded");
         let artifacts =
             artifacts("conductor-full-loop-proof-retry2-20260611").expect("artifacts loaded");
-        let raw_aggregate = aggregate_source_in_store(
-            &test_lifecycle_store(),
-            "conductor-full-loop-proof-retry2-20260611",
-        )
-        .expect("aggregate source");
+        let raw_aggregate = test_lifecycle_store()
+            .aggregate_source("conductor-full-loop-proof-retry2-20260611")
+            .expect("aggregate source");
 
         assert_eq!(record.run_id, "conductor-full-loop-proof-retry2-20260611");
         assert_eq!(loaded.state(), RunExecutionState::Failed);
@@ -4109,8 +4112,9 @@ fn aggregate_source_loads_completed_run_from_the_run_row() {
             .join("aggregate.json")
             .exists());
 
-        let raw =
-            aggregate_source_in_store(&lifecycle_store, "run-source").expect("aggregate source");
+        let raw = lifecycle_store
+            .aggregate_source("run-source")
+            .expect("aggregate source");
 
         assert!(raw.contains("task-a"));
     });

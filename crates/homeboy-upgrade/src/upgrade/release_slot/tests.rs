@@ -146,23 +146,21 @@ fn prefetch_second_pass_hits_slot_and_prunes_old_slots() {
             running_sha,
         )
         .unwrap();
-        let first = crate::upgrade::update_check::prefetch_release()
-            .unwrap()
-            .unwrap();
+        let prefetch = || {
+            crate::upgrade::update_check::ReleasePrefetcher::default()
+                .pass()
+                .unwrap()
+                .map(|(slot, _)| slot)
+        };
+        let first = prefetch().unwrap();
         assert!(!old.exists());
         assert!(running.exists(), "pruning preserves the running release");
-        assert_eq!(
-            crate::upgrade::update_check::prefetch_release().unwrap(),
-            Some(first)
-        );
+        assert_eq!(prefetch(), Some(first));
         assert_eq!(
             std::fs::read_to_string(home.path().join("downloads")).unwrap(),
             "download\n"
         );
         std::env::set_var("HOMEBOY_NO_UPDATE_CHECK", "1");
-        assert_eq!(
-            crate::upgrade::update_check::prefetch_release().unwrap(),
-            None
-        );
+        assert_eq!(prefetch(), None);
     });
 }

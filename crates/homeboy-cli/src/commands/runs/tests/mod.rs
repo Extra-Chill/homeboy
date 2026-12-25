@@ -2018,7 +2018,7 @@ fn findings_command_lists_records() {
             .start_run(sample_run("lint", "homeboy", "studio", Value::Null))
             .expect("run");
         let recorded = store
-            .record_finding(&NewFindingRecord {
+            .record_findings(&[NewFindingRecord {
                 run_id: run.id.clone(),
                 tool: "lint".to_string(),
                 rule: Some("security".to_string()),
@@ -2029,7 +2029,7 @@ fn findings_command_lists_records() {
                 message: "Missing escaping".to_string(),
                 fixable: Some(true),
                 metadata_json: serde_json::json!({ "category": "security" }),
-            })
+            }])
             .expect("finding");
 
         let (output, _) = findings::findings(
@@ -2047,7 +2047,7 @@ fn findings_command_lists_records() {
             panic!("expected findings output");
         };
         assert_eq!(output.findings.len(), 1);
-        assert_eq!(output.findings[0].id, recorded.id);
+        assert_eq!(output.findings[0].id, recorded[0].id);
         assert_eq!(output.findings[0].finding.message, "Missing escaping");
         assert_eq!(
             output.findings[0].finding.category.as_deref(),
@@ -2402,8 +2402,10 @@ fn cook_row_follows_stored_root_through_recovery() {
         // filter and every other row reader agree with `agent-task status`.
         use homeboy_core::cook_status::CookStatus;
         let settle = |id, status, code| {
-            agent_task_lifecycle::record_cook_terminal_result_in_store(&lifecycle, id, status, code)
-                .expect("settle Cook exit")
+            agent_task_lifecycle::record_cook_terminal_result_with_reason_in_store(
+                &lifecycle, id, status, code, None,
+            )
+            .expect("settle Cook exit")
         };
         settle(first, CookStatus::Failed, 1);
         let ended = row(cook_id);

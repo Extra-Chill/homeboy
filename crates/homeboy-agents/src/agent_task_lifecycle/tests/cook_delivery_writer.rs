@@ -299,11 +299,12 @@ fn a_deferred_then_executed_gate_never_stays_gate_environment_unavailable() {
                 record.cook_progress_for_test().phase = "terminal".into();
             })
             .expect("cook progress recorded");
-        record_cook_terminal_result_in_store(
+        record_cook_terminal_result_with_reason_in_store(
             &lifecycle_store,
             run_id,
             CookStatus::Gate(GateVerdict::GateEnvironmentUnavailable),
             1,
+            None,
         )
         .expect("cook result recorded");
 
@@ -417,7 +418,7 @@ fn every_cook_outcome_path_reports_one_status_label() {
         }
     }
     fn settle(store: &AgentTaskLifecycleStore, run_id: &str, status: CookStatus, exit_code: i32) {
-        record_cook_terminal_result_in_store(store, run_id, status, exit_code)
+        record_cook_terminal_result_with_reason_in_store(store, run_id, status, exit_code, None)
             .expect("Cook result recorded");
     }
     let provider_succeeded: Step = |store, run_id| {

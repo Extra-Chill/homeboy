@@ -1,4 +1,3 @@
-use chrono::Utc;
 use homeboy_control_plane_contract::ControlPlaneState;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -92,7 +91,7 @@ pub use acceptance_verifier::{
     AgentTaskAcceptanceAttestation, AgentTaskAcceptanceVerificationRequest,
     AgentTaskAcceptanceVerifier, AgentTaskAcceptanceVerifierProvenance,
 };
-pub use action_eligibility::*;
+pub(crate) use action_eligibility::*;
 pub use admission_wait_owner::*;
 pub(crate) use aggregate_transition::*;
 pub use cancellation::*;

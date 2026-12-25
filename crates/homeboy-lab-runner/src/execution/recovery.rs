@@ -923,7 +923,7 @@ mod tests {
                 .expect("corrupt unrelated payload");
             drop(connection);
 
-            let reader = ObservationStore::open_scheduler_reader().expect("reader");
+            let reader = ObservationStore::open_readonly().expect("reader");
             assert!(recovery_candidates(&reader).expect("candidates").is_empty());
         });
     }
@@ -992,7 +992,7 @@ mod tests {
                 .expect("insert outside-budget candidate");
             drop(connection);
 
-            let reader = ObservationStore::open_scheduler_reader().expect("reader");
+            let reader = ObservationStore::open_readonly().expect("reader");
             assert_eq!(
                 recovery_candidates(&reader).expect("candidates").len(),
                 STARTUP_RUNNER_EXEC_RECOVERY_LIMIT as usize
@@ -1072,7 +1072,7 @@ mod tests {
                     "job",
                 )
                 .expect("foreground lease"));
-            let reader = ObservationStore::open_scheduler_reader().expect("reader");
+            let reader = ObservationStore::open_readonly().expect("reader");
             assert!(recovery_candidates(&reader).expect("candidates").is_empty());
             drop(reader);
             let mut source = store.get_run("foreground").expect("read").expect("source");
@@ -1080,7 +1080,7 @@ mod tests {
             store
                 .update_run_metadata("foreground", source.metadata_json)
                 .expect("expire foreground lease");
-            let reader = ObservationStore::open_scheduler_reader().expect("reader");
+            let reader = ObservationStore::open_readonly().expect("reader");
             assert_eq!(recovery_candidates(&reader).expect("candidates").len(), 1);
             drop(reader);
             assert!(store
@@ -1187,7 +1187,7 @@ mod tests {
                 source.metadata_json["runner_exec_recovery"]["phase"],
                 "blocked"
             );
-            let reader = ObservationStore::open_scheduler_reader().expect("reader");
+            let reader = ObservationStore::open_readonly().expect("reader");
             assert!(recovery_candidates(&reader).expect("candidates").is_empty());
             let children = store
                 .list_runs(homeboy_core::observation::RunListFilter {

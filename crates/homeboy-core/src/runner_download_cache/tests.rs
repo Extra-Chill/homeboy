@@ -176,12 +176,9 @@ fn the_reclaim_scope_moves_the_untagged_verdict_and_nothing_else() {
             opted_in,
             "{ownership:?} under --include-untagged"
         );
-        // The unscoped helpers are the default scope, so every existing caller
-        // keeps the verdict it had.
-        assert_eq!(ownership.is_reclaimable(), default_scope);
         assert_eq!(
             ownership.retain_reason_in(TaggedInternalOnly).is_none(),
-            ownership.is_reclaimable()
+            default_scope
         );
         assert_eq!(
             ownership.retain_reason_in(IncludeUntagged).is_none(),
@@ -210,7 +207,7 @@ fn untagged_and_unparseable_markers_read_as_operator_owned() {
 
     let ownership = read_download_ownership(&cache);
     assert_eq!(ownership, RunnerDownloadOwnership::Unrecorded);
-    assert!(!ownership.is_reclaimable());
+    assert!(!ownership.is_reclaimable_in(RunnerDownloadReclaimScope::default()));
 
     fs::write(cache.join(RUNNER_DOWNLOAD_MARKER_FILE), b"{ not json").expect("marker");
 
@@ -254,7 +251,9 @@ fn only_an_explicit_internal_fetch_is_reclaimable_and_operator_ownership_sticks(
         read_download_ownership(&cache),
         RunnerDownloadOwnership::Tagged(RunnerDownloadIntent::InternalFetch)
     );
-    assert!(read_download_ownership(&cache).is_reclaimable());
+    assert!(
+        read_download_ownership(&cache).is_reclaimable_in(RunnerDownloadReclaimScope::default())
+    );
 
     record_download_intent(&cache, RunnerDownloadIntent::OperatorPull, "artifact-2");
     record_download_intent(&cache, RunnerDownloadIntent::InternalFetch, "artifact-3");
@@ -262,7 +261,9 @@ fn only_an_explicit_internal_fetch_is_reclaimable_and_operator_ownership_sticks(
         read_download_ownership(&cache),
         RunnerDownloadOwnership::Tagged(RunnerDownloadIntent::OperatorPull)
     );
-    assert!(!read_download_ownership(&cache).is_reclaimable());
+    assert!(
+        !read_download_ownership(&cache).is_reclaimable_in(RunnerDownloadReclaimScope::default())
+    );
 }
 
 #[test]
@@ -302,7 +303,9 @@ fn a_marker_that_cannot_be_written_leaves_the_cache_untagged() {
     let cache = home.path().join("runner").join("lab").join("run-1");
     fs::create_dir_all(&cache).expect("cache");
     record_download_intent(&cache, RunnerDownloadIntent::InternalFetch, "artifact-1");
-    assert!(read_download_ownership(&cache).is_reclaimable());
+    assert!(
+        read_download_ownership(&cache).is_reclaimable_in(RunnerDownloadReclaimScope::default())
+    );
 
     // A directory where the marker file should be cannot be written or parsed.
     fs::remove_file(cache.join(RUNNER_DOWNLOAD_MARKER_FILE)).expect("remove marker");
@@ -312,7 +315,9 @@ fn a_marker_that_cannot_be_written_leaves_the_cache_untagged() {
         RunnerDownloadOwnership::Unreadable
     );
     record_download_intent(&cache, RunnerDownloadIntent::InternalFetch, "artifact-2");
-    assert!(!read_download_ownership(&cache).is_reclaimable());
+    assert!(
+        !read_download_ownership(&cache).is_reclaimable_in(RunnerDownloadReclaimScope::default())
+    );
 }
 
 #[test]

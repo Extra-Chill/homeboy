@@ -70,7 +70,7 @@
 //!
 //! The inventory is pure metadata: it does not change what an unregistered
 //! registry *does*, only whether anything can notice. `homeboy-cli`'s
-//! `register_all_providers` completeness test is the consumer that turns
+//! `provider_registry_completeness` test is the consumer that turns
 //! noticing into a failing build.
 
 /// One declared provider registry, contributed to a link-time inventory by

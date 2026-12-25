@@ -474,101 +474,6 @@ fn test_review_form_outputs() -> Value {
 }
 
 #[test]
-fn run_next_skips_persisted_test_detached_recipe_and_executes_eligible_work() {
-    for (case, kind, diagnostic) in [
-        (
-            "test dispatcher",
-            "test-detached",
-            "cook_continuation_preflight_failed",
-        ),
-        (
-            "poisoned dispatcher",
-            "LEAK_RECIPE_DISPATCHER_SECRET",
-            "cook_continuation_unsupported_dispatcher",
-        ),
-    ] {
-        homeboy_core::test_support::with_isolated_home(|_| {
-            const POISONED_KIND: &str = "LEAK_RECIPE_DISPATCHER_SECRET";
-            let options = batch_cook_options(
-                "run-next-poisoned-recipe",
-                Arc::new(AcceptedDetachedAttemptDispatcher),
-            );
-            persist_initial_recipe(&options).expect("persisted recipe");
-            agent_task_lifecycle::submit_plan(
-                &options.identity.initial_plan,
-                Some(&options.identity.initial_run_id),
-            )
-            .expect("declared Cook attempt submitted");
-            agent_task_lifecycle::cancel_run(
-                &options.identity.initial_run_id,
-                Some("fixture terminal"),
-            )
-            .expect("declared Cook attempt terminal");
-            super::super::enqueue_terminal_continuation(
-                &options.identity.cook_id,
-                &options.identity.initial_run_id,
-            )
-            .expect("durable Cook continuation queued");
-
-            let recipe_path = homeboy_core::paths::homeboy_data()
-                .expect("data path")
-                .join("agent-task-cooks")
-                .join(&options.identity.cook_id)
-                .join("recipe.json");
-            let mut recipe: Value = serde_json::from_slice(
-                &std::fs::read(&recipe_path).expect("persisted recipe bytes"),
-            )
-            .expect("persisted recipe JSON");
-            recipe["promotion_transport"]["attempt_dispatch"]["kind"] = serde_json::json!(kind);
-            std::fs::write(
-                &recipe_path,
-                serde_json::to_vec(&recipe).expect("poisoned recipe JSON"),
-            )
-            .expect("poisoned recipe persisted");
-
-            agent_task_lifecycle::submit_plan(
-                &batch_cook_options(
-                    "run-next-after-poisoned-recipe",
-                    Arc::new(AcceptedDetachedAttemptDispatcher),
-                )
-                .identity
-                .initial_plan,
-                Some("run-next-after-poisoned-recipe"),
-            )
-            .expect("eligible work queued");
-
-            let result = super::super::run_next_with_cook_dispatcher(
-                Arc::new(ImmediateSuccessExecutor),
-                |_| Ok(None),
-                None,
-            )
-            .expect("poisoned continuation does not block eligible work");
-            let status = agent_task_lifecycle::reconcile_status(&options.identity.initial_run_id)
-                .expect("continuation record status");
-            let logs = agent_task_lifecycle::logs(&options.identity.initial_run_id)
-                .expect("continuation record logs");
-            let rendered = serde_json::to_string(&serde_json::json!({
-                "queue_skips": result.skipped,
-                "status": status,
-                "logs": logs,
-            }))
-            .expect("queue projections serialize");
-
-            assert_eq!(
-                result.value.expect("eligible aggregate").plan_id,
-                "run-next-after-poisoned-recipe"
-            );
-            assert!(!rendered.contains(POISONED_KIND), "{case}");
-            assert!(rendered.contains(diagnostic), "{case}: {rendered}");
-            assert!(rendered.contains(&format!(
-                "agent-task diagnose {} --full",
-                options.identity.initial_run_id
-            )));
-        });
-    }
-}
-
-#[test]
 fn durable_cook_inspection_reports_an_unsupported_run_schema() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let options = batch_cook_options(
@@ -3892,8 +3797,7 @@ impl AgentTaskExecutorAdapter for LocalDispatchLeaseObservingExecutor {
 }
 
 /// #18922: local dispatch admission is the engine's, so a queued Cook retry
-/// (claimed through `execute_claimed_queue_record`, the path `run_next` and the
-/// execution step share) holds the same host slot as a fresh Cook while its
+/// (executed through `execute_claimed_queue_record`) holds the same host slot as a fresh Cook while its
 /// provider runs, and releases it when the attempt ends.
 #[test]
 fn queued_retry_acquires_the_local_dispatch_lease_a_fresh_cook_does() {
@@ -3963,7 +3867,7 @@ fn queued_retry_acquires_the_local_dispatch_lease_a_fresh_cook_does() {
         let intent = current_intent(&test_lifecycle_store(), &retry.run_id);
         let executor: crate::agent_task_scheduler::SharedAgentTaskExecutor =
             Arc::new(retried.clone());
-        crate::agent_task_service::execute_execution_step(
+        crate::agent_task_service::execute_execution_step_reported(
             &intent.intent_id,
             executor,
             |_| Ok(None),
@@ -6670,13 +6574,14 @@ fn execute_reserved_retry_fixture(
         }
     }
     let intent = current_intent(&test_lifecycle_store(), run_id);
-    crate::agent_task_service::execute_execution_step(
+    crate::agent_task_service::execute_execution_step_reported(
         &intent.intent_id,
         executor.clone(),
         |_| Ok(Some(Arc::new(Dispatcher(executor.clone())))),
         &QueuedRunTransport,
     )
     .unwrap()
+    .1
 }
 
 #[test]
@@ -7788,7 +7693,7 @@ fn recover_published_cook_from_feedback(reaped: bool) {
         assert_eq!(task.instructions, "complete the task");
         assert_eq!(task.workspace.task_url.as_deref(), Some(pr));
         let intent = current_intent(&test_lifecycle_store(), successor);
-        let code = crate::agent_task_service::execute_execution_step(
+        let (_, code) = crate::agent_task_service::execute_execution_step_reported(
             &intent.intent_id,
             Arc::new(PublishedFeedbackExecutor(head.clone())),
             |_| Ok(None),
@@ -11870,8 +11775,8 @@ fn cook_observation_agrees_across_real_stores_without_mutation() {
                 })
                 .unwrap();
             if let Some((status, exit_code)) = outcome {
-                agent_task_lifecycle::record_cook_terminal_result_in_store(
-                    &store, run_id, status, exit_code,
+                agent_task_lifecycle::record_cook_terminal_result_with_reason_in_store(
+                    &store, run_id, status, exit_code, None,
                 )
                 .unwrap();
             }
@@ -19921,13 +19826,14 @@ fn materialized_cook_queues_same_attempt_then_dispatches_once_after_upgrade_rele
             let intent = current_intent(&lifecycle, &run_id);
             let id = intent.intent_id.as_str();
             assert_eq!(
-                crate::agent_task_service::execute_execution_step(
+                crate::agent_task_service::execute_execution_step_reported(
                     id,
                     Arc::new(UnusedExecutor),
                     |_| panic!("no transport construction under promotion contention"),
                     &QueuedRunTransport
                 )
-                .unwrap(),
+                .unwrap()
+                .1,
                 75
             );
             let queued = lifecycle.read_record(&run_id).unwrap();
@@ -19964,7 +19870,7 @@ fn materialized_cook_queues_same_attempt_then_dispatches_once_after_upgrade_rele
         std::fs::write(release, b"release").expect("release short simulated upgrade");
         promotion.wait().expect("upgrade owner exits");
         let ready_id = current_intent(&lifecycle, &run_id).intent_id;
-        crate::agent_task_service::execute_execution_step(
+        crate::agent_task_service::execute_execution_step_reported(
             &ready_id,
             Arc::new(ImmediateSuccessExecutor),
             |_| {
@@ -19991,7 +19897,7 @@ fn materialized_cook_queues_same_attempt_then_dispatches_once_after_upgrade_rele
 
         // The queue claim is fenced by the normal queued-to-running lifecycle
         // transition, so another controller tick cannot dispatch it again.
-        crate::agent_task_service::execute_execution_step(
+        crate::agent_task_service::execute_execution_step_reported(
             &ready_id,
             Arc::new(UnusedExecutor),
             |_| panic!("claimed same attempt cannot dispatch twice"),
@@ -20080,7 +19986,7 @@ fn launch_exit_after_runtime_admission_deferral_keeps_attempt_queued_until_relea
         std::fs::write(release, b"release").expect("release simulated upgrade");
         promotion.wait().expect("upgrade owner exits");
         let ready_id = current_intent(&lifecycle, &run_id).intent_id;
-        crate::agent_task_service::execute_execution_step(
+        crate::agent_task_service::execute_execution_step_reported(
             &ready_id,
             Arc::new(ImmediateSuccessExecutor),
             |_| {
@@ -20190,7 +20096,7 @@ fn deferred_lab_cook_attempt_resumes_with_runner_placement_without_local_probe()
         promotion.wait().expect("runtime owner exits");
         let lifecycle = test_lifecycle_store();
         let ready_id = current_intent(&lifecycle, &run_id).intent_id;
-        crate::agent_task_service::execute_execution_step(
+        crate::agent_task_service::execute_execution_step_reported(
             &ready_id,
             Arc::new(UnusedExecutor),
             |_| Ok(Some(Arc::new(dispatcher()))),

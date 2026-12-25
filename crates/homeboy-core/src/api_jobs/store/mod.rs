@@ -5392,7 +5392,7 @@ mod local_child_tests {
             let first = store
                 .reconcile_dead_generation_jobs("successor-lease")
                 .expect("first recovery");
-            assert_eq!(first.terminalized_count(), 1);
+            assert_eq!(first.matching_job_ids.len(), 1);
             let failed = store.get(job.id).expect("job");
             assert_eq!(failed.status, JobStatus::Failed);
             if pid_alive {
