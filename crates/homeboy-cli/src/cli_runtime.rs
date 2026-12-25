@@ -1021,9 +1021,6 @@ pub fn register_startup_providers_after_reconcile(
     crate::runner::set_gate_runner_resolver(
         crate::commands::agent_task::gate_contract::declared_lab_gate_runner,
     );
-    // Register the workspace-snapshot provider so core's hygiene subsystem
-    // can materialize an isolated validation-dependency workspace without
-    // depending on runner behavior.
     // Register the orchestration service behind daemon HTTP control-plane
     // routes without making core depend on the agent-task subsystem.
     crate::agents::orchestration::register();
