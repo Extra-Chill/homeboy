@@ -258,6 +258,7 @@ fn request(definition: Value, cwd: &Path) -> WorkflowJobRequest {
         cwd: cwd.display().to_string(),
         parent: None,
         notification_route: None,
+        cadence_slot: false,
         env,
         homeboy_env: EnvMaterializationPlan::default(),
         programs: BTreeMap::from([("sh".to_string(), "/bin/sh".to_string())]),
@@ -1939,7 +1940,18 @@ fn a_recoverable_cook_batch_announces_its_members_once() {
         // the generic notifier must not also send a pass-wide alert.
         let messages = std::fs::read_to_string(&delivered).unwrap();
         super::super::workflow_notify::announce_cook_attention(&run);
-        assert_eq!(std::fs::read_to_string(delivered).unwrap(), messages);
+        assert_eq!(std::fs::read_to_string(&delivered).unwrap(), messages);
+        // A failed cadence slot's Cooks belong to its streak's announcement;
+        // a slot that succeeded despite them is in no streak and alerts.
+        for (status, alerts) in [("fail", 0), ("pass", 1)] {
+            let mut slot = run.clone();
+            slot.id = format!("slot-{status}");
+            slot.status = status.into();
+            slot.metadata_json[WORKFLOW_CADENCE_SLOT_METADATA_KEY] = json!(true);
+            super::super::workflow_notify::announce_cook_attention(&slot);
+            let sent = std::fs::read_to_string(&delivered).unwrap();
+            assert_eq!(sent.matches(&slot.id).count().min(1), alerts, "{sent}");
+        }
         assert!(crate::daemon::completion_notifications(vec![(instance, Some(run))]).is_empty());
         let payloads: Vec<crate::notification_payload::NotifyPayload> = messages
             .lines()

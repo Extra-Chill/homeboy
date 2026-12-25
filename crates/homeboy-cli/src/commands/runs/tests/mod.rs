@@ -2162,6 +2162,7 @@ fn artifact_list_opens_full_stderr_from_a_failed_workflow_exec() {
             env: Default::default(),
             homeboy_env: Default::default(),
             notification_route: None,
+            cadence_slot: false,
         };
         workflow_job::register_workflow_job_driver();
         let store =

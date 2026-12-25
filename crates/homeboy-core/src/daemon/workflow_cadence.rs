@@ -22,6 +22,11 @@
 //!   change starts the debounce, and once it elapses one instance named by
 //!   the change is admitted, unless the previous one is still running.
 //!
+//! - **Streaks.** The run of failed slots a registration is in is what gets
+//!   announced, not each instance. [`Cadence::record_slot`] is the one place
+//!   that counts a slot's outcome and decides whether it is news; what it
+//!   decides is stored with the outcome and sent after that write commits.
+//!
 //! Registrations outlive any one daemon process, so they live in the
 //! observation store beside the daemon's job ledger. Every instance is
 //! admitted into and looked up in that one store, so overlap holds across
@@ -74,10 +79,17 @@ pub struct Cadence {
     pub last_skipped_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
-    /// Set when a finished instance failed and cleared by the next success,
-    /// so `status` can see a failing cadence in the local store (#17234).
+    /// Set when a finished instance failed or a slot could not be admitted,
+    /// and cleared by the next success, so `status` can see a failing cadence
+    /// in the local store (#17234).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failing: Option<CadenceFailure>,
+    /// The `last_instance` whose outcome `failing` already accounts for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_instance: Option<String>,
+    /// News about the streak not yet handed to the notification outbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub announcement: Option<CadenceAnnouncement>,
     /// Durable observations of a `watch` registration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch: Option<WatchState>,
@@ -107,7 +119,7 @@ pub const WATCH_POLL_MS: u64 = 60_000;
 /// orchestration tick.
 const WATCH_OBSERVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// The run of failed instances a cadence is currently in.
+/// The run of failed slots a cadence is currently in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CadenceFailure {
@@ -117,6 +129,103 @@ pub struct CadenceFailure {
     pub instance: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The step that stopped `instance`, when a step did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<String>,
+    /// The slot's instance could not be admitted, so it never ran.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_admitted: bool,
+    /// Failed slots so far; unknown for a streak an older release recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs: Option<u64>,
+    /// This streak's current cause was announced.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub announced: bool,
+}
+
+impl CadenceFailure {
+    /// The first failure of a streak.
+    fn first(slot_ms: u64, instance: &str, reason: Option<String>) -> Self {
+        Self {
+            since_slot_ms: slot_ms,
+            instance: instance.to_string(),
+            reason,
+            step: None,
+            not_admitted: false,
+            runs: Some(1),
+            announced: false,
+        }
+    }
+}
+
+/// A streak that started or changed its failed step, or (with `recovery`) ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CadenceAnnouncement {
+    pub failure: CadenceFailure,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<CadenceRecovery>,
+}
+
+/// The first slot that succeeded after a streak.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CadenceRecovery {
+    pub slot_ms: u64,
+    pub instance: String,
+}
+
+impl Cadence {
+    /// Count one slot's outcome: `None` is a success, otherwise a
+    /// [`CadenceFailure::first`]. Only the start of a streak, a changed cause,
+    /// and the end of a streak are announced, and only through a route.
+    fn record_slot(&mut self, slot_ms: u64, instance: &str, failure: Option<CadenceFailure>) {
+        self.recorded_instance = self.last_instance.clone();
+        let routed = self.request.notification_route.is_some();
+        let streak = self.failing.take();
+        let Some(mut failure) = failure else {
+            if let Some(failure) = streak.filter(|_| routed) {
+                self.announcement = Some(CadenceAnnouncement {
+                    failure,
+                    recovery: Some(CadenceRecovery {
+                        slot_ms,
+                        instance: instance.to_string(),
+                    }),
+                });
+            }
+            return;
+        };
+        let mut known = false;
+        if let Some(streak) = streak {
+            known = streak.announced
+                && (&streak.step, streak.not_admitted) == (&failure.step, failure.not_admitted);
+            failure.since_slot_ms = streak.since_slot_ms;
+            // A blocked slot is retried every tick; it is still one slot.
+            let another = u64::from(streak.instance != instance);
+            failure.runs = streak.runs.map(|runs| runs + another);
+        }
+        failure.announced = known || routed;
+        if routed && !known {
+            self.announcement = Some(CadenceAnnouncement {
+                failure: failure.clone(),
+                recovery: None,
+            });
+        }
+        self.failing = Some(failure);
+    }
+
+    /// Count a slot whose instance could not be admitted.
+    fn record_unadmitted(&mut self, slot_ms: u64, instance: &str, error: &Error) {
+        self.last_error = Some(error.message.clone());
+        self.record_slot(
+            slot_ms,
+            instance,
+            Some(CadenceFailure {
+                not_admitted: true,
+                ..CadenceFailure::first(slot_ms, instance, Some(error.message.clone()))
+            }),
+        );
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -279,6 +388,7 @@ pub fn slot_request(template: &WorkflowJobRequest, instance_name: &str) -> Workf
     request.instance = request
         .definition
         .instance_id(&request.inputs, Some(instance_name));
+    request.cadence_slot = true;
     request
 }
 
@@ -444,6 +554,8 @@ pub fn register(
                 last_skipped_at_ms: None,
                 last_error: None,
                 failing: None,
+                recorded_instance: None,
+                announcement: None,
                 watch,
             },
             "registered",
@@ -473,7 +585,8 @@ pub fn cancel(workflow: &str, now_ms: u64) -> Result<Cadence> {
 }
 
 /// Advance `workflow` only if it is still due at `expected_next_due_ms`, so
-/// a slot is consumed once even if two ticks race.
+/// a slot is consumed once even if two ticks race. Returns the advanced
+/// registration, or `None` when it was not.
 ///
 /// `update` runs while this connection holds the SQLite writer. It must be a
 /// pure edit of the registration: no job-store access, child waits or other
@@ -482,7 +595,7 @@ fn advance(
     workflow: &str,
     expected_next_due_ms: u64,
     update: impl FnOnce(&mut Cadence),
-) -> Result<bool> {
+) -> Result<Option<Cadence>> {
     let mut connection = open()?;
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -490,15 +603,45 @@ fn advance(
     #[cfg(test)]
     tests::run_write_held_hook();
     let Some(mut cadence) = read(&transaction, workflow)? else {
-        return Ok(false);
+        return Ok(None);
     };
     if cadence.next_due_ms != expected_next_due_ms || cadence.cancelled_at_ms.is_some() {
-        return Ok(false);
+        return Ok(None);
     }
     update(&mut cadence);
     write(&transaction, &cadence)?;
     transaction.commit().map_err(|error| sql(error, "commit"))?;
-    Ok(true)
+    Ok(Some(cadence))
+}
+
+/// [`advance`], then send what `update` left to announce. The write has
+/// committed by then, so a slow transport never holds the SQLite writer; a
+/// crash in between leaves the announcement on the registration, and the
+/// next tick sends it.
+fn advance_and_announce(
+    workflow: &str,
+    expected_next_due_ms: u64,
+    update: impl FnOnce(&mut Cadence),
+) -> Result<()> {
+    if let Some(cadence) = advance(workflow, expected_next_due_ms, update)? {
+        announce(&cadence);
+    }
+    Ok(())
+}
+
+/// Send a registration's outstanding announcement and clear it once the
+/// outbox has settled it. The announcement's own marker keeps a repeat silent.
+fn announce(cadence: &Cadence) {
+    let Some(announcement) = &cadence.announcement else {
+        return;
+    };
+    if super::workflow_notify::cadence_streak(cadence, announcement) {
+        let _ = advance(&cadence.workflow, cadence.next_due_ms, |cadence| {
+            if cadence.announcement.as_ref() == Some(announcement) {
+                cadence.announcement = None;
+            }
+        });
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -515,7 +658,10 @@ pub fn admit_due(store: &JobStore, now_ms: u64) -> Vec<Value> {
     cadences
         .into_iter()
         .filter(|cadence| cadence.cancelled_at_ms.is_none())
-        .inspect(|cadence| record_outcome(store, cadence))
+        .inspect(|cadence| {
+            announce(cadence);
+            record_outcome(store, cadence);
+        })
         .filter_map(|cadence| match cadence.watch {
             Some(_) => admit_watched(store, cadence, now_ms).ok(),
             None if now_ms >= cadence.next_due_ms => admit_one(store, cadence, now_ms).ok(),
@@ -531,11 +677,12 @@ fn record_outcome(store: &JobStore, cadence: &Cadence) {
     let Some(instance) = cadence.last_instance.as_deref() else {
         return;
     };
-    if cadence
-        .failing
-        .as_ref()
-        .is_some_and(|failure| failure.instance == instance)
-    {
+    // An older release recorded only the failed instance itself.
+    let recorded = |cadence: &Cadence| {
+        let failed = cadence.failing.as_ref().map(|failure| &failure.instance);
+        cadence.recorded_instance.as_ref().or(failed) == cadence.last_instance.as_ref()
+    };
+    if recorded(cadence) {
         return;
     }
     let Some(job) = store
@@ -547,20 +694,23 @@ fn record_outcome(store: &JobStore, cadence: &Cadence) {
     let Ok(view) = super::workflow_job::workflow_status(store, instance) else {
         return;
     };
-    let failing = match view["status"].as_str() {
+    let slot_ms = cadence.last_fired_at_ms.unwrap_or(job.created_at_ms);
+    let failure = match view["status"].as_str() {
         Some("succeeded") if cadence.failing.is_some() => None,
         Some("failed" | "recoverable" | "cancelled" | "budget_exhausted") => Some(CadenceFailure {
-            since_slot_ms: cadence.failing.as_ref().map_or(
-                cadence.last_fired_at_ms.unwrap_or(job.created_at_ms),
-                |failure| failure.since_slot_ms,
-            ),
-            instance: instance.to_string(),
-            reason: view["reason"].as_str().map(str::to_string),
+            step: super::workflow_job::instance_failed_step(store, instance),
+            ..CadenceFailure::first(
+                slot_ms,
+                instance,
+                view["reason"].as_str().map(str::to_string),
+            )
         }),
         _ => return,
     };
-    let _ = advance(&cadence.workflow, cadence.next_due_ms, |cadence| {
-        cadence.failing = failing
+    let _ = advance_and_announce(&cadence.workflow, cadence.next_due_ms, |cadence| {
+        if cadence.last_instance.as_deref() == Some(instance) && !recorded(cadence) {
+            cadence.record_slot(slot_ms, instance, failure);
+        }
     });
 }
 
@@ -578,9 +728,17 @@ fn admit_one(store: &JobStore, cadence: Cadence, now_ms: u64) -> Result<Value> {
     {
         Ok(activity) => activity.flatten() == Some(true),
         Err(error) => {
-            advance(&workflow, due, |cadence| {
-                cadence.last_error = Some(error.message.clone())
-            })?;
+            if let Decision::Fire {
+                slot_ms,
+                instance_name,
+                ..
+            } = decide(&cadence, now_ms, false)
+            {
+                let instance = slot_request(&cadence.request, &instance_name).instance;
+                advance_and_announce(&workflow, due, |cadence| {
+                    cadence.record_unadmitted(slot_ms, &instance, &error)
+                })?;
+            }
             return Err(error);
         }
     };
@@ -650,9 +808,11 @@ fn fire(
         next_due_ms,
     };
     let (workflow, due) = (&cadence.workflow, cadence.next_due_ms);
-    if !advance(workflow, due, |cadence| {
+    if advance(workflow, due, |cadence| {
         cadence.pending = Some(pending.clone())
-    })? {
+    })?
+    .is_none()
+    {
         return Ok(Value::Null);
     }
     let admitted = admit_slot(store, &request);
@@ -724,8 +884,8 @@ fn admit_watched(store: &JobStore, cadence: Cadence, now_ms: u64) -> Result<Valu
 type Admission = Result<&'static str>;
 
 /// Record a pending slot's admission (or its error) and move to the next slot.
-fn finish(workflow: &str, due: u64, pending: &PendingSlot, admitted: &Admission) -> Result<bool> {
-    advance(workflow, due, |cadence| {
+fn finish(workflow: &str, due: u64, pending: &PendingSlot, admitted: &Admission) -> Result<()> {
+    advance_and_announce(workflow, due, |cadence| {
         cadence.pending = None;
         cadence.next_due_ms = pending.next_due_ms;
         if let Some(watch) = cadence.watch.as_mut() {
@@ -738,7 +898,7 @@ fn finish(workflow: &str, due: u64, pending: &PendingSlot, admitted: &Admission)
                 cadence.last_instance = Some(pending.instance.clone());
                 cadence.last_error = None;
             }
-            Err(error) => cadence.last_error = Some(error.message.clone()),
+            Err(error) => cadence.record_unadmitted(pending.slot_ms, &pending.instance, error),
         }
     })
 }

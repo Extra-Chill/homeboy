@@ -1,4 +1,5 @@
 //! Workflow-owned notifications use the outbox, not status reads.
+use super::workflow_cadence::{Cadence, CadenceAnnouncement};
 use super::workflow_job::WorkflowJobRequest;
 use crate::notification_payload::{
     NotifyAction, NotifyEventKind, NotifyLink, NotifyPayload, NotifySubject,
@@ -30,6 +31,11 @@ fn cook_failures(run: &crate::observation::RunRecord) -> impl Iterator<Item = &s
 
 pub(super) fn has_cook_attention(run: &crate::observation::RunRecord) -> bool {
     cook_failures(run).next().is_some()
+}
+
+/// Whether `run` is one slot of a cadence, which announces its own streaks.
+pub(super) fn is_cadence_slot(run: &crate::observation::RunRecord) -> bool {
+    run.metadata_json[super::workflow_job::WORKFLOW_CADENCE_SLOT_METADATA_KEY] == true
 }
 
 /// The one alert a pass sends for its members that need attention. The pass is
@@ -69,8 +75,13 @@ fn cook_attention(
 }
 
 /// Flush from the terminal checkpoint, even for fast passes the polling
-/// completion tracker never observed in flight.
+/// completion tracker never observed in flight. The Cooks of a failed cadence
+/// slot are part of its streak's announcement; a slot that succeeded despite a
+/// failed Cook is in no streak, so its Cooks still alert here.
 pub(super) fn announce_cook_attention(run: &crate::observation::RunRecord) {
+    if is_cadence_slot(run) && run.status != crate::observation::RunStatus::Pass.as_str() {
+        return;
+    }
     let route = crate::notification_route::NotificationRoute::from_metadata(&run.metadata_json);
     if let Some((event, marker)) = cook_attention(run, route.as_ref()) {
         deliver_once(marker, &event);
@@ -140,6 +151,111 @@ pub(super) fn awaiting_approvals(request: &WorkflowJobRequest, state: &InstanceS
             .with_payload(payload)
             .with_route(Some(route));
         deliver_once(step_marker(&subject_id), &event);
+    }
+}
+
+/// Announce the start, the changed cause, or the end of a cadence's failing
+/// streak, once. Returns whether the announcement is settled; an unsettled one
+/// stays on the registration for the next tick.
+pub(super) fn cadence_streak(cadence: &Cadence, announcement: &CadenceAnnouncement) -> bool {
+    let Some(route) = cadence.request.notification_route.as_ref() else {
+        return true;
+    };
+    let workflow = &cadence.workflow;
+    let failure = &announcement.failure;
+    let at = |ms: u64| {
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms as i64)
+            .unwrap_or_default()
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    };
+    let (kind, status, instance, cause, title) = match &announcement.recovery {
+        Some(recovery) => (
+            NotifyEventKind::Completed,
+            "recovered",
+            &recovery.instance,
+            "recovered".to_string(),
+            format!("Workflow cadence {workflow} recovered"),
+        ),
+        None => {
+            let (cause, title) = match &failure.step {
+                _ if failure.not_admitted => (
+                    "not_admitted".to_string(),
+                    format!("Workflow cadence {workflow} cannot start its runs"),
+                ),
+                Some(step) => (
+                    format!("step/{step}"),
+                    format!("Workflow cadence {workflow} is failing at step {step}"),
+                ),
+                None => (
+                    "failed".to_string(),
+                    format!("Workflow cadence {workflow} is failing"),
+                ),
+            };
+            (
+                NotifyEventKind::NeedsAttention,
+                "failing",
+                &failure.instance,
+                cause,
+                title,
+            )
+        }
+    };
+    let mut payload = NotifyPayload::new(
+        kind,
+        NotifySubject::new("workflow", instance).with_phase(status),
+    )
+    .with_fact("Workflow", workflow)
+    .with_fact("Failing since", at(failure.since_slot_ms));
+    payload = match &announcement.recovery {
+        Some(recovery) => payload
+            .with_fact(
+                "Failed for",
+                duration(recovery.slot_ms.saturating_sub(failure.since_slot_ms)),
+            )
+            .with_optional_fact("Failed runs", failure.runs.map(|runs| runs.to_string())),
+        None => payload
+            .with_optional_fact("Failed step", failure.step.clone())
+            .with_optional_fact(
+                "Reason",
+                failure
+                    .reason
+                    .as_deref()
+                    .and_then(|text| text.lines().next()),
+            ),
+    };
+    // A slot that was not admitted has no run to show.
+    let show = if announcement.recovery.is_none() && failure.not_admitted {
+        NotifyAction::new("list cadences", "homeboy workflow list")
+    } else {
+        NotifyAction::new("show run", format!("homeboy runs show {instance}"))
+    };
+    payload = payload.with_action(show.with_kind("show"));
+    if announcement.recovery.is_none() {
+        let run = crate::observation::ObservationStore::open_initialized()
+            .and_then(|store| store.get_run(instance));
+        if let Ok(Some(run)) = run {
+            payload = crate::notify::with_workflow_members(payload, &run);
+        }
+    }
+    payload.title = Some(title.clone());
+    let subject_id = format!("{instance}/cadence/{cause}");
+    let event = NotifyEvent::lifecycle(kind, &subject_id, status)
+        .with_title(title)
+        .with_payload(payload)
+        .with_route(Some(route));
+    deliver_once(
+        NotifyOnceMarker::new("workflow_cadence", &subject_id, "cadence"),
+        &event,
+    )
+}
+
+/// `ms` in its two largest units: `3d 2h`, `1h 15m`, `4m`.
+fn duration(ms: u64) -> String {
+    let minutes = ms / 60_000;
+    match (minutes / 1440, minutes / 60 % 24, minutes % 60) {
+        (0, 0, minutes) => format!("{minutes}m"),
+        (0, hours, minutes) => format!("{hours}h {minutes}m"),
+        (days, hours, _) => format!("{days}d {hours}h"),
     }
 }
 
@@ -223,12 +339,15 @@ fn step_marker(subject_id: &str) -> NotifyOnceMarker {
 /// and daemon recovery: a provisional O_EXCL claim, consumed into a confirmed
 /// marker once the event is delivered or durably queued. A process that dies
 /// before dispatch leaves a claim that is reclaimable after its lease.
-fn deliver_once(marker: NotifyOnceMarker, event: &NotifyEvent) {
+///
+/// Returns whether the event is settled: delivered, skipped, or owned by the
+/// outbox (queued or dead-lettered), now or by an earlier call.
+fn deliver_once(marker: NotifyOnceMarker, event: &NotifyEvent) -> bool {
     let Some((confirmed, claim)) = once_markers(&marker.subject_id) else {
-        return;
+        return false;
     };
     if confirmed.exists() {
-        return;
+        return true;
     }
     // Same provisional O_EXCL claim / confirmed marker protocol as Cook.
     // A process that dies before dispatch leaves a reclaimable lease.
@@ -244,11 +363,11 @@ fn deliver_once(marker: NotifyOnceMarker, event: &NotifyEvent) {
         .create_new(true)
         .open(&claim)
     else {
-        return;
+        return false;
     };
     if confirmed.exists() {
         let _ = std::fs::remove_file(&claim);
-        return;
+        return true;
     }
     let delivery = notify_outbox::dispatch_with_outbox(event, Some(marker));
     match delivery.disposition {
@@ -259,9 +378,12 @@ fn deliver_once(marker: NotifyOnceMarker, event: &NotifyEvent) {
             // belong to the outbox now, even across daemon recovery, and a
             // transport's intentional skip is its final answer.
             let _ = std::fs::rename(&claim, &confirmed);
+            true
         }
-        NotifyOutboxDisposition::Dropped | NotifyOutboxDisposition::Rejected { .. } => {
+        disposition @ (NotifyOutboxDisposition::Dropped
+        | NotifyOutboxDisposition::Rejected { .. }) => {
             let _ = std::fs::remove_file(&claim);
+            disposition != NotifyOutboxDisposition::Dropped
         }
     }
 }

@@ -138,6 +138,11 @@ fn routine_runs_announce_only_when_they_do_not_pass() {
         routine("workflow-pass", "workflow", "pass"),
         routine("artifacts-fail", "cleanup.artifacts", "fail"),
         routine("cleanup-error", "cleanup", "error"),
+        // A cadence announces its failing streak, not each slot (#21258).
+        RunRecord {
+            metadata_json: serde_json::json!({ "workflow_cadence_slot": true }),
+            ..routine("slot-fail", "workflow", "fail")
+        },
         run("standalone", "pass", "2026-10-13T15:32:28Z", None),
     ]));
 
