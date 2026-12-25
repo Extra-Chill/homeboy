@@ -50,6 +50,7 @@ pub(super) fn dispatch_claimed_controller_job(
         .name(format!("controller-job-{job_id}"))
         .stack_size(32 * 1024 * 1024)
         .spawn(move || {
+            let _cpu = super::self_report::ThreadGroup::Jobs.enter();
             let _ = start_rx.recv();
             let _registration = registration;
             supervise(job_store.handle(job_id), state, recovery, driver, cancel_rx);
@@ -251,6 +252,7 @@ fn run(
     let execute_prepared = prepared.clone();
     let (sender, receiver) = mpsc::sync_channel(1);
     let execute = std::thread::spawn(crate::observation::phase_context::inherit(move || {
+        let _cpu = super::self_report::ThreadGroup::Jobs.enter();
         let mut phase = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
             .into_guard("controller.job.driver")
             .with_child_run(timing_child_id);

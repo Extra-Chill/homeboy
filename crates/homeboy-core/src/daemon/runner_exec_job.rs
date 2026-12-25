@@ -283,6 +283,7 @@ pub(crate) fn recover_runner_exec_jobs(store: &JobStore) -> Result<()> {
                 Ok(liveness) => {
                     let store = store.clone();
                     std::thread::spawn(move || {
+                        let _cpu = crate::daemon::self_report::ThreadGroup::Jobs.enter();
                         // Held until the supervisor returns or unwinds.
                         let _liveness = liveness;
                         supervise_adopted(&store, job_id, pid, identity, custody)

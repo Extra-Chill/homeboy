@@ -459,13 +459,20 @@ where
             let worker_rx = Arc::clone(&connection_rx);
             let worker_store = job_store.clone();
             let worker_runner = analysis_runner.clone();
-            std::thread::spawn(move || loop {
-                let stream = worker_rx.lock().expect("connection queue lock").recv();
-                let Ok(stream) = stream else { return Ok(()) };
-                // A malformed or disconnected client owns only this connection;
-                // it must never retire the bounded worker that serves later peers.
-                let _ =
-                    handle_connection(stream, &worker_store, worker_runner.clone(), loopback_bind);
+            std::thread::spawn(move || {
+                let _cpu = self_report::ThreadGroup::Requests.enter();
+                loop {
+                    let stream = worker_rx.lock().expect("connection queue lock").recv();
+                    let Ok(stream) = stream else { return Ok(()) };
+                    // A malformed or disconnected client owns only this connection;
+                    // it must never retire the bounded worker that serves later peers.
+                    let _ = handle_connection(
+                        stream,
+                        &worker_store,
+                        worker_runner.clone(),
+                        loopback_bind,
+                    );
+                }
             })
         })
         .collect();
@@ -480,6 +487,7 @@ fn accept_until_stop(
     request_limit: Option<usize>,
     shutdown_set: impl Fn() -> bool,
 ) -> Result<()> {
+    let _cpu = self_report::ThreadGroup::Requests.enter();
     let mut accepted = 0;
     loop {
         // A requested stop is checked before anything that reads the store, so

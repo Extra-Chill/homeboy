@@ -82,6 +82,34 @@ pub(crate) fn cpu_time_self() -> Option<Duration> {
     Some(time(usage.ru_utime) + time(usage.ru_stime))
 }
 
+/// The calling thread's CPU clock. Any thread of this process may read it with
+/// [`thread_cpu_time`] until the calling thread exits.
+#[cfg(target_os = "linux")]
+pub(crate) fn thread_cpu_clock() -> Option<libc::clockid_t> {
+    let mut clock = 0;
+    // SAFETY: pthread_self is the live calling thread, and clock is writable.
+    let result = unsafe { libc::pthread_getcpuclockid(libc::pthread_self(), &mut clock) };
+    (result == 0).then_some(clock)
+}
+
+/// Only Linux lets one thread read another's CPU clock.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn thread_cpu_clock() -> Option<libc::clockid_t> {
+    None
+}
+
+/// User and system CPU time of the thread that owns `clock`.
+pub(crate) fn thread_cpu_time(clock: libc::clockid_t) -> Option<Duration> {
+    let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: clock_gettime initializes time on success.
+    if unsafe { libc::clock_gettime(clock, time.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: initialized by the successful call above.
+    let time = unsafe { time.assume_init() };
+    Some(Duration::new(time.tv_sec as u64, time.tv_nsec as u32))
+}
+
 /// Current resident memory, where procfs reports it.
 pub(crate) fn rss_bytes_self() -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;

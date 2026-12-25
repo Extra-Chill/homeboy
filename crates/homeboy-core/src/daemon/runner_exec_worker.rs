@@ -276,6 +276,7 @@ impl RunnerExecWork {
         let stall_timeout = plan.heartbeat_only_stall.timeout();
         let (watchdog_stop, watchdog_stopped) = mpsc::channel();
         let watchdog = std::thread::spawn(move || {
+            let _cpu = crate::daemon::self_report::ThreadGroup::Jobs.enter();
             while watchdog_stopped
                 .recv_timeout(HEARTBEAT_ONLY_STALL_POLL)
                 .is_err()

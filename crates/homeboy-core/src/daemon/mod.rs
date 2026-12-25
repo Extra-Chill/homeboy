@@ -68,7 +68,7 @@ pub mod runner_health;
 pub mod runner_staging;
 pub(crate) mod runner_watch;
 mod scope_adoption;
-mod self_report;
+pub(crate) mod self_report;
 mod serve;
 mod service_manager;
 mod shutdown_deadline;
@@ -1852,6 +1852,7 @@ fn spawn_orchestration_reconciler(
         .name("orchestration-tick".to_string())
         .stack_size(32 * 1024 * 1024)
         .spawn(move || {
+            let _cpu = self_report::ThreadGroup::Orchestration.enter();
             let Some(interval) = orchestration_tick_interval() else {
                 // Disabled: still consume the shutdown signal so the join at
                 // teardown returns promptly.
@@ -2160,41 +2161,45 @@ fn spawn_work_intent_deliverer(
     interval: std::time::Duration,
     shutdown: mpsc::Receiver<()>,
 ) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || loop {
-        // Read before delivering, so a step that ends during this pass starts
-        // the next one at once.
-        let ended_jobs = job_store.ended_controller_jobs();
-        // Terminals go first: their consumers commit the successor intents
-        // drained below. Consumer failures keep custody with their own durable
-        // backoff.
-        isolated_tick(|| {
-            let _ = job_store.deliver_pending_step_terminals();
-        });
-        isolated_tick(|| {
-            #[cfg(feature = "test-support")]
-            if let Err(error) =
-                crate::test_support::wait_at_file_gate("HOMEBOY_TEST_WORK_INTENT_DELIVERY_GATE")
-            {
-                eprintln!("homeboy daemon: {error}");
-                return;
-            }
-            match orchestration::drain_work_intents(&observation_db) {
-                Ok(pass) => {
-                    for deferral in pass["deferred"].as_array().into_iter().flatten() {
-                        eprintln!("homeboy daemon: work intent delivery deferred: {deferral}");
-                    }
+    std::thread::spawn(move || {
+        let _cpu = self_report::ThreadGroup::Orchestration.enter();
+        loop {
+            // Read before delivering, so a step that ends during this pass starts
+            // the next one at once.
+            let ended_jobs = job_store.ended_controller_jobs();
+            // Terminals go first: their consumers commit the successor intents
+            // drained below. Consumer failures keep custody with their own durable
+            // backoff.
+            isolated_tick(|| {
+                let _ = job_store.deliver_pending_step_terminals();
+            });
+            isolated_tick(|| {
+                #[cfg(feature = "test-support")]
+                if let Err(error) =
+                    crate::test_support::wait_at_file_gate("HOMEBOY_TEST_WORK_INTENT_DELIVERY_GATE")
+                {
+                    eprintln!("homeboy daemon: {error}");
+                    return;
                 }
-                Err(error) => eprintln!("homeboy daemon: work intent delivery failed: {error}"),
+                match orchestration::drain_work_intents(&observation_db) {
+                    Ok(pass) => {
+                        for deferral in pass["deferred"].as_array().into_iter().flatten() {
+                            eprintln!("homeboy daemon: work intent delivery deferred: {deferral}");
+                        }
+                    }
+                    Err(error) => eprintln!("homeboy daemon: work intent delivery failed: {error}"),
+                }
+            });
+            let pass_ended = Instant::now();
+            while job_store.ended_controller_jobs() == ended_jobs && pass_ended.elapsed() < interval
+            {
+                if shutdown.recv_timeout(ENDED_JOB_POLL) != Err(mpsc::RecvTimeoutError::Timeout) {
+                    return;
+                }
             }
-        });
-        let pass_ended = Instant::now();
-        while job_store.ended_controller_jobs() == ended_jobs && pass_ended.elapsed() < interval {
-            if shutdown.recv_timeout(ENDED_JOB_POLL) != Err(mpsc::RecvTimeoutError::Timeout) {
+            if shutdown.try_recv() != Err(mpsc::TryRecvError::Empty) {
                 return;
             }
-        }
-        if shutdown.try_recv() != Err(mpsc::TryRecvError::Empty) {
-            return;
         }
     })
 }
@@ -2208,41 +2213,44 @@ fn spawn_local_child_reservation_reconciler(
     adopts_dead_scopes: bool,
     shutdown: mpsc::Receiver<()>,
 ) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || loop {
-        maintenance_tick(|| {
-            let _ = job_store.reconcile_expired_local_child_reservations();
-            let _ = job_store.reconcile_dead_local_children();
-            let _ = job_store.reconcile_expired_admissions();
-            // A queued job whose waiting owner went silent leaves the queue
-            // before admission can hand it a slot (#18601).
-            let _ = job_store.reconcile_controller_cancellations();
-            let _ = job_store.reconcile_abandoned_queued_jobs();
-            let _ = job_store.reconcile_direct_admissions();
-            let _ = job_store.compact_retained_history();
-            for (id, state) in job_store.active_controller_jobs() {
-                if state.pending_admission_reason.is_some() {
-                    let _ = start_controller_job(id, &job_store);
+    std::thread::spawn(move || {
+        let _cpu = self_report::ThreadGroup::Jobs.enter();
+        loop {
+            maintenance_tick(|| {
+                let _ = job_store.reconcile_expired_local_child_reservations();
+                let _ = job_store.reconcile_dead_local_children();
+                let _ = job_store.reconcile_expired_admissions();
+                // A queued job whose waiting owner went silent leaves the queue
+                // before admission can hand it a slot (#18601).
+                let _ = job_store.reconcile_controller_cancellations();
+                let _ = job_store.reconcile_abandoned_queued_jobs();
+                let _ = job_store.reconcile_direct_admissions();
+                let _ = job_store.compact_retained_history();
+                for (id, state) in job_store.active_controller_jobs() {
+                    if state.pending_admission_reason.is_some() {
+                        let _ = start_controller_job(id, &job_store);
+                    }
                 }
+                reconcile_pending_workspace_owner_releases();
+                reconcile_terminal_workspace_owner_leases(&job_store);
+                crate::engine::temp::reap_invocation_temp_dirs(|id| {
+                    uuid::Uuid::parse_str(id)
+                        .ok()
+                        .and_then(|id| job_store.get(id).ok())
+                        .is_some_and(|job| job.status.is_terminal())
+                });
+            });
+            if adopts_dead_scopes {
+                observed_daemon_pass("dead-scope-recovery", || {
+                    scope_adoption::recover_dead_scopes(&job_store)
+                });
             }
-            reconcile_pending_workspace_owner_releases();
-            reconcile_terminal_workspace_owner_leases(&job_store);
-            crate::engine::temp::reap_invocation_temp_dirs(|id| {
-                uuid::Uuid::parse_str(id)
-                    .ok()
-                    .and_then(|id| job_store.get(id).ok())
-                    .is_some_and(|job| job.status.is_terminal())
-            });
-        });
-        if adopts_dead_scopes {
-            observed_daemon_pass("dead-scope-recovery", || {
-                scope_adoption::recover_dead_scopes(&job_store)
-            });
-        }
-        if shutdown.recv_timeout(std::time::Duration::from_secs(
-            LOCAL_CHILD_RESERVATION_RECONCILE_INTERVAL_SECS,
-        )) != Err(mpsc::RecvTimeoutError::Timeout)
-        {
-            return;
+            if shutdown.recv_timeout(std::time::Duration::from_secs(
+                LOCAL_CHILD_RESERVATION_RECONCILE_INTERVAL_SECS,
+            )) != Err(mpsc::RecvTimeoutError::Timeout)
+            {
+                return;
+            }
         }
     })
 }
@@ -2901,6 +2909,7 @@ impl DirectWorkspaceOwnerRenewer {
     ) -> Self {
         let (stop, shutdown) = mpsc::channel();
         let handle = std::thread::spawn(move || {
+            let _cpu = self_report::ThreadGroup::Jobs.enter();
             let mut lease = lease;
             while shutdown
                 .recv_timeout(DIRECT_WORKSPACE_OWNER_RENEW_INTERVAL)
