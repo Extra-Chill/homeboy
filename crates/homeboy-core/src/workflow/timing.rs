@@ -180,9 +180,9 @@ fn phase_of_key(key: &str) -> &str {
 pub fn capture(next: &mut InstanceState, now: u64) {
     let terminal = next.status.is_terminal();
     let timing = &mut next.timing;
-    let end = |phase, outcome: &Option<String>, spawned, run_id: &Option<String>| {
+    let end = |at_ms, phase, outcome: &Option<String>, spawned, run_id: &Option<String>| {
         (phase == StepPhase::Done || terminal).then(|| AttemptEnd {
-            at_ms: now,
+            at_ms,
             started_at_ms: spawned,
             outcome: outcome.clone(),
             usage: None,
@@ -191,12 +191,24 @@ pub fn capture(next: &mut InstanceState, now: u64) {
     };
     for (id, step) in next.steps.iter().filter(|(_, step)| !step.reused) {
         if step.phase != StepPhase::Pending || step.attempt > 0 {
+            // An item closes at its job's own end, which can fall after `now`
+            // was read; the step that joins it ends no earlier.
+            let ended_at = (0..step.items.len())
+                .flat_map(|index| timing.attempts(&phase_id(id, Some(index)), None))
+                .filter_map(|attempt| attempt.finished_at_ms)
+                .fold(now, u64::max);
             timing.observe(
                 phase_id(id, None),
                 // Approval and `foreach` steps submit no attempt of their own.
                 step.attempt.max(1),
                 now,
-                end(step.phase, &step.outcome, step.spawned_at_ms, &step.run_id),
+                end(
+                    ended_at,
+                    step.phase,
+                    &step.outcome,
+                    step.spawned_at_ms,
+                    &step.run_id,
+                ),
             );
         }
         for (index, item) in step.items.iter().enumerate() {
@@ -205,7 +217,13 @@ pub fn capture(next: &mut InstanceState, now: u64) {
                     phase_id(id, Some(index)),
                     item.attempt,
                     now,
-                    end(item.phase, &item.outcome, item.spawned_at_ms, &item.run_id),
+                    end(
+                        now,
+                        item.phase,
+                        &item.outcome,
+                        item.spawned_at_ms,
+                        &item.run_id,
+                    ),
                 );
             }
         }
