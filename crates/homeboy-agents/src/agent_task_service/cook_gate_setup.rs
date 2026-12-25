@@ -189,7 +189,7 @@ pub(super) fn mission_fenced(lifecycle_store: &AgentTaskLifecycleStore, cook_id:
 }
 
 /// The blocking gates supervision stopped at their wall-clock limit.
-fn timed_out_gate_ids(report: &AgentTaskPromotionReport) -> Vec<String> {
+pub(super) fn timed_out_gate_ids(report: &AgentTaskPromotionReport) -> Vec<String> {
     report
         .finalization_blocking_gates()
         .filter(|gate| {

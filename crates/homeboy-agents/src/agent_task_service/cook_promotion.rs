@@ -6846,7 +6846,18 @@ fn cook_recovery_actions_with_prefix(
             command: command(&["diagnose", run_id]),
         },
     ];
-    actions.extend(step.recovery_actions(&prefix, run_id));
+    let mut recovery = step.recovery_actions(&prefix, run_id);
+    // The cause of a gate timeout is already known, so its regate leads (#21270).
+    let timeout_regate = record
+        .and_then(|record| super::cook_recovery::timed_out_regate_command(&step, record, run_id));
+    if let Some(command) = timeout_regate {
+        for action in &mut recovery {
+            action.command.clone_from(&command);
+        }
+        actions.splice(1..1, recovery);
+    } else {
+        actions.extend(recovery);
+    }
     // A gate-green candidate is never stranded behind `status, diagnose`
     // (#19592): when `recover` has no step for it, the candidate itself is
     // still the way forward, checked out into a clean worktree.

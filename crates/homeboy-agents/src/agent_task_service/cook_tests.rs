@@ -14485,6 +14485,143 @@ fn unavailable_gates_on_published_follow_up_settle_recoverable_after_regates() {
     );
 }
 
+/// Run a Cook whose real gate exceeds its wall-clock limit for its first
+/// `timed_out_runs` runs. Each promotion resumes the saved checkpoint through
+/// the production path; only the host-load sample of a timeout is fixed, since
+/// a test cannot load the host. Returns the report and the budgets used.
+#[cfg(unix)]
+fn run_contended_timeout_cook(
+    mut options: CookRequest,
+    timed_out_runs: usize,
+) -> (AgentTaskRunResult<AgentTaskCookReport>, Vec<u64>) {
+    persist_deferred_fixture(&options.identity.initial_run_id);
+    let runs = tempfile::tempdir().unwrap();
+    let ledger = runs.path().join("runs");
+    options.gates.gate_environment.variables.extend([
+        ("GATE_RUN_LEDGER".into(), ledger.display().to_string()),
+        ("GATE_TIMED_OUT_RUNS".into(), timed_out_runs.to_string()),
+    ]);
+    options.gates.verify = vec![concat!(
+        "echo run >> \"$GATE_RUN_LEDGER\"; ",
+        "test \"$(wc -l < \"$GATE_RUN_LEDGER\")\" -gt \"$GATE_TIMED_OUT_RUNS\" || exec sleep 60"
+    )
+    .to_string()];
+    options.gates.gate_timeout_seconds = 2;
+    options.gates.gate_no_progress_timeout_seconds = 0;
+    let recipes = CookRecipeStore::from_current_data_root().unwrap();
+    let mut recipe = recipes.load_recipe(&options.identity.cook_id).unwrap();
+    recipe.gate_policy = serde_json::to_value(&options.gates).unwrap();
+    recipes.persist_recipe(&recipe).unwrap();
+    let budgets = std::cell::RefCell::new(Vec::new());
+    let result = run_cook(CookContext {
+        side_effects: Some(CookSideEffects::for_test(
+            |store, options, run_id| {
+                budgets
+                    .borrow_mut()
+                    .push(options.gates.gate_timeout_seconds);
+                let mut report =
+                    super::promote_with_operation_claim_in_store(store, options, run_id)?;
+                for gate in &mut report.deterministic_gates {
+                    gate.environment.host_pressure_end = Some(serde_json::json!({
+                        "load": {"one": 40.0, "five": 40.0, "fifteen": 40.0},
+                        "cpus": 8,
+                    }));
+                }
+                Ok(report)
+            },
+            |store, _, id, _| {
+                let receipt = serde_json::json!({
+                    "status": "review_ready",
+                    "run_id": id,
+                    "pr_url": "https://github.com/example/repo/pull/1",
+                });
+                store.record_cook_finalization(id, receipt.clone())?;
+                Ok(receipt)
+            },
+        )),
+        replay_keeps_recorded_transport: true,
+        ..CookContext::new(options, Arc::new(UnusedExecutor))
+    })
+    .unwrap();
+    (result, budgets.into_inner())
+}
+
+/// #21270: a gate that timed out on a contended host is re-gated from its saved
+/// checkpoint with a doubled budget, and the checkpoint keeps the budget that
+/// worked for a later re-verification.
+#[cfg(unix)]
+#[test]
+fn contended_timeout_resumes_from_its_checkpoint() {
+    with_corrected_gate_failure(false, |options, _| {
+        let run_id = options.identity.initial_run_id.clone();
+        let (result, budgets) = run_contended_timeout_cook(options, 1);
+        assert_eq!(result.exit_code, 0, "{result:#?}");
+        assert_eq!(result.value.status, CookStatus::ReviewReady);
+        assert_eq!(budgets, [2, 4]);
+        let promotion = persisted_promotion_for_attempt(&run_id).unwrap().unwrap();
+        assert!(promotion.applied_with_passing_verdict(), "{promotion:#?}");
+        assert_eq!(
+            promotion.provenance["resume_contract"]["gates"]["gate_timeout_seconds"],
+            4
+        );
+    });
+}
+
+/// #21270: when the re-gates run out, the Cook stops with the gate's own
+/// timeout and a next step above the last limit. The scaled budget does not
+/// loosen the checkpoint: a changed command is still refused.
+#[cfg(unix)]
+#[test]
+fn exhausted_contended_timeout_names_the_gate_and_raises_the_limit() {
+    with_corrected_gate_failure(false, |options, _| {
+        let run_id = options.identity.initial_run_id.clone();
+        let (result, budgets) = run_contended_timeout_cook(options.clone(), usize::MAX >> 1);
+        assert_ne!(result.exit_code, 0);
+        assert_eq!(budgets, [2, 4, 8]);
+        assert_eq!(
+            result.value.status,
+            CookStatus::Gate(GateVerdict::GateEnvironmentUnavailable)
+        );
+        let promotion = persisted_promotion_for_attempt(&run_id).unwrap().unwrap();
+        let timeout = promotion.deterministic_gates[0].timeout.unwrap();
+        assert_eq!(timeout.limit_seconds, 8);
+        assert!(timeout.suggested_seconds > 8, "{timeout:?}");
+        let reason = result.value.stop_reason.as_deref().unwrap();
+        for expected in ["gate `gate-1` timed out", "Wall-clock limit: 8s"] {
+            assert!(reason.contains(expected), "{reason}");
+        }
+        let next = |id: &str| {
+            format!(
+                "homeboy agent-task recover {id} --regate --gate-timeout-seconds {}",
+                timeout.suggested_seconds
+            )
+        };
+        assert!(reason.contains(&next(&result.value.cook_id)), "{reason}");
+        let payload = crate::agent_task_notify::terminal_payload(&result.value, None, 1);
+        let body = payload.render_body();
+        assert!(body.contains("gate `gate-1` timed out"), "{body}");
+        assert_eq!(payload.actions[0].command, next(&run_id), "{body}");
+
+        let projected = crate::orchestration::run_exact_from_current_environment(&run_id).unwrap();
+        assert_eq!(
+            projected.recovery.unwrap().command,
+            next(&result.value.cook_id)
+        );
+
+        let mut changed = options;
+        changed.gates =
+            serde_json::from_value(promotion.provenance["resume_contract"]["gates"].clone())
+                .unwrap();
+        changed.gates.verify = vec!["true".to_string()];
+        let error = promote_or_load_attempt_in_store(&test_lifecycle_store(), &changed, &run_id)
+            .unwrap_err();
+        assert!(
+            error.message.contains("gate contract does not match"),
+            "{error:?}"
+        );
+    });
+}
+
 #[cfg(unix)]
 fn assert_unavailable_gate_recovery(case: &str, unavailable_runs: usize, follow_up: bool) {
     let regates = super::GATE_UNAVAILABLE_REGATES as usize;
