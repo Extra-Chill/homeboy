@@ -1,6 +1,7 @@
 use homeboy_engine_primitives::text::short_sha;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 use homeboy_core::error::{Error, Result};
 use homeboy_core::gate::HomeboyGateResult;
@@ -166,6 +167,10 @@ pub struct AgentTaskReviewDossier {
     /// Orchestrator-owned failed deterministic gates with their output tails.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed_gates: Vec<AgentTaskReviewFailedGate>,
+    /// The Cook whose gate policy withholds gate output from the published
+    /// text. That Cook keeps the output; see [`Self::publishable`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_output_withheld_by: Option<String>,
     /// Opt-in Cook self-review of the published candidate (#19588): reviewer,
     /// verdict, candidate SHA and findings, open ones included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1221,7 +1226,12 @@ pub fn enrich_dossier(
     if dossier.verified_commands.is_empty() {
         for gate in gates {
             dossier.evidence.push(AgentTaskReviewEvidence {
-                summary: gate_evidence_summary(gate),
+                // A failed gate's summary can quote its output.
+                summary: if dossier.gate_output_withheld_by.is_some() {
+                    format!("{}: {:?}", single_line_prose(&gate.name), gate.status)
+                } else {
+                    gate_evidence_summary(gate)
+                },
                 url: None,
             });
         }
@@ -1258,6 +1268,8 @@ pub fn render_review_dossier(
     dossier: &AgentTaskReviewDossier,
     profile: &AgentTaskReviewProfile,
 ) -> String {
+    let dossier = dossier.publishable();
+    let dossier = dossier.as_ref();
     let hidden = |id: &AgentTaskReviewSectionId| profile.hidden_sections.contains(id);
     let mut blocks = Vec::new();
     for id in ordered_sections(profile) {
@@ -1430,6 +1442,27 @@ fn render_delivery(items: &[homeboy_control_plane_contract::CookDeliveryItem]) -
 }
 
 impl AgentTaskReviewDossier {
+    /// The dossier as the forge may see it. Every renderer reads this form, so
+    /// gate output a Cook withholds is removed here and nowhere else.
+    fn publishable(&self) -> Cow<'_, Self> {
+        if self.gate_output_withheld_by.is_none() {
+            return Cow::Borrowed(self);
+        }
+        let mut published = self.clone();
+        for command in &mut published.verified_commands {
+            command.output.clear();
+            // The delta itself is the verdict; its test names are gate output.
+            if let Some(delta) = &mut command.cook_test_delta {
+                delta.pre_existing.clear();
+                delta.flaky.clear();
+            }
+        }
+        for gate in &mut published.failed_gates {
+            gate.output_tail.clear();
+        }
+        Cow::Owned(published)
+    }
+
     /// Whether the agent reported any task item as not delivered (#18884).
     pub fn has_undelivered_items(&self) -> bool {
         self.delivery.iter().any(|item| !item.is_delivered())
@@ -1725,6 +1758,12 @@ fn render_verification(dossier: &AgentTaskReviewDossier) -> Option<String> {
         visible.push(format!("{}\n{repro}- CI: pending", gate_lines.join("\n")));
     } else {
         visible.push(format!("{repro}- CI: pending"));
+    }
+    if let Some(cook_id) = &dossier.gate_output_withheld_by {
+        visible.push(format!(
+            "Gate output is withheld from this pull request. Cook `{}` retains it.",
+            code(cook_id)
+        ));
     }
     visible.extend(output_blocks);
     visible.extend(render_cook_run(dossier));
@@ -2967,6 +3006,7 @@ mod tests {
             verified_commands: Vec::new(),
             cook_run: None,
             failed_gates: Vec::new(),
+            gate_output_withheld_by: None,
             changed_public_contracts: Vec::new(),
             public_contract_evidence: None,
             verified_base: None,
@@ -3480,6 +3520,9 @@ mod tests {
     fn exit_zero_command_and_test_execution_are_reported_separately() {
         use crate::agent_task_gate::run_gate_command;
 
+        // Gates write under the process-wide runtime directory. Own it, so a
+        // parallel test's teardown cannot delete it mid-gate.
+        let _home = homeboy_core::test_support::HomeGuard::new();
         let workspace = tempfile::tempdir().unwrap();
         let templated = tempfile::tempdir().unwrap();
         std::fs::write(

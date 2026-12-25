@@ -19212,6 +19212,206 @@ echo https://github.com/example/fixture/pull/1
     }
 }
 
+/// #21271: one persisted choice keeps gate output out of everything Homeboy
+/// publishes, whichever gate printed it and whichever body renderer the
+/// repository selects, while the agent's follow-up request keeps it.
+#[test]
+fn withheld_gate_output_reaches_the_agent_but_nothing_published() {
+    use crate::agent_task_gate::{
+        AgentTaskGateFailureClassification, AgentTaskGateFailureEvidence, AgentTaskGateStatus,
+    };
+    const MARKER: &str = "row-4711-of-the-customer-export";
+
+    for (gate_name, repro, failed) in [
+        ("check-rows", false, true),
+        ("reproduce-rows", true, true),
+        ("count-rows", false, false),
+    ] {
+        for withhold in [false, true] {
+            for template in [false, true] {
+                homeboy_core::test_support::with_isolated_home(|_| {
+                    let case = format!("{gate_name} withhold={withhold} template={template}");
+                    let cook_id = "withheld-output";
+                    let run_id = "withheld-output-attempt-1";
+                    let worktree = tempfile::tempdir().unwrap();
+                    if template {
+                        std::fs::create_dir_all(worktree.path().join(".github")).unwrap();
+                        std::fs::write(
+                            worktree.path().join(".github/PULL_REQUEST_TEMPLATE.md"),
+                            "## Summary\n\n## Testing\n",
+                        )
+                        .unwrap();
+                    }
+                    let (options, _) = seed_moving_base_attempt_with(cook_id, run_id, |options| {
+                        options.finalization.publish_incomplete_draft = true;
+                        options.gates.private_verify.clear();
+                        options.gates.verify = vec![format!("./{gate_name}")];
+                        if repro {
+                            options.gates.repro = std::mem::take(&mut options.gates.verify);
+                        }
+                        options.gates.withhold_gate_output = withhold;
+                        options.workspace.to_worktree = worktree.path().display().to_string();
+                    });
+                    let mut promotion = promotion_with_existing_path(run_id, worktree.path());
+                    promotion.to_worktree = worktree.path().display().to_string();
+                    let gate = &mut promotion.deterministic_gates[0];
+                    gate.command = vec!["sh".into(), "-c".into(), format!("./{gate_name}")];
+                    gate.stdout = MARKER.to_string();
+                    gate.verdict = Some(crate::agent_task_gate::verdict::GateVerdictEvidence {
+                        key: "key".into(),
+                        original_run: run_id.into(),
+                        reused: false,
+                        elapsed_ms: 42_000,
+                        saved_ms: 0,
+                    });
+                    if failed {
+                        promotion.status = AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed);
+                        gate.status = AgentTaskGateStatus::Failed;
+                        gate.exit_code = 1;
+                        gate.failure_evidence = Some(AgentTaskGateFailureEvidence {
+                            classification: AgentTaskGateFailureClassification::CandidateCode,
+                            summary: format!("gate failed: {MARKER}"),
+                            command: format!("./{gate_name}"),
+                            exit_code: 1,
+                            stdout_tail: MARKER.to_string(),
+                            stderr_tail: String::new(),
+                            failed_tests: Vec::new(),
+                            agent_feedback: format!("Fix {MARKER}"),
+                            diagnostics: Vec::new(),
+                        });
+                    } else {
+                        gate.cook_test_delta =
+                            Some(crate::agent_task_gate::test_delta::CookTestDelta {
+                                pre_existing: vec![MARKER.to_string()],
+                                flaky: vec![MARKER.to_string()],
+                                base_sha: "base".into(),
+                                runner_exit_code: 1,
+                            });
+                    }
+                    promotion.normalize_gate_outcome();
+                    agent_task_lifecycle::record_promotion(
+                        run_id,
+                        serde_json::to_value(&promotion).unwrap(),
+                    )
+                    .unwrap();
+
+                    let recipes = CookRecipeStore::from_current_data_root().unwrap();
+                    let lifecycle = test_lifecycle_store();
+                    let mut backend = CaptureBackend {
+                        hydrate_run_id: Some(run_id.to_string()),
+                        ..Default::default()
+                    };
+                    publish_cook_candidate(
+                        run_id,
+                        CookPublication::Automatic(&options, &promotion),
+                        &mut backend,
+                        CookStores {
+                            recipe: &recipes,
+                            lifecycle: &lifecycle,
+                        },
+                    )
+                    .unwrap_or_else(|error| panic!("{case}: {error:?}"));
+                    let published = format!(
+                        "{}\n{}\n{}",
+                        backend.title, backend.commit_message, backend.body
+                    );
+                    assert_eq!(published.contains(MARKER), !withhold, "{case}: {published}");
+                    assert_eq!(
+                        published.contains(&format!(
+                            "Gate output is withheld from this pull request. Cook `{cook_id}` retains it."
+                        )),
+                        withhold,
+                        "{case}: {published}"
+                    );
+                    let result = if failed { "failed" } else { "passed" };
+                    for expected in [gate_name, result, "42000 ms", run_id] {
+                        assert!(
+                            published.contains(expected),
+                            "{case}: missing {expected}: {published}"
+                        );
+                    }
+
+                    if failed {
+                        let request = crate::agent_task_cook_loop::evaluate_cook_loop(
+                            crate::agent_task_cook_loop::AgentTaskCookLoopOptions {
+                                source_request: options.identity.initial_plan.tasks[0].clone(),
+                                promotion_report: promotion,
+                                attempt: 1,
+                                max_attempts: 3,
+                                source_run_id: Some(run_id.to_string()),
+                                current_diff: String::new(),
+                                review_form: None,
+                                metadata: Value::Null,
+                                previous_failure_set: None,
+                            },
+                        )
+                        .follow_up_request
+                        .expect("follow-up request");
+                        assert!(
+                            format!("{}\n{}", request.instructions, request.inputs)
+                                .contains(MARKER),
+                            "{case}"
+                        );
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// #21271: the recipe is the only place the choice is stored, so replacing a
+/// Cook's gates, before or after its provider ran, does not drop it.
+#[test]
+fn withheld_gate_output_survives_the_recipe_and_replacement_gates() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let cook_id = "withheld-recipe";
+        let run_id = "withheld-recipe-attempt-1";
+        let (mut options, _) = seed_moving_base_attempt_with(cook_id, run_id, |options| {
+            options.gates.withhold_gate_output = true;
+        });
+        let recipes = CookRecipeStore::from_current_data_root().unwrap();
+        let recorded = |cook_id: &str| -> VerifyGateOptions {
+            serde_json::from_value(recipes.load_recipe(cook_id).unwrap().gate_policy).unwrap()
+        };
+        assert!(recorded(cook_id).withhold_gate_output);
+
+        let replacement = VerifyGateOptions {
+            verify: vec!["./replacement".to_string()],
+            ..Default::default()
+        };
+        let inputs = crate::agent_task_service::CookRegateInputs {
+            gates: Some(replacement.clone()),
+            ..Default::default()
+        };
+        let regated = inputs
+            .recipe_gates(&recipes.load_recipe(cook_id).unwrap())
+            .unwrap();
+        assert_eq!(regated.verify, replacement.verify);
+        assert!(regated.withhold_gate_output);
+
+        recipes
+            .amend_gate_policy(cook_id, &inputs, "replace the gate")
+            .unwrap();
+        assert_eq!(recorded(cook_id).verify, replacement.verify);
+        assert!(recorded(cook_id).withhold_gate_output);
+
+        // This Cook has not reached its provider.
+        let stopped = "withheld-pre-provider";
+        options.identity.cook_id = stopped.to_string();
+        options.identity.initial_run_id = format!("{stopped}-attempt-1");
+        persist_initial_recipe(&options).unwrap();
+        let corrected = VerifyGateOptions {
+            verify: vec!["./corrected".to_string()],
+            ..Default::default()
+        };
+        recipes
+            .correct_pre_provider_gates(stopped, corrected.clone(), false)
+            .unwrap();
+        assert_eq!(recorded(stopped).verify, corrected.verify);
+        assert!(recorded(stopped).withhold_gate_output);
+    });
+}
+
 /// A linked worktree of a local repository whose `origin` is itself, so Cook
 /// can pin its base.
 fn repro_cook_fixture(

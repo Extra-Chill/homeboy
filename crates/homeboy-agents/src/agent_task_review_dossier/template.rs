@@ -37,7 +37,7 @@ pub fn render_review_dossier_for_worktree(
     worktree: &Path,
 ) -> String {
     match discover(worktree) {
-        Some(template) => render_template(dossier, &template),
+        Some(template) => render_template(&dossier.publishable(), &template),
         None => render_review_dossier(dossier, profile),
     }
 }

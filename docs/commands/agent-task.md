@@ -937,6 +937,27 @@ evidence, and agent feedback according to `--private-gate-reveal`; operators who
 need encrypted secret storage should supply a non-secret command that retrieves
 credentials at execution time rather than place credentials in a gate program.
 
+`--withhold-gate-output` keeps gate output off the forge when the agent still
+needs it, for example when gates run against data that must not appear in a pull
+request. It covers every gate, `--verify` and `--repro` included. The pull request
+still lists gate names, results, durations and run ids, says that output was
+withheld, and names the Cook that retains it. The agent's follow-up request,
+`status`, `diagnose`, retained logs and notifications are unchanged. The two
+options answer different questions:
+
+| | `--private-verify` | `--withhold-gate-output` |
+| --- | --- | --- |
+| Applies to | the gates declared with it | every gate of the Cook |
+| Hides | the gate's command, and its output according to `--private-gate-reveal` | gate output only |
+| Hidden from | the agent and reviewers | the forge only |
+
+The choice is stored with the Cook's gate policy, so retries, `recover` (including
+`--regate`, `--publish` and `--publish-partial`) and `cook-feedback` apply it
+without the flag. A workflow `cook` step sets `"withhold-gate-output": true`, and a
+Cook-batch passes the flag to each child. It does not filter text people or the
+agent write themselves: gate commands and labels, the review form, and operator
+evidence are published as written.
+
 A Cook-batch passes private gates to each child Cook as `--private-verify` flags
 in its workflow definition, which the daemon job store retains like any other
 admitted workflow; the same `--private-gate-reveal` policy applies to each child.

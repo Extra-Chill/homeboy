@@ -164,6 +164,10 @@ pub struct VerifyGateOptions {
     /// Feedback policy for failed private gates.
     #[serde(default = "default_private_gate_reveal")]
     pub private_gate_reveal: AgentTaskGateRevealPolicy,
+    /// Keep the output of every gate out of what Homeboy publishes to the
+    /// forge. The agent, `status`, `diagnose` and retained logs keep it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub withhold_gate_output: bool,
     /// Ordered gates stop after the first failure unless exhaustive verification
     /// is explicitly requested. Persist this policy with Cook recipes.
     #[serde(default)]
@@ -1025,6 +1029,7 @@ impl Default for VerifyGateOptions {
             test_execution_plan: None,
             input_sources: Vec::new(),
             private_gate_reveal: default_private_gate_reveal(),
+            withhold_gate_output: false,
             execution_policy: AgentTaskGateExecutionPolicy::OrderedFailFast,
             gate_timeout_seconds: default_gate_timeout_seconds(),
             gate_heartbeat_interval_seconds: default_gate_heartbeat_interval_seconds(),

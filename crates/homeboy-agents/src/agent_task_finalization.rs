@@ -412,6 +412,13 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
     let added_paths =
         backend.added_candidate_paths(&options.path, &base.sha, &candidate.tree_sha)?;
     flag_committed_evidence(&mut options.review_dossier, &added_paths);
+    // The recipe owns the choice, so every publication of one of its attempts,
+    // manual finalization included, applies it.
+    options.review_dossier.gate_output_withheld_by =
+        crate::agent_task_service::CookRecipeStore::new(lifecycle_store.roots().clone())
+            .load_recipe_for_attempt(&options.run_id, None)?
+            .filter(|recipe| recipe.withholds_gate_output())
+            .map(|recipe| recipe.cook_id);
     enrich_dossier(
         &mut options.review_dossier,
         &options.evidence.artifact_refs,

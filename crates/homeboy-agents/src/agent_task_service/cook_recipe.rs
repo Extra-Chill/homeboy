@@ -573,7 +573,7 @@ impl CookRecipeStore {
     pub(crate) fn correct_pre_provider_gates(
         &self,
         cook_id: &str,
-        gates: crate::agent_task_gate::VerifyGateOptions,
+        mut gates: crate::agent_task_gate::VerifyGateOptions,
         preflight: bool,
     ) -> Result<()> {
         if !preflight {
@@ -588,6 +588,8 @@ impl CookRecipeStore {
                 None,
             ));
         }
+        // Corrected commands do not restate what the Cook may publish.
+        gates.withhold_gate_output = recipe.withholds_gate_output();
         let mut replacement = recipe.clone();
         replacement.gate_policy = serde_json::to_value(gates)
             .map_err(|error| Error::internal_json(error.to_string(), None))?;
@@ -1026,6 +1028,13 @@ pub struct AgentTaskCookRecipe {
     /// without contacting Lab again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preacceptance_fallback: Option<agent_task_lifecycle::LabPreacceptanceReceipt>,
+}
+
+impl AgentTaskCookRecipe {
+    /// Whether this Cook keeps gate output out of what Homeboy publishes.
+    pub(crate) fn withholds_gate_output(&self) -> bool {
+        self.gate_policy["withhold_gate_output"] == true
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
