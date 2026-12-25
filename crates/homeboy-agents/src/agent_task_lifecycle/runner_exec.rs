@@ -188,8 +188,8 @@ fn ensure_runner_exec_observation_run(
         metadata.insert(RUNNER_JOB_ID_FIELD.to_string(), json!(runner_job_id));
     }
     // The controller that creates or binds this run is the process polling its
-    // daemon job. Startup recovery treats a live owner as in flight and only
-    // reconciles runs whose owner died, so record it the way `start_run` does.
+    // daemon job. The daemon's recovery pass treats a live owner as in flight and
+    // only finishes runs whose owner died, so record it the way `start_run` does.
     metadata.insert(
         "homeboy_run_owner".to_string(),
         json!({

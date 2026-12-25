@@ -62,6 +62,7 @@ use controller_supervisor::dispatch_claimed_controller_job;
 mod runner_consumers;
 pub mod runner_exec_driver;
 pub mod runner_exec_job;
+pub mod runner_exec_recovery;
 mod runner_exec_telemetry;
 mod runner_exec_worker;
 pub mod runner_health;

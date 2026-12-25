@@ -419,3 +419,7 @@ preview/apply rules for future write endpoints.
 ## Workflow cadences
 
 A running daemon admits due [workflow cadences](workflow.md#cadence-every) without an external timer. The admitting daemon's orchestration tick (every 60 seconds by default, `HOMEBOY_DAEMON_ORCHESTRATION_TICK_SECS`) admits one instance per due slot; `0` disables the tick and with it every cadence. Registrations live in the observation store beside the job ledger, so they survive daemon restarts and the in-place v32-to-v33 upgrade. At start the daemon registers the built-in `homeboy.retention` cadence unless the operator cancelled it.
+
+## Interrupted runner execs
+
+A running daemon finishes `runner exec` runs that no local process is waiting for; see [detached workloads](runner.md#long-running-detached-workloads). It does this on its own thread every 30 seconds, so a slow runner does not delay the orchestration tick.

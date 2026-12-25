@@ -173,14 +173,7 @@ pub use artifact_promotion::{
 pub(crate) use daemon_api::daemon_api_post_for_session;
 pub use daemon_api::{daemon_api_post, daemon_api_post_json};
 pub use handoff::{runner_job_cancel, runner_job_cancel_projection};
-pub use recovery::{
-    finish_scheduled_terminal_runner_exec_recovery,
-    record_scheduled_terminal_runner_exec_recovery_child_spawn_failure,
-    record_scheduled_terminal_runner_exec_recovery_spawn_failure,
-    run_scheduled_terminal_runner_exec_recovery, run_scheduled_terminal_runner_exec_recovery_child,
-    schedule_terminal_runner_exec_recovery, RunnerExecRecoveryChildSchedule,
-    RunnerExecRecoveryDiagnostic,
-};
+pub use recovery::register_runner_exec_recovery_provider;
 
 #[derive(Debug, Clone)]
 pub struct RunnerExecOptions {

@@ -495,17 +495,12 @@ pub(crate) use execution::exec_with_status_snapshot;
 pub use execution::{
     cancel_attached_execs_on_interrupt, canonical_daemon_body, daemon_api_get, daemon_api_post,
     daemon_api_post_json, ensure_runner_extension_parity, exec, exec_request,
-    finish_scheduled_terminal_runner_exec_recovery, probe_extension_parity_from_show,
-    promote_runner_exec_artifact_dirs_in_store, promote_runner_exec_artifacts_in_store,
-    promote_runner_exec_summaries_in_store, promoted_output,
-    record_scheduled_terminal_runner_exec_recovery_child_spawn_failure,
-    record_scheduled_terminal_runner_exec_recovery_spawn_failure,
-    run_scheduled_terminal_runner_exec_recovery, run_scheduled_terminal_runner_exec_recovery_child,
-    runner_exec_orchestration_provenance, runner_exec_structured_summary, runner_job_cancel,
-    runner_job_cancel_for_session, runner_job_cancel_projection,
-    schedule_terminal_runner_exec_recovery, ExtensionParityProbe, ExtensionShowOutput,
-    RunnerExecDiagnostics, RunnerExecOptions, RunnerExecOutput, RunnerExecPromotedOutput,
-    RunnerExecRecoveryChildSchedule, RunnerExecRecoveryDiagnostic, RunnerExecRequest,
+    probe_extension_parity_from_show, promote_runner_exec_artifact_dirs_in_store,
+    promote_runner_exec_artifacts_in_store, promote_runner_exec_summaries_in_store,
+    promoted_output, register_runner_exec_recovery_provider, runner_exec_orchestration_provenance,
+    runner_exec_structured_summary, runner_job_cancel, runner_job_cancel_for_session,
+    runner_job_cancel_projection, ExtensionParityProbe, ExtensionShowOutput, RunnerExecDiagnostics,
+    RunnerExecOptions, RunnerExecOutput, RunnerExecPromotedOutput, RunnerExecRequest,
     RunnerExecStructuredSummary,
 };
 pub use execution::{RUNNER_HOSTED_EXEC_ENV, RUNNER_ID_ENV, RUNNER_PLACEMENT_RESOLVED_ENV};

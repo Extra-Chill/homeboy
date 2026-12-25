@@ -198,7 +198,19 @@ pub(super) fn execute(input: RunnerExecInput) -> CmdResult<RunnerExecOutput> {
     if !detach {
         runner::cancel_attached_execs_on_interrupt()?;
     }
-    runner::exec_request(request)
+    let (output, exit_code) = runner::exec_request(request)?;
+    if output.is_in_flight() {
+        // This process ends before the job does, so the daemon records the result.
+        if let Some(blocker) = homeboy::agents::agent_task_service::ensure_scheduling_daemon() {
+            homeboy::core::log_status!(
+                "runner",
+                "the job was accepted, but no controller daemon is running to record its result: {}. Next: {}",
+                blocker["error"].as_str().unwrap_or("unknown error"),
+                blocker["next_action"].as_str().unwrap_or("homeboy daemon recover")
+            );
+        }
+    }
+    Ok((output, exit_code))
 }
 
 fn normalize_extension_env_providers(extension_ids: Vec<String>) -> Vec<String> {

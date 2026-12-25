@@ -20,8 +20,8 @@
 //!   `command_safety_manifest_audit` is `report_only: true`, and a path with no
 //!   registry declaration resolves to `read_only()` by default.
 //! - `CommandCapability` is a per-INVOCATION runtime gate that must fail closed,
-//!   because `Mutation` is what authorizes scheduling runner-exec recovery
-//!   children (before a mutating command can evict their source evidence).
+//!   because `Mutation` is what schedules controller-fallback reconciliation
+//!   and `ReadOnly` is what admits the startup fast paths.
 //!
 //! A per-path lookup cannot express the argument-conditional rows here at all:
 //! `project status` is read-only until `--refresh`, and `project`/`rig`/`server` are
@@ -37,9 +37,8 @@
 //! - `agent-task retry <run> --run` — `AGENT_TASK_SUBCOMMAND_SAFETY` declares no
 //!   `retry` row
 //!
-//! Converting would silently reclassify all four as `ReadOnly` and skip their
-//! startup recovery. `classifies_actions_as_mutations_by_default` below pins
-//! exactly that. The `_ => Mutation` fail-closed default the issue asks for is
+//! Converting would silently reclassify all four as `ReadOnly`.
+//! `classifies_actions_as_mutations_by_default` below pins exactly that. The `_ => Mutation` fail-closed default the issue asks for is
 //! already in place.
 //!
 //! The duplication is real; the fix is not a per-path lookup. It would need the
@@ -142,17 +141,6 @@ pub fn classify(args: &[String]) -> CommandCapability {
     }
 }
 
-/// Whether this command owns runner-exec recovery.
-///
-/// Recovery may contact a previously selected runner, so only `runner exec`
-/// may start it. Other mutations must not turn routine commands into an
-/// unrelated background-recovery admission path.
-pub(crate) fn requires_startup_reconciliation(args: &[String]) -> bool {
-    homeboy_owned_args(args.get(1..).unwrap_or_default())
-        .windows(2)
-        .any(|args| args == ["runner", "exec"])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,48 +210,6 @@ mod tests {
         ] {
             assert_eq!(classify(&command), CommandCapability::Mutation);
         }
-    }
-
-    #[test]
-    fn only_runner_exec_owns_startup_recovery() {
-        let review = args(&[
-            "homeboy",
-            "agent-task",
-            "review",
-            "run-1",
-            "--to-worktree",
-            "repo@local",
-        ]);
-        assert_eq!(classify(&review), CommandCapability::Mutation);
-        assert!(!requires_startup_reconciliation(&review));
-        assert!(!requires_startup_reconciliation(&args(&[
-            "homeboy",
-            "agent-task",
-            "retry",
-            "run-1",
-            "--run",
-        ])));
-        assert!(requires_startup_reconciliation(&args(&[
-            "homeboy", "runner", "exec", "lab", "--", "true",
-        ])));
-
-        let command = args(&[
-            "homeboy",
-            "daemon",
-            "serve",
-            "--addr",
-            "127.0.0.1:0",
-            "--startup-token",
-            "token",
-        ]);
-        assert_eq!(classify(&command), CommandCapability::Mutation);
-        assert!(!requires_startup_reconciliation(&command));
-
-        assert!(!requires_startup_reconciliation(&args(&[
-            "homeboy",
-            "daemon",
-            "ensure-running",
-        ])));
     }
 
     #[test]

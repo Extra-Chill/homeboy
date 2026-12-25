@@ -964,12 +964,12 @@ pub(crate) fn read_only_busy_evidence(
     }))
 }
 
-/// Open an existing store for a bounded scheduler write. This deliberately
-/// avoids schema initialization, pragma maintenance, and artifact reconciliation: a
-/// scheduler may only claim or terminalize its own durable work.
+/// A writer with the bounded control-plane busy wait and no schema
+/// initialization, for tests that hold the write lock against it.
+#[cfg(test)]
 pub(crate) fn open_bounded_writer_connection(path: &Path) -> Result<Connection> {
     let connection = Connection::open(path).map_err(sqlite_error(format!(
-        "open bounded observation scheduler store {}",
+        "open bounded observation store {}",
         path.display()
     )))?;
     super::install_control_plane_busy_wait(&connection)?;
@@ -1249,9 +1249,7 @@ mod tests {
             (SCHEMA_VERSION, DATA_VERSION - 1, CONVERT),
         ] {
             let directory = tempfile::tempdir().expect("temp dir");
-            let root = directory.path().to_path_buf();
-            let roots = paths::PathRoots::new(root.clone(), root.clone(), root.clone());
-            let path = paths::observation_db_in_root(&root);
+            let path = paths::observation_db_in_root(directory.path());
             {
                 let connection = Connection::open(&path).expect("create old store");
                 connection.execute_batch(BASELINE_SCHEMA).unwrap();
@@ -1273,10 +1271,6 @@ mod tests {
                     ObservationStore::open_initialized_at(&path).err(),
                 ),
                 ("read-only", ObservationStore::open_readonly_at(&path).err()),
-                (
-                    "scheduler",
-                    ObservationStore::open_scheduler_writer_in_roots(&roots).err(),
-                ),
                 ("job ledger", crate::api_jobs::JobStore::open(&path).err()),
             ] {
                 let case = format!("{open} open at {version}/{data_version}");

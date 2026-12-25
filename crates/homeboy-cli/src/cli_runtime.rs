@@ -17,8 +17,7 @@ use crate::cli_surface::{
     ExtensionCommandHealth, ExtensionCommandManifest,
 };
 use crate::command_capability::{
-    classify as classify_command_capability, homeboy_owned_args, requires_startup_reconciliation,
-    CommandCapability,
+    classify as classify_command_capability, homeboy_owned_args, CommandCapability,
 };
 use crate::commands;
 use crate::commands::cli;
@@ -44,8 +43,6 @@ use homeboy_runner_contract::{
 use homeboy_upgrade::upgrade;
 
 pub(crate) const COOK_STARTUP_LAUNCHER_ID_ENV: &str = "HOMEBOY_COOK_STARTUP_LAUNCHER_ID";
-const RUNNER_EXEC_RECOVERY_OWNER_ENV: &str = "HOMEBOY_RUNNER_EXEC_RECOVERY_OWNER";
-const RUNNER_EXEC_RECOVERY_CHILD_ENV: &str = "HOMEBOY_RUNNER_EXEC_RECOVERY_CHILD";
 const CONTROLLER_FALLBACK_RECONCILIATION_ENV: &str = "HOMEBOY_CONTROLLER_FALLBACK_RECONCILIATION";
 const RELEASE_DEADLINE_CHILD_ENV: &str = "HOMEBOY_RELEASE_DEADLINE_CHILD";
 const RELEASE_DEADLINE_SECS_ENV: &str = "HOMEBOY_RELEASE_DEADLINE_SECS";
@@ -1033,6 +1030,8 @@ pub fn register_startup_providers_after_reconcile(
     // Register runner unit health so the daemon's tick announces a failed or
     // restart-looping runner without core depending on the runner layer.
     crate::runner::register_runner_health_provider();
+    // Register the pass that finishes interrupted runner execs from the daemon.
+    crate::runner::register_runner_exec_recovery_provider();
     // Register the agent-task secret provider so core's trace secret
     // resolution can consult the agent-task secret store.
     crate::agents::agent_task_secrets::register();
@@ -1135,55 +1134,6 @@ impl CliRuntime {
             }
             let _ =
                 crate::runner::controller_fallback_projection::reconcile_on_controller_startup();
-            return std::process::ExitCode::SUCCESS;
-        }
-        if let Some(child_id) = std::env::var_os(RUNNER_EXEC_RECOVERY_CHILD_ENV) {
-            let child_id = child_id.to_string_lossy();
-            let child_token =
-                std::env::var_os("HOMEBOY_RUNNER_EXEC_RECOVERY_CHILD_TOKEN").unwrap_or_default();
-            let result = crate::runner::run_scheduled_terminal_runner_exec_recovery_child(
-                &child_id,
-                &child_token.to_string_lossy(),
-            );
-            if let Some(notice) = runner_exec_recovery_reconciled_notice(&child_id) {
-                eprintln!("{notice}");
-            }
-            if let Ok(Some(diagnostic)) = result {
-                eprintln!("{}", format_runner_exec_recovery_diagnostic(&diagnostic));
-            }
-            return std::process::ExitCode::SUCCESS;
-        }
-        if let Some(owner_id) = std::env::var_os(RUNNER_EXEC_RECOVERY_OWNER_ENV) {
-            let owner_token =
-                std::env::var_os("HOMEBOY_RUNNER_EXEC_RECOVERY_OWNER_TOKEN").unwrap_or_default();
-            if let Ok(Some(work)) = crate::runner::run_scheduled_terminal_runner_exec_recovery(
-                &owner_id.to_string_lossy(),
-                &owner_token.to_string_lossy(),
-            ) {
-                let mut scheduled_count = 0;
-                let mut spawn_failed_count = 0;
-                let executable = std::env::current_exe();
-                for child in &work.children {
-                    let spawned = match &executable {
-                        Ok(executable) => spawn_runner_exec_recovery_child(executable, child),
-                        Err(error) => Err(std::io::Error::new(error.kind(), error.to_string())),
-                    };
-                    match spawned {
-                        Ok(()) => scheduled_count += 1,
-                        Err(error) => {
-                            spawn_failed_count += 1;
-                            let _ = crate::runner::record_scheduled_terminal_runner_exec_recovery_child_spawn_failure(child, &error);
-                        }
-                    }
-                }
-                let _ = crate::runner::finish_scheduled_terminal_runner_exec_recovery(
-                    &owner_id.to_string_lossy(),
-                    &owner_token.to_string_lossy(),
-                    scheduled_count,
-                    spawn_failed_count,
-                    work.deferred_count,
-                );
-            }
             return std::process::ExitCode::SUCCESS;
         }
         let config = crate::core::defaults::load_config();
@@ -2011,12 +1961,6 @@ impl CliRuntime {
                 },
             )
         });
-        // The command's initial outcome is now durable and returned. Historical
-        // runner evidence is a separately owned
-        // best-effort recovery concern and cannot delay that boundary.
-        if requires_startup_reconciliation(&normalized) {
-            schedule_runner_exec_recovery();
-        }
         std::process::ExitCode::from(exit_code_to_u8(exit_code))
     }
 
@@ -2382,101 +2326,6 @@ fn guard_cook_runtime_compatibility(
         "preserved_invocation": replay,
     });
     Err(error)
-}
-
-fn schedule_runner_exec_recovery() {
-    // Unit tests execute this code inside the libtest binary. Re-executing
-    // current_exe there recursively launches the complete test harness.
-    if cfg!(test) {
-        return;
-    }
-    // Startup recovery is one unit of work, so the boundary resolves the roots
-    // once and every step below claims, spawns against, and terminalizes the
-    // same installation. Each callee resolving its own would let the survey,
-    // the owner claim, and the failure record land in different homes (#7505).
-    let Ok(roots) = homeboy::core::paths::PathRoots::from_environment() else {
-        return;
-    };
-    let Ok(Some(schedule)) = crate::runner::schedule_terminal_runner_exec_recovery(&roots) else {
-        return;
-    };
-    if !schedule.is_new_owner {
-        return;
-    }
-    // Scheduling is background housekeeping that runs at the start of every
-    // command, so it stays silent: announcing it on an unrelated command's
-    // stderr reads like that command failed. A child that reconciles records
-    // reports it, and one that needs an operator reports the action.
-    let executable = match std::env::current_exe() {
-        Ok(executable) => executable,
-        Err(error) => {
-            let _ = crate::runner::record_scheduled_terminal_runner_exec_recovery_spawn_failure(
-                &schedule.owner_id,
-                &schedule.owner_token,
-                &error,
-                &roots,
-            );
-            return;
-        }
-    };
-    let mut command = ProcessCommand::new(executable);
-    command
-        .env(RUNNER_EXEC_RECOVERY_OWNER_ENV, &schedule.owner_id)
-        .env(
-            "HOMEBOY_RUNNER_EXEC_RECOVERY_OWNER_TOKEN",
-            &schedule.owner_token,
-        )
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        // Child recovery emits only terminal or action-required diagnostics.
-        .stderr(std::process::Stdio::inherit());
-    if let Err(error) = crate::core::process::spawn_detached(&mut command) {
-        let _ = crate::runner::record_scheduled_terminal_runner_exec_recovery_spawn_failure(
-            &schedule.owner_id,
-            &schedule.owner_token,
-            &error,
-            &roots,
-        );
-    }
-}
-
-/// Background recovery speaks only when it changed something: a child that
-/// reconciled interrupted records says so, with the record to inspect.
-fn runner_exec_recovery_reconciled_notice(child_id: &str) -> Option<String> {
-    let store = homeboy::core::observation::ObservationStore::open_initialized().ok()?;
-    let child = store.get_run(child_id).ok()??;
-    let reconciled = child.metadata_json["reconciled_count"].as_u64()?;
-    (reconciled > 0).then(|| {
-        format!(
-            "homeboy: reconciled {reconciled} interrupted runner exec record(s) in the background (inspect: homeboy runs show {child_id})"
-        )
-    })
-}
-
-fn format_runner_exec_recovery_diagnostic(
-    diagnostic: &crate::runner::RunnerExecRecoveryDiagnostic,
-) -> String {
-    format!(
-        "runner-exec recovery action required: source_run_id={} reason={} inspect=`{}`",
-        diagnostic.source_run_id, diagnostic.reason, diagnostic.inspection_action
-    )
-}
-
-fn spawn_runner_exec_recovery_child(
-    executable: &std::path::Path,
-    child: &crate::runner::RunnerExecRecoveryChildSchedule,
-) -> std::io::Result<()> {
-    let mut command = ProcessCommand::new(executable);
-    command
-        .env(RUNNER_EXEC_RECOVERY_CHILD_ENV, &child.child_id)
-        .env(
-            "HOMEBOY_RUNNER_EXEC_RECOVERY_CHILD_TOKEN",
-            &child.child_token,
-        )
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::inherit());
-    crate::core::process::spawn_detached(&mut command).map(|_| ())
 }
 
 pub(crate) fn schedule_controller_fallback_reconciliation() {
@@ -7332,19 +7181,5 @@ mod tests {
                 assert_eq!(envelope["operation"], operation, "{operation}: {envelope}");
             }
         });
-    }
-
-    #[test]
-    fn recovery_action_diagnostic_names_the_source_reason_and_resolution() {
-        let output =
-            format_runner_exec_recovery_diagnostic(&crate::runner::RunnerExecRecoveryDiagnostic {
-                source_run_id: "runner-exec-source-42".to_string(),
-                reason: "runner has no persisted daemon session for recovery".to_string(),
-                inspection_action: "homeboy runs show runner-exec-source-42".to_string(),
-            });
-        assert_eq!(
-            output,
-            "runner-exec recovery action required: source_run_id=runner-exec-source-42 reason=runner has no persisted daemon session for recovery inspect=`homeboy runs show runner-exec-source-42`"
-        );
     }
 }

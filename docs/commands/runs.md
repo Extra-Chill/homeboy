@@ -28,8 +28,7 @@ The best-effort ledger stores terminal `cli-invocation` rows in the existing run
 store, with normal terminal-run retention. It records subcommand names, exit and
 structured error codes/fields, elapsed milliseconds, build version, bounded caller
 session identity, and an explicitly named run/Cook id—not argv or error messages.
-Internal recovery children and store-free startup probes/help fast paths are
-excluded. Recording failures do not affect command output or exit status.
+Store-free startup probes/help fast paths are excluded. Recording failures do not affect command output or exit status.
 
 Cook intervention counts cover commands after submission within the selected
 ledger window. Submission-to-PR timing uses the existing successful `publish`
