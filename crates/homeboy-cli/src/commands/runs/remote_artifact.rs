@@ -94,7 +94,7 @@ pub fn attach(store: &ObservationStore, args: RunsArtifactAttachArgs) -> CmdResu
     // the store's would let a local runner authorize a path against one
     // installation and land the artifact in another (#7505).
     let artifact_root = store.artifact_root()?;
-    let provider_executions = agent_task_lifecycle::provider_executions_of_run(&run)?;
+    let provider_executions = agent_task_lifecycle::provider_executions_of_run(store, &run)?;
     let managed_runtime_evidence =
         run_owned_runtime_evidence(&run.id, &provider_executions, &args.path, &artifact_root);
     if managed_runtime_evidence.is_none() {
@@ -1143,8 +1143,8 @@ mod tests {
             fs::write(&unrelated_path, b"not provider evidence").expect("unrelated file");
             let forged_path = attempt_root.join("unrelated.log");
             fs::write(&forged_path, b"URI claim is not ownership").expect("forged evidence file");
-            let mut uri_only_claim =
-                agent_task_lifecycle::provider_executions_of_run(&run).expect("provider runs");
+            let mut uri_only_claim = agent_task_lifecycle::provider_executions_of_run(&store, &run)
+                .expect("provider runs");
             uri_only_claim[0]
                 .runtime_evidence
                 .as_mut()

@@ -75,6 +75,56 @@ fn list_readers_decode_a_record_with_a_referenced_typed_field() {
     assert_eq!((listed.len(), health.malformed), (0, 1));
 }
 
+/// The metadata cap can move one argument of the typed Lab command out of the
+/// row; writers follow the reference as readers do (#21284).
+#[test]
+fn a_record_with_a_referenced_command_argument_stays_writable() {
+    use crate::agent_task_lifecycle::{cancel_run_in_store, provider_executions_of_run};
+
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    let command = vec![
+        "--plan".to_string(),
+        "p".repeat(homeboy_core::observation::store::metadata_payloads::RUN_METADATA_CAP + 1),
+        "--record-run-id".to_string(),
+    ];
+    let mut attempt = record(&store, "attempt", "initial");
+    attempt.controller_record_for_test().remote_command = command.clone();
+    store.write_record(&attempt).unwrap();
+    let observations = store.open_observation_initialized().unwrap();
+    let assert_argument_is_referenced = || {
+        let run = observations.get_run("attempt").unwrap().unwrap();
+        let stored = &run.metadata_json["agent_task_run"]["controller_record"]["remote_command"];
+        assert!(stored[1]["metadata_payload"].is_object(), "{stored}");
+        assert!(provider_executions_of_run(&observations, &run)
+            .unwrap()
+            .is_empty());
+    };
+    assert_argument_is_referenced();
+
+    let annotated = store
+        .mutate_record("attempt", |record| {
+            record.metadata_for_test()["annotation"] = json!("kept");
+            true
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(annotated.controller_record().remote_command, command);
+    assert_argument_is_referenced();
+
+    let unchanged = store.mutate_record("attempt", |_| true).unwrap().unwrap();
+    assert_eq!(unchanged.revision, annotated.revision);
+    assert_eq!(store.read_record("attempt").unwrap(), annotated);
+
+    cancel_run_in_store(&store, "attempt", Some("stuck")).unwrap();
+    let cancelled = store.read_record("attempt").unwrap();
+    assert_eq!(cancelled.state(), RunExecutionState::Cancelled);
+    assert!(cancelled.revision > annotated.revision);
+    assert_eq!(cancelled.metadata()["annotation"], "kept");
+    assert_eq!(cancelled.controller_record().remote_command, command);
+    assert_argument_is_referenced();
+}
+
 #[test]
 fn review_restores_the_payloads_the_store_moved_out_of_a_run() {
     use crate::orchestration::{LifecycleStoreLookup, OrchestrationService};

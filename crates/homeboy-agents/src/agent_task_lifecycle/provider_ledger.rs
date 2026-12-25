@@ -1,11 +1,11 @@
 //! The ledger of provider runs: a task attempt runs only once it has reserved
 //! its entry, and never twice.
 
-use homeboy_core::observation::RunRecord;
+use homeboy_core::observation::{ObservationStore, RunRecord};
 use homeboy_core::Result;
 use serde::{Deserialize, Serialize};
 
-use super::lifecycle_store::snapshot_from_run;
+use super::lifecycle_store::stored_snapshot;
 use super::{AgentTaskRunRecord, SealedWrite};
 use crate::agent_task_provider::AgentTaskProviderLaunchContext;
 
@@ -149,12 +149,17 @@ impl ProviderExecutionEntry {
     }
 }
 
-/// The provider runs of a stored `run`; any other kind of run has none.
-pub fn provider_executions_of_run(run: &RunRecord) -> Result<Vec<ProviderExecutionEntry>> {
+/// The provider runs of a `run` stored in `store`; any other kind of run has none.
+pub fn provider_executions_of_run(
+    store: &ObservationStore,
+    run: &RunRecord,
+) -> Result<Vec<ProviderExecutionEntry>> {
     if run.metadata_json.get("agent_task_run").is_none() {
         return Ok(Vec::new());
     }
-    Ok(snapshot_from_run(run)?.provider_executions().to_vec())
+    Ok(stored_snapshot(store, run.clone())?
+        .provider_executions()
+        .to_vec())
 }
 
 impl AgentTaskRunRecord {
