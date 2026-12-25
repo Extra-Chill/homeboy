@@ -57,7 +57,7 @@ pub use work_intents::{WorkIntent, WorkIntentDeferral, WorkIntentRetry};
 pub(crate) use helpers::*;
 pub(crate) use schema::{
     open_initialized_connection, open_readonly_connection, read_only_busy_evidence,
-    reject_unsupported_store, sync_every_commit,
+    sync_every_commit,
 };
 
 /// The only schema version this binary creates or opens.

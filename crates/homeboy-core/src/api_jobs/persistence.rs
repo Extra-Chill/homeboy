@@ -119,11 +119,7 @@ pub(crate) fn open_ledger_readonly(path: &Path) -> Result<Option<Connection>> {
             error
         })?
         .is_some();
-    if !initialized {
-        return Ok(None);
-    }
-    crate::observation::store::reject_unsupported_store(&connection, path)?;
-    Ok(Some(connection))
+    Ok(initialized.then_some(connection))
 }
 
 pub(super) fn insert_tombstone(

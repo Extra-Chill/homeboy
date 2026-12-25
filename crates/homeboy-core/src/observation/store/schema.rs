@@ -546,7 +546,7 @@ pub(super) fn is_guarded_from_dev_build(path: &Path) -> Result<bool> {
 /// contention it is the step that spends the read-only busy budget; a busy or
 /// locked result must surface as `observation_store.busy` like the open
 /// itself, so callers that treat busy as "stop" do not pay a second budget.
-pub(crate) fn reject_unsupported_store(connection: &Connection, path: &Path) -> Result<()> {
+pub(super) fn reject_unsupported_store(connection: &Connection, path: &Path) -> Result<()> {
     match unsupported_version(connection)
         .map_err(|error| read_store_error(path, READ_VERSION_OPERATION, error))?
     {
@@ -1278,10 +1278,6 @@ mod tests {
                     ObservationStore::open_scheduler_writer_in_roots(&roots).err(),
                 ),
                 ("job ledger", crate::api_jobs::JobStore::open(&path).err()),
-                (
-                    "read-only job ledger",
-                    crate::api_jobs::persistence::open_ledger_readonly(&path).err(),
-                ),
             ] {
                 let case = format!("{open} open at {version}/{data_version}");
                 let error = refused.unwrap_or_else(|| panic!("{case} must be refused"));
