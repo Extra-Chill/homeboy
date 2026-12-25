@@ -1098,20 +1098,19 @@ mod tests {
     }
 
     fn cook_payload() -> NotifyPayload {
-        NotifyPayload::new(
-            NotifyEventKind::NeedsAttention,
-            crate::notification_payload::NotifySubject::new("agent_task_cook", "cook-abc")
-                .with_component("homeboy")
-                .with_attempt(2),
-        )
-        .with_fact("Stop reason", "gate_failed")
-        .with_action(
-            crate::notification_payload::NotifyAction::new(
-                "diagnose",
-                "homeboy agent-task diagnose cook-abc",
+        let mut subject =
+            crate::notification_payload::NotifySubject::new("agent_task_cook", "cook-abc");
+        subject.component = Some("homeboy".to_string());
+        subject.attempt = Some(2);
+        NotifyPayload::new(NotifyEventKind::NeedsAttention, subject)
+            .with_fact("Stop reason", "gate_failed")
+            .with_action(
+                crate::notification_payload::NotifyAction::new(
+                    "diagnose",
+                    "homeboy agent-task diagnose cook-abc",
+                )
+                .with_kind("repair"),
             )
-            .with_kind("repair"),
-        )
     }
 
     #[test]

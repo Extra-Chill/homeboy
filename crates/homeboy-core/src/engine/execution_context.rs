@@ -49,13 +49,6 @@ pub struct ExecutionContext {
 
     /// Merged settings (manifest defaults → component → overrides).
     pub settings: Vec<(String, serde_json::Value)>,
-
-    /// Setting keys the resolved extension declares it understands (from
-    /// the manifest `settings` block). Empty when no extension capability
-    /// was requested or the extension declares no settings. Used to warn
-    /// on `--setting` / `--setting-json` keys the runner never consumes.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub accepted_setting_keys: Vec<String>,
 }
 
 /// What to resolve when building an execution context.
@@ -288,37 +281,34 @@ pub fn resolve_with_component(
     apply_extension_overrides(&mut component, &options.extension_overrides);
 
     // 2. Optionally resolve extension context
-    let (extension_id, extension_path, settings, accepted_setting_keys) =
-        if let Some(capability) = options.capability {
-            if component.has_script(capability) {
-                let settings = no_extension_settings(options);
-                (None, None, settings, Vec::new())
-            } else {
-                let ext_context =
-                    crate::extension::resolve::resolve_execution_context(&component, capability)
-                        .map_err(|err| {
-                            add_extension_override_hints(
-                                err,
-                                &options.extension_overrides,
-                                &declared_extension_ids,
-                                capability,
-                            )
-                        })?;
-                let accepted_setting_keys = ext_context.accepted_setting_keys.clone();
-                let mut settings = ext_context.settings.clone();
-                apply_invocation_overrides(&mut settings, options);
-                (
-                    Some(ext_context.extension_id.clone()),
-                    Some(ext_context.extension_path.clone()),
-                    settings,
-                    accepted_setting_keys,
-                )
-            }
-        } else {
-            // No extension context — only CLI overrides, wrapped as JSON strings.
+    let (extension_id, extension_path, settings) = if let Some(capability) = options.capability {
+        if component.has_script(capability) {
             let settings = no_extension_settings(options);
-            (None, None, settings, Vec::new())
-        };
+            (None, None, settings)
+        } else {
+            let ext_context =
+                crate::extension::resolve::resolve_execution_context(&component, capability)
+                    .map_err(|err| {
+                        add_extension_override_hints(
+                            err,
+                            &options.extension_overrides,
+                            &declared_extension_ids,
+                            capability,
+                        )
+                    })?;
+            let mut settings = ext_context.settings.clone();
+            apply_invocation_overrides(&mut settings, options);
+            (
+                Some(ext_context.extension_id.clone()),
+                Some(ext_context.extension_path.clone()),
+                settings,
+            )
+        }
+    } else {
+        // No extension context — only CLI overrides, wrapped as JSON strings.
+        let settings = no_extension_settings(options);
+        (None, None, settings)
+    };
 
     Ok(ExecutionContext {
         component_id: component.id.clone(),
@@ -328,7 +318,6 @@ pub fn resolve_with_component(
         extension_id,
         extension_path,
         settings,
-        accepted_setting_keys,
     })
 }
 
@@ -422,53 +411,6 @@ impl ExecutionContext {
     /// Return an explicit view over resolved extension settings.
     pub fn resolved_settings(&self) -> ResolvedSettings<'_> {
         ResolvedSettings::new(&self.settings)
-    }
-
-    /// Identify caller-supplied setting override keys the resolved
-    /// extension does not declare it understands.
-    ///
-    /// A `--setting`/`--setting-json` key the extension never consumes
-    /// (a typo like `bench_env` vs `workflow_bench_env`) silently does
-    /// nothing today and can waste a long proof run. This compares the
-    /// *root* of each provided key (so `bench_env.FOO` validates against
-    /// the `bench_env` declaration) against
-    /// [`Self::accepted_setting_keys`]. Provided keys are deduplicated and
-    /// returned in input order.
-    ///
-    /// Returns an empty `Vec` when the extension declares no accepted
-    /// setting keys: with nothing to validate against, every key is
-    /// treated as potentially valid rather than universally unknown.
-    pub fn unknown_setting_overrides<'a, S, J>(
-        &self,
-        string_overrides: S,
-        json_overrides: J,
-    ) -> Vec<String>
-    where
-        S: IntoIterator<Item = &'a str>,
-        J: IntoIterator<Item = &'a str>,
-    {
-        if self.accepted_setting_keys.is_empty() {
-            return Vec::new();
-        }
-
-        let accepted: std::collections::HashSet<&str> = self
-            .accepted_setting_keys
-            .iter()
-            .map(String::as_str)
-            .collect();
-
-        let mut unknown = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for key in string_overrides.into_iter().chain(json_overrides) {
-            let root = key.split_once('.').map(|(root, _)| root).unwrap_or(key);
-            if root.is_empty() || accepted.contains(root) {
-                continue;
-            }
-            if seen.insert(root.to_string()) {
-                unknown.push(root.to_string());
-            }
-        }
-        unknown
     }
 
     /// Get the effective working directory for command execution.
@@ -925,42 +867,6 @@ mod tests {
                     .contains("Upgrade or refresh the runner extension")
             }));
         });
-    }
-
-    fn ctx_with_accepted_keys(accepted: &[&str]) -> ExecutionContext {
-        ExecutionContext {
-            component: Component::default(),
-            component_id: "component".to_string(),
-            source_path: PathBuf::from("/tmp/component"),
-            git_root: None,
-            extension_id: Some("rust".to_string()),
-            extension_path: None,
-            settings: Vec::new(),
-            accepted_setting_keys: accepted.iter().map(|s| s.to_string()).collect(),
-        }
-    }
-
-    #[test]
-    fn unknown_setting_overrides_validates_against_declared_keys() {
-        let declared = ctx_with_accepted_keys(&["workflow_bench_env", "iterations"]);
-        assert_eq!(
-            declared.unknown_setting_overrides(["bench_env"], ["iterations"]),
-            vec!["bench_env".to_string()]
-        );
-        // Dotted child of an accepted root is fine; dotted children of an
-        // unknown root surface the root once.
-        assert_eq!(
-            declared.unknown_setting_overrides(
-                ["workflow_bench_env.FOO", "bench_env.BAR", "bench_env.BAZ"],
-                std::iter::empty(),
-            ),
-            vec!["bench_env".to_string()]
-        );
-        // No declared settings → cannot validate → treat all as valid.
-        let undeclared = ctx_with_accepted_keys(&[]);
-        assert!(undeclared
-            .unknown_setting_overrides(["anything", "at_all"], ["json_key"])
-            .is_empty());
     }
 
     #[test]

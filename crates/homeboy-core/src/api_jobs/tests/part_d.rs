@@ -40,12 +40,12 @@ fn terminal_history_leaves_live_mirror_but_remains_replayable() {
     let job = store
         .submit_runner_api_fixture(request.clone())
         .expect("submit");
-    assert_eq!(store.mirrored_job_count(), 1);
+    assert_eq!(store.inner.lock().unwrap().jobs.len(), 1);
     store.cancel(job.id, "done").expect("terminalize");
-    assert_eq!(store.mirrored_job_count(), 0);
+    assert_eq!(store.inner.lock().unwrap().jobs.len(), 0);
     let peer = JobStore::open_without_reconciliation(&path).expect("peer");
     for handle in [&store, &peer] {
-        assert_eq!(handle.mirrored_job_count(), 0);
+        assert_eq!(handle.inner.lock().unwrap().jobs.len(), 0);
         assert_eq!(
             handle.get(job.id).expect("retained job").status,
             JobStatus::Cancelled
@@ -59,7 +59,7 @@ fn terminal_history_leaves_live_mirror_but_remains_replayable() {
                 .id,
             job.id
         );
-        assert_eq!(handle.mirrored_job_count(), 0);
+        assert_eq!(handle.inner.lock().unwrap().jobs.len(), 0);
     }
 }
 

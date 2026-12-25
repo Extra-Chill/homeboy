@@ -4047,46 +4047,9 @@ pub struct AgentTaskQueuedRunClaim {
 /// and reports each one it skipped.
 pub const MAX_QUEUE_ADMISSION_RECORDS: usize = 64;
 
-/// Claim the oldest executable queued record from an explicitly rooted store.
-pub fn claim_next_eligible_queued_run_in_store(
-    lifecycle_store: &AgentTaskLifecycleStore,
-) -> Result<AgentTaskQueuedRunClaim> {
-    claim_next_eligible_queued_run_with_preflight_in_store(lifecycle_store, |_, _| Ok(()))
-}
-
-/// Preflighted admission against an explicitly rooted store. The preflight
-/// closure is the caller's own, so it is passed through untouched.
-pub fn claim_next_eligible_queued_run_with_preflight_in_store(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    preflight: impl Fn(&AgentTaskRunRecord, &mut AgentTaskPlan) -> Result<()>,
-) -> Result<AgentTaskQueuedRunClaim> {
-    claim_next_eligible_queued_run_with_preflight_and_filter_in_store(
-        lifecycle_store,
-        |_| true,
-        preflight,
-    )
-}
-
-/// Scoped, preflighted admission against an explicitly rooted store, using the
-/// default admission budget.
-pub fn claim_next_eligible_queued_run_with_preflight_and_filter_in_store(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    include: impl Fn(&AgentTaskRunRecord) -> bool,
-    preflight: impl Fn(&AgentTaskRunRecord, &mut AgentTaskPlan) -> Result<()>,
-) -> Result<AgentTaskQueuedRunClaim> {
-    claim_next_eligible_queued_run_with_preflight_and_filter_and_limit_in_store(
-        lifecycle_store,
-        include,
-        MAX_QUEUE_ADMISSION_RECORDS,
-        preflight,
-    )
-}
-
 /// The whole claim, taken through one explicitly injected store.
 ///
-/// This is the single body of the claim chain; every other `claim_next_*`
-/// entry point narrows its arguments and delegates here. Each step is rooted in
-/// `lifecycle_store` rather than the process environment:
+/// Each step is rooted in `lifecycle_store` rather than the process environment:
 ///
 /// * the queue scan reads that store's own observation database, so a claim
 ///   never inspects one queue and then wins a run in another,
@@ -4186,14 +4149,6 @@ pub(crate) fn claim_exact_execution_intent_in_store(
         &plan,
         |current| intent.authorizes(current),
     )
-}
-
-/// Claim the oldest executable queued record from an explicitly rooted store,
-/// discarding the skip diagnostics exactly as the ambient pair does.
-pub fn claim_next_queued_run_in_store(
-    lifecycle_store: &AgentTaskLifecycleStore,
-) -> Result<Option<AgentTaskRunRecord>> {
-    Ok(claim_next_eligible_queued_run_in_store(lifecycle_store)?.record)
 }
 
 fn queue_skip(

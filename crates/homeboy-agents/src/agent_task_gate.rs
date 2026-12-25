@@ -661,16 +661,6 @@ fn default_gate_no_progress_timeout_seconds() -> u64 {
     5 * 60
 }
 
-/// Whether the immutable base can explain a failure of the declared gate
-/// `command`. Repro gates are declared red on base, and bench gates
-/// (`--verify-bench`) compare base with the candidate themselves, so neither
-/// is replayed on base nor ever accepted as an inherited failure (#18722,
-/// #18869).
-pub fn base_explainable(command: &str, repro: &[String]) -> bool {
-    !repro.iter().any(|declared| declared == command)
-        && !homeboy_core::extension::workload::corpus::is_cook_gate_command(command)
-}
-
 /// Warning for a Cook that declares no repro gate: nothing shows its gates
 /// fail on base, so a passing candidate does not prove the issue is fixed.
 pub const NO_REPRO_GATE_WARNING: &str = "no --repro gate declared: the declared gates are not shown to fail on base, so they do not prove this issue is fixed (repro: none). Add --repro <command> (or --repro-file <path>) that fails on base and passes once the issue is fixed";

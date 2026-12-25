@@ -1944,7 +1944,7 @@ exit 2
 /// #18869: a bench gate's report carries the compare verdict and artifact it
 /// announced on stderr, and the base never explains its failure.
 #[test]
-fn bench_gate_report_carries_compare_evidence_and_is_not_base_explainable() {
+fn bench_gate_report_carries_compare_evidence() {
     let temp = tempfile::tempdir().expect("tempdir");
     let evidence = homeboy_core::extension::workload::corpus::BenchCompareGateEvidence {
         schema: homeboy_core::extension::workload::corpus::GATE_EVIDENCE_SCHEMA.to_string(),
@@ -1971,9 +1971,6 @@ fn bench_gate_report_carries_compare_evidence_and_is_not_base_explainable() {
 
     assert_eq!(report.status, AgentTaskGateStatus::Failed);
     assert_eq!(report.bench_compare, Some(evidence));
-    assert!(!base_explainable(command, &[]));
-    assert!(base_explainable("cargo test", &[]));
-    assert!(!base_explainable("cargo test", &["cargo test".to_string()]));
 
     let plain = run_gate_command(temp.path(), 2, "cat evidence.txt >&2").expect("plain gate");
     assert_eq!(plain.bench_compare, None, "only bench gates carry evidence");

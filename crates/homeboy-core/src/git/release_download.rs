@@ -1725,22 +1725,6 @@ fn validate_downloaded_artifact(path: &Path, artifact_name: &str, url: &str) -> 
     ))
 }
 
-/// Check if a component supports release-based deployment.
-///
-/// Requirements:
-/// - `remote_url` is set (GitHub repo URL)
-/// - `build_artifact` is set (to know what to download)
-/// - The remote URL is a valid GitHub URL
-pub fn supports_release_deploy(component: &Component) -> bool {
-    let has_remote = component
-        .remote_url
-        .as_ref()
-        .and_then(|url| parse_github_url(url))
-        .is_some();
-    let has_artifact = resolve_artifact_name(component).is_some();
-    has_remote && has_artifact
-}
-
 /// Detect package dependency specs that are resolved from mutable sources.
 ///
 /// Release artifacts are safe to reuse when dependencies resolve from immutable
@@ -1905,27 +1889,6 @@ mod tests {
 
         comp.build_artifact = None;
         assert_eq!(resolve_artifact_name(&comp), None);
-    }
-
-    #[test]
-    fn supports_release_deploy_requires_both_fields() {
-        let mut comp = Component::new(
-            "test".to_string(),
-            "/tmp".to_string(),
-            "/remote".to_string(),
-            Some("test.zip".to_string()),
-        );
-
-        // No remote_url → false
-        assert!(!supports_release_deploy(&comp));
-
-        // With remote_url → true
-        comp.remote_url = Some("https://github.com/Extra-Chill/test".to_string());
-        assert!(supports_release_deploy(&comp));
-
-        // No build_artifact → false
-        comp.build_artifact = None;
-        assert!(!supports_release_deploy(&comp));
     }
 
     #[test]

@@ -11,11 +11,9 @@ The runner/Lab contract lives in
 `crates/homeboy-core/src/change_artifact.rs`:
 
 - `ChangeArtifact` carries a source snapshot, a unified patch or file delta,
-  optional provenance, and an optional digest. `ApplyChangeArtifact` is an alias
-  for this same type.
+  optional provenance, and an optional digest.
 - `ChangeApplyResult` reports apply status, snapshot hashes, modified files,
-  optional artifact metadata, and any apply error. `ApplyChangeResult` is its
-  adapter-facing alias.
+  optional artifact metadata, and any apply error.
 
 These are the `homeboy/change-artifact/v1` and
 `homeboy/change-apply-result/v1` wire schemas. There is no separate generic

@@ -9,43 +9,6 @@ use crate::observation::{ArtifactRecord, ArtifactViewerLink};
 pub const PUBLIC_ARTIFACT_BASE_URL_ENV: &str = "HOMEBOY_PUBLIC_ARTIFACT_BASE_URL";
 const PUBLIC_ARTIFACT_URL_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ArtifactViewerDescriptor {
-    pub kind: &'static str,
-    pub base: &'static str,
-    pub public_artifact_url_parameter: &'static str,
-}
-
-impl ArtifactViewerDescriptor {
-    pub const fn new(
-        kind: &'static str,
-        base: &'static str,
-        public_artifact_url_parameter: &'static str,
-    ) -> Self {
-        Self {
-            kind,
-            base,
-            public_artifact_url_parameter,
-        }
-    }
-
-    pub fn to_metadata(self, replay: Option<Value>) -> Value {
-        let mut viewer = serde_json::json!({
-            "kind": self.kind,
-            "base": self.base,
-            "query": {
-                "parameter": self.public_artifact_url_parameter,
-                "value": { "source": "public-artifact-url" },
-                "encoding": "url"
-            }
-        });
-        if let Some(replay) = replay {
-            viewer["replay"] = replay;
-        }
-        viewer
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublicArtifactUrlValidation {
     pub url: String,
@@ -256,23 +219,6 @@ pub fn viewer_links(
         ),
         replay: viewer.get("replay").cloned(),
     }]
-}
-
-pub fn validated_viewer_links(
-    artifact: &ArtifactRecord,
-    public_url: &str,
-) -> (Vec<ArtifactViewerLink>, Option<PublicArtifactUrlValidation>) {
-    let links = viewer_links(artifact, Some(public_url));
-    if links.is_empty() {
-        return (links, None);
-    }
-
-    let validation = validate_public_artifact_url(public_url);
-    if validation.reachable {
-        (links, Some(validation))
-    } else {
-        (Vec::new(), Some(validation))
-    }
 }
 
 pub fn cached_validated_viewer_links(
@@ -567,17 +513,15 @@ mod tests {
     }
 
     #[test]
-    fn validated_viewer_links_requires_reachable_public_url() {
-        for (status, expected_links, expected_error) in [
-            (404, 0, Some("public artifact URL returned HTTP 404")),
-            (200, 1, None),
+    fn public_artifact_url_validation_reports_http_status() {
+        for (status, expected_error) in [
+            (404, Some("public artifact URL returned HTTP 404")),
+            (200, None),
         ] {
             let public_url = serve_once(status);
 
-            let (links, validation) = validated_viewer_links(&viewer_artifact(), &public_url);
+            let validation = validate_public_artifact_url(&public_url);
 
-            assert_eq!(links.len(), expected_links, "HTTP {status}");
-            let validation = validation.expect("validation result");
             assert_eq!(validation.reachable, expected_error.is_none());
             assert_eq!(validation.status_code, Some(status));
             assert_eq!(validation.error.as_deref(), expected_error);
@@ -702,12 +646,15 @@ mod tests {
             path: "/tmp/preview.after.json".to_string(),
             mime: Some("application/json".to_string()),
             metadata_json: serde_json::json!({
-                "viewer": ArtifactViewerDescriptor::new(
-                    "artifact-preview",
-                    "https://viewer.example.test/",
-                    "artifact-url",
-                )
-                .to_metadata(None)
+                "viewer": {
+                    "kind": "artifact-preview",
+                    "base": "https://viewer.example.test/",
+                    "query": {
+                        "parameter": "artifact-url",
+                        "value": { "source": "public-artifact-url" },
+                        "encoding": "url"
+                    }
+                }
             }),
             created_at: "2026-06-12T00:00:00Z".to_string(),
             ..Default::default()

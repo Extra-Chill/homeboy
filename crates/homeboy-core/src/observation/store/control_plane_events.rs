@@ -1,6 +1,5 @@
 use homeboy_control_plane_contract::{
-    ControlPlaneEvent, ControlPlaneEventAppendRequest, ControlPlaneEventRetention, EventId, RunId,
-    CONTROL_PLANE_EVENT_RETENTION_SCHEMA, CONTROL_PLANE_EVENT_SCHEMA,
+    ControlPlaneEvent, ControlPlaneEventAppendRequest, EventId, RunId, CONTROL_PLANE_EVENT_SCHEMA,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -207,31 +206,6 @@ impl ObservationStore {
             Ok(event)
         })
         .collect()
-    }
-
-    pub fn control_plane_event_retention(
-        &self,
-        run: &RunId,
-    ) -> Result<Option<ControlPlaneEventRetention>> {
-        if self.get_run(run.as_str())?.is_none() {
-            return Ok(None);
-        }
-        let has_ledger: bool = self.connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'control_plane_event_appends')", [], |row| row.get(0)).map_err(|error| self.read_error("inspect control-plane event ledger", error))?;
-        if !has_ledger {
-            return Ok(Some(ControlPlaneEventRetention {
-                schema: CONTROL_PLANE_EVENT_RETENTION_SCHEMA.to_string(),
-                run: run.clone(),
-                earliest_sequence: None,
-                latest_sequence: None,
-            }));
-        }
-        let (earliest_sequence, latest_sequence) = self.connection.query_row("SELECT MIN(sequence), MAX(sequence) FROM control_plane_event_appends WHERE run_id = ?1 AND in_window = 1", [run.as_str()], |row| Ok((row.get(0)?, row.get(1)?))).map_err(|error| self.read_error("read control-plane event retention", error))?;
-        Ok(Some(ControlPlaneEventRetention {
-            schema: CONTROL_PLANE_EVENT_RETENTION_SCHEMA.to_string(),
-            run: run.clone(),
-            earliest_sequence,
-            latest_sequence,
-        }))
     }
 }
 
@@ -539,9 +513,7 @@ mod tests {
         assert_eq!(events.len(), 100);
         assert_eq!(events[0].sequence, 52);
         assert!(events.iter().all(|event| event.kind != "run.cancelled"));
-        let retention = store.control_plane_event_retention(&run).unwrap().unwrap();
-        assert_eq!(retention.earliest_sequence, Some(52));
-        assert_eq!(retention.latest_sequence, Some(151));
+        assert_eq!(events[99].sequence, 151);
 
         // The durable payload is retained and is the exact original event.
         assert_eq!(

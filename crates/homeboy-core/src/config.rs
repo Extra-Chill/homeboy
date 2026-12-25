@@ -158,42 +158,6 @@ pub fn with_config_lock<T>(operation: impl FnOnce() -> Result<T>) -> Result<T> {
     with_config_lock_for("config mutation", operation)
 }
 
-/// Run a short mutation under the caller's monotonic deadline.
-pub fn with_config_lock_until<T>(
-    deadline: std::time::Instant,
-    operation: impl FnOnce() -> Result<T>,
-) -> Result<T> {
-    let lock_path = paths::homeboy()?.join("config.lock");
-    if config_lock_is_held(&lock_path) {
-        return operation();
-    }
-    if let Some(parent) = lock_path.parent() {
-        fs::create_dir_all(parent).map_err(|error| {
-            Error::internal_io(
-                error.to_string(),
-                Some("create config lock directory".to_string()),
-            )
-        })?;
-    }
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .map_err(|error| {
-            Error::internal_io(error.to_string(), Some("open config lock".to_string()))
-        })?;
-    let _guard = ConfigLockGuard::lock_until(
-        file,
-        &lock_path,
-        "bounded workspace reconciliation",
-        deadline,
-    )?;
-    let _depth = ConfigLockPathGuard::enter(&lock_path);
-    operation()
-}
-
 /// Run `operation` while holding the exclusive config lock under `config_root`.
 pub fn with_config_lock_at<T>(
     config_root: &Path,
@@ -562,27 +526,6 @@ impl ConfigLockGuard {
         lock_exclusive_bounded(&file, lock_path, operation)?;
         Ok(Self { file })
     }
-
-    fn lock_until(
-        file: File,
-        lock_path: &Path,
-        operation: &str,
-        deadline: std::time::Instant,
-    ) -> Result<Self> {
-        let remaining = deadline
-            .checked_duration_since(std::time::Instant::now())
-            .ok_or_else(|| {
-                Error::internal_io(
-                    "config lock deadline exhausted",
-                    Some(operation.to_string()),
-                )
-            })?;
-        #[cfg(unix)]
-        lock_bounded(&file, lock_path, operation, libc::LOCK_EX, Some(remaining))?;
-        #[cfg(not(unix))]
-        let _ = remaining;
-        Ok(Self { file })
-    }
 }
 
 impl ConfigReadLockGuard {
@@ -806,17 +749,6 @@ fn config_entity_registry() -> Vec<ConfigEntityMetadata> {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     registry.extend(external.iter().copied());
     registry
-}
-
-/// The entity-type names currently participating in ID/alias collision
-/// detection: core's own entities plus any registered by feature layers. Useful
-/// for diagnostics and for tests that guard the collision invariant against a
-/// feature crate forgetting to register its entity at startup.
-pub fn registered_config_entity_types() -> Vec<&'static str> {
-    config_entity_registry()
-        .into_iter()
-        .map(|metadata| metadata.entity_type)
-        .collect()
 }
 
 fn alias_entries_in_root<T: ConfigEntity>(config_root: &Path) -> Vec<(String, String)> {
@@ -1978,29 +1910,6 @@ mod tests {
                 "timeout must respect the configured bound: {:?}",
                 error.details
             );
-        });
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn deadline_scoped_config_lock_respects_the_supplied_deadline() {
-        crate::test_support::with_isolated_home(|_home| {
-            let lock_path = paths::homeboy().expect("config root").join("config.lock");
-            std::fs::create_dir_all(lock_path.parent().expect("lock parent")).expect("config dir");
-            let holder = OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .open(&lock_path)
-                .expect("holder handle");
-            let _holder = ConfigLockGuard::lock(holder, &lock_path, "test holder")
-                .expect("holder acquires the lock");
-            let started = std::time::Instant::now();
-            let error =
-                with_config_lock_until(started + std::time::Duration::from_millis(40), || Ok(()))
-                    .expect_err("contended deadline-scoped lock must time out");
-            assert_eq!(error.details["kind"], "config_lock_timeout");
-            assert!(started.elapsed() < std::time::Duration::from_secs(1));
         });
     }
 

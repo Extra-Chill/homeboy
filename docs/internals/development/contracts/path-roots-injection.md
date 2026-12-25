@@ -218,7 +218,7 @@ when that layer's turn comes.
 | `is_extension_linked` (ambient) | 20+ | live |
 | `is_extension_linked_in_root` (rooted) | **0** | **keep** — it is the injection point core's extension subsystem ambient sites will need |
 | `broken_extension_links` (ambient) | 1, a test | **delete** |
-| `broken_extension_links_in_root` (rooted) | 0 → 1 | keep, test now calls it |
+| `broken_extension_links_in_root` (rooted) | 1, a test | **delete** — the extension catalog's diagnostics report broken links |
 
 Before deleting anything a scan calls dead, check which half it is.
 

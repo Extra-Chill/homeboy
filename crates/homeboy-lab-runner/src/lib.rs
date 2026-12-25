@@ -2452,19 +2452,19 @@ mod tests {
     #[test]
     fn register_runner_config_entity_participates_in_collision_detection() {
         // Runner is no longer hard-coded into core's config-entity seed; it
-        // self-registers. Guard the collision invariant: after registration the
-        // runner entity type is present, and registration is idempotent.
-        register_runner_config_entity();
-        register_runner_config_entity();
-        let registered = homeboy_core::config::registered_config_entity_types();
-        assert_eq!(
-            registered
-                .iter()
-                .filter(|entity_type| **entity_type == Runner::ENTITY_TYPE)
-                .count(),
-            1,
-            "runner entity type must be registered exactly once, got: {registered:?}"
-        );
+        // self-registers, and registering twice is harmless.
+        crate::test_support::with_isolated_home(|_| {
+            register_runner_config_entity();
+            register_runner_config_entity();
+            create(r#"{"id":"lab-taken","kind":"local"}"#, false).expect("create runner");
+            let error = homeboy_core::config::check_id_collision("lab-taken", "extension")
+                .expect_err("a runner id blocks another entity type");
+            assert!(
+                error.message.contains(Runner::ENTITY_TYPE),
+                "{}",
+                error.message
+            );
+        });
     }
 
     fn default_lab_candidate(id: &str, connected: bool) -> DefaultLabRunnerCandidate {

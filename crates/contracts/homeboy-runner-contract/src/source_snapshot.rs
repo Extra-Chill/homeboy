@@ -54,15 +54,6 @@ pub struct SourceSnapshotPolicy {
 }
 
 impl SourceSnapshotPolicy {
-    pub fn with_sync_excludes<I, S>(mut self, excludes: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        self.extend_sync_excludes(excludes.into_iter().map(Into::into));
-        self
-    }
-
     /// Append excludes, skipping blanks and duplicates. Public so core's
     /// filesystem/git-driven policy builders (`from_env`, `for_path`) can layer
     /// discovered excludes onto a base policy.

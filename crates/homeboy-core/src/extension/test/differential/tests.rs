@@ -168,8 +168,10 @@ fn verdict_rules_over_synthetic_pairs() {
         // absence of one, so the zero guard must not fire.
         (
             "scoped zero",
-            TestMeasurement::failed(counts(0, 0, 0), Vec::new())
-                .with_metric_kind(MetricKind::Scoped),
+            TestMeasurement {
+                metric_kind: MetricKind::Scoped,
+                ..TestMeasurement::failed(counts(0, 0, 0), Vec::new())
+            },
             Some(TestMeasurement::failed(counts(200, 197, 3), Vec::new())),
             DifferentialVerdict::Pass,
         ),

@@ -29,12 +29,6 @@ pub struct ControllerUpgradeBlocker {
     pub action: String,
 }
 
-impl ControllerUpgradeAdmission {
-    pub fn allows_controller_replacement(&self) -> bool {
-        self.blockers.is_empty()
-    }
-}
-
 /// Supplies agent-task liveness evidence before the controller binary changes.
 pub trait ControllerUpgradeAdmissionProvider: Send + Sync {
     fn controller_upgrade_admission(&self) -> Result<ControllerUpgradeAdmission>;

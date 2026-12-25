@@ -141,8 +141,7 @@ pub use workloads::{
 
 use discovery::discover_rigs_for_install;
 use homeboy_core::error::{Error, Result};
-use homeboy_core::{git, paths};
-use homeboy_extension_contract::{RigPackageEvidence, RigPackageFreshness};
+use homeboy_core::paths;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -169,128 +168,6 @@ pub(crate) fn local_package_root(id: &str) -> Option<PathBuf> {
     LOCAL_PACKAGE_ROOTS
         .get()
         .and_then(|roots| roots.lock().ok()?.get(id).cloned())
-}
-
-pub fn package_evidence(id: &str) -> Option<RigPackageEvidence> {
-    if let Some(package_root) = local_package_root(id) {
-        return Some(local_package_evidence(id, package_root));
-    }
-    let metadata = read_source_metadata(id)?;
-    Some(package_evidence_from_metadata(id, metadata))
-}
-
-fn local_package_evidence(id: &str, package_root: PathBuf) -> RigPackageEvidence {
-    let source = package_root.to_string_lossy().to_string();
-    let current_source_revision = git::short_head_revision_at(&package_root);
-    let source_ref = git::current_branch(&package_root).filter(|branch| !branch.is_empty());
-    let source_dirty =
-        git::status_porcelain_bytes(&package_root).is_some_and(|status| !status.is_empty());
-    let source_content_hash = package_content_hash(&package_root).ok();
-    RigPackageEvidence {
-        rig_id: id.to_string(),
-        package_root: source.clone(),
-        source: source.clone(),
-        source_root: Some(source),
-        rig_path: Some(
-            package_root
-                .join("rigs")
-                .join(id)
-                .join("rig.json")
-                .to_string_lossy()
-                .to_string(),
-        ),
-        discovery_path: Some(package_root.to_string_lossy().to_string()),
-        installed_source_revision: current_source_revision.clone(),
-        current_source_revision,
-        source_content_hash,
-        source_ref,
-        source_dirty,
-        linked: true,
-        materialized: false,
-        freshness: RigPackageFreshness::Verified,
-        freshness_verified: true,
-        freshness_message: None,
-        refresh_command: None,
-    }
-}
-
-fn package_evidence_from_metadata(id: &str, metadata: RigSourceMetadata) -> RigPackageEvidence {
-    let package_root = metadata.package_path.clone();
-    let source_root = metadata
-        .source_root
-        .clone()
-        .unwrap_or_else(|| metadata.package_path.clone());
-    let current_source_revision = git::short_head_revision_at(Path::new(&source_root));
-    let current_source_dirty = git::status_porcelain_bytes(Path::new(&source_root))
-        .is_some_and(|status| !status.is_empty());
-    let current_source_content_hash = package_content_hash(Path::new(&package_root)).ok();
-    let root_present = Path::new(&source_root).is_dir();
-    let (freshness, freshness_message) = if !root_present {
-        (
-            RigPackageFreshness::Missing,
-            Some("installed rig package source path is missing".to_string()),
-        )
-    } else if let (Some(installed), Some(current), Some(installed_hash), Some(current_hash)) = (
-        metadata.source_revision.as_deref(),
-        current_source_revision.as_deref(),
-        metadata.source_content_hash.as_deref(),
-        current_source_content_hash.as_deref(),
-    ) {
-        // Installs recorded before content hashes were scoped to the selected
-        // package carry a source-root digest; an unchanged root still verifies.
-        let content_matches = installed_hash == current_hash
-            || install::is_legacy_scope_content_hash(
-                Path::new(&source_root),
-                Path::new(&package_root),
-                Some(installed_hash),
-            );
-        if installed == current && content_matches {
-            (RigPackageFreshness::Verified, None)
-        } else {
-            (
-                RigPackageFreshness::Stale,
-                Some(format!(
-                    "installed source identity differs from current package content (revision {installed} -> {current}, content {installed_hash} -> {current_hash})"
-                )),
-            )
-        }
-    } else {
-        (
-            RigPackageFreshness::Unknown,
-            Some(
-                "source freshness could not be verified because a git revision was unavailable"
-                    .to_string(),
-            ),
-        )
-    };
-    let freshness_verified = freshness == RigPackageFreshness::Verified;
-    let refresh_command = (!freshness_verified).then(|| {
-        format!(
-            "homeboy rig install {} --id {} --reinstall",
-            homeboy_engine_primitives::shell::shell_arg(&metadata.source),
-            homeboy_engine_primitives::shell::shell_arg(id)
-        )
-    });
-
-    RigPackageEvidence {
-        rig_id: id.to_string(),
-        package_root,
-        source: metadata.source,
-        source_root: Some(source_root),
-        rig_path: Some(metadata.rig_path),
-        discovery_path: metadata.discovery_path,
-        installed_source_revision: metadata.source_revision,
-        current_source_revision,
-        source_content_hash: current_source_content_hash,
-        source_ref: metadata.source_ref,
-        source_dirty: current_source_dirty,
-        linked: metadata.linked,
-        materialized: metadata.materialized,
-        freshness,
-        freshness_verified,
-        freshness_message,
-        refresh_command,
-    }
 }
 
 /// Byte-compare the contents of two files.

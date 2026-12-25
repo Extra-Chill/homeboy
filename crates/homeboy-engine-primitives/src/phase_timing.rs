@@ -24,11 +24,6 @@ use serde::{Deserialize, Serialize};
 
 pub use super::resource_usage::ResourceUsage;
 
-/// Generic run phase vocabulary. Domain sub-phases are namespaced under their
-/// owner, e.g. `stage.transfer` or `gate.cargo-test`.
-pub const PHASE_ADMIT: &str = "admit";
-pub const PHASE_STAGE: &str = "stage";
-
 /// Run event kind carrying a [`PhaseTimingReport`] in a run's durable ledger.
 pub const PHASE_SPANS_EVENT_KIND: &str = "run.phase_spans";
 /// Maximum spans one ledger event may carry, keeping the event within the
@@ -611,12 +606,12 @@ mod tests {
     #[test]
     fn spans_carry_absolute_start_and_version() {
         let mut timer = PhaseTimer::with_version("9.9.9");
-        timer.time_ok(PHASE_ADMIT, || std::thread::sleep(Duration::from_millis(2)));
-        timer.time_ok(sub_phase(PHASE_STAGE, "transfer"), || ());
+        timer.time_ok("admit", || std::thread::sleep(Duration::from_millis(2)));
+        timer.time_ok(sub_phase("stage", "transfer"), || ());
         let report = timer.into_report();
         assert_eq!(report.spans[0].homeboy_version, "9.9.9");
         assert!(report.spans[1].started_at >= report.spans[0].started_at);
-        assert_eq!(owner_phase(&report.spans[1].id), PHASE_STAGE);
+        assert_eq!(owner_phase(&report.spans[1].id), "stage");
     }
 
     #[test]

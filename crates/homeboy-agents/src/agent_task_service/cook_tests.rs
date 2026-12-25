@@ -3173,13 +3173,11 @@ pub(crate) fn compile_options(cook_id: &str) -> CookRequest {
 fn compile_command(
     backend: &str,
     model: Option<&str>,
-    workspace: Option<&str>,
-) -> AgentTaskDispatchCommand {
-    AgentTaskDispatchCommand {
+) -> crate::agent_task_dispatch_service::AgentTaskDispatchCommand {
+    crate::agent_task_dispatch_service::AgentTaskDispatchCommand {
         prompt: Some("compile this Cook".to_string()),
         backend: Some(backend.to_string()),
         model: model.map(str::to_string),
-        workspace: workspace.map(str::to_string),
         ..Default::default()
     }
 }
@@ -3204,18 +3202,18 @@ fn compile_cook_refuses_when_no_provider_is_ready() {
         provider
             .provider_defaults
             .insert("pi".into(), fake.config());
-        let error = compile_cook_attempt_with_catalog_and_readiness_cache(
-            compile_options("not-ready-cook"),
-            {
-                let mut command = compile_command("ready", Some("test/model"), None);
-                command.core.provider_config = Some(fake.config().to_string());
-                command
-            },
+        let mut command = compile_command("ready", Some("test/model"));
+        command.core.provider_config = Some(fake.config().to_string());
+        let request =
+            crate::agent_task_dispatch_service::resolve_dispatch_request(command).unwrap();
+        let error = crate::agent_task_provider::admit_plan_provider_dispatchability(
+            &crate::agent_task_dispatch_plan::build_dispatch_plan(&request).unwrap(),
             &crate::agent_task_provider::AgentTaskProviderCatalog {
                 providers: vec![provider],
                 ..Default::default()
             },
             &mut crate::agent_task_provider::ProviderRuntimeReadinessCache::isolated(),
+            None,
         )
         .expect_err("a model-less Pi must reject admission");
         assert!(error.to_string().contains("auth_failure"), "{error}");
@@ -3241,7 +3239,7 @@ fn compiled_cook_binds_and_executes_the_first_ready_production_provider_route() 
             providers: vec![provider],
             ..Default::default()
         };
-        let mut command = compile_command("pi", None, None);
+        let mut command = compile_command("pi", None);
         command.core.provider_config = Some(fake.config().to_string());
         command.core.resolved_provider_policy = Some(
             crate::agent_task_dispatch_service::ResolvedAgentTaskProviderPolicy {
@@ -3267,21 +3265,15 @@ fn compiled_cook_binds_and_executes_the_first_ready_production_provider_route() 
                 liveness_timeout_ms: None,
             },
         );
-        let mut options = compile_options("production-readiness-cook");
-        options.identity.initial_plan.options.execution_budget =
-            AgentTaskExecutionBudget::new(1, 0, 0);
-        let options = compile_cook_attempt_with_catalog_and_readiness_cache(
-            options,
-            command,
+        let request =
+            crate::agent_task_dispatch_service::resolve_dispatch_request(command).unwrap();
+        let mut plan = crate::agent_task_provider::admit_plan_provider_dispatchability(
+            &crate::agent_task_dispatch_plan::build_dispatch_plan(&request).unwrap(),
             &catalog,
             &mut crate::agent_task_provider::ProviderRuntimeReadinessCache::default(),
+            None,
         )
         .expect("Cook compiles to its first ready route");
-        assert_eq!(
-            options.identity.initial_plan.tasks[0].executor.model(),
-            Some("test/fallback")
-        );
-        let mut plan = options.identity.initial_plan;
         // Transcript harvesting is separate from this route-binding regression.
         plan.tasks[0]
             .expected_artifacts
@@ -13078,7 +13070,7 @@ fn regate_refusal_names_cancellation_fence() {
         )
         .unwrap();
         store.record_cook_attempt(cook, 1, run).unwrap();
-        agent_task_lifecycle::fence_cook_mission_as_in_store(
+        agent_task_lifecycle::persist_cook_cancellation_fence(
             &store,
             cook,
             "test-operator",
@@ -17451,30 +17443,29 @@ fn exact_checkpoint_destination_mismatch_projects_a_replace_checkpoint_response(
         )
         .expect("terminalize retryable checkpoint mismatch");
         let operation_key = format!("promote:{}", options.identity.initial_run_id);
-        agent_task_lifecycle::claim_cook_operation_in_store(
-            &test_lifecycle_store(),
-            &options.identity.initial_run_id,
-            &operation_key,
-            std::time::Duration::from_secs(60),
-        )
-        .expect("claim promotion");
-        agent_task_lifecycle::fail_cook_operation_in_store(
-            &test_lifecycle_store(),
-            &options.identity.initial_run_id,
-            &operation_key,
-            serde_json::json!({
-                "code": "ValidationInvalidArgument",
-                "details": {
-                    "field": "promotion",
-                    "recovery": { "action": "replace_checkpoint" },
-                },
-                "deepest_cause": {
-                    "code": "validation.invalid_argument",
-                    "field": "promotion",
-                    "message": "promotion resume target differs from the exact checkpointed applied candidate",
-                },
-            }),
-        )
+        let agent_task_lifecycle::ClaimOutcome::Acquired(lease) =
+            agent_task_lifecycle::claim_cook_operation_in_store(
+                &test_lifecycle_store(),
+                &options.identity.initial_run_id,
+                &operation_key,
+                std::time::Duration::from_secs(60),
+            )
+            .expect("claim promotion")
+        else {
+            panic!("the first promotion claim must be acquired");
+        };
+        lease.fail(serde_json::json!({
+            "code": "ValidationInvalidArgument",
+            "details": {
+                "field": "promotion",
+                "recovery": { "action": "replace_checkpoint" },
+            },
+            "deepest_cause": {
+                "code": "validation.invalid_argument",
+                "field": "promotion",
+                "message": "promotion resume target differs from the exact checkpointed applied candidate",
+            },
+        }))
         .expect("persist exact checkpoint rejection");
 
         let context = ambient_cook_report(CookReportInput {

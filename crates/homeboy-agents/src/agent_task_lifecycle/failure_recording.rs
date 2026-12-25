@@ -1802,10 +1802,6 @@ fn terminal_artifact_projection_is_verified_with(
 /// (#7505, #12618, #12619) — and here that verdict is not merely cosmetic: the
 /// caller turns it into a Cook continuation scheduler status that suppresses
 /// the terminal continuation enqueue.
-///
-/// This is the initializing counterpart of
-/// [`terminal_artifact_projection_readiness_bounded_in_store`]; it opens the
-/// same stores the ambient form opens rather than the read-only ones.
 pub fn terminal_artifact_projection_readiness_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     run_id: &str,
@@ -1816,33 +1812,6 @@ pub fn terminal_artifact_projection_readiness_in_store(
         lifecycle_store.read_aggregate(&record.run_id),
         |record, aggregate| {
             terminal_artifact_projection_is_verified_in_store(lifecycle_store, record, aggregate)
-        },
-    )
-}
-
-/// [`terminal_artifact_projection_readiness_bounded`] against an explicitly
-/// injected durable lifecycle root.
-///
-/// All three reads follow the injected store. The `store::` shims above are
-/// exactly `default_store()?.read_record_bounded` and
-/// `default_store()?.read_aggregate`, and
-/// `default_store()` is `AgentTaskLifecycleStore::from_environment()`,
-/// so an ambient caller reaches byte-identical state through either form. The
-/// third is the projection check itself: it opens an observation store and
-/// resolves an artifact root, which `PathRoots` carries separately from `data` —
-/// see `terminal_artifact_projection_is_verified_in_store`.
-pub fn terminal_artifact_projection_readiness_bounded_in_store(
-    lifecycle_store: &AgentTaskLifecycleStore,
-    run_id: &str,
-) -> Result<Option<String>> {
-    let record = lifecycle_store.read_record_bounded(&super::sanitize_run_id(run_id))?;
-    terminal_artifact_projection_readiness_for_record_with(
-        &record,
-        lifecycle_store.read_aggregate(&record.run_id),
-        |record, aggregate| {
-            terminal_artifact_projection_is_verified_with(record, aggregate, || {
-                lifecycle_store.open_observation_readonly()
-            })
         },
     )
 }

@@ -627,8 +627,9 @@ mod install_flows {
             Some("browser-waterfall")
         );
         assert!(workloads[0]
-            .trace_phase_preset("browser-waterfall")
-            .is_some());
+            .trace
+            .trace_phase_presets
+            .contains_key("browser-waterfall"));
         assert!(workloads[0]
             .trace_span_metadata()
             .contains_key("phase.start_to_done"));

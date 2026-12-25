@@ -302,8 +302,6 @@ mod tests {
 
     struct SelectedRefreshProvider {
         calls: Arc<Mutex<Vec<String>>>,
-        error: Option<Error>,
-        converge_target: bool,
     }
 
     impl RunnerEvidenceProvider for SelectedRefreshProvider {
@@ -325,7 +323,7 @@ mod tests {
             run: &RunRecord,
         ) -> Result<MirroredRunRefresh> {
             self.calls.lock().expect("calls").push(run.id.clone());
-            let run = if self.converge_target && run.id == "target" {
+            let run = if run.id == "target" {
                 store.finish_run(
                     &run.id,
                     RunStatus::Pass,
@@ -334,15 +332,12 @@ mod tests {
             } else {
                 run.clone()
             };
-            self.error.clone().map_or(
-                Ok(MirroredRunRefresh {
-                    run,
-                    job: None,
-                    events_pending: false,
-                    runs: Vec::new(),
-                }),
-                Err,
-            )
+            Ok(MirroredRunRefresh {
+                run,
+                job: None,
+                events_pending: false,
+                runs: Vec::new(),
+            })
         }
 
         fn download_remote_artifact(
@@ -377,8 +372,6 @@ mod tests {
             let calls = Arc::new(Mutex::new(Vec::new()));
             register_runner_evidence_provider(Box::new(SelectedRefreshProvider {
                 calls: calls.clone(),
-                error: None,
-                converge_target: true,
             }));
             let running = super::super::refresh_mirrored_runs_until(
                 &store,
@@ -387,115 +380,6 @@ mod tests {
             );
             assert_eq!(running, vec!["local"]);
             assert_eq!(*calls.lock().unwrap(), vec!["target"]);
-        });
-        clear_runner_evidence_provider();
-    }
-
-    #[test]
-    fn selected_refresh_skips_unrelated_mirrors_and_non_mirrors() {
-        let _lock = provider_lock().lock().expect("provider lock");
-        with_isolated_home(|_| {
-            let store = ObservationStore::open_initialized().expect("store");
-            let selected = run("selected");
-            let unrelated = mirrored_run("unrelated");
-            store.import_run(&selected).expect("selected");
-            store.import_run(&unrelated).expect("unrelated");
-            let calls = Arc::new(Mutex::new(Vec::new()));
-            register_runner_evidence_provider(Box::new(SelectedRefreshProvider {
-                calls: calls.clone(),
-                error: Some(Error::internal_unexpected("unrelated refresh must not run")),
-                converge_target: false,
-            }));
-
-            assert!(
-                super::super::refresh_selected_mirrored_daemon_evidence(&store, &selected)
-                    .is_none()
-            );
-            assert!(calls.lock().expect("calls").is_empty());
-        });
-        clear_runner_evidence_provider();
-    }
-
-    #[test]
-    fn selected_refresh_failures_remain_actionable_and_leave_the_run_running() {
-        let _lock = provider_lock().lock().expect("provider lock");
-        for (case, error) in [
-            (
-                "job not found",
-                Error::new(
-                    crate::error::ErrorCode::InternalUnexpected,
-                    "daemon request failed: job not found",
-                    serde_json::json!({ "http_status": 404, "path": "/jobs/job-1" }),
-                ),
-            ),
-            (
-                "transport",
-                Error::internal_unexpected("runner transport unavailable"),
-            ),
-        ] {
-            with_isolated_home(|_| {
-                let store = ObservationStore::open_initialized().expect("store");
-                let selected = mirrored_run("selected");
-                store.import_run(&selected).expect("selected");
-                let calls = Arc::new(Mutex::new(Vec::new()));
-                register_runner_evidence_provider(Box::new(SelectedRefreshProvider {
-                    calls: calls.clone(),
-                    error: Some(error.clone()),
-                    converge_target: false,
-                }));
-
-                let err =
-                    super::super::refresh_selected_mirrored_daemon_evidence(&store, &selected)
-                        .expect("actionable refresh error");
-                assert_eq!(err.message, error.message, "{case}");
-                assert_eq!(err.details, error.details, "{case}");
-                assert_eq!(*calls.lock().expect("calls"), vec!["selected"], "{case}");
-                let refreshed = store.get_run("selected").expect("read").expect("run");
-                assert_eq!(refreshed.status, RunStatus::Running.as_str(), "{case}");
-            });
-            clear_runner_evidence_provider();
-        }
-    }
-
-    #[test]
-    fn selected_refresh_converges_target_without_querying_hundreds_of_stale_mirrors() {
-        let _lock = provider_lock().lock().expect("provider lock");
-        with_isolated_home(|_| {
-            let store = ObservationStore::open_initialized().expect("store");
-            let target = mirrored_run("target");
-            store.import_run(&target).expect("target");
-            for index in 0..500 {
-                store
-                    .import_run(&mirrored_run(&format!("stale-mirror-{index}")))
-                    .expect("unrelated stale mirror");
-            }
-            let calls = Arc::new(Mutex::new(Vec::new()));
-            register_runner_evidence_provider(Box::new(SelectedRefreshProvider {
-                calls: calls.clone(),
-                error: None,
-                converge_target: true,
-            }));
-
-            assert!(
-                super::super::refresh_selected_mirrored_daemon_evidence(&store, &target).is_none()
-            );
-            assert_eq!(*calls.lock().expect("calls"), vec!["target"]);
-            assert_eq!(
-                store
-                    .get_run("target")
-                    .expect("target read")
-                    .expect("target")
-                    .status,
-                RunStatus::Pass.as_str()
-            );
-            assert_eq!(
-                store
-                    .get_run("stale-mirror-499")
-                    .expect("unrelated read")
-                    .expect("unrelated")
-                    .status,
-                RunStatus::Running.as_str()
-            );
         });
         clear_runner_evidence_provider();
     }

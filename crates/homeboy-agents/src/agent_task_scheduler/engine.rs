@@ -301,17 +301,7 @@ impl AgentTaskScheduler {
         ))
     }
 
-    #[cfg(test)]
-    // Cancellation harness entry point; production drives run() directly.
-    pub(crate) fn run_with_cancellation(
-        &self,
-        plan: AgentTaskPlan,
-        cancellation: AgentTaskCancellationToken,
-    ) -> AgentTaskAggregate {
-        self.run_with_cancellation_and_derived_cook_baseline(plan, cancellation, None)
-    }
-
-    fn run_with_cancellation_and_derived_cook_baseline(
+    pub(super) fn run_with_cancellation_and_derived_cook_baseline(
         &self,
         plan: AgentTaskPlan,
         cancellation: AgentTaskCancellationToken,

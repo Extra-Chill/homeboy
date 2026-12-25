@@ -180,7 +180,7 @@ fn the_reclaim_scope_moves_the_untagged_verdict_and_nothing_else() {
         // keeps the verdict it had.
         assert_eq!(ownership.is_reclaimable(), default_scope);
         assert_eq!(
-            ownership.retain_reason().is_none(),
+            ownership.retain_reason_in(TaggedInternalOnly).is_none(),
             ownership.is_reclaimable()
         );
         assert_eq!(
@@ -193,7 +193,7 @@ fn the_reclaim_scope_moves_the_untagged_verdict_and_nothing_else() {
     // the release reason names the opt-in rather than claiming an internal
     // fetch that was never recorded.
     assert!(Unrecorded
-        .retain_reason()
+        .retain_reason_in(TaggedInternalOnly)
         .expect("untagged retains by default")
         .contains("--include-untagged"));
     assert!(Unrecorded.release_reason().contains("--include-untagged"));

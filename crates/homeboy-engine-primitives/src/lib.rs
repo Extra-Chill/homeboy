@@ -17,7 +17,6 @@ pub mod codebase_scan;
 pub mod command;
 pub mod command_path;
 pub mod content_hash;
-pub mod detail_output;
 pub mod fs_index_lock;
 pub mod host_telemetry;
 pub mod identifier;

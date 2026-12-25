@@ -872,12 +872,3 @@ pub fn classify_artifact_storage(artifact: &ArtifactRecord) -> ArtifactStorage {
     }
     ArtifactStorage::Other
 }
-
-/// Find the first run whose human label matches `label`. A run matches when
-/// its id equals the label, its command carries `--run-id <label>`, or a
-/// known metadata pointer (lab label / proof provenance) equals the label.
-pub fn match_run_label(runs: &[RunRecord], label: &str) -> Option<RunRecord> {
-    runs.iter()
-        .find(|run| super::run_lookup::run_matches_label(run, label))
-        .cloned()
-}

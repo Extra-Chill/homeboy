@@ -2494,11 +2494,6 @@ mod runner_refresh_admission_tests {
             let operation = UpgradeOperation::start("homeboy upgrade");
             let admitted = std::cell::Cell::new(false);
             refresh_configured_runners_with_progress(&operation, || {
-                assert!(
-                    homeboy_core::runtime_promotion::probe_cook_generation_admission()
-                        .expect("probe during preparation")
-                        .is_none()
-                );
                 let pin = homeboy_core::runtime_promotion::pin_cook_generation_waiting(
                     "unrelated-local-cook",
                     Duration::from_secs(2),

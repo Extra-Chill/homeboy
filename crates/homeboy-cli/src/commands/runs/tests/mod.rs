@@ -16,7 +16,6 @@ use super::handlers::{artifact_get, artifacts, env, show_run_in_store};
 use super::reconcile::{reconcile_runs, RunsReconcileArgs};
 use super::{
     dead_owned_run, findings, latest, list_runs, RunsArtifactGetArgs, RunsListArgs, RunsOutput,
-    HOSTED_BLUEPRINT_VIEWER,
 };
 
 use homeboy::core::observation::runs_service;
@@ -1881,10 +1880,19 @@ fn artifacts_command_derives_viewer_links_from_public_artifact_url_metadata() {
                         "algorithm": "sha256",
                         "value": "abc123"
                     },
-                    "viewer": HOSTED_BLUEPRINT_VIEWER.to_metadata(Some(serde_json::json!({
+                    "viewer": {
+                        "kind": "hosted-blueprint",
+                        "base": "https://example.com/blueprint-viewer/",
+                        "query": {
+                            "parameter": "blueprint-url",
+                            "value": { "source": "public-artifact-url" },
+                            "encoding": "url"
+                        },
+                        "replay": {
                             "status": "partial",
                             "limitations": ["fixture limitation"]
-                    })))
+                        }
+                    }
                 }]
             })
             .to_string(),
@@ -1964,7 +1972,15 @@ fn artifacts_command_suppresses_viewer_links_when_public_url_is_unreachable() {
                 "bench_artifact",
                 &artifact_path,
                 serde_json::json!({
-                    "viewer": HOSTED_BLUEPRINT_VIEWER.to_metadata(None)
+                    "viewer": {
+                        "kind": "hosted-blueprint",
+                        "base": "https://example.com/blueprint-viewer/",
+                        "query": {
+                            "parameter": "blueprint-url",
+                            "value": { "source": "public-artifact-url" },
+                            "encoding": "url"
+                        }
+                    }
                 }),
             )
             .expect("record artifact");

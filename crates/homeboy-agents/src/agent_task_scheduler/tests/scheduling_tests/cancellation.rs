@@ -41,7 +41,9 @@ mod cancellation_tests {
         let token = AgentTaskCancellationToken::default();
         let worker_token = token.clone();
 
-        let handle = thread::spawn(move || scheduler.run_with_cancellation(plan, worker_token));
+        let handle = thread::spawn(move || {
+            scheduler.run_with_cancellation_and_derived_cook_baseline(plan, worker_token, None)
+        });
         wait_until("the first task to start running", || {
             running.load(Ordering::SeqCst) != 0
         });

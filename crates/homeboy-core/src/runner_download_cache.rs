@@ -235,14 +235,8 @@ impl RunnerDownloadOwnership {
         }
     }
 
-    /// Why a non-reclaimable cache directory is being kept, under the default
-    /// scope. `None` for the reclaimable case, which has no retain reason to
-    /// report.
-    pub fn retain_reason(self) -> Option<&'static str> {
-        self.retain_reason_in(RunnerDownloadReclaimScope::TaggedInternalOnly)
-    }
-
-    /// [`Self::retain_reason`] under an explicitly chosen scope.
+    /// Why a non-reclaimable cache directory is being kept under `scope`.
+    /// `None` for the reclaimable case, which has no retain reason to report.
     ///
     /// The untagged reason names the flag that would release it, so a plan an
     /// operator reads tells them what to type rather than only that homeboy

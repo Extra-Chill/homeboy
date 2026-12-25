@@ -114,7 +114,7 @@ pub(crate) struct ScopedLintRun {
 ///     *usually* also honest (a documentation-only diff), and is *sometimes* a
 ///     route glob that stopped matching.
 ///
-/// `measurement_ok` deliberately does not adjudicate between those two: the
+/// `Measurement::assess` deliberately does not adjudicate between those two: the
 /// route matcher is simultaneously the instrument and the only thing that
 /// knows the population, so a broken matcher and an empty population are
 /// indistinguishable from inside. What the predicate *does* demand is that the

@@ -69,40 +69,6 @@ pub fn exists(project_id: &str, variable_name: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Removes the named project API variables from the OS keychain.
-pub fn remove_many(project_id: &str, variable_names: &[String]) -> Result<usize> {
-    let mut removed = 0;
-    for variable_name in variable_names {
-        if get(project_id, variable_name)?.is_some() {
-            remove(project_id, variable_name)?;
-            removed += 1;
-        }
-    }
-    Ok(removed)
-}
-
-/// Returns true when a keychain error indicates the OS secure storage was
-/// reachable but could not service the request because no interactive UI is
-/// available (for example, macOS "dark wake", a locked login keychain, or a
-/// headless/SSH session). These conditions are recoverable by exporting the
-/// secret as a process environment variable instead of reading the keychain.
-///
-/// Detection is message-based because the underlying `keyring`/Security
-/// framework surfaces these conditions as opaque platform errors rather than a
-/// dedicated error variant. Kept OS-agnostic so callers on any platform get a
-/// consistent escape hatch when secure storage needs UI that isn't available.
-pub fn is_secure_storage_unavailable(error: &Error) -> bool {
-    let haystack = error.message.to_ascii_lowercase();
-    const NEEDLES: [&str; 5] = [
-        "dark wake",
-        "no ui possible",
-        "secure storage failure",
-        "user interaction is not allowed",
-        "interaction not allowed",
-    ];
-    NEEDLES.iter().any(|needle| haystack.contains(needle))
-}
-
 #[cfg(target_os = "macos")]
 mod macos {
     use super::{account_key, SERVICE_NAME};
@@ -324,22 +290,14 @@ mod tests {
     }
 
     #[test]
-    fn secure_storage_unavailable_only_for_dark_wake_platform_failure() {
-        let boxed: Box<dyn std::error::Error + Send + Sync> = "In dark wake, no UI possible".into();
-        let error = keyring_error(keyring::Error::PlatformFailure(boxed));
-        assert!(is_secure_storage_unavailable(&error));
-
-        let error = Error::validation_invalid_argument("token", "not set", None, None);
-        assert!(!is_secure_storage_unavailable(&error));
-    }
-
-    #[test]
     #[ignore = "Requires a live OS keychain / secret store; run locally with `cargo test -- --ignored`"]
     fn live_keychain_set_get_exists_and_remove_round_trip() {
         let project_id = "homeboy-keychain-test-round-trip";
-        let variables = vec!["token".to_string(), "refresh".to_string()];
+        let variables = ["token", "refresh"];
 
-        remove_many(project_id, &variables).expect("clean old values");
+        for variable in variables {
+            remove(project_id, variable).expect("clean old value");
+        }
         assert_eq!(get(project_id, "token").expect("read missing value"), None);
         assert!(!exists(project_id, "token"));
 
@@ -355,10 +313,9 @@ mod tests {
 
         set(project_id, "token", "secret-value").expect("store token");
         set(project_id, "refresh", "refresh-value").expect("store refresh");
-        assert_eq!(
-            remove_many(project_id, &variables).expect("remove values"),
-            2
-        );
+        for variable in variables {
+            remove(project_id, variable).expect("remove value");
+        }
         assert!(!exists(project_id, "token"));
         assert!(!exists(project_id, "refresh"));
     }

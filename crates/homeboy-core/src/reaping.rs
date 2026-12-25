@@ -43,17 +43,6 @@ pub fn live_only<T>(
         .collect()
 }
 
-/// Keep records that fail both liveness tests.
-pub fn residue_only<T>(
-    records: impl IntoIterator<Item = T>,
-    liveness: impl Fn(&T) -> RecordLiveness,
-) -> Vec<T> {
-    records
-        .into_iter()
-        .filter(|record| liveness(record).residue())
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -72,8 +61,9 @@ mod tests {
             .into_iter()
             .map(|r| r.0)
             .collect();
-        let residue: Vec<i32> = residue_only(records, liveness)
+        let residue: Vec<i32> = records
             .into_iter()
+            .filter(|record| liveness(record).residue())
             .map(|r| r.0)
             .collect();
 

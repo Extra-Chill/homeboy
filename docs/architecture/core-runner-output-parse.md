@@ -10,7 +10,6 @@ This document defines the core primitives introduced for:
 `crates/contracts/homeboy-extension-contract/src/runner_contract.rs`
 
 - `RunnerStepFilter { step, skip }`
-- `should_run(step_name)` for deterministic include/skip semantics
 - `to_env_pairs()` maps to exec context vars:
   - `HOMEBOY_STEP`
   - `HOMEBOY_SKIP`

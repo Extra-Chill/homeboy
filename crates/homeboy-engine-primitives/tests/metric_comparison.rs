@@ -1,5 +1,5 @@
 use homeboy_engine_primitives::metric_comparison::{
-    Boundary, Direction, MetricChange, MetricPolicy, RegressionTest,
+    Boundary, Direction, MetricChange, MetricPolicy,
 };
 
 #[test]
@@ -28,7 +28,7 @@ fn threshold_boundaries_and_improvements_follow_instrument_policy() {
 }
 
 #[test]
-fn zero_baseline_missing_and_distribution_evidence_remain_distinct() {
+fn zero_baseline_and_missing_evidence_remain_distinct() {
     let mut policy = MetricPolicy {
         direction: Some(Direction::LowerIsBetter),
         percent: Some(5.0),
@@ -43,18 +43,4 @@ fn zero_baseline_missing_and_distribution_evidence_remain_distinct() {
         policy.compare("latency", Some(10.0), None).change,
         MetricChange::Missing
     );
-    assert!(policy
-        .compare_distribution("latency", &[], &[10.0], RegressionTest::PointDelta)
-        .is_none());
-    let delta = policy
-        .compare_distribution(
-            "latency",
-            &[100.0, 110.0, 120.0],
-            &[120.0, 130.0, 140.0],
-            RegressionTest::PointDelta,
-        )
-        .unwrap();
-    assert!(delta.regressed());
-    assert_eq!(delta.baseline, Some(110.0));
-    assert_eq!(delta.current_samples, Some(3));
 }

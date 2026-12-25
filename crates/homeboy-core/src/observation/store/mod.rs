@@ -36,8 +36,7 @@ pub use super::context::{
 use super::records::{
     ArtifactCleanupCandidateRecord, ArtifactCleanupFilter, ArtifactRecord, FindingListFilter,
     FindingRecord, MissionCursor, MissionPage, MissionRecord, NewFindingRecord, NewRunRecord,
-    NewTraceRunRecord, NewTraceSpanRecord, RunCursor, RunListFilter, RunPage, RunRecord, RunStatus,
-    TraceRunRecord, TraceSpanRecord,
+    RunCursor, RunListFilter, RunPage, RunRecord, RunStatus, TraceSpanRecord,
 };
 use crate::{Error, Result};
 pub use artifacts::directory_tree_sha256;

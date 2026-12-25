@@ -168,13 +168,6 @@ impl EvidenceManifest {
         }
         Ok(())
     }
-
-    /// Whether the manifest reports at least one blocker of the given severity.
-    pub fn has_blocking_condition(&self, severity: BlockingSeverity) -> bool {
-        self.blocking_conditions
-            .iter()
-            .any(|condition| condition.severity == Some(severity))
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -462,19 +455,5 @@ mod tests {
 
             assert!(err.contains(expected), "{member}: {err}");
         }
-    }
-
-    #[test]
-    fn evidence_manifest_reports_blocking_condition_severity() {
-        let mut manifest = EvidenceManifest::new(EvidenceManifestState::Failed, "Failed.");
-        manifest.blocking_conditions.push(BlockingCondition {
-            kind: "gate_failure".to_string(),
-            summary: "p95_ms exceeded".to_string(),
-            severity: Some(BlockingSeverity::Critical),
-            refs: Vec::new(),
-        });
-
-        assert!(manifest.has_blocking_condition(BlockingSeverity::Critical));
-        assert!(!manifest.has_blocking_condition(BlockingSeverity::Warning));
     }
 }

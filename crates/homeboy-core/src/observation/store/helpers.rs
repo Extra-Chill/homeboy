@@ -211,18 +211,6 @@ pub(crate) fn row_to_artifact_cleanup_candidate(
     })
 }
 
-pub(crate) fn row_to_trace_run_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<TraceRunRecord> {
-    Ok(TraceRunRecord {
-        run_id: row.get(0)?,
-        component_id: row.get(1)?,
-        rig_id: row.get(2)?,
-        scenario_id: row.get(3)?,
-        status: row.get(4)?,
-        baseline_status: row.get(5)?,
-        metadata_json: parse_metadata(row.get(6)?)?,
-    })
-}
-
 pub(crate) fn row_to_trace_span_record(
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<TraceSpanRecord> {

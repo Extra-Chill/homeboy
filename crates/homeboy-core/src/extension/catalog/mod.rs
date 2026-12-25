@@ -398,28 +398,6 @@ fn manifest_failure_error(failure: &ExtensionManifestFailure) -> Error {
     ))
 }
 
-/// Broken extension links below an already-resolved config root.
-pub fn broken_extension_links_in_root(config_root: &Path) -> Vec<BrokenExtensionLink> {
-    broken_extension_links_at(&paths::extensions_in_root(config_root))
-}
-
-fn broken_extension_links_at(extensions_dir: &Path) -> Vec<BrokenExtensionLink> {
-    let Ok(entries) = std::fs::read_dir(extensions_dir) else {
-        return Vec::new();
-    };
-
-    let mut links: Vec<BrokenExtensionLink> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            let id = path.file_name()?.to_string_lossy().to_string();
-            broken_extension_link_at(&path, &id)
-        })
-        .collect();
-    links.sort_by(|a, b| a.id.cmp(&b.id));
-    links
-}
-
 fn broken_extension_link_in_root(config_root: &Path, id: &str) -> Option<BrokenExtensionLink> {
     broken_extension_link_at(&paths::extension_in_root(config_root, id), id)
 }
@@ -694,7 +672,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn broken_extension_link_is_detected_listed_and_reported_with_repair_actions() {
+    fn broken_extension_link_is_detected_and_reported_with_repair_actions() {
         crate::test_support::with_isolated_home(|_| {
             let extensions_dir = paths::extensions().unwrap();
             std::fs::create_dir_all(&extensions_dir).unwrap();
@@ -711,10 +689,6 @@ mod tests {
             assert_eq!(broken.path, link);
             assert_eq!(broken.target, target);
             assert!(is_extension_linked("sample-runtime"));
-            let listed = broken_extension_links_in_root(&paths::homeboy().expect("config root"));
-            assert_eq!(listed.len(), 1);
-            assert_eq!(listed[0].id, "sample-runtime");
-            assert_eq!(listed[0].target, target);
 
             let err = load_extension("sample-runtime").expect_err("broken link error");
             assert_eq!(err.code, ErrorCode::ExtensionNotFound);

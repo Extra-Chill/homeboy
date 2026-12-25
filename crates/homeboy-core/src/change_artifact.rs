@@ -2,9 +2,8 @@
 //!
 //! This module owns the serializable `homeboy/change-artifact/v1` and
 //! `homeboy/change-apply-result/v1` schemas used at runner/Lab apply
-//! boundaries. [`ChangeArtifact`] is the canonical change artifact payload;
-//! [`ApplyChangeArtifact`] is its apply-adapter alias. Use [`ApplyChangeResult`]
-//! to report the outcome of applying an artifact.
+//! boundaries. [`ChangeArtifact`] is the canonical change artifact payload. Use
+//! [`ChangeApplyResult`] to report the outcome of applying an artifact.
 
 use serde::{Deserialize, Serialize};
 
@@ -15,10 +14,6 @@ pub const CHANGE_ARTIFACT_SCHEMA: &str = EXECUTION_CONTRACT.apply.change_artifac
 pub const CHANGE_APPLY_RESULT_SCHEMA: &str = EXECUTION_CONTRACT.apply.change_apply_result_schema;
 pub const UNIFIED_DIFF_PATCH_FORMAT: &str = EXECUTION_CONTRACT.apply.unified_diff_patch_format;
 pub const DIGEST_ALGORITHM_SHA256: &str = EXECUTION_CONTRACT.apply.digest_algorithm_sha256;
-
-pub type ApplyChangeArtifact = ChangeArtifact;
-pub type ApplyChangeResult = ChangeApplyResult;
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChangeArtifact {
     #[serde(default = "default_change_artifact_schema")]

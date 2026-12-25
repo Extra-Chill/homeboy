@@ -1,8 +1,6 @@
 //! Lab portability contract types and construction policy.
 
 use super::workload::LabRunnerWorkloadCapability;
-
-pub const LAB_CAPABILITY_PLAYWRIGHT: &str = "playwright";
 /// Capability naming the extension-parity guarantee. Unlike tool capabilities,
 /// this one is satisfied by the execution pipeline's own parity gate rather than
 /// by probing a runner binary.

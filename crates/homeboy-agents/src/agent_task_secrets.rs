@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 
@@ -47,134 +47,7 @@ pub fn resolve_secret_env_plan(
 }
 
 pub fn secret_env_status(names: &[String]) -> Vec<AgentTaskSecretEnvStatus> {
-    secret_env_status_with_config_and_fallbacks(
-        names,
-        &AgentTaskSecretConfig::load(),
-        &HashMap::new(),
-    )
-}
-
-pub fn secret_env_status_with_fallbacks(
-    names: &[String],
-    fallback_sources: &HashMap<String, AgentTaskSecretSource>,
-) -> Vec<AgentTaskSecretEnvStatus> {
-    secret_env_status_with_config_and_fallbacks(
-        names,
-        &AgentTaskSecretConfig::load(),
-        fallback_sources,
-    )
-}
-
-/// One provider-shaped secret-env scope: that provider's sources, plus the
-/// names it unconditionally requires even when it declares no source for them.
-///
-/// Each provider resolves within its own scope, so a name one backend requires
-/// without declaring a source is never reported configured from another
-/// provider's json-file (#13629).
-#[derive(Debug, Clone, Default)]
-pub struct AgentTaskSecretEnvScope {
-    pub fallback_sources: HashMap<String, AgentTaskSecretSource>,
-    pub required_names: Vec<String>,
-}
-
-/// Resolve each scope against its own sources, then flatten to one row per name.
-///
-/// A name a scope requires and cannot resolve vetoes `configured=true` from any
-/// other scope. That is the single catalog answer: another provider's json-file
-/// must not make a requiring backend look configured (#13629).
-pub fn secret_env_status_for_scopes(
-    explicit_names: &[String],
-    scopes: &[AgentTaskSecretEnvScope],
-) -> Vec<AgentTaskSecretEnvStatus> {
-    let names = secret_env_names_for_scopes(explicit_names, scopes);
-    names
-        .into_iter()
-        .map(|name| secret_env_status_for_name(&name, scopes))
-        .collect()
-}
-
-fn secret_env_names_for_scopes(
-    explicit_names: &[String],
-    scopes: &[AgentTaskSecretEnvScope],
-) -> Vec<String> {
-    if !explicit_names.is_empty() {
-        return explicit_names.to_vec();
-    }
-    let mut names = BTreeSet::new();
-    for scope in scopes {
-        names.extend(scope.fallback_sources.keys().cloned());
-        names.extend(scope.required_names.iter().cloned());
-    }
-    names.into_iter().collect()
-}
-
-fn secret_env_status_for_name(
-    name: &str,
-    scopes: &[AgentTaskSecretEnvScope],
-) -> AgentTaskSecretEnvStatus {
-    if scopes.is_empty() {
-        return secret_env_status_with_fallbacks(
-            std::slice::from_ref(&name.to_string()),
-            &HashMap::new(),
-        )
-        .into_iter()
-        .next()
-        .expect("status for one name");
-    }
-
-    let per_scope = scopes
-        .iter()
-        .map(|scope| {
-            secret_env_status_with_fallbacks(
-                std::slice::from_ref(&name.to_string()),
-                &scope.fallback_sources,
-            )
-            .into_iter()
-            .next()
-            .expect("status for one name")
-        })
-        .collect::<Vec<_>>();
-
-    let required_missing = scopes.iter().zip(&per_scope).any(|(scope, status)| {
-        scope.required_names.iter().any(|required| required == name) && !status.configured
-    });
-    if required_missing {
-        let mut alternatives = Vec::new();
-        for status in &per_scope {
-            if !status.configured {
-                continue;
-            }
-            if alternatives
-                .iter()
-                .any(|entry: &AgentTaskSecretEnvSourceStatus| {
-                    entry.source == status.source && entry.configured
-                })
-            {
-                continue;
-            }
-            alternatives.push(AgentTaskSecretEnvSourceStatus {
-                origin: "provider-default".to_string(),
-                source: status.source.clone(),
-                configured: true,
-            });
-        }
-        return AgentTaskSecretEnvStatus {
-            name: name.to_string(),
-            configured: false,
-            source: "missing".to_string(),
-            alternatives,
-        };
-    }
-
-    per_scope
-        .into_iter()
-        .find(|status| status.configured)
-        .unwrap_or(AgentTaskSecretEnvStatus {
-            name: name.to_string(),
-            configured: false,
-            source: "missing".to_string(),
-            alternatives: Vec::new(),
-        })
+    secret_env_status_with_config(names, &AgentTaskSecretConfig::load())
 }
 
 pub fn map_secret_to_env(
@@ -372,24 +245,12 @@ fn secret_env_status_with_config(
     names: &[String],
     config: &AgentTaskSecretConfig,
 ) -> Vec<AgentTaskSecretEnvStatus> {
-    secret_env_status_with_config_and_fallbacks(names, config, &HashMap::new())
-}
-
-fn secret_env_status_with_config_and_fallbacks(
-    names: &[String],
-    config: &AgentTaskSecretConfig,
-    fallback_sources: &HashMap<String, AgentTaskSecretSource>,
-) -> Vec<AgentTaskSecretEnvStatus> {
     let mut bundle_cache = HashMap::new();
     names
         .iter()
         .map(|name| {
-            let source_status = resolve_secret_source_status(
-                name,
-                config.secrets.get(name),
-                fallback_sources.get(name),
-                &mut bundle_cache,
-            );
+            let source_status =
+                resolve_secret_source_status(name, config.secrets.get(name), &mut bundle_cache);
             AgentTaskSecretEnvStatus {
                 name: name.clone(),
                 configured: source_status.configured,
@@ -410,14 +271,6 @@ fn resolve_secret_env_with_config(
     names: &[String],
     config: &AgentTaskSecretConfig,
 ) -> Result<Vec<(String, String)>, AgentTaskSecretResolutionError> {
-    resolve_secret_env_with_config_and_fallbacks(names, config, &HashMap::new())
-}
-
-fn resolve_secret_env_with_config_and_fallbacks(
-    names: &[String],
-    config: &AgentTaskSecretConfig,
-    fallback_sources: &HashMap<String, AgentTaskSecretSource>,
-) -> Result<Vec<(String, String)>, AgentTaskSecretResolutionError> {
     let mut bundle_cache = HashMap::new();
     resolve_secret_env_names(
         names.iter().cloned(),
@@ -428,11 +281,6 @@ fn resolve_secret_env_with_config_and_fallbacks(
                     .secrets
                     .get(name)
                     .and_then(|source| resolve_secret_source(source, name, &mut bundle_cache))
-                    .or_else(|| {
-                        fallback_sources.get(name).and_then(|source| {
-                            resolve_secret_source(source, name, &mut bundle_cache)
-                        })
-                    })
             }),
         ],
         "missing required agent-task secret env",
@@ -447,17 +295,13 @@ fn resolve_secret_env_with_config_and_fallbacks(
 fn resolve_secret_source_status(
     name: &str,
     configured_source: Option<&AgentTaskSecretSource>,
-    fallback_source: Option<&AgentTaskSecretSource>,
     bundle_cache: &mut HashMap<String, Option<Value>>,
 ) -> ResolvedSecretSourceStatus {
     let direct_env = env::var(name).is_ok();
     let configured = configured_source
         .map(|source| redacted_source_status("agent-task-config", source, name, bundle_cache));
-    let fallback = fallback_source
-        .map(|source| redacted_source_status("provider-default", source, name, bundle_cache));
 
     let configured_status = configured.clone();
-    let fallback_status = fallback.clone();
     let mut entries = Vec::new();
     entries.push(AgentTaskSecretEnvSourceStatus {
         origin: "process-env".to_string(),
@@ -465,9 +309,6 @@ fn resolve_secret_source_status(
         configured: direct_env,
     });
     if let Some(status) = configured {
-        entries.push(status);
-    }
-    if let Some(status) = fallback {
         entries.push(status);
     }
 
@@ -488,12 +329,9 @@ fn resolve_secret_source_status(
         })
         .collect();
 
-    // Keep configured/fallback resolution order aligned with resolve_secret_source.
+    // Keep the resolution order aligned with resolve_secret_source.
     let configured = direct_env
         || configured_status
-            .as_ref()
-            .is_some_and(|status| status.configured)
-        || fallback_status
             .as_ref()
             .is_some_and(|status| status.configured);
 
@@ -690,138 +528,6 @@ mod tests {
         assert_eq!(error.missing_secret_env, vec![name.clone()]);
         assert!(error.message.contains(&name));
         assert!(!error.message.contains("secret-value"));
-    }
-
-    #[test]
-    fn secret_env_status_for_scope_defaults_to_every_declared_secret_and_agrees_with_explicit_lookup(
-    ) {
-        let configured = unique_env("SCOPE_CONFIGURED");
-        let missing = unique_env("SCOPE_MISSING");
-        std::env::set_var(&configured, "configured-value");
-        std::env::remove_var(&missing);
-        let source = |env_var: &str| AgentTaskSecretSource {
-            source: "env".to_string(),
-            env_var: Some(env_var.to_string()),
-            path: None,
-            scope: None,
-            name: None,
-            field: None,
-            fallback_fields: Vec::new(),
-            value: None,
-        };
-        let mut fallback_sources = HashMap::new();
-        fallback_sources.insert(configured.clone(), source(&configured));
-        fallback_sources.insert(missing.clone(), source(&missing));
-
-        // `agent-task auth status` and `agent-task providers --secret-env`
-        // both call this with no explicit names when the operator names none,
-        // and must report the identical scope the same way: every
-        // secret this scope declares a source for, not an empty list.
-        let scope = [AgentTaskSecretEnvScope {
-            fallback_sources,
-            required_names: Vec::new(),
-        }];
-        let defaulted = secret_env_status_for_scopes(&[], &scope);
-        let mut names: Vec<&str> = defaulted.iter().map(|entry| entry.name.as_str()).collect();
-        names.sort();
-        let mut expected = vec![configured.as_str(), missing.as_str()];
-        expected.sort();
-        assert_eq!(names, expected);
-        assert!(defaulted
-            .iter()
-            .any(|entry| entry.name == configured && entry.configured && entry.source == "env"));
-        assert!(defaulted
-            .iter()
-            .any(|entry| entry.name == missing && !entry.configured && entry.source == "missing"));
-        let serialized = serde_json::to_string(&defaulted).expect("status json");
-        assert!(!serialized.contains("configured-value"));
-
-        // An explicit name list still wins and is not silently expanded, and
-        // it must resolve to the same verdict the default sweep produced for
-        // that name — one resolution path, one answer.
-        let explicit = secret_env_status_for_scopes(std::slice::from_ref(&configured), &scope);
-        assert_eq!(explicit.len(), 1);
-        assert_eq!(explicit[0].name, configured);
-        assert_eq!(
-            explicit[0].configured,
-            defaulted
-                .iter()
-                .find(|entry| entry.name == configured)
-                .expect("configured entry present in default sweep")
-                .configured
-        );
-
-        std::env::remove_var(configured);
-    }
-
-    #[test]
-    fn secret_env_status_for_scopes_does_not_let_another_scope_mark_a_required_secret_configured() {
-        let required = unique_env("SCOPE_REQUIRED");
-        let present = unique_env("SCOPE_PRESENT");
-        std::env::remove_var(&required);
-        std::env::set_var(&present, "present-value");
-        let source = |env_var: &str| AgentTaskSecretSource {
-            source: "env".to_string(),
-            env_var: Some(env_var.to_string()),
-            path: None,
-            scope: None,
-            name: None,
-            field: None,
-            fallback_fields: Vec::new(),
-            value: None,
-        };
-        let requiring = AgentTaskSecretEnvScope {
-            fallback_sources: HashMap::new(),
-            required_names: vec![required.clone()],
-        };
-        let mut other_sources = HashMap::new();
-        other_sources.insert(required.clone(), source(&present));
-        let other = AgentTaskSecretEnvScope {
-            fallback_sources: other_sources,
-            required_names: Vec::new(),
-        };
-
-        let status = secret_env_status_for_scopes(&[], &[requiring, other]);
-        let entry = status
-            .iter()
-            .find(|entry| entry.name == required)
-            .expect("required name is reported even without a local source");
-        assert!(
-            !entry.configured,
-            "a required name missing from its own scope must not read as configured from another scope"
-        );
-        assert_eq!(entry.source, "missing");
-        assert!(
-            entry
-                .alternatives
-                .iter()
-                .any(|alternative| alternative.configured && alternative.source == "env"),
-            "the other scope's present source stays visible as an alternative: {:?}",
-            entry.alternatives
-        );
-
-        let explicit = secret_env_status_for_scopes(
-            std::slice::from_ref(&required),
-            &[
-                AgentTaskSecretEnvScope {
-                    fallback_sources: HashMap::new(),
-                    required_names: vec![required.clone()],
-                },
-                AgentTaskSecretEnvScope {
-                    fallback_sources: {
-                        let mut sources = HashMap::new();
-                        sources.insert(required.clone(), source(&present));
-                        sources
-                    },
-                    required_names: Vec::new(),
-                },
-            ],
-        );
-        assert_eq!(explicit.len(), 1);
-        assert!(!explicit[0].configured);
-        assert_eq!(explicit[0].source, "missing");
-
-        std::env::remove_var(present);
     }
 
     #[test]
@@ -1054,80 +760,5 @@ mod tests {
             resolve_secret_source(&source, "EXAMPLE_PROVIDER_EXPIRES_AT", &mut cache),
             Some("4102444800".to_string())
         );
-    }
-
-    #[test]
-    fn unresolved_configured_env_source_does_not_shadow_json_file_fallback() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let auth_path = temp.path().join("auth.json");
-        fs::write(
-            &auth_path,
-            serde_json::json!({
-                "tokens": {
-                    "access_token": "fallback-access-token"
-                }
-            })
-            .to_string(),
-        )
-        .expect("write auth file");
-        let name = "AI_PROVIDER_EXAMPLE_SHADOWED_ACCESS_TOKEN".to_string();
-        std::env::remove_var(&name);
-
-        let mut config = AgentTaskSecretConfig::default();
-        config.secrets.insert(
-            name.clone(),
-            AgentTaskSecretSource {
-                source: "env".to_string(),
-                env_var: None,
-                path: None,
-                scope: None,
-                name: None,
-                field: None,
-                fallback_fields: Vec::new(),
-                value: None,
-            },
-        );
-
-        let mut fallbacks = HashMap::new();
-        fallbacks.insert(
-            name.clone(),
-            AgentTaskSecretSource {
-                source: "json-file".to_string(),
-                env_var: None,
-                path: Some(auth_path.to_string_lossy().to_string()),
-                scope: None,
-                name: None,
-                field: Some("tokens.access_token".to_string()),
-                fallback_fields: Vec::new(),
-                value: None,
-            },
-        );
-
-        let status = secret_env_status_with_config_and_fallbacks(
-            std::slice::from_ref(&name),
-            &config,
-            &fallbacks,
-        );
-        let resolved = resolve_secret_env_with_config_and_fallbacks(
-            std::slice::from_ref(&name),
-            &config,
-            &fallbacks,
-        )
-        .expect("fallback resolves despite stale env mapping");
-
-        assert_eq!(status[0].name, name);
-        assert!(status[0].configured);
-        assert_eq!(status[0].source, "json-file");
-        assert_eq!(
-            status[0].alternatives,
-            vec![AgentTaskSecretEnvSourceStatus {
-                origin: "agent-task-config".to_string(),
-                source: "env".to_string(),
-                configured: false,
-            }]
-        );
-        assert_eq!(resolved[0].1, "fallback-access-token");
-        let serialized = serde_json::to_string(&status).expect("status json");
-        assert!(!serialized.contains("fallback-access-token"));
     }
 }

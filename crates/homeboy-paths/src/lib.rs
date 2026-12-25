@@ -1703,10 +1703,6 @@ mod config_root_tests {
             preview_ingress_routes_dir().unwrap(),
             PathBuf::from("/tmp/hb-path-root/preview-ingress/routes")
         );
-        assert_eq!(
-            preview_ingress_route_file("a/b").unwrap(),
-            PathBuf::from("/tmp/hb-path-root/preview-ingress/routes/a_b.json")
-        );
     }
 
     /// Tier 1: `HOMEBOY_CONFIG_ROOT` is used verbatim as the complete config

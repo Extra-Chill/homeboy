@@ -355,7 +355,8 @@ mod tests {
 
     #[test]
     fn source_snapshot_policy_allows_product_specific_excludes() {
-        let policy = SourceSnapshotPolicy::default().with_sync_excludes([".sampleplugin/"]);
+        let mut policy = SourceSnapshotPolicy::default();
+        policy.extend_sync_excludes([".sampleplugin/"]);
         let snapshot =
             existing_remote_with_policy("lab", "/srv/homeboy/repo", Some("/srv/homeboy"), &policy);
 

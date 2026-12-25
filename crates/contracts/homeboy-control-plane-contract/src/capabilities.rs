@@ -91,14 +91,6 @@ impl ControlPlaneCapabilities {
             compatibility_windows: Vec::new(),
         }
     }
-
-    pub fn with_compatibility_windows(
-        mut self,
-        compatibility_windows: Vec<ControlPlaneCompatibilityWindow>,
-    ) -> Self {
-        self.compatibility_windows = compatibility_windows;
-        self
-    }
 }
 
 #[cfg(test)]
@@ -110,7 +102,7 @@ mod tests {
 
     #[test]
     fn capabilities_wire_shape_omits_empty_compatibility_windows() {
-        let document = ControlPlaneCapabilities::new(
+        let mut document = ControlPlaneCapabilities::new(
             vec![ControlPlaneResource::Run],
             vec![
                 ControlPlaneOperation::GetCapabilities,
@@ -126,12 +118,12 @@ mod tests {
             })
         );
 
-        let windowed = document.with_compatibility_windows(vec![ControlPlaneCompatibilityWindow {
+        document.compatibility_windows = vec![ControlPlaneCompatibilityWindow {
             projection: "homeboy/legacy-run/v1".to_string(),
             replacement_schema: "homeboy/control-plane-run/v1".to_string(),
             remove_in: "0.370.0".to_string(),
-        }]);
-        let value = serde_json::to_value(&windowed).expect("serialize");
+        }];
+        let value = serde_json::to_value(&document).expect("serialize");
         assert_eq!(value["compatibility_windows"][0]["remove_in"], "0.370.0");
     }
 

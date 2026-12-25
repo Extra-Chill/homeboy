@@ -76,6 +76,35 @@ fn foreach_per_item_pipelines_without_changing_join() {
     assert_eq!(run(true), run(false));
 }
 
+/// #21259: an item can end after the tick that observes it read the clock. The
+/// step still ends no earlier than its latest item, whichever settled last.
+#[test]
+fn foreach_step_never_finishes_before_its_items() {
+    let definition = parse_definition(&json!({
+        "schema": "homeboy/workflow/v1", "id": "fan-timing",
+        "steps": [{"id": "work", "foreach": ["a", "b"], "exec": {"program": "true"}}]
+    }));
+    let finished_at = |now: u64, item_ends: [u64; 2]| {
+        let initial = InstanceState::new(&definition, INSTANCE, BTreeMap::new());
+        let (mut state, _) = advance(&definition, &initial, &Event::Start, 0);
+        for (index, end) in item_ends.into_iter().enumerate() {
+            let result = serde_json::from_value(json!({
+                "key": state.steps["work"].items[index].key,
+                "status": "succeeded",
+                "finished_at_ms": end,
+            }))
+            .unwrap();
+            (state, _) = advance(&definition, &state, &Event::StepFinished(result), now);
+        }
+        assert_eq!(state.status, InstanceStatus::Succeeded);
+        let attempts = state.timing.attempts(&phase_id("work", None), None);
+        assert_eq!(attempts.len(), 1);
+        attempts[0].finished_at_ms.unwrap()
+    };
+    assert_eq!(finished_at(100, [150, 120]), 150);
+    assert_eq!(finished_at(100, [90, 95]), 100);
+}
+
 #[test]
 fn foreach_failure_keeps_item_error_and_first_failure_reason() {
     let definition = parse_definition(&json!({

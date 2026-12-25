@@ -596,20 +596,6 @@ pub fn bind_runner_snapshot_workspace_attestations(plan: &mut AgentTaskPlan) -> 
     Ok(())
 }
 
-pub fn submit_plan_spec(spec: &str, run_id: Option<&str>) -> Result<AgentTaskRunRecord> {
-    let plan = read_plan(spec)?;
-    let request = crate::agent_task_submission_service::prepared_submission_request(
-        run_id,
-        true,
-        "homeboy-submit",
-    )?;
-    Ok(*crate::agent_task_submission_service::queue_prepared_plan(
-        &request,
-        crate::agent_task_submission_service::PreparedAgentTaskSubmission::new(plan),
-    )?
-    .submitted)
-}
-
 pub fn run_submitted(
     run_id: String,
     executor: SharedAgentTaskExecutor,
@@ -722,10 +708,6 @@ pub struct AgentTaskRunNextResult {
 pub struct AgentTaskQueueAdmission {
     pub inspected: usize,
     pub limit_reached: bool,
-}
-
-pub fn run_next(executor: SharedAgentTaskExecutor) -> Result<AgentTaskRunNextResult> {
-    run_next_with_cook_dispatcher(executor, |_| Ok(None), None)
 }
 
 pub fn run_next_with_cook_dispatcher(

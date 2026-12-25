@@ -27,8 +27,6 @@ pub fn registry_dir() -> crate::error::Result<std::path::PathBuf> {
 /// The built-in workflow that keeps Homeboy-managed storage bounded. The
 /// daemon registers its cadence when it starts; `workflow cancel
 /// homeboy.retention` opts out and the opt-out is kept.
-pub const RETENTION_WORKFLOW_ID: &str = "homeboy.retention";
-
 const RETENTION_WORKFLOW: &str = r#"{
   "schema": "homeboy/workflow/v1",
   "id": "homeboy.retention",
@@ -62,6 +60,6 @@ mod builtin_tests {
                 .validate(&|_| false)
                 .unwrap_or_else(|error| panic!("{}: {error}", definition.id));
         }
-        assert!(super::builtin(super::RETENTION_WORKFLOW_ID).is_some());
+        assert!(super::builtin("homeboy.retention").is_some());
     }
 }

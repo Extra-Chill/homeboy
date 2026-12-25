@@ -1,5 +1,4 @@
 use homeboy_engine_primitives::content_hash;
-use serde::Serialize;
 
 pub const SOURCE_SNAPSHOT_METADATA_ENV: &str = "HOMEBOY_SOURCE_SNAPSHOT_JSON";
 pub const LAB_OFFLOAD_METADATA_ENV: &str = "HOMEBOY_LAB_OFFLOAD_JSON";
@@ -45,21 +44,6 @@ pub struct RunProvenance {
 }
 
 impl RunProvenance {
-    pub fn with_source_snapshot(mut self, source_snapshot: impl Serialize) -> Self {
-        self.source_snapshot = serde_json::to_value(source_snapshot).ok();
-        self
-    }
-
-    pub fn with_lab_offload(mut self, lab_offload: impl Serialize) -> Self {
-        self.lab_offload = serde_json::to_value(lab_offload).ok();
-        self
-    }
-
-    pub fn with_artifact_mirror(mut self, artifact_mirror: impl Serialize) -> Self {
-        self.artifact_mirror = serde_json::to_value(artifact_mirror).ok();
-        self
-    }
-
     fn with_missing_from(mut self, fallback: Self) -> Self {
         if self.source_snapshot.is_none() {
             self.source_snapshot = fallback.source_snapshot;

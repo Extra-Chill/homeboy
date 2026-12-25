@@ -34,14 +34,16 @@ fn lab_bundle_run_id_conflicts_are_remapped_idempotently() {
             .record_artifact(&run.id, "trace-results", &artifact_path)
             .expect("artifact");
         store
-            .record_trace_span(
-                homeboy::core::observation::NewTraceSpanRecordBuilder::new(
-                    &run.id, "span-1", "pass",
-                )
-                .duration_ms(Some(10.0))
-                .metadata(serde_json::json!({ "step": "fixture" }))
-                .build(),
-            )
+            .import_trace_span(&homeboy::core::observation::TraceSpanRecord {
+                id: "span-row-1".to_string(),
+                run_id: run.id.clone(),
+                span_id: "span-1".to_string(),
+                status: "pass".to_string(),
+                duration_ms: Some(10.0),
+                from_event: None,
+                to_event: None,
+                metadata_json: serde_json::json!({ "step": "fixture" }),
+            })
             .expect("span");
         store
             .record_finding(&NewFindingRecord {

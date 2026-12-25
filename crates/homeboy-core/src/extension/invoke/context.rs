@@ -23,18 +23,13 @@ pub struct ResolvedExtensionInvocationContext {
 }
 
 impl ResolvedExtensionInvocationContext {
-    pub fn for_component(
-        extension_id: &str,
-        project: Option<Project>,
-        component: Component,
-    ) -> Result<Self> {
-        let settings =
-            ExtensionScope::effective_settings(extension_id, project.as_ref(), Some(&component))?;
+    pub fn for_component(extension_id: &str, component: Component) -> Result<Self> {
+        let settings = ExtensionScope::effective_settings(extension_id, None, Some(&component))?;
 
         Ok(Self {
             extension_id: extension_id.to_string(),
-            project_id: project.as_ref().map(|project| project.id.clone()),
-            project,
+            project_id: None,
+            project: None,
             component: Some(component),
             settings,
         })

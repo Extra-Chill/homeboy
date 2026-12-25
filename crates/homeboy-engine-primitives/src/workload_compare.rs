@@ -13,7 +13,6 @@
 //!   `homeboy runs compare --kind <kind> --from-run .. --to-run ..`
 //!   ([`compare`]).
 
-use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::{de::DeserializeOwned, Serialize};
@@ -58,44 +57,6 @@ pub trait KindAdapter {
     fn comparable(_baseline: &Self::Snapshot, _candidate: &Self::Snapshot) -> Result<()> {
         Ok(())
     }
-}
-
-/// Items matched by key across a baseline and a candidate snapshot.
-pub struct Paired<'a, T> {
-    /// `(baseline, candidate)` for every candidate item the baseline also
-    /// has, in candidate order.
-    pub matched: Vec<(&'a T, &'a T)>,
-    /// Keys only the candidate has, in candidate order.
-    pub added: Vec<String>,
-    /// Keys only the baseline has, in baseline order.
-    pub removed: Vec<String>,
-}
-
-/// Pair snapshot items by key, the shared shape of every per-item delta.
-pub fn pair_by_key<'a, T>(
-    baseline: &'a [T],
-    candidate: &'a [T],
-    key: impl Fn(&T) -> &str,
-) -> Paired<'a, T> {
-    let baseline_by_key: HashMap<&str, &T> = baseline.iter().map(|b| (key(b), b)).collect();
-    let candidate_keys: HashSet<&str> = candidate.iter().map(&key).collect();
-    let mut paired = Paired {
-        matched: Vec::new(),
-        added: Vec::new(),
-        removed: Vec::new(),
-    };
-    for item in candidate {
-        match baseline_by_key.get(key(item)) {
-            Some(prior) => paired.matched.push((*prior, item)),
-            None => paired.added.push(key(item).to_string()),
-        }
-    }
-    paired.removed = baseline
-        .iter()
-        .filter(|prior| !candidate_keys.contains(key(prior)))
-        .map(|prior| key(prior).to_string())
-        .collect();
-    paired
 }
 
 /// A finished pairwise comparison.
@@ -452,17 +413,5 @@ mod tests {
         };
         assert_eq!(mixed.status(), "worse");
         assert_eq!(Verdict::default().status(), "same");
-    }
-
-    #[test]
-    fn pair_by_key_matches_in_candidate_order_and_lists_one_sided_keys() {
-        let baseline = ["a", "b", "c"];
-        let candidate = ["c", "d", "a"];
-        let paired = pair_by_key(&baseline, &candidate, |id| *id);
-
-        let matched: Vec<_> = paired.matched.iter().map(|(b, c)| (**b, **c)).collect();
-        assert_eq!(matched, vec![("c", "c"), ("a", "a")]);
-        assert_eq!(paired.added, vec!["d".to_string()]);
-        assert_eq!(paired.removed, vec!["b".to_string()]);
     }
 }

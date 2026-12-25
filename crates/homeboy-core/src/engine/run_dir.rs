@@ -191,22 +191,6 @@ impl RunDir {
         serde_json::from_str(&content).ok()
     }
 
-    /// List all step output files present in this run directory.
-    pub fn list_outputs(&self) -> Vec<String> {
-        let mut outputs = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(&self.path) {
-            for entry in entries.flatten() {
-                if let Some(name) = entry.file_name().to_str() {
-                    if name.ends_with(".json") {
-                        outputs.push(name.to_string());
-                    }
-                }
-            }
-        }
-        outputs.sort();
-        outputs
-    }
-
     /// Clean up the run directory. Called after the pipeline completes.
     pub fn cleanup(&self) {
         self.finish(true);
@@ -419,20 +403,6 @@ mod tests {
             .expect("should read");
         assert_eq!(output["total"], 10);
         assert_eq!(output["passed"], 10);
-
-        run_dir.cleanup();
-    }
-
-    #[test]
-    fn list_outputs() {
-        let _guard = crate::test_support::home_env_guard();
-        let run_dir = RunDir::create().expect("should create run dir");
-        std::fs::write(run_dir.step_file(files::LINT_FINDINGS), "[]").unwrap();
-        std::fs::write(run_dir.step_file(files::TEST_RESULTS), "{}").unwrap();
-
-        let outputs = run_dir.list_outputs();
-        assert!(outputs.contains(&"lint-findings.json".to_string()));
-        assert!(outputs.contains(&"test-results.json".to_string()));
 
         run_dir.cleanup();
     }
