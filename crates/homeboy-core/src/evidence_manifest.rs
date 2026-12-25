@@ -49,15 +49,6 @@ impl EvidenceManifestSource {
             Self::Derived => "derived",
         }
     }
-
-    /// Whether a producer asserted this interpretation.
-    ///
-    /// Consumers that will act on a manifest without a human in the loop should
-    /// gate on this: a derived manifest is Homeboy reading its own run record,
-    /// not an independent judgement.
-    pub fn is_authored(self) -> bool {
-        matches!(self, Self::RunMetadata | Self::Artifact)
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -377,10 +368,6 @@ mod tests {
             let parsed = EvidenceManifest::parse_value(value).expect("manifest");
             assert_eq!(parsed.source, Some(source));
         }
-
-        assert!(EvidenceManifestSource::RunMetadata.is_authored());
-        assert!(EvidenceManifestSource::Artifact.is_authored());
-        assert!(!EvidenceManifestSource::Derived.is_authored());
     }
 
     /// An unknown member must stay ignorable: evidence manifests are written by

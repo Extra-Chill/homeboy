@@ -920,10 +920,6 @@ impl CookRecipeStore {
         Ok(())
     }
 
-    pub fn claim_continuation_with_budget(&self, budget: usize) -> Result<CookContinuationClaim> {
-        claim_lifecycle_continuation_with_budget(self, budget)
-    }
-
     pub fn claim_continuation_for(
         &self,
         cook_id: &str,
@@ -2779,59 +2775,6 @@ fn reconstruct_missing_attempt_record(
     Ok(true)
 }
 
-fn claim_lifecycle_continuation_with_budget(
-    recipe_store: &CookRecipeStore,
-    budget: usize,
-) -> Result<CookContinuationClaim> {
-    let lifecycle_store = recipe_store.lifecycle_store();
-    let mut inspected = 0;
-    if inspected >= budget {
-        return Ok(CookContinuationClaim {
-            claim: None,
-            inspected,
-            limit_reached: true,
-        });
-    }
-    let mut records = lifecycle_store.read_records()?;
-    records.sort_by(|left, right| left.run_id.cmp(&right.run_id));
-    for record in records {
-        let work = record.cook_continuation_work();
-        // The queue scan is an automatic consumer: a backed-off retry is not
-        // claimable until its deadline passes (#15831).
-        if !continuation_claimable(work, false) || continuation_retry_wait(work).is_some() {
-            continue;
-        }
-        let Some(work) = work else {
-            continue;
-        };
-        if inspected >= budget {
-            return Ok(CookContinuationClaim {
-                claim: None,
-                inspected,
-                limit_reached: true,
-            });
-        }
-        inspected += 1;
-        if let Some(claim) = claim_lifecycle_record(
-            &lifecycle_store,
-            &recipe_store.data_root(),
-            &work.cook_id,
-            &record.run_id,
-        )? {
-            return Ok(CookContinuationClaim {
-                claim: Some(claim),
-                inspected,
-                limit_reached: false,
-            });
-        }
-    }
-    Ok(CookContinuationClaim {
-        claim: None,
-        inspected,
-        limit_reached: false,
-    })
-}
-
 fn claimed_continuation_deadline_seconds(
     store: &CookRecipeStore,
     cook_id: &str,
@@ -2994,28 +2937,6 @@ fn transition_lifecycle_continuation(
             "Cook continuation claim is no longer owned by this consumer",
         ))
     }
-}
-
-pub struct CookContinuationClaim {
-    pub claim: Option<ClaimedCookContinuation>,
-    pub inspected: usize,
-    pub limit_reached: bool,
-}
-
-/// Claim the next claimable continuation within a caller-owned admission
-/// budget.
-pub fn claim_continuation_with_budget(budget: usize) -> Result<CookContinuationClaim> {
-    CookRecipeStore::from_current_data_root()?.claim_continuation_with_budget(budget)
-}
-
-/// Claim one specific continuation without consuming another Cook's pending
-/// lifecycle work. Interactive continuation uses this exact key while workers
-/// continue to claim the next available entry.
-pub fn claim_continuation_for(
-    cook_id: &str,
-    run_id: &str,
-) -> Result<Option<ClaimedCookContinuation>> {
-    CookRecipeStore::from_current_data_root()?.claim_continuation_for(cook_id, run_id)
 }
 
 /// The continuation's recorded failure diagnostic, when it is terminally
@@ -4890,14 +4811,13 @@ mod tests {
         (recipe, plan)
     }
 
-    /// The store-rooted form of the deleted ambient `consume_next_with`: claim
-    /// the next durable continuation from this store and consume it through an
-    /// injected normal-cook boundary.
+    /// Claim the fixture's continuation and consume it through an injected
+    /// normal-cook boundary.
     fn consume_next_from(
         store: &CookRecipeStore,
         execute: impl FnOnce(&str, &str) -> Result<(i32, CookDisposition)>,
     ) -> Result<Option<i32>> {
-        let Some(claim) = store.claim_continuation_with_budget(usize::MAX)?.claim else {
+        let Some(claim) = claim_next_from(store)? else {
             return Ok(None);
         };
         store
@@ -4905,9 +4825,14 @@ mod tests {
             .map(Some)
     }
 
-    /// The store-rooted form of the deleted ambient `claim_continuation`.
+    /// Claim the fixture's continuation the way the daemon's scheduled consumer does.
     fn claim_next_from(store: &CookRecipeStore) -> Result<Option<ClaimedCookContinuation>> {
-        Ok(store.claim_continuation_with_budget(usize::MAX)?.claim)
+        Ok(
+            match store.claim_scheduled_continuation_for("cook", "run")? {
+                ScheduledContinuationClaim::Claimed(claim) => Some(*claim),
+                _ => None,
+            },
+        )
     }
 
     /// The two durable stores one hermetic context owns, paired so a test can
@@ -5447,12 +5372,14 @@ mod tests {
             assert_eq!(inputs.len(), 1);
             assert_eq!(inputs[0].source, source.to_str().unwrap());
             let seal = tempfile::tempdir().unwrap();
-            let (sealed, provenance) =
-                crate::agent_task_gate::placement::seal_extension_resources(seal.path(), inputs)
-                    .unwrap();
-            let packaged = Path::new(&sealed[0].source);
+            let sealed = crate::agent_task_gate::placement::seal_extension_resources_with_features(
+                seal.path(),
+                inputs,
+            )
+            .unwrap();
+            let packaged = Path::new(&sealed.inputs[0].source);
             assert!(packaged.join("wordpress.json").is_file());
-            assert_eq!(provenance[0].shared_assets[0].path, "scripts");
+            assert_eq!(sealed.provenance[0].shared_assets[0].path, "scripts");
             assert!(packaged
                 .with_file_name("scripts")
                 .join("test-result-adapters.sh")
@@ -6321,14 +6248,13 @@ mod tests {
         let wait = continuation_retry_wait(Some(&continuation)).expect("retry deadline");
         assert!(wait > Duration::from_secs(30) && wait <= Duration::from_secs(60));
 
-        // Automatic consumers (scheduled work job and queue scan) wait.
+        // Automatic consumers wait.
         assert!(matches!(
             store
                 .claim_scheduled_continuation_for("cook", "run")
                 .unwrap(),
             ScheduledContinuationClaim::RetryAfter(_)
         ));
-        assert!(claim_next_from(&store).unwrap().is_none());
         assert_eq!(
             continuation_state_in_store(&store, "cook", "run").unwrap(),
             CookContinuationState::Pending
@@ -6773,7 +6699,8 @@ mod tests {
         assert_eq!(claim.continuation().cook_id, "cook");
         claim.complete().unwrap();
         assert_eq!(
-            claim_next_from(&store)
+            store
+                .claim_continuation_for("other", "other-run")
                 .unwrap()
                 .expect("other continuation remains pending")
                 .continuation()
@@ -7406,7 +7333,10 @@ mod tests {
                 .and_then(|c| c.scheduler.as_ref()),
             Some(CookContinuationScheduler::AwaitingArtifactProjection { .. })
         ));
-        assert!(claim_next_from(&store).unwrap().is_none());
+        assert!(store
+            .claim_continuation_for("cook", "run")
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -7837,7 +7767,7 @@ mod tests {
             Some(CookContinuationScheduler::Failed { message, .. })
                 if message.contains("malformed durable cook recipe")
         ));
-        assert!(claim_next_from(&store).unwrap().is_none());
+        assert!(claim_next_from(&store).is_err());
     }
 }
 

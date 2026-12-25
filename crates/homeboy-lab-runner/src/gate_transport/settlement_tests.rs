@@ -80,11 +80,12 @@ fn fixture() -> Fixture {
         no_progress_timeout_seconds: 30,
         candidate_subpath: None,
     };
-    let (_, sealed_provenance) = placement::seal_extension_resources(
+    let sealed_provenance = placement::seal_extension_resources_with_features(
         &controller.path().join("sealed"),
         &request.environment.extension_inputs,
     )
-    .unwrap();
+    .unwrap()
+    .provenance;
     let job_id = uuid::Uuid::new_v4().to_string();
     let context =
         homeboy_core::runner_job_execution_context::RunnerJobExecutionContext::direct_daemon(

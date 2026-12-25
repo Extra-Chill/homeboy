@@ -608,20 +608,6 @@ impl WorkspaceClaimStore {
         })
     }
 
-    /// Atomically authorizes only the exact live reconciliation operation.
-    pub fn authorize_binding(&self, binding: &WorkspaceClaimBinding, now_ms: u64) -> Result<()> {
-        binding.verify()?;
-        match self.read(&binding.workspace)?.0.reconciliation {
-            None => Ok(()),
-            Some(reconciliation) if !reconciliation.is_live(now_ms) => Ok(()),
-            Some(reconciliation) if binding.claim.as_ref() == Some(&reconciliation.claim) => Ok(()),
-            Some(_) => Err(invalid(
-                "workspace_claim",
-                "workspace is fenced by a live reconciliation claim",
-            )),
-        }
-    }
-
     fn open(&self) -> Result<ObservationStore> {
         ObservationStore::open_initialized_for_lifecycle_at(&self.database)
     }
@@ -1093,16 +1079,6 @@ mod tests {
             .unwrap();
         // The claim itself is far from expiry; the dead fencing owner alone
         // releases it.
-        assert!(store
-            .authorize_binding(
-                &WorkspaceClaimBinding {
-                    workspace: identity(),
-                    lifecycle_revision: claim.lifecycle_revision,
-                    claim: None,
-                },
-                1,
-            )
-            .is_ok());
         let owner = store.register_owner(identity(), "owner", 10, 1).unwrap();
         assert!(owner.lifecycle_revision > claim.lifecycle_revision);
         assert!(!store.validate(&claim, 0).unwrap());

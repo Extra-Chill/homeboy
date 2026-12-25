@@ -729,13 +729,16 @@ mod tests {
             assert!(remote.join("plugins/b/homeboy.json").is_file());
             assert!(!remote.join("plugins/b/.git").exists());
             for source in [remote.join("plugins/a"), remote.to_path_buf()] {
-                homeboy_core::hygiene::require_dependency_hygiene_for_source_with_settings(
-                    &source,
-                    None,
-                    &[("validation_dependencies".into(), serde_json::json!(["b"]))],
-                    homeboy_core::hygiene::DependencyHygieneOptions { allow_stale: false },
-                )
-                .expect("Lab-side preflight uses the primary checkout");
+                let dependency =
+                    homeboy_core::hygiene::resolve_validation_dependency_path(&source, "b")
+                        .unwrap();
+                assert!(
+                    homeboy_core::hygiene::validation_dependency_is_in_source_repository(
+                        &source,
+                        &dependency
+                    ),
+                    "Lab-side preflight uses the primary checkout"
+                );
             }
         });
     }

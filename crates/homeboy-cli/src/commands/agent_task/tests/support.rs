@@ -351,25 +351,6 @@ pub(crate) fn test_plan() -> AgentTaskPlan {
     )
 }
 
-/// Claim and run the oldest queued durable run through the queue service the
-/// daemon's queued-retry replay uses, projected the way the CLI reports runs.
-pub(in crate::commands::agent_task) fn run_next_queued(
-    executor: homeboy::agents::agent_task_scheduler::SharedAgentTaskExecutor,
-) -> homeboy::core::Result<(serde_json::Value, i32)> {
-    let result = homeboy::agents::agent_task_service::run_next_with_cook_dispatcher(
-        executor,
-        crate::commands::infra::route::reconstruct_cook_attempt_dispatcher,
-        None,
-    )?;
-    Ok(match result.value {
-        Some(aggregate) => (
-            super::super::run::aggregate_value_with_failure_reasons(&aggregate),
-            result.exit_code,
-        ),
-        None => (serde_json::json!({ "claimed": false }), 0),
-    })
-}
-
 /// Store `count` more runs like `run_id`, as `<run_id>-<n>`, by copying its row.
 /// Filling a page this way skips the fsyncs and process scans of real admission.
 pub(super) fn copy_run_rows(run_id: &str, count: usize) {

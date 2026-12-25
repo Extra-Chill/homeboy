@@ -81,19 +81,8 @@ pub(super) fn preflight_environment_features(runner_id: &str, features: &[String
     require_environment_features(runner_id, features, &advertised)
 }
 
-/// Seal only the declared extension/shared closure using the gate owner's
-/// existing copy, path, overlap and identity checks. No registry is exported.
-pub fn seal_extension_resources(
-    root: &Path,
-    inputs: &[AgentTaskGateExtensionInput],
-) -> Result<(
-    Vec<AgentTaskGateExtensionInput>,
-    Vec<AgentTaskGateExtensionInputProvenance>,
-)> {
-    let sealed = seal_extension_resources_with_features(root, inputs)?;
-    Ok((sealed.inputs, sealed.provenance))
-}
-
+/// The declared extension/shared closure, sealed with the gate owner's existing
+/// copy, path, overlap and identity checks. No registry is exported.
 pub struct SealedExtensionResources {
     pub inputs: Vec<AgentTaskGateExtensionInput>,
     pub provenance: Vec<AgentTaskGateExtensionInputProvenance>,
@@ -2694,7 +2683,7 @@ mod tests {
             r#"{"shared_assets":["shared"]}"#,
         )
         .unwrap();
-        let (_, expected) = seal_extension_resources(
+        let expected = seal_extension_resources_with_features(
             &root.path().join("sealed"),
             &[AgentTaskGateExtensionInput {
                 id: "fixture".to_string(),
@@ -2703,7 +2692,8 @@ mod tests {
                 sealed_manifest: None,
             }],
         )
-        .unwrap();
+        .unwrap()
+        .provenance;
         assert_eq!(expected[0].shared_assets.len(), 1);
         let mut transported = expected.clone();
         transported[0].source = "/runner/package/fixture".to_string();
@@ -2726,7 +2716,7 @@ mod tests {
         altered.push(transported[0].clone());
         assert!(verify_extension_resource_closure(&expected, &altered).is_err());
         fs::write(source.join("shared/declared.txt"), "changed on controller").unwrap();
-        let (_, changed) = seal_extension_resources(
+        let changed = seal_extension_resources_with_features(
             &root.path().join("revalidated"),
             &[AgentTaskGateExtensionInput {
                 id: "fixture".to_string(),
@@ -2735,7 +2725,8 @@ mod tests {
                 sealed_manifest: None,
             }],
         )
-        .unwrap();
+        .unwrap()
+        .provenance;
         assert_eq!(
             fs::read(source.join("fixture/fixture.json")).unwrap(),
             b"{}"

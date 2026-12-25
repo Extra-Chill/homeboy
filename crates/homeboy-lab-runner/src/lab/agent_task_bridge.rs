@@ -939,14 +939,10 @@ mod tests {
                 agent_task_lifecycle::reconcile_status("run-completed-noop").expect("status");
             let artifacts =
                 agent_task_lifecycle::artifacts("run-completed-noop").expect("artifacts");
-            let aggregate_source = homeboy_agents::agent_task_lifecycle::aggregate_source_in_store(
-                &agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
-                    .expect("lifecycle store"),
-                "run-completed-noop",
-            )
-            .expect("aggregate source");
-            let aggregate: AgentTaskAggregate =
-                serde_json::from_str(&aggregate_source).expect("aggregate JSON");
+            let aggregate = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
+                .expect("lifecycle store")
+                .read_aggregate("run-completed-noop")
+                .expect("aggregate");
 
             assert_eq!(record.state(), RunExecutionState::Succeeded);
             assert_eq!(record.runner_id(), Some("lab-default"));

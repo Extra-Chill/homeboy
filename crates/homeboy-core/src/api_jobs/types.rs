@@ -362,22 +362,6 @@ impl DaemonActiveJobRecoveryDisposition {
     }
 }
 
-impl DaemonLeaseJobDiagnostics {
-    pub fn matching_count(&self) -> usize {
-        self.matching_job_ids.len()
-    }
-    pub fn protected_count(&self) -> usize {
-        self.protected_job_ids.len()
-    }
-
-    pub fn terminalized_count(&self) -> usize {
-        self.matching_count()
-            .saturating_sub(self.protected_count())
-            .saturating_sub(self.preserved_remote_job_ids.len())
-            .saturating_sub(self.preserved_controller_job_ids.len())
-    }
-}
-
 #[cfg(test)]
 mod job_status_label_tests {
     use super::JobStatus;

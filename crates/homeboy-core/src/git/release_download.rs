@@ -21,25 +21,6 @@ use crate::error::{Error, Result};
 use crate::git::github_cli_env;
 use serde_json::Value;
 
-const PACKAGE_DEPENDENCY_FIELDS: &[&str] = &[
-    "dependencies",
-    "devDependencies",
-    "optionalDependencies",
-    "peerDependencies",
-];
-
-const MUTABLE_DEPENDENCY_PREFIXES: &[&str] = &[
-    "file:",
-    "link:",
-    "git+",
-    "github:",
-    "git://",
-    "git@",
-    "ssh://git@",
-    "https://github.com/",
-    "http://github.com/",
-];
-
 const ZIP_MAGIC_PREFIX: &[u8] = b"PK";
 
 /// Immutable release-asset identity verified before it is made available to deploy targets.
@@ -1725,39 +1706,6 @@ fn validate_downloaded_artifact(path: &Path, artifact_name: &str, url: &str) -> 
     ))
 }
 
-/// Detect package dependency specs that are resolved from mutable sources.
-///
-/// Release artifacts are safe to reuse when dependencies resolve from immutable
-/// package registry versions. Local paths and Git refs can change independently
-/// of the component tag, so deploy should rebuild locally instead.
-pub fn has_mutable_package_dependencies(component: &Component) -> bool {
-    let package_json_path = Path::new(&component.local_path).join("package.json");
-    let Ok(raw) = std::fs::read_to_string(package_json_path) else {
-        return false;
-    };
-    let Ok(package_json) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return false;
-    };
-
-    PACKAGE_DEPENDENCY_FIELDS.iter().any(|field| {
-        package_json
-            .get(field)
-            .and_then(serde_json::Value::as_object)
-            .is_some_and(|dependencies| {
-                dependencies
-                    .values()
-                    .any(|spec| spec.as_str().is_some_and(is_mutable_dependency_spec))
-            })
-    })
-}
-
-fn is_mutable_dependency_spec(spec: &str) -> bool {
-    let spec = spec.trim().to_ascii_lowercase();
-    MUTABLE_DEPENDENCY_PREFIXES
-        .iter()
-        .any(|prefix| spec.starts_with(prefix))
-}
-
 /// Auto-detect the git remote URL from a local repository.
 ///
 /// Resolves the repository's remote (preferring `origin`, falling back to a sole
@@ -2367,39 +2315,6 @@ mod tests {
             ),
         ] {
             assert_eq!(actual, expected);
-        }
-    }
-
-    #[test]
-    fn mutable_package_dependencies_flags_git_and_file_specs_only() {
-        for (manifest, mutable) in [
-            (
-                r#"{"dependencies":{"registry-only":"^1.2.3","tokens":"github:Extra-Chill/extrachill-tokens#v0.7.2"}}"#,
-                true,
-            ),
-            (
-                r#"{"devDependencies":{"components":"file:../components"}}"#,
-                true,
-            ),
-            (
-                r#"{"dependencies":{"react":"^19.0.0","private-registry":"npm:@scope/pkg@1.2.3"},"optionalDependencies":{"optional":"~2.0.0"}}"#,
-                false,
-            ),
-        ] {
-            let temp = tempfile::tempdir().expect("tempdir");
-            std::fs::write(temp.path().join("package.json"), manifest).expect("write package.json");
-            let comp = Component::new(
-                "test".to_string(),
-                temp.path().to_string_lossy().to_string(),
-                "/remote".to_string(),
-                Some("test.zip".to_string()),
-            );
-
-            assert_eq!(
-                has_mutable_package_dependencies(&comp),
-                mutable,
-                "{manifest}"
-            );
         }
     }
 

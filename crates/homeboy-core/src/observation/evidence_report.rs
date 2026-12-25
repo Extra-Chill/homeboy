@@ -110,7 +110,7 @@ pub struct RunEvidenceReport<S: Serialize> {
     pub evidence_manifest_errors: Vec<String>,
 }
 
-/// Command-supplied inputs for [`build_run_evidence_report`].
+/// Command-supplied inputs for [`build_run_evidence_report_with_descendant_evidence`].
 ///
 /// The run record, its enriched artifacts, and the artifact root are the only
 /// observation-store reads a caller has to perform (via
@@ -136,16 +136,8 @@ pub struct RunEvidenceReportInputs<S: Serialize> {
 /// manifest, and tracker refs. Consumers outside the CLI (HTTP API, MCP,
 /// automation) can build the same report without re-deriving the orchestration
 /// from the `commands::runs` adapter. Output is byte-for-byte equivalent to the
-/// previous inline command implementation.
-pub fn build_run_evidence_report<S: Serialize>(
-    inputs: RunEvidenceReportInputs<S>,
-) -> RunEvidenceReport<S> {
-    build_run_evidence_report_with_descendant_evidence(inputs, Vec::new())
-}
-
-/// Assemble a report with controller-resolved descendant evidence. Kept as an
-/// additive entrypoint so existing users of [`RunEvidenceReportInputs`] retain
-/// their source-compatible construction contract.
+/// previous inline command implementation. `descendant_evidence` is resolved by
+/// the controller.
 pub fn build_run_evidence_report_with_descendant_evidence<S: Serialize>(
     inputs: RunEvidenceReportInputs<S>,
     descendant_evidence: Vec<DescendantRunEvidence>,
@@ -1149,8 +1141,7 @@ const DERIVED_BLOCKING_CONDITION_LIMIT: usize = 20;
 ///
 /// This is a mechanical reading, not a judgement, and it says so: the result
 /// carries `source: derived`, and a consumer that must not act on Homeboy's own
-/// reading of its own run can gate on
-/// [`EvidenceManifestSource::is_authored`](crate::evidence_manifest::EvidenceManifestSource::is_authored).
+/// reading of its own run can gate on `source`.
 ///
 /// The mapping is conservative in both directions. An unrecognized status label
 /// becomes `unknown` rather than being guessed at, and a run recorded as passing
@@ -1553,14 +1544,15 @@ mod tests {
     #[test]
     fn build_run_evidence_report_composes_stable_fields() {
         let run = sample_run();
-        let report = build_run_evidence_report(RunEvidenceReportInputs {
+        let inputs = RunEvidenceReportInputs {
             command: "runs.evidence",
             run: run.clone(),
             run_summary: serde_json::json!({ "id": run.id }),
             artifacts: vec![url_artifact()],
             artifact_root: PathBuf::from("/tmp/artifacts"),
             disk_budget: sample_disk_budget(),
-        });
+        };
+        let report = build_run_evidence_report_with_descendant_evidence(inputs, Vec::new());
 
         assert_eq!(report.command, "runs.evidence");
         assert_eq!(report.run_id, "run-1");
@@ -1605,14 +1597,15 @@ mod tests {
         stderr.metadata_json =
             serde_json::json!({ "failure_diagnostic": true, "failure_diagnostic_rank": 0 });
 
-        let report = build_run_evidence_report(RunEvidenceReportInputs {
+        let inputs = RunEvidenceReportInputs {
             command: "runs.evidence",
             run,
             run_summary: serde_json::json!({}),
             artifacts: vec![stderr, diagnostic],
             artifact_root: PathBuf::from("/tmp/artifacts"),
             disk_budget: sample_disk_budget(),
-        });
+        };
+        let report = build_run_evidence_report_with_descendant_evidence(inputs, Vec::new());
 
         let diagnostic = report.failure.diagnostic.expect("failure diagnostic link");
         assert_eq!(diagnostic.kind, "artifact");
@@ -1834,14 +1827,15 @@ mod tests {
             }
         });
 
-        let report = build_run_evidence_report(RunEvidenceReportInputs {
+        let inputs = RunEvidenceReportInputs {
             command: "runs.evidence",
             run: run.clone(),
             run_summary: serde_json::json!({ "id": run.id }),
             artifacts: vec![url_artifact()],
             artifact_root: PathBuf::from("/tmp/artifacts"),
             disk_budget: sample_disk_budget(),
-        });
+        };
+        let report = build_run_evidence_report_with_descendant_evidence(inputs, Vec::new());
 
         let manifest = report.evidence_manifest.expect("authored manifest");
         assert_eq!(manifest.status.state, EvidenceManifestState::Blocked);
@@ -1862,14 +1856,15 @@ mod tests {
             "tracker_refs": [{ "kind": "issue", "id": "HB-42" }]
         });
 
-        let report = build_run_evidence_report(RunEvidenceReportInputs {
+        let inputs = RunEvidenceReportInputs {
             command: "runs.evidence",
             run: run.clone(),
             run_summary: serde_json::json!({ "id": run.id }),
             artifacts: vec![url_artifact()],
             artifact_root: PathBuf::from("/tmp/artifacts"),
             disk_budget: sample_disk_budget(),
-        });
+        };
+        let report = build_run_evidence_report_with_descendant_evidence(inputs, Vec::new());
 
         assert_eq!(report.tracker_refs.len(), 1);
         let manifest = report.evidence_manifest.expect("derived manifest");
@@ -1890,14 +1885,15 @@ mod tests {
             }
         });
 
-        let report = build_run_evidence_report(RunEvidenceReportInputs {
+        let inputs = RunEvidenceReportInputs {
             command: "runs.evidence",
             run: run.clone(),
             run_summary: serde_json::json!({ "id": run.id }),
             artifacts: vec![url_artifact()],
             artifact_root: PathBuf::from("/tmp/artifacts"),
             disk_budget: sample_disk_budget(),
-        });
+        };
+        let report = build_run_evidence_report_with_descendant_evidence(inputs, Vec::new());
 
         assert_eq!(report.evidence_manifest_errors.len(), 1);
         assert!(report.evidence_manifest_errors[0].contains("metadata.evidence_manifest"));

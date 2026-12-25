@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.566.8] - 2026-12-25
+
+### Changed
+- delete public items only tests call
+
+### Fixed
+- a foreach step never finishes before its last item
+
 ## [0.566.7] - 2026-12-25
 
 ### Changed

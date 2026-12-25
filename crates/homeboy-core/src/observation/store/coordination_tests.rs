@@ -246,25 +246,6 @@ fn an_exclusive_lease_admits_one_holder_across_connections() {
         other => panic!("second exclusive acquire must contend: {other:?}"),
     }
 
-    assert!(matches!(
-        second
-            .renew_coordination_lease(NAMESPACE, "key", &holder.holder_token, holder.fence, TTL)
-            .unwrap(),
-        LeaseRenew::Renewed(_)
-    ));
-    assert_eq!(
-        second
-            .renew_coordination_lease(
-                NAMESPACE,
-                "key",
-                &holder.holder_token,
-                holder.fence + 1,
-                TTL
-            )
-            .unwrap(),
-        LeaseRenew::Lost,
-        "a renew with the wrong fence must not extend the lease"
-    );
     assert!(first
         .release_coordination_lease(NAMESPACE, "key", &holder.holder_token)
         .unwrap());
@@ -370,13 +351,6 @@ fn the_fence_stays_monotonic_across_release_and_reacquire() {
         assert!(store
             .release_coordination_lease(NAMESPACE, "key", &holder.holder_token)
             .unwrap());
-        // A released holder can no longer renew, even with its own fence.
-        assert_eq!(
-            store
-                .renew_coordination_lease(NAMESPACE, "key", &holder.holder_token, holder.fence, TTL)
-                .unwrap(),
-            LeaseRenew::Lost
-        );
     }
     let fence: i64 = first
         .connection
@@ -390,7 +364,7 @@ fn the_fence_stays_monotonic_across_release_and_reacquire() {
 }
 
 #[test]
-fn an_expired_holder_cannot_renew_and_is_replaced_by_the_next_acquire() {
+fn an_expired_holder_is_replaced_by_the_next_acquire() {
     let (_dir, store, _) = store_pair();
     let empty = json!({});
     let stale = acquired(
@@ -402,19 +376,6 @@ fn an_expired_holder_cannot_renew_and_is_replaced_by_the_next_acquire() {
         .unwrap(),
     );
     let expired_at = stale.expires_at_ms;
-    assert_eq!(
-        renew_lease_at(
-            &store.connection,
-            NAMESPACE,
-            "key",
-            &stale.holder_token,
-            stale.fence,
-            TTL,
-            expired_at,
-        )
-        .unwrap(),
-        LeaseRenew::Lost
-    );
     let next = acquired(
         acquire_lease_at(
             &store.connection,

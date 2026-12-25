@@ -12,7 +12,7 @@
 //! Every `provider_registry!` / `provider_registry_arc!` expansion now submits a
 //! descriptor to a link-time inventory, so the set of registries is derived from
 //! the declaration sites rather than hand-listed here. This test drives the
-//! binary's real startup wiring (`register_all_providers`, the same sequence
+//! binary's real startup wiring (`register_startup_providers_*`, the same sequence
 //! `CliRuntime::run_from_args` performs) and then asserts every declared
 //! registry is populated.
 //!
@@ -33,7 +33,7 @@ struct OptionalRegistry {
     reason: &'static str,
 }
 
-/// The only registries permitted to be empty after `register_all_providers`.
+/// The only registries permitted to be empty after startup registration.
 ///
 /// The completeness assertion is a subset check, so removing an entry here is
 /// how a registry graduates to "must be wired", and wiring one of these up later
@@ -97,7 +97,8 @@ fn cli_startup_registers_every_declared_provider_registry() {
             "expected {SENTINEL_REGISTRY} to be empty before startup wiring runs",
         );
 
-        homeboy_cli::cli_runtime::register_all_providers(
+        homeboy_cli::cli_runtime::register_startup_providers_before_reconcile();
+        homeboy_cli::cli_runtime::register_startup_providers_after_reconcile(
             &homeboy_core::defaults::AgentTaskConfig::default(),
         )
         .expect("startup provider registration succeeds under the default agent-task config");
@@ -114,10 +115,10 @@ fn cli_startup_registers_every_declared_provider_registry() {
         assert!(
             inert.is_empty(),
             "{} provider registr{} declared but never registered by \
-             `cli_runtime::register_all_providers`:\n  {}\n\n\
+             `cli_runtime::register_startup_providers_*`:\n  {}\n\n\
              An empty registry is not an error at runtime — the accessor falls back to the \
              no-op and the subsystem silently does nothing. Either add the missing \
-             `register_*()` call to `register_all_providers` (in the order the subsystem \
+             `register_*()` call to `register_startup_providers_*` (in the order the subsystem \
              needs), or, if the registry is intentionally conditional, add it to \
              OPTIONAL_REGISTRIES in this file with the reason.",
             inert.len(),

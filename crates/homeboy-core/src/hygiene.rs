@@ -113,42 +113,9 @@ pub struct DependencyHygieneOptions {
     pub allow_stale: bool,
 }
 
-pub fn require_dependency_hygiene_for_source_with_settings(
-    source_path: &Path,
-    extension_path: Option<&Path>,
-    settings: &[(String, serde_json::Value)],
-    options: DependencyHygieneOptions,
-) -> Result<Vec<CheckoutHygieneSnapshot>> {
-    let mut checkouts = dependency_checkouts_for_settings(source_path, settings)?;
-    if let Some(extension_path) = extension_path {
-        checkouts.push(DependencyCheckout {
-            id: "extension".to_string(),
-            role: "extension".to_string(),
-            path: extension_path.to_path_buf(),
-        });
-    }
-
-    require_checkout_hygiene(checkouts, options)
-}
-
-pub fn require_checkout_hygiene(
-    checkouts: Vec<DependencyCheckout>,
-    options: DependencyHygieneOptions,
-) -> Result<Vec<CheckoutHygieneSnapshot>> {
-    require_checkout_hygiene_inner(checkouts, options, true)
-}
-
 pub fn require_checkout_hygiene_without_lifecycle(
     checkouts: Vec<DependencyCheckout>,
     options: DependencyHygieneOptions,
-) -> Result<Vec<CheckoutHygieneSnapshot>> {
-    require_checkout_hygiene_inner(checkouts, options, false)
-}
-
-fn require_checkout_hygiene_inner(
-    checkouts: Vec<DependencyCheckout>,
-    options: DependencyHygieneOptions,
-    run_lifecycle: bool,
 ) -> Result<Vec<CheckoutHygieneSnapshot>> {
     let snapshots = checkouts
         .into_iter()
@@ -166,48 +133,6 @@ fn require_checkout_hygiene_inner(
         .collect::<Vec<_>>();
 
     if failures.is_empty() {
-        if !run_lifecycle {
-            return Ok(snapshots);
-        }
-        for snapshot in snapshots
-            .iter()
-            .filter(|snapshot| snapshot.role == "validation_dependency")
-        {
-            run_validation_dependency_snapshot_lifecycle(snapshot)?;
-        }
-        let lifecycle_failures = snapshots
-            .iter()
-            .filter(|snapshot| snapshot.role == "validation_dependency")
-            .map(|snapshot| {
-                checkout_hygiene_snapshot(
-                    DependencyCheckout {
-                        id: snapshot.id.clone(),
-                        role: snapshot.role.clone(),
-                        path: PathBuf::from(&snapshot.path),
-                    },
-                    snapshot.allowed,
-                )
-            })
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .filter(|snapshot| !snapshot.allowed && snapshot.is_stale_or_dirty())
-            .map(|snapshot| ValidationErrorItem {
-                field: "dependency_hygiene".to_string(),
-                problem: hygiene_failure_message(&snapshot),
-                context: Some(serde_json::to_value(snapshot).unwrap_or(serde_json::Value::Null)),
-            })
-            .collect::<Vec<_>>();
-        if !lifecycle_failures.is_empty() {
-            return Err(Error::new(
-                ErrorCode::ValidationMultipleErrors,
-                "Dependency hygiene preflight failed after lifecycle preparation",
-                serde_json::json!({
-                    "errors": lifecycle_failures,
-                    "checkouts": snapshots,
-                }),
-            )
-            .with_hint("Dependency lifecycle preparation must leave validation dependencies clean and current before expensive evidence workflows."));
-        }
         return Ok(snapshots);
     }
 
@@ -227,28 +152,6 @@ pub struct DependencyCheckout {
     pub id: String,
     pub role: String,
     pub path: PathBuf,
-}
-
-fn dependency_checkouts_for_settings(
-    source_path: &Path,
-    settings: &[(String, serde_json::Value)],
-) -> Result<Vec<DependencyCheckout>> {
-    let ids = effective_validation_dependency_ids(source_path, settings)?;
-
-    let mut checkouts = Vec::new();
-    for id in ids {
-        let path = resolve_validation_dependency_path(source_path, &id)?;
-        // The primary checkout owns hygiene and lifecycle for its repository.
-        if validation_dependency_is_in_source_repository(source_path, &path) {
-            continue;
-        }
-        checkouts.push(DependencyCheckout {
-            id,
-            role: "validation_dependency".to_string(),
-            path,
-        });
-    }
-    Ok(checkouts)
 }
 
 /// Compare enclosing Git roots, not ancestry: nested independent repositories
@@ -697,46 +600,12 @@ fn git_status(path: &Path, args: &[&str]) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-fn run_validation_dependency_snapshot_lifecycle(snapshot: &CheckoutHygieneSnapshot) -> Result<()> {
-    let path = Path::new(&snapshot.path);
-    let mut component =
-        component::resolve_effective(None, Some(&snapshot.path), None).or_else(|_| {
-            component::resolve_effective(Some(&snapshot.id), Some(&snapshot.path), None)
-        })?;
-    component.local_path = snapshot.path.clone();
-
-    run_validation_dependency_lifecycle_isolated(&component, path)
-}
-
 pub fn run_validation_dependency_lifecycle(component: &Component, path: &Path) -> Result<()> {
     run_dependency_install_lifecycle(component, path)
         .map_err(|err| dependency_step_failed_error(component, "dependency.install", err, None))?;
     run_dependency_build_lifecycle(component, path)
         .map_err(|err| dependency_step_failed_error(component, "dependency.build", err, None))?;
     verify_validation_dependency_outputs(component, path)
-}
-
-fn run_validation_dependency_lifecycle_isolated(component: &Component, path: &Path) -> Result<()> {
-    let tempdir = tempfile::tempdir().map_err(|err| {
-        Error::internal_io(
-            err.to_string(),
-            Some(format!(
-                "create validation dependency lifecycle workspace {}",
-                component.id
-            )),
-        )
-    })?;
-    let prepared_path = tempdir.path().join("dependency");
-    let excludes = [".git", ".git/**", "node_modules", "node_modules/**"]
-        .into_iter()
-        .map(str::to_string)
-        .collect::<Vec<_>>();
-    crate::workspace_snapshot::copy_snapshot_to_directory(path, &prepared_path, &excludes)?;
-
-    let mut prepared = component.clone();
-    prepared.local_path = prepared_path.display().to_string();
-
-    run_validation_dependency_lifecycle(&prepared, &prepared_path)
 }
 
 fn run_dependency_install_lifecycle(component: &Component, path: &Path) -> Result<()> {
@@ -1090,15 +959,8 @@ mod tests {
                 resolve_validation_dependency_path(source, "b").unwrap(),
                 b.canonicalize().unwrap()
             );
-            let snapshots = require_dependency_hygiene_for_source_with_settings(
-                source,
-                None,
-                &[("validation_dependencies".into(), serde_json::json!(["b"]))],
-                DependencyHygieneOptions { allow_stale: false },
-            )
-            .unwrap();
             assert!(
-                snapshots.is_empty(),
+                validation_dependency_is_in_source_repository(source, &b),
                 "primary checkout owns in-repo hygiene"
             );
         }
@@ -1127,7 +989,7 @@ mod tests {
         let remote = init_repo_with_upstream(local.path());
         let _writer = push_remote_update(remote.path());
 
-        let err = require_checkout_hygiene(
+        let err = require_checkout_hygiene_without_lifecycle(
             vec![DependencyCheckout {
                 id: "dep".to_string(),
                 role: "trace_dependency".to_string(),
@@ -1321,7 +1183,7 @@ mod tests {
         let dependency = tempfile::tempdir().unwrap();
         fs::write(dependency.path().join("README.md"), "snapshot\n").unwrap();
 
-        let err = require_checkout_hygiene(
+        let err = require_checkout_hygiene_without_lifecycle(
             vec![DependencyCheckout {
                 id: "snapshot-dep".to_string(),
                 role: "validation_dependency".to_string(),
@@ -1391,30 +1253,6 @@ mod tests {
     }
 
     #[test]
-    fn dependency_hygiene_reads_validation_dependencies_from_runtime_settings() {
-        let _home = crate::test_support::HomeGuard::new();
-        let source = tempfile::tempdir().unwrap();
-        let dependency = tempfile::tempdir().unwrap();
-        init_repo(dependency.path());
-        fs::write(dependency.path().join("dirty.txt"), "dirty\n").unwrap();
-
-        let settings = vec![(
-            "validation_dependencies".to_string(),
-            serde_json::json!([dependency.path().to_str().unwrap()]),
-        )];
-        let err = require_dependency_hygiene_for_source_with_settings(
-            source.path(),
-            None,
-            &settings,
-            DependencyHygieneOptions { allow_stale: false },
-        )
-        .expect_err("dirty dependency from settings should fail");
-
-        assert_eq!(err.code, ErrorCode::ValidationMultipleErrors);
-        assert_eq!(err.details["checkouts"][0]["dirty"].as_bool(), Some(true));
-    }
-
-    #[test]
     fn explicit_validation_dependency_settings_replace_manifest_declarations() {
         let source = tempfile::tempdir().unwrap();
         fs::write(
@@ -1459,60 +1297,22 @@ mod tests {
     }
 
     #[test]
-    fn hygiene_uses_the_clean_explicit_dependency_instead_of_a_dirty_manifest_dependency() {
-        let root = tempfile::tempdir().unwrap();
-        let source = root.path().join("source");
-        let manifest_dependency = root.path().join("manifest-dependency");
-        let selected_dependency = root.path().join("selected-dependency");
-        fs::create_dir_all(&source).unwrap();
-        fs::create_dir_all(&manifest_dependency).unwrap();
-        fs::create_dir_all(&selected_dependency).unwrap();
-        init_repo(&manifest_dependency);
-        fs::write(manifest_dependency.join("dirty.txt"), "dirty\n").unwrap();
-        let _remote = init_repo_with_upstream(&selected_dependency);
-        fs::write(
-            source.join(PORTABLE_CONFIG_FILE),
-            serde_json::json!({
-                "validation_dependencies": [manifest_dependency.display().to_string()]
-            })
-            .to_string(),
-        )
-        .unwrap();
+    fn dependency_hygiene_rejects_a_dirty_validation_dependency() {
+        let dependency = tempfile::tempdir().unwrap();
+        let _remote = init_repo_with_upstream(dependency.path());
+        fs::write(dependency.path().join("dirty.txt"), "dirty\n").unwrap();
 
-        let settings = vec![(
-            "validation_dependencies".to_string(),
-            serde_json::json!([selected_dependency.display().to_string()]),
-        )];
-        let snapshots = require_checkout_hygiene_without_lifecycle(
-            dependency_checkouts_for_settings(&source, &settings).unwrap(),
-            DependencyHygieneOptions { allow_stale: false },
-        )
-        .expect("clean explicit dependency should replace dirty manifest dependency");
-
-        assert_eq!(snapshots.len(), 1);
-        assert_eq!(
-            snapshots[0].path,
-            selected_dependency
-                .canonicalize()
-                .unwrap()
-                .display()
-                .to_string()
-        );
-
-        fs::write(selected_dependency.join("dirty.txt"), "dirty\n").unwrap();
         let error = require_checkout_hygiene_without_lifecycle(
-            dependency_checkouts_for_settings(&source, &settings).unwrap(),
+            vec![DependencyCheckout {
+                id: "dep".to_string(),
+                role: "validation_dependency".to_string(),
+                path: dependency.path().to_path_buf(),
+            }],
             DependencyHygieneOptions { allow_stale: false },
         )
-        .expect_err("dirty explicitly selected dependency must be rejected");
-        assert_eq!(
-            error.details["checkouts"][0]["path"],
-            selected_dependency
-                .canonicalize()
-                .unwrap()
-                .display()
-                .to_string()
-        );
+        .expect_err("dirty validation dependency must be rejected");
+        assert_eq!(error.code, ErrorCode::ValidationMultipleErrors);
+        assert_eq!(error.details["checkouts"][0]["dirty"].as_bool(), Some(true));
     }
 
     #[test]
