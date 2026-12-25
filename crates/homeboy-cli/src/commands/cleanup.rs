@@ -2122,6 +2122,7 @@ fn automatic_retention() -> CmdResult<Value> {
                 if category == CleanupCategoryArg::RemoteLabWorkspaces {
                     save_remote_workspace_cursors(&mut pass, &categories);
                 }
+                save_category_size(&mut pass, category, &categories);
                 started
             }
             owner => {
@@ -4982,6 +4983,45 @@ fn save_remote_workspace_cursors(
     }
 }
 
+/// Keep the size a category's pass measured, when it inspected everything.
+fn save_category_size(
+    pass: &mut cleanup::AutomaticRetentionPass,
+    category: CleanupCategoryArg,
+    categories: &[CleanupInventoryCategory],
+) {
+    let name = cleanup_category_metadata(category).category;
+    let Some(output) = categories
+        .iter()
+        .rfind(|row| row.category == name && row.failure.is_none())
+        .map(|row| &row.output)
+        .filter(|output| output["truncated"] == false)
+    else {
+        return;
+    };
+    let size = |root: &Value, path: &str| {
+        Some((
+            root[path].as_str()?.to_string(),
+            root["retained_size_bytes"].as_u64()?,
+        ))
+    };
+    let bytes_by_root: BTreeMap<String, u64> = match category {
+        CleanupCategoryArg::LeakedTestHomes => output["roots"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|root| root["inspected"] == true)
+            .filter_map(|root| size(root, "path"))
+            .collect(),
+        CleanupCategoryArg::ReleaseArtifacts if output["root_inspected"] == true => {
+            size(output, "root").into_iter().collect()
+        }
+        _ => return,
+    };
+    if !bytes_by_root.is_empty() {
+        pass.set_category_size(name, bytes_by_root);
+    }
+}
+
 fn remote_lab_workspace_categories(
     policy: CleanupPolicy,
     apply: bool,
@@ -7455,6 +7495,11 @@ mod tests {
             std::fs::write(&blocked_root, "not a directory").expect("runtime temp fixture");
             let previous = std::env::var_os("HOMEBOY_RUNTIME_TMPDIR");
             std::env::set_var("HOMEBOY_RUNTIME_TMPDIR", &blocked_root);
+            let release = homeboy::core::paths::artifact_root()
+                .expect("artifact root")
+                .join("release/repo/v1");
+            std::fs::create_dir_all(&release).expect("release fixture");
+            std::fs::write(release.join("asset"), vec![b'x'; 8192]).expect("release asset");
 
             let result = automatic_retention();
 
@@ -7475,6 +7520,13 @@ mod tests {
                 .expect("read record")
                 .expect("controller record");
             assert_eq!(record.state, "partial_failure");
+            // Sizes the category sweeps measured outlive the pass; the runtime
+            // temp walk that failed records none.
+            let sizes = cleanup::measured_category_sizes(&store).expect("recorded sizes");
+            let release_bytes = &sizes["release_artifacts"].bytes_by_root;
+            assert!(release_bytes.values().sum::<u64>() >= 8192, "{sizes:?}");
+            assert!(sizes.contains_key("shared_cargo_targets"), "{sizes:?}");
+            assert!(!sizes.contains_key("runtime_tmp"), "{sizes:?}");
             assert!(store
                 .coordination_lease_holders(cleanup::AUTOMATIC_RETENTION_NAMESPACE, "controller")
                 .expect("holders")

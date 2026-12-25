@@ -77,6 +77,7 @@ pub mod step_job;
 mod step_processes;
 mod stop;
 pub mod storage_maintenance;
+mod storage_report;
 pub mod store_peers;
 pub mod workflow_cadence;
 mod workflow_exec_logs;
