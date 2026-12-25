@@ -1,4 +1,4 @@
-//! Executable reconciliation coverage for the release asset completeness gate.
+//! Executable coverage for the release workflow scripts in `.github/`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -461,4 +461,20 @@ fn fails_when_post_upload_inventory_does_not_match_rebuilt_digests() {
 
     assert!(!output.status.success());
     assert_eq!(fixture.calls(), ["view", "upload:payload.tar.gz", "view"]);
+}
+
+/// The sweep that retries a tag without a release has its own shell test.
+#[test]
+fn release_tag_recovery_shell_test_passes() {
+    let output = Command::new("bash")
+        .arg(".github/release-tag-recovery.test.sh")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("release tag recovery test should run");
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

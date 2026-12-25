@@ -19,6 +19,10 @@
 # `latest`, including the ones `release.yml` never sees. The schedule is the
 # backstop for the case where even the release event is missed.
 #
+# The scheduled sweep also retries the newest core tag when it was never
+# published because a build got no runner (#21272). The asset audit cannot see
+# that case: it starts from a published release.
+#
 # This workflow is deliberately off the merge path: it triggers on release
 # events and a timer, never on `push`, so it cannot slow merges down.
 
@@ -166,3 +170,22 @@ jobs:
             echo "::error::Release ${RELEASE_TAG} is published and incomplete, and could not be returned to draft. Un-publish it by hand before any consumer resolves it: gh release edit ${RELEASE_TAG} --draft=true --repo ${GITHUB_REPOSITORY}"
           fi
           exit 1
+
+  recover-tag:
+    name: Retry a tagged release that got no runner
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      # Dispatch release.yml and read its runs.
+      actions: write
+      contents: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Recover the newest unpublished core tag
+        run: bash .github/release-tag-recovery.sh
