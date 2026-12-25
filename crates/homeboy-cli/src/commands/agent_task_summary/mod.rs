@@ -1932,6 +1932,14 @@ fn render_diagnosis(payload: &Value) -> Option<String> {
             lines.push(format!("  … {} more", chain.len() - VISIBLE_STEPS));
         }
     }
+    // The agent's own next action is prose, not a command.
+    if payload["next_action"]["command"].is_null() {
+        if let Some(action) = string_value(payload, &["next_action", "description"])
+            .filter(|action| !summary.contains(action))
+        {
+            lines.push(format!("Next: {action}"));
+        }
+    }
     for command in payload["next_commands"]
         .as_array()
         .into_iter()

@@ -155,6 +155,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
         for outcome in &aggregate.outcomes {
             for evidence in &outcome.evidence_refs {
                 total_hydrated_evidence += 1;
+                let collected = nested_reasons.len();
                 if let Some(truncation) = collect_hydrated_evidence_diagnostics(
                     &outcome.task_id,
                     evidence,
@@ -162,6 +163,22 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
                     &mut diagnostic_budget,
                 ) {
                     diagnostic_truncations.push(truncation);
+                }
+                // A provider that succeeded describes its own completion under
+                // `provider`. Neither that nor its raw stream is ever why the
+                // Cook failed (#21283).
+                if outcome.status == AgentTaskOutcomeStatus::Succeeded
+                    && nested_reasons[collected..]
+                        .iter()
+                        .any(|diagnostic| diagnostic.class == "provider")
+                {
+                    let evidence = nested_reasons.split_off(collected);
+                    nested_reasons.extend(evidence.into_iter().filter(|diagnostic| {
+                        !matches!(
+                            diagnostic.class.as_str(),
+                            "provider" | "provider.process_stream"
+                        )
+                    }));
                 }
                 if args.full || hydrated_evidence.len() < OutputBudget::COLLECTION.max_items {
                     if let Some(summary) =
@@ -184,6 +201,14 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     let gate_failure = recorded_gate_failure(&record);
     nested_reasons.extend(gate_failure.as_ref().map(gate_failure_diagnostic));
     let mut ranked_reasons = ranked_diagnostics(nested_reasons);
+    let agent_verdict = agent_verdict_diagnostic(&record);
+    let agent_next_action = agent_verdict
+        .as_ref()
+        .and(aggregate.as_ref())
+        .and_then(agent_task_service::intentional_no_change_from_aggregate)
+        .map(|declaration| declaration.next_action)
+        .filter(|next_action| !next_action.trim().is_empty());
+    ranked_reasons.splice(0..0, agent_verdict);
     // A `succeeded` execution whose declared gates never ran (or whose
     // requested publication never happened) is not a Cook success; that gap
     // is the root cause (#20062).
@@ -643,6 +668,10 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
             current_lifecycle_diagnostic.is_some(),
         );
     }
+    if let Some(next_action) = agent_next_action {
+        value["next_action"] = json!({ "description": next_action });
+        value["next_action_basis"] = json!(DIAGNOSE_ACTION_BASIS_DIAGNOSIS);
+    }
     if let Some(command) = runner_result_not_projected
         .as_ref()
         .and_then(|diagnostic| diagnostic.data["next_action"].as_str())
@@ -732,7 +761,42 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     attach_steers(&mut value, &record);
     super::attach_attempt_timings(&mut value, cook_id);
     attach_gate_hold_cause(&mut value, &record);
+    drop_self_diagnosis(&mut value, &[&args.run_id, &record.run_id, cook_id]);
     Ok((value, 0))
+}
+
+/// Plans shared with other surfaces send an operator to `diagnose` when a Cook
+/// has no recovery step. That is this command: name the status record instead.
+fn drop_self_diagnosis(value: &mut Value, ids: &[&str]) {
+    fn point_at_status(value: &mut Value, ids: &[&str]) {
+        match value {
+            Value::String(text) => {
+                for id in ids.iter().map(|id| posix_quote_arg(id)) {
+                    *text = text.replace(
+                        &format!("agent-task diagnose {id}"),
+                        &format!("agent-task status {id}"),
+                    );
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(|item| point_at_status(item, ids)),
+            Value::Object(fields) => fields
+                .values_mut()
+                .for_each(|field| point_at_status(field, ids)),
+            _ => {}
+        }
+    }
+    let actions = format!("/{ACTIONABLE_METADATA_KEY}/next_actions");
+    for pointer in [
+        "/next_action",
+        "/next_commands",
+        "/recovery_step",
+        "/cook_verdict/next_action",
+        &actions,
+    ] {
+        if let Some(field) = value.pointer_mut(pointer) {
+            point_at_status(field, ids);
+        }
+    }
 }
 
 fn diagnose_live_cook(record: &AgentTaskRunRecord) -> CmdResult<Value> {
@@ -1587,7 +1651,7 @@ pub(super) fn diagnose_next_actions(
             CommandNextAction::new(
                 "inspect the queued runner-owned execution",
                 format!(
-                    "homeboy --runner {} agent-task diagnose {} --full",
+                    "homeboy --runner {} agent-task status {}",
                     posix_quote_arg(runner_id.unwrap_or("<runner>")),
                     posix_quote_arg(run_id)
                 ),
@@ -2324,10 +2388,9 @@ pub(super) fn diagnose_next_commands(
             .collect();
     }
     if queued_runner_ownership {
-        return vec![format!("{owner} agent-task diagnose {run_id} --full")];
+        return vec![format!("{owner} agent-task status {run_id}")];
     }
     let mut commands = vec![
-        format!("{owner} agent-task diagnose {run_id} --full"),
         format!("{owner} runs artifacts {run_id}"),
         format!("{owner} agent-task review {run_id}"),
     ];

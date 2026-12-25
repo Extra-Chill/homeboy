@@ -213,7 +213,7 @@ fn placement_rewrite_threads_one_resolved_prefix_through_nested_commands() {
 }
 
 #[test]
-fn actionable_diagnostics_outrank_a_successful_provider_process_exit() {
+fn a_successful_provider_process_exit_is_never_a_failure_cause() {
     let diagnostics = ranked_diagnostics(vec![
         CollectedDiagnostic {
             task_id: "cook".to_string(),
@@ -260,7 +260,6 @@ fn actionable_diagnostics_outrank_a_successful_provider_process_exit() {
             "agent_tool.command_denied",
             "agent_task.required_output_missing",
             "agent_task.provider_outcome_contract_violation",
-            "provider.process_exit",
         ]
     );
     assert_eq!(

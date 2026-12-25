@@ -2086,6 +2086,11 @@ publishes the actionable fields (`run`, `refs`, `next_actions`, `artifacts`,
 `evidence`) on the command-result envelope. `data.next_commands` is the
 command-only projection.
 
+When the agent ended the Cook with a verified no-change verdict, the summary and
+root cause are the stop reason `agent-task status` reports, and
+`next_action.description` is the agent's declared next action. A provider's
+completion message is never a root cause.
+
 For a run, `diagnose` shows a plain-text summary, a short causal chain when
 available, and runnable `Next:` commands when stdout is a terminal. Use
 `--human` to request that report when piping or redirecting stdout. The default

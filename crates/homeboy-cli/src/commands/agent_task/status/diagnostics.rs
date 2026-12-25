@@ -209,7 +209,10 @@ pub(super) fn ranked_diagnostics(collected: Vec<CollectedDiagnostic>) -> Vec<Col
     // most actionable root-cause diagnostics first.
     let mut deduped: Vec<CollectedDiagnostic> = Vec::new();
     for item in collected {
-        if provider_succeeded && is_unparsed_stream_noise(&item) {
+        // A provider that completed is not why the run failed (#21283).
+        if is_successful_process_exit(&item.message)
+            || (provider_succeeded && is_unparsed_stream_noise(&item))
+        {
             continue;
         }
         let trimmed = item.message.trim();
@@ -319,10 +322,6 @@ pub(super) fn diagnostic_priority(item: &CollectedDiagnostic) -> (u8, u8, u8) {
         2
     } else if is_provider_contract_diagnostic(&class) {
         3
-    } else if is_successful_process_exit(&text) {
-        // A successful provider process can be useful context, but it cannot
-        // explain why the task failed.
-        10
     } else if text.contains("provider_malformed_json")
         || text.contains("malformed executor")
         || text.contains("outcome-normalization")
@@ -773,6 +772,24 @@ pub(super) fn diagnostic_pre_execution_details(details: &Value) -> Value {
         }
     }
     details
+}
+
+/// The agent ended the Cook with a verified no-change verdict (`no_candidate`,
+/// `intentional_no_change`). The stop reason `status` reports is the cause: no
+/// provider evidence explains a deliberate stop better.
+pub(super) fn agent_verdict_diagnostic(record: &AgentTaskRunRecord) -> Option<CollectedDiagnostic> {
+    let (status, reason) = record.cook_delivery().outcome()?.stop()?;
+    matches!(
+        status,
+        CookStatus::NoCandidate | CookStatus::IntentionalNoChange
+    )
+    .then(|| CollectedDiagnostic {
+        task_id: record.run_id.clone(),
+        class: status.to_string(),
+        message: reason.to_string(),
+        source: "cook_outcome".to_string(),
+        data: Value::Null,
+    })
 }
 
 /// The current delivery blocker, read through the Cook delivery model. Its

@@ -5484,7 +5484,7 @@ fn superseded_blocker(successor: &str) -> ControlPlaneBlocker {
 }
 
 fn cook_outcome_blocker(record: &AgentTaskRunRecord) -> Option<ControlPlaneBlocker> {
-    let outcome = record.cook_delivery().outcome().cloned()?;
+    let outcome = record.cook_delivery().outcome()?;
     let status = outcome.status.filter(|status| !status.is_in_flight())?;
     // The candidate projection already gives this outcome a more useful
     // explanation and points to the agent's review summary.
@@ -5497,10 +5497,8 @@ fn cook_outcome_blocker(record: &AgentTaskRunRecord) -> Option<ControlPlaneBlock
         return None;
     }
     let message = outcome
-        .stop_reason
-        .as_deref()
-        .filter(|reason| !reason.trim().is_empty())
-        .map(|reason| format!("{status}: {reason}"))
+        .stop()
+        .map(|(status, reason)| format!("{status}: {reason}"))
         .unwrap_or_else(|| format!("Cook ended as {status}; inspect execution evidence"));
     Some(ControlPlaneBlocker {
         code: Some(format!("outcome.{status}")),

@@ -153,7 +153,7 @@ pub use crate::agent_task_promotion::AgentTaskPromotionRequest;
 pub(crate) use cook::review_form_from_aggregate;
 pub use cook::*;
 pub use cook_activity::{worktree_files_changed, CookActivityProbe, CookProviderActivity};
-pub use cook_admission::runner_reported_success;
+pub use cook_admission::{intentional_no_change_from_aggregate, runner_reported_success};
 pub use cook_adoption::*;
 pub use cook_baseline::*;
 pub use cook_budget::*;
