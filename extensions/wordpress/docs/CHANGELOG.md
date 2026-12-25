@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [4.4.0] - 2026-12-25
+
+### Added
+- run a theme's own PHPUnit suite
+
 ## [4.3.13] - 2026-12-24
 
 ### Fixed
