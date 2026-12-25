@@ -65,7 +65,7 @@ pub struct CookDelivery {
 /// artifacts the delivery steps recorded, and what publication recorded beside
 /// them. It is sealed on the run and changes only through a typed transition.
 /// Once a run has it, it stays, empty or not, so a cleared outcome cannot be
-/// taken for one an older process dropped.
+/// taken for one that could not be read.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CookDeliveryRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]

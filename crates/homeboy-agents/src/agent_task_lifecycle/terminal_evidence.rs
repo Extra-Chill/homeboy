@@ -4,7 +4,7 @@ use serde_json::Value;
 /// What ending or recovering the run left behind, beside the state itself.
 /// Sealed on the run record and changed only through a typed transition. Once a
 /// run has it, it stays, empty or not, so a cleared value cannot be taken for
-/// one an older process dropped.
+/// one that could not be read.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TerminalEvidence {
     /// The local Cook observer died and ended the run.
@@ -23,9 +23,7 @@ pub struct TerminalEvidence {
     /// The run was queued again after failing before any provider execution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_execution_recovery: Option<PreExecutionRecovery>,
-    /// The run was still recorded as running when it was cancelled. Kept here
-    /// rather than on `RunCancellation`, which an older process rewrites
-    /// without the fields it does not know.
+    /// The run was still recorded as running when it was cancelled.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cancelled_stale_running: bool,
     /// The detached Cook child a cancellation stopped.

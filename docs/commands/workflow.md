@@ -213,7 +213,7 @@ So a long-lived service a later step needs (a `php -S` site, a database, a brows
 - **Admission.** The admitting daemon's orchestration tick (60 seconds by default) admits each due slot. Slots missed while the daemon was stopped coalesce into the latest one.
 - **One instance per slot.** A slot's instance is named `every-<slot time>`, so its instance id is deterministic. A tick that re-fires a slot after a crash converges on the instance it already admitted, even across a daemon restart.
 - **Overlap skip.** A slot that comes due while the previous instance of the same cadence is not terminal is skipped and counted. `skip` is the only `overlap` policy.
-- **Where it lives.** Registrations are stored in the observation store beside the daemon job ledger, so they survive daemon restarts and the in-place v32-to-v33 upgrade. A daemon that is not running admits nothing: run the always-on cadences on a resident daemon (`HOMEBOY_DAEMON_IDLE_TIMEOUT_SECS=0 homeboy daemon ensure-running`, or a runner's service daemon).
+- **Where it lives.** Registrations are stored in the observation store beside the daemon job ledger, so they survive daemon restarts. A daemon that is not running admits nothing: run the always-on cadences on a resident daemon (`HOMEBOY_DAEMON_IDLE_TIMEOUT_SECS=0 homeboy daemon ensure-running`, or a runner's service daemon).
 - **Observe and stop.** `workflow list` shows every cadence with its next due time, fire and skip counts, last instance, and last admission error. `workflow cancel <workflow-id>` stops a cadence; its instances are ordinary instances you can cancel separately.
 
 ### Ref trigger (`watch`)

@@ -24,9 +24,8 @@ pub(crate) fn reject_retired_run_workspace_evidence(
             "cook_prior_attempt_candidate_preservation",
         ],
     )?;
-    // Opening the store moves submission facts into `RunSubmission`, leaving
-    // the old keys on runs an older process may still use. A key without its
-    // typed value is one the store could not read.
+    // Finished runs may still hold the metadata keys that typed fields
+    // replaced. A key without its typed value is one that could not be read.
     let submission = record.submission();
     // Admission wrote a null component for a repository that has none.
     let names_no_component = record
@@ -51,8 +50,8 @@ pub(crate) fn reject_retired_run_workspace_evidence(
     .filter_map(|(key, bound)| (!bound).then_some(key))
     .collect::<Vec<_>>();
     reject_retired_workspace_evidence(record.metadata(), run_id, &unread)?;
-    // Delivery converts as a whole, so a run without the typed field still
-    // holding one of these has a value the store could not read.
+    // Delivery was converted as a whole, so a run without the typed field
+    // still holding one of these has a value that could not be read.
     if !record.has_cook_delivery() {
         reject_retired_workspace_evidence(
             record.metadata(),
@@ -161,6 +160,24 @@ pub(crate) fn reject_retired_run_workspace_evidence(
         reject_retired_workspace_evidence(record.metadata(), run_id, &["provider_executions"])?;
     }
     Ok(())
+}
+
+/// Refuse a run served by a runner too old for the typed fields. Its record
+/// would read as one without provider executions, failure or client.
+pub fn reject_run_from_older_runner(
+    run: &serde_json::Value,
+    run_id: &str,
+) -> homeboy_core::Result<()> {
+    let unread = [
+        ("provider_executions", "provider_executions"),
+        ("cook_controller_failure", "controller_record"),
+        ("client_context", "controller_record"),
+    ]
+    .into_iter()
+    .filter(|(_, field)| run.get(*field).is_none_or(serde_json::Value::is_null))
+    .map(|(key, _)| key)
+    .collect::<Vec<_>>();
+    reject_retired_workspace_evidence(&run["metadata"], run_id, &unread)
 }
 
 pub(crate) fn reject_retired_plan_workspace_evidence(

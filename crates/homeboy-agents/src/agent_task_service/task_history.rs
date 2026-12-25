@@ -286,7 +286,7 @@ pub fn admit_task_cook(request: TaskCookAdmission<'_>) -> Result<TaskCookAdmissi
     }
     let lifecycle = AgentTaskLifecycleStore::from_environment()?;
     let lock = TaskCookReservationLock::acquire(&pr_url_path(query).to_ascii_lowercase())?;
-    let observations = lifecycle.open_observation_without_repair()?;
+    let observations = lifecycle.open_observation_readonly()?;
     let reservations = lock.settle(&lifecycle, &observations)?;
     let decision = decide_task_cook(&lifecycle, &reservations, request)?;
     if let (TaskCookAdmissionDecision::Admit(derived), Some(cook)) =

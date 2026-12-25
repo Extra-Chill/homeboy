@@ -76,204 +76,17 @@ fn list_readers_decode_a_record_with_a_referenced_typed_field() {
 }
 
 #[test]
-fn status_repairs_legacy_cook_schedulers_before_strict_decode() {
-    use crate::agent_task_lifecycle::{status_in_store, CookContinuationScheduler, RunOwnerRole};
-    use homeboy_core::observation::ObservationStore;
-    use rusqlite::{params, Connection};
-    use sha2::{Digest, Sha256};
-
-    let context = homeboy_core::test_support::HermeticTestContext::new();
-    let roots = context.path_roots();
-    let store = AgentTaskLifecycleStore::new(roots.clone());
-    store.open_observation_initialized().unwrap();
-    let db = Connection::open(store.observation_db_path()).unwrap();
-    let cases = [
-        "queued",
-        "running",
-        "succeeded",
-        "failed",
-        "cancelled",
-        "missing",
-        "externalized",
-        "current",
-    ];
-    for status in cases {
-        let mut attempt = record(&store, status, "preserve candidate evidence");
-        attempt.set_state_for_test(RunExecutionState::CandidateRecoverable);
-        store.write_record(&attempt).unwrap();
-        let job_id = uuid::Uuid::new_v4().to_string();
-        if !matches!(status, "missing" | "externalized" | "current") {
-            db.execute(
-                "INSERT INTO daemon_jobs VALUES (?1, ?2, ?3, 0, 0, '{}')",
-                params![job_id, status, matches!(status, "queued" | "running")],
-            )
-            .unwrap();
-        }
-        let scheduler = if status == "current" {
-            json!({"status": "awaiting_artifact_projection", "reason": "pending upload"})
-        } else {
-            json!({"status": "scheduled", "job_id": job_id})
-        };
-        let continuation = json!({
-            "work": {"cook_id": "cook", "state": "pending", "generation": 7, "retries": 2},
-            "scheduler": scheduler,
-        });
-        db.execute(
-            r#"UPDATE runs SET metadata_json = json_set(metadata_json,
-                '$.agent_task_run.cook_continuation', json(?1),
-                '$.agent_task_run.run_owners', json('[{"role":"runner","pid":42}]')) WHERE id = ?2"#,
-            params![continuation.to_string(), status],
-        ).unwrap();
-    }
-    // The metadata cap can move the enclosing record out of SQLite. Seed
-    // the same content-addressed shape so the scan cannot rely on inline JSON.
-    let raw = ObservationStore::open_readonly_in_roots(&roots).unwrap();
-    let payload =
-        raw.get_run("externalized").unwrap().unwrap().metadata_json["agent_task_run"].to_string();
-    let digest = format!("{:x}", Sha256::digest(payload.as_bytes()));
-    let payload_dir = roots.artifacts().join("metadata-payloads");
-    std::fs::create_dir_all(&payload_dir).unwrap();
-    std::fs::write(payload_dir.join(&digest), &payload).unwrap();
-    db.execute(
-        "UPDATE runs SET metadata_json = json_set(metadata_json, '$.agent_task_run', json(?1)) WHERE id = 'externalized'",
-        [json!({"metadata_payload": {"sha256": digest, "bytes": payload.len()}}).to_string()],
-    ).unwrap();
-    db.pragma_update(None, "user_version", 0).unwrap();
-    let legacy = raw.get_run("missing").unwrap().unwrap();
-    assert!(serde_json::from_value::<AgentTaskRunRecord>(
-        legacy.metadata_json["agent_task_run"].clone()
-    )
-    .is_err());
-    let current = raw.get_run("current").unwrap().unwrap();
-
-    for status in cases {
-        let attempt = status_in_store(&store, status).unwrap();
-        assert_eq!(attempt.state(), RunExecutionState::CandidateRecoverable);
-        assert_eq!(
-            attempt.metadata()["store_marker"],
-            "preserve candidate evidence"
-        );
-        let work = attempt.cook_continuation_work().unwrap();
-        assert_eq!((work.generation, work.retries), (7, 2));
-        assert_eq!(
-            attempt.run_owner(RunOwnerRole::Runner).unwrap().pid(),
-            Some(42)
-        );
-        let owner = attempt.daemon_run_owner(RunOwnerRole::ContinuationScheduler);
-        assert_eq!(owner.is_some(), matches!(status, "queued" | "running"));
-        if let Some(owner) = owner {
-            let job_id: String = db
-                .query_row(
-                    "SELECT job_id FROM daemon_jobs WHERE status = ?1",
-                    [status],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(owner.job_id, job_id);
-        }
-        match (status, &attempt.cook_continuation().unwrap().scheduler) {
-            ("failed", Some(CookContinuationScheduler::Failed { message, .. })) => {
-                assert!(message.contains("scheduler job"));
-            }
-            ("current", Some(CookContinuationScheduler::AwaitingArtifactProjection { .. })) => {}
-            (status, None) if !matches!(status, "failed" | "current") => {}
-            (_, scheduler) => panic!("unexpected scheduler for {status}: {scheduler:?}"),
-        }
-    }
-    assert_eq!(raw.get_run("current").unwrap().unwrap(), current);
-    let migrated = raw.get_run("queued").unwrap().unwrap();
-    // Reopening after the job finishes must not run the repair again or
-    // remove custody now owned by the normal lifecycle.
-    db.execute(
-        "UPDATE daemon_jobs SET status = 'succeeded' WHERE status = 'queued'",
-        [],
-    )
-    .unwrap();
-    assert!(store.open_observation_readonly().unwrap().is_readonly());
-    assert_eq!(raw.get_run("queued").unwrap().unwrap(), migrated);
-}
-
-#[test]
-fn runner_job_terminal_and_other_legacy_run_payloads_migrate_once() {
+fn review_restores_the_payloads_the_store_moved_out_of_a_run() {
     use crate::orchestration::{LifecycleStoreLookup, OrchestrationService};
     use homeboy_control_plane_contract::RunId;
-    use homeboy_core::api_jobs::{JobEvent, JobEventKind, RunnerJobTerminal};
-    use rusqlite::{params, Connection};
-    use serde_json::Value;
 
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let store = AgentTaskLifecycleStore::new(context.path_roots());
-    let db_path = store.observation_db_path();
-    for id in ["runner", "evidence", "receipt", "current"] {
-        let mut attempt = record(&store, id, id);
-        attempt.set_state_for_test(if id == "runner" {
-            RunExecutionState::Failed
-        } else {
-            RunExecutionState::Succeeded
-        });
-        store.write_record(&attempt).unwrap();
-    }
-    let db = Connection::open(db_path).unwrap();
-    // Put legacy records on both sides of a batch boundary.
-    db.execute_batch(
-        "WITH RECURSIVE pages(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM pages WHERE n<32)
-         INSERT INTO runs(id, kind, started_at, status)
-         SELECT 'filler-' || n, 'test', '2026-08-13', 'pass' FROM pages",
-    )
-    .unwrap();
-    let raw = |id: &str| -> String {
-        db.query_row(
-            "SELECT metadata_json FROM runs WHERE id = ?1",
-            [id],
-            |row| row.get(0),
-        )
-        .unwrap()
-    };
-    let seed = |id: &str, path: &str, payload: Value| {
-        db.execute(
-            "UPDATE runs SET metadata_json = json_set(metadata_json, ?1, json(?2)) WHERE id = ?3",
-            params![path, payload.to_string(), id],
-        )
-        .unwrap();
-    };
-    let job_id = uuid::Uuid::new_v4();
-    let mut events = (0..120)
-        .map(|sequence| JobEvent {
-            sequence,
-            job_id,
-            kind: JobEventKind::Progress,
-            timestamp_ms: sequence,
-            message: None,
-            data: Some(json!({"command": "runner --workspace /fixture ".repeat(32)})),
-        })
-        .collect::<Vec<_>>();
-    events.push(JobEvent {
-        sequence: 120,
-        job_id,
-        kind: JobEventKind::Result,
-        timestamp_ms: 120,
-        message: None,
-        data: Some(
-            json!({"exit_code": 1, "status": "failed", "stdout": "output\n".repeat(12_000)}),
-        ),
-    });
-    events.push(JobEvent {
-        sequence: 121, job_id, kind: JobEventKind::Error, timestamp_ms: 121, message: None,
-        data: Some(json!({"error": "Runner command failed", "error_details": {"exit_code": 1, "stderr": "missing checkout"}})),
-    });
-    seed(
-        "runner",
-        "$.agent_task_run.metadata.runner_job_events",
-        json!(events),
-    );
-
-    let mut aggregate = succeeded_aggregate(&test_plan());
     let preview = json!({"format": "text", "text": "line of gate output\n".repeat(1024)});
+    let mut aggregate = succeeded_aggregate(&test_plan());
     aggregate.outcomes[0].metadata["runner_evidence_projection"] = json!({
         "digest": {"kind": "stdout", "bytes_read": 16_384, "truncated": true, "content": preview}
     });
-    seed("evidence", "$.agent_task_aggregate", json!(aggregate));
-
     let proof = json!({"gates": [
         {"id": "lint", "evidence": {"stdout": "lint diagnostic\n".repeat(1024)}},
         {"id": "test", "evidence": {"stdout": "test progress\n".repeat(1024)}}
@@ -285,76 +98,37 @@ fn runner_job_terminal_and_other_legacy_run_payloads_migrate_once() {
         "publication_intent": {"action": "create", "proof": proof},
         "publication_proof": {"status": "review_ready", "proof": proof}
     });
-    seed(
-        "receipt",
-        "$.agent_task_run.metadata.cook_delivery",
-        json!({"schema": "homeboy/cook-delivery/v2", "artifacts": {"finalization": receipt}}),
-    );
+    let mut attempt = record(&store, "delivered", "delivered");
+    attempt.set_state_for_test(RunExecutionState::Succeeded);
+    attempt.set_cook_delivery_for_test(json!({"artifacts": {"finalization": receipt}}));
+    store.write_record(&attempt).unwrap();
+    store.write_aggregate("delivered", &aggregate).unwrap();
 
-    let ids = ["runner", "evidence", "receipt", "current"];
-    let before = ids.map(raw);
-    db.pragma_update(None, "user_version", 3).unwrap();
-
-    // A normal status open applies pending data repairs before decoding.
-    let runner = crate::agent_task_lifecycle::status_in_store(&store, "runner").unwrap();
-    let after = ids.map(raw);
-    for (before, after) in before[..3].iter().zip(&after[..3]) {
-        assert!(after.len() < before.len() / 2);
-    }
-    assert_eq!(after[3], before[3]);
-    assert_eq!(
-        runner.runner_job_terminal(),
-        Some(&RunnerJobTerminal::compact_from_events(&events))
-    );
-    assert!(runner.metadata().get("runner_job_events").is_none());
-    let blocker = crate::orchestration::runner_job_failure_blocker(&runner).unwrap();
-    assert_eq!(
-        blocker.message,
-        "Runner command failed (exit 1): missing checkout"
-    );
-
-    let stored = store.read_aggregate("evidence").unwrap();
+    let stored = store.read_aggregate("delivered").unwrap();
     assert!(
         stored.outcomes[0].metadata["runner_evidence_projection"]["digest"]["content"]
             ["metadata_payload"]
             .is_object()
     );
-    let service = OrchestrationService::new(LifecycleStoreLookup::new(store.clone()));
-    let review = |id| {
-        service
-            .review(&RunId::new(id).unwrap(), &Default::default())
-            .unwrap()
-    };
+    let stored = store.read_record("delivered").unwrap();
+    let finalization = stored.cook_delivery().artifacts().finalization.as_ref();
+    let finalization = finalization.unwrap();
+    assert!(finalization.get("normalized_gate_results").is_none());
+    assert!(finalization["publication_intent"].get("proof").is_none());
+    assert!(finalization["publication_proof"].get("proof").is_none());
+
+    let review = OrchestrationService::new(LifecycleStoreLookup::new(store))
+        .review(&RunId::new("delivered").unwrap(), &Default::default())
+        .unwrap();
     assert_eq!(
-        review("evidence").evidence["aggregate"]["outcomes"][0]["metadata"]
-            ["runner_evidence_projection"]["digest"]["content"],
+        review.evidence["aggregate"]["outcomes"][0]["metadata"]["runner_evidence_projection"]
+            ["digest"]["content"],
         preview
     );
-    let record = store.read_record("receipt").unwrap();
-    let stored = record
-        .cook_delivery()
-        .artifacts()
-        .finalization
-        .as_ref()
-        .unwrap();
-    assert!(stored.get("normalized_gate_results").is_none());
-    assert!(stored["publication_intent"].get("proof").is_none());
-    assert!(stored["publication_proof"].get("proof").is_none());
     assert_eq!(
-        review("receipt").evidence["record"]["cook_delivery"]["artifacts"]["finalization"],
+        review.evidence["record"]["cook_delivery"]["artifacts"]["finalization"],
         receipt
     );
-
-    db.execute_batch(
-        "CREATE TRIGGER reject_migration_update BEFORE UPDATE ON runs
-         BEGIN SELECT RAISE(ABORT, 'migration rewrote a current row'); END;",
-    )
-    .unwrap();
-    assert!(store.open_observation_readonly().unwrap().is_readonly());
-    // Even if interrupted before marking completion, re-scanning is a no-op.
-    db.pragma_update(None, "user_version", 3).unwrap();
-    assert!(store.open_observation_readonly().unwrap().is_readonly());
-    assert_eq!(ids.map(raw), after);
 }
 
 #[test]

@@ -520,7 +520,7 @@ pub(crate) fn record_abandoned_cook_admission_in_store(
 ) -> Result<()> {
     let cook_id = sanitize_run_id(cook_id);
     let created = store.with_store_lock(|| {
-        let observations = store.open_observation_without_repair()?;
+        let observations = store.open_observation_readonly()?;
         if AgentTaskLifecycleStore::record_exists_in_observations(&observations, &cook_id, true)? {
             return Ok(false);
         }
@@ -6558,7 +6558,7 @@ pub(crate) fn resolve_run_id_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     run_id: &str,
 ) -> Result<String> {
-    match lifecycle_store.open_observation_without_repair() {
+    match lifecycle_store.open_observation_readonly() {
         Ok(observations) => resolve_run_id_in_observations(&observations, run_id),
         Err(error) if error.code == ErrorCode::ObservationStoreBusy => Err(error),
         Err(_) => Ok(sanitize_run_id(run_id)),

@@ -13,9 +13,6 @@
 //! in-memory view against the database without re-reading it. A mutation of
 //! one job commits through [`commit_sql_job`], which diffs only that job;
 //! [`commit_sql_store`] diffs the whole view.
-//!
-//! The v32-to-v33 observation-store upgrade leaves daemon tables and jobs
-//! in place, including jobs that were in flight.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};

@@ -1251,20 +1251,9 @@ pub fn record_remote_dispatch_failure(
 
     let (mut record, remote_run_id, needs_atomic_terminal_commit) =
         if let Some(record_value) = envelope.get("record") {
-            let mut record_value = record_value.clone();
-            let readable = lifecycle_store
-                .open_observation_initialized()?
-                .accept_served_run(&mut record_value)?;
-            if !readable {
-                return Err(Error::validation_invalid_argument(
-                    "record",
-                    "the runner's record holds a value that cannot be read",
-                    Some(run_id),
-                    None,
-                ));
-            }
-            let mut record: AgentTaskRunRecord =
-                serde_json::from_value(record_value).map_err(|error| {
+            super::reject_run_from_older_runner(record_value, &run_id)?;
+            let mut record: AgentTaskRunRecord = serde_json::from_value(record_value.clone())
+                .map_err(|error| {
                     Error::internal_json(
                         error.to_string(),
                         Some("parse offloaded agent-task dispatch record".to_string()),

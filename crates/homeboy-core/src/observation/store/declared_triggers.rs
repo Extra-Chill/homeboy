@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 
-use super::{cook_scheduler_migration, run_payload_migration, schema, sqlite_error};
+use super::{schema, sqlite_error};
 use crate::api_jobs::sql_store::{JOB_RETENTION_SCHEMA, TERMINAL_TOTALS_SCHEMA};
 use crate::Result;
 
@@ -31,12 +31,11 @@ struct Declared {
 fn declared() -> &'static Declared {
     static DECLARED: OnceLock<Declared> = OnceLock::new();
     DECLARED.get_or_init(|| {
-        let keep_triggers = run_payload_migration::typed_field_triggers();
-        let ddl = schema::BASELINE.into_iter().chain([
+        let ddl = [
+            schema::BASELINE_SCHEMA,
             JOB_RETENTION_SCHEMA,
             TERMINAL_TOTALS_SCHEMA,
-            &keep_triggers,
-        ]);
+        ];
         let mut declared = Declared {
             tables: HashSet::new(),
             triggers: HashSet::new(),
@@ -71,9 +70,7 @@ pub fn undeclared_triggers(
     data_version: i64,
     triggers: impl IntoIterator<Item = (String, String)>,
 ) -> Vec<String> {
-    if schema_version != schema::SCHEMA_VERSION
-        || data_version > run_payload_migration::REPAIRED_VERSION
-    {
+    if schema_version != schema::SCHEMA_VERSION || data_version > schema::DATA_VERSION {
         return Vec::new();
     }
     let declared = declared();
@@ -100,7 +97,7 @@ fn undeclared_in(connection: &Connection) -> Result<Vec<String>> {
         .map_err(sqlite_error(OPERATION))?;
     Ok(undeclared_triggers(
         schema::current_schema_version(connection)?,
-        cook_scheduler_migration::data_version(connection).map_err(sqlite_error(OPERATION))?,
+        schema::data_version(connection).map_err(sqlite_error(OPERATION))?,
         triggers,
     ))
 }

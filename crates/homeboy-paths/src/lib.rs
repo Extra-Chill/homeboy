@@ -44,7 +44,7 @@ pub const CARGO_TARGETS_STORE: &str = "cargo-targets";
 pub const CONTROLLER_SCRATCH_STORE: &str = "controller-scratch";
 
 /// Observation-store filename. Schema v33 keeps the v32 filename so the
-/// existing ledger is upgraded in place rather than starting an empty store.
+/// existing ledger is found rather than starting an empty store.
 pub const OBSERVATION_DB_FILENAME: &str = "homeboy-v32.sqlite";
 
 /// Immutable filesystem roots resolved at an application boundary.

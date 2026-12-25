@@ -699,9 +699,9 @@ pub fn mirror_connected_runner_run(run_id: &str) -> Result<Option<RunRecord>> {
         let Some(detail) = body.get("run") else {
             continue;
         };
-        let mut run = remote_detail_to_run_record(detail, &runner, None)?;
-        if let Some(record) = run.metadata_json.get_mut("agent_task_run") {
-            store.accept_served_run(record)?;
+        let run = remote_detail_to_run_record(detail, &runner, None)?;
+        if let Some(record) = run.metadata_json.get("agent_task_run") {
+            homeboy_agents::agent_task_lifecycle::reject_run_from_older_runner(record, &run.id)?;
         }
         import_run_if_absent(&store, &run)?;
         for artifact in remote_detail_artifacts(detail, &runner, &run.id)? {

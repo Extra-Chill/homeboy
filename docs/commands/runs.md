@@ -144,9 +144,8 @@ Terminal retention deletes runs and their child rows in short transactions and
 reclaims at most 32 free pages per pass on incremental auto-vacuum stores. It
 also externalizes up to 32 oversized terminal legacy metadata rows per pass
 with deletions, with payload IO outside the writer transaction. Active rows
-are untouched by retention. Store repair v5 separately removes unused top-level
-`runner_job_events` from `runner_execution` rows while keeping their terminal
-projections. Older stores that do not reclaim free pages can be converted with
+are untouched by retention. Older stores that do not reclaim free pages can be
+converted with
 [`cleanup compact-store`](cleanup.md#homeboy-cleanup-compact-store).
 
 The unfiltered persisted-artifact sweep (also in aggregate and automatic

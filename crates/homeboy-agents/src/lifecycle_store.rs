@@ -250,14 +250,7 @@ impl AgentTaskLifecycleStore {
     /// resolution ambient, so a reader opened from injected roots reported
     /// artifacts against a different root than the database it read them from
     /// (#7505).
-    /// On an older v32 store the first lifecycle open repairs legacy run
-    /// payloads before returning the read-only handle.
     pub fn open_observation_readonly(&self) -> Result<ObservationStore> {
-        count_observation_open();
-        ObservationStore::open_lifecycle_reader_in_roots(&self.roots)
-    }
-
-    pub(crate) fn open_observation_without_repair(&self) -> Result<ObservationStore> {
         count_observation_open();
         ObservationStore::open_readonly_in_roots(&self.roots)
     }
@@ -1035,7 +1028,7 @@ impl AgentTaskLifecycleStore {
     /// snapshot, would otherwise claim lifecycle ownership. A record exists
     /// exactly when [`parse_record_from_run`] has something to decode.
     pub fn record_exists_readonly(&self, run_id: &str) -> Result<bool> {
-        Self::record_exists_in_observations(&self.open_observation_without_repair()?, run_id, false)
+        Self::record_exists_in_observations(&self.open_observation_readonly()?, run_id, false)
     }
 
     /// Check lifecycle row existence on a shared reader, optionally following
@@ -3064,7 +3057,7 @@ pub(super) fn projected_cook_index_in_store(
     store: &AgentTaskLifecycleStore,
     cook_id: &str,
 ) -> Result<Option<AgentTaskCookIndex>> {
-    cook_index_from_observations(&store.open_observation_without_repair()?, cook_id)
+    cook_index_from_observations(&store.open_observation_readonly()?, cook_id)
 }
 
 /// Resolve an exact Cook alias using an already-open observation store.

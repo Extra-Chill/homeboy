@@ -8,7 +8,6 @@ use crate::paths::PathRoots;
 mod artifacts;
 mod control_plane_actions;
 mod control_plane_events;
-mod cook_scheduler_migration;
 pub mod coordination;
 mod declared_triggers;
 pub use declared_triggers::undeclared_triggers;
@@ -17,8 +16,6 @@ mod helpers;
 mod interventions;
 #[cfg(test)]
 mod interventions_tests;
-pub mod run_exchange;
-mod run_payload_migration;
 pub use interventions::record_intervention;
 mod invocations;
 pub use invocations::Invocation;
@@ -60,7 +57,7 @@ pub use work_intents::{WorkIntent, WorkIntentDeferral, WorkIntentRetry};
 pub(crate) use helpers::*;
 pub(crate) use schema::{
     open_initialized_connection, open_readonly_connection, read_only_busy_evidence,
-    sync_every_commit,
+    reject_unsupported_store, sync_every_commit,
 };
 
 /// The only schema version this binary creates or opens.
