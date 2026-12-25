@@ -645,6 +645,33 @@ mod tests {
                 )
             },
             Case {
+                policy: "preserve",
+                ..case(
+                    "preserved",
+                    Some(JobStatus::Failed),
+                    48,
+                    Some("resource_cleanup_policy_preserve"),
+                )
+            },
+            Case {
+                policy: "manual",
+                ..case(
+                    "manual-cleanup",
+                    Some(JobStatus::Failed),
+                    48,
+                    Some("resource_cleanup_policy_manual"),
+                )
+            },
+            Case {
+                policy: "unrecognized",
+                ..case(
+                    "invalid-policy",
+                    Some(JobStatus::Failed),
+                    48,
+                    Some("resource_cleanup_policy_invalid"),
+                )
+            },
+            Case {
                 readable_state: false,
                 ..case(
                     "unreadable-state",
@@ -732,7 +759,6 @@ mod tests {
                 age_directory(&state);
             }
 
-            let policy = cleanup::resolve_cleanup_policy(Default::default()).unwrap();
             // This one is in a root no job here names; the materialization
             // registry knows it.
             homeboy::runner::record_lab_workspace(

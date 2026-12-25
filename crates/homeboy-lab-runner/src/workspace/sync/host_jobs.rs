@@ -9,8 +9,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use homeboy_core::api_jobs::JobLedgerReader;
 use homeboy_core::error::Result;
-use homeboy_core::resource_lifecycle_index::resource_lifecycle_path_ttl_expired_at;
+use homeboy_core::resource_lifecycle_index::{
+    resource_lifecycle_path_ttl_expired_at, ResourceCleanupPolicy,
+};
 use homeboy_core::workspace_claim::WorkspaceClaimStore;
+use serde::Deserialize;
 
 use super::super::types::RunnerWorkspaceLivenessEvidence;
 use super::lab_host_roots::is_lab_host_runner;
@@ -47,12 +50,10 @@ pub(super) fn host_jobs(
     }
     let authority = run_id.map(|run_id| workspace_run_authority(runner, metadata, path, run_id));
     let jobs = read(path, job_id, run_id, authority).map(|jobs| match jobs {
-        HostJobs::Terminal { age_seconds } if ttl_unexpired(metadata, age_seconds) => {
-            HostJobs::Held(liveness(
-                "unknown",
-                vec!["resource_ttl_unexpired".to_string()],
-            ))
-        }
+        HostJobs::Terminal { age_seconds } => cleanup_policy_hold_reason(metadata, age_seconds)
+            .map_or(HostJobs::Terminal { age_seconds }, |reason| {
+                HostJobs::Held(liveness("unknown", vec![reason.to_string()]))
+            }),
         jobs => jobs,
     });
     Some(jobs.unwrap_or_else(|_| {
@@ -63,15 +64,27 @@ pub(super) fn host_jobs(
     }))
 }
 
-/// Whether the workspace carries a `delete_after_ttl` lease that still runs,
-/// counting a relative TTL from when its last job settled.
-fn ttl_unexpired(metadata: &serde_json::Value, age_seconds: u64) -> bool {
+/// A recorded policy can hold a finished workspace; a relative TTL starts
+/// when its last job settled.
+fn cleanup_policy_hold_reason(
+    metadata: &serde_json::Value,
+    age_seconds: u64,
+) -> Option<&'static str> {
     let lifecycle = &metadata["resource_lifecycle"];
-    lifecycle["cleanup_policy"] == "delete_after_ttl"
-        && lifecycle["ttl"].as_str().is_some_and(|ttl| {
+    match ResourceCleanupPolicy::deserialize(lifecycle.get("cleanup_policy")?) {
+        Ok(ResourceCleanupPolicy::Preserve) => Some("resource_cleanup_policy_preserve"),
+        Ok(ResourceCleanupPolicy::Manual) => Some("resource_cleanup_policy_manual"),
+        Ok(ResourceCleanupPolicy::DeleteAfterTtl) => {
+            let ttl = lifecycle["ttl"].as_str()?;
             let settled = SystemTime::now() - Duration::from_secs(age_seconds);
-            !resource_lifecycle_path_ttl_expired_at(ttl, settled, chrono::Utc::now())
-        })
+            (!resource_lifecycle_path_ttl_expired_at(ttl, settled, chrono::Utc::now()))
+                .then_some("resource_ttl_unexpired")
+        }
+        Ok(ResourceCleanupPolicy::DeleteOnSuccess | ResourceCleanupPolicy::DeleteOnTerminal) => {
+            None
+        }
+        Err(_) => Some("resource_cleanup_policy_invalid"),
+    }
 }
 
 /// Whether the workspace's last job finished less than `min_age` seconds ago.
