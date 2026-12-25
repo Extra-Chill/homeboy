@@ -1492,6 +1492,28 @@ homeboy_merge_validation_dependency_paths() {
     done
 }
 
+# A released plugin can keep a composer.json that only says where Composer should
+# put it (bbPress requires composer/installers and declares no autoload rules).
+# Preparation runs with --no-plugins, so Composer has nothing to add there, and
+# resolving it can still fail on a security advisory against the installer.
+_homeboy_dependency_composer_adds_nothing() {
+    local dependency_path="${1:-}"
+
+    jq -e '
+        def entries: if type == "object" then to_entries else [] end;
+        [
+            (.require | entries[] | .key | select(
+                (test("^(php(-.*)?|hhvm|ext-.+|lib-.+|composer(-.*)?)$") or . == "composer/installers") | not
+            )),
+            (.autoload | entries[] | .key),
+            (.scripts | entries[] | .key | select(test("^(pre|post)-(install|update|autoload)")))
+        ] | length == 0
+    ' "${dependency_path}/composer.json" >/dev/null 2>&1 || return 1
+
+    # Code that loads the generated autoloader still needs the file to exist.
+    ! grep -rqsF --include='*.php' 'vendor/autoload' "$dependency_path"
+}
+
 homeboy_dependency_needs_composer_prepare() {
     local dependency_path="${1:-}"
 
@@ -1499,6 +1521,7 @@ homeboy_dependency_needs_composer_prepare() {
     [ -f "${dependency_path}/composer.json" ] || return 1
     [ ! -f "${dependency_path}/vendor/autoload.php" ] || return 1
     [ ! -f "${dependency_path}/vendor/autoload_packages.php" ] || return 1
+    ! _homeboy_dependency_composer_adds_nothing "$dependency_path" || return 1
 
     return 0
 }
