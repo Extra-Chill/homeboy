@@ -322,9 +322,12 @@ fn resume_promoted_patch_internal(
     let commit = outcome.candidate.as_ref().expect("admitted candidate");
     prepare_resume_destination(&options, target_path, previous, commit)?;
     // Reuse prior passes only for the exact checkpoint and gate contract.
-    // Replacement commands, budgets or placement require fresh evidence.
-    let passes = if previous.pointer("/provenance/resume_contract/gates")
-        == serde_json::to_value(&options.gates).ok().as_ref()
+    // Replacement commands or placement require fresh evidence.
+    let passes = if previous
+        .pointer("/provenance/resume_contract/gates")
+        .map(|recorded| proves_same_gates(recorded, &options.gates))
+        .transpose()?
+        .unwrap_or(false)
     {
         previous
             .get("deterministic_gates")
@@ -406,6 +409,36 @@ fn resume_promoted_patch_internal(
         operator_notification,
     };
     Ok(report)
+}
+
+/// Whether `gates` prove what the recorded gate contract proves. How long a
+/// gate may run and how often it reports are supervision, not proof: a re-gate
+/// with a scaled budget still resumes its checkpoint (#21270).
+fn proves_same_gates(
+    recorded: &Value,
+    gates: &crate::agent_task_gate::VerifyGateOptions,
+) -> Result<bool> {
+    let proof = |mut contract: Value| {
+        if let Some(fields) = contract.as_object_mut() {
+            for supervision in [
+                "gate_timeout_seconds",
+                "gate_no_progress_timeout_seconds",
+                "gate_heartbeat_interval_seconds",
+            ] {
+                fields.remove(supervision);
+            }
+        }
+        if let Some(environment) = contract
+            .get_mut("gate_environment")
+            .and_then(Value::as_object_mut)
+        {
+            environment.remove("timeout_source");
+        }
+        contract
+    };
+    let gates = serde_json::to_value(gates)
+        .map_err(|error| Error::internal_json(error.to_string(), None))?;
+    Ok(proof(recorded.clone()) == proof(gates))
 }
 
 struct ResumePromotedPatchAdmission {
@@ -516,10 +549,7 @@ fn resume_promoted_patch_admission(
     let _ = observation_store;
     if !replacement_gates {
         if let Some(recorded) = previous.pointer("/provenance/resume_contract/gates") {
-            if *recorded
-                != serde_json::to_value(&options.gates)
-                    .map_err(|e| Error::internal_json(e.to_string(), None))?
-            {
+            if !proves_same_gates(recorded, &options.gates)? {
                 return Err(Error::validation_invalid_argument(
                     "promotion",
                     "promotion resume deterministic gate contract does not match checkpoint",

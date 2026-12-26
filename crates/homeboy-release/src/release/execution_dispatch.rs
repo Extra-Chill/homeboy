@@ -2001,6 +2001,34 @@ mod tests {
             .expect("result");
 
         assert_eq!(result.status, ReleaseStepStatus::Success);
+
+        // The refusal names the file in the step error, which is the failure
+        // cause, and in the release summary printed for operators.
+        std::fs::write(temp.path().join("build/operator.txt"), "drift\n")
+            .expect("write unrelated file");
+        let result = execute_release_plan_step(&plan_step("preflight.working_tree"), &mut context)
+            .expect("dispatch")
+            .expect("result");
+        assert_eq!(result.status, ReleaseStepStatus::Failed);
+        let named = "Unexpected dirty files (1): build/operator.txt";
+        assert!(result.error.as_deref().unwrap_or_default().contains(named));
+        let summary = crate::release::workflow::release_summary_from_run(
+            &crate::release::types::ReleaseRun {
+                component_id: "fixture".to_string(),
+                enabled: true,
+                result: crate::release::types::ReleaseRunResult {
+                    steps: vec![result],
+                    status: ReleaseStepStatus::Failed,
+                    warnings: vec![],
+                    summary: None,
+                    rollback: None,
+                },
+            },
+        );
+        assert!(
+            summary.iter().any(|line| line.contains(named)),
+            "{summary:?}"
+        );
     }
 
     #[test]

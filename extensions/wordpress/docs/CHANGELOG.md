@@ -2,6 +2,21 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [4.4.3] - 2026-12-25
+
+### Fixed
+- classify WP Codebox runtime download failures as infrastructure
+
+## [4.4.2] - 2026-12-25
+
+### Fixed
+- use plugins that need nothing from Composer as they are
+
+## [4.4.1] - 2026-12-25
+
+### Fixed
+- pin WP Codebox v0.64.1
+
 ## [4.4.0] - 2026-12-25
 
 ### Added

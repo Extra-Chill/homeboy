@@ -1524,6 +1524,22 @@ pub(super) fn promotion_timeout(
         .max_by_key(|timeout| timeout.limit_seconds)
 }
 
+/// The regate command for `step` when `record`'s gates timed out: recovery
+/// refuses to repeat them without a larger limit, so the command names one.
+pub fn timed_out_regate_command(
+    step: &CookRecoveryStep,
+    record: &agent_task_lifecycle::AgentTaskRunRecord,
+    id: &str,
+) -> Option<String> {
+    if *step != CookRecoveryStep::Regate {
+        return None;
+    }
+    let promotion =
+        super::cook_promotion::persisted_promotion_from_record(&record.run_id, record).ok()??;
+    let timeout = promotion_timeout(&promotion)?;
+    Some(timeout_recovery_command(id, &promotion, &timeout))
+}
+
 fn timed_out_test_plan(promotion: &crate::agent_task_promotion::AgentTaskPromotionReport) -> bool {
     promotion.finalization_blocking_gates().any(|gate| {
         gate.termination == crate::agent_task_gate::AgentTaskGateTermination::TimedOut

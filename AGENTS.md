@@ -25,6 +25,8 @@ question answered in two places that drifted apart.
 3. **Delete; don't wrap.** Remove superseded code paths, compatibility
    readers, aliases, unused arguments, and wrapper chains in the same change
    that supersedes them. Old builds that no longer run do not need a reader.
+   A fix removes the code it replaces, and the state that allowed the failure,
+   before it adds another recovery path.
 4. **Split by responsibility.** When a function grows past a few hundred lines,
    give each responsibility its own module with one entry point, and give a
    repeated shape one helper.
@@ -33,14 +35,6 @@ question answered in two places that drifted apart.
 6. **Stay in scope.** Change only what the task needs. Leave unrelated
    rewording, refactors, renamed helpers, and formatting changes in untouched
    code for their own change, and keep existing flag and field names.
-
-## Current pause: new features
-
-No new features anywhere in Homeboy until the deletion wave
-([#21059](https://github.com/Extra-Chill/homeboy/issues/21059)) lands. Fixes,
-refactors, deletions, tests, and performance work continue. A fix should remove
-the code it replaces, and the state that allowed the failure, before it adds
-another recovery path. File feature ideas as issues. Remove this section when #21059 closes.
 
 ## Proving a change
 

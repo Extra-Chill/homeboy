@@ -1687,8 +1687,13 @@ fn gate_wall_clock_timeout_stop_reason(
 ) -> Option<String> {
     let timeout = super::cook_recovery::promotion_timeout(promotion)?;
     let next = super::cook_recovery::timeout_recovery_command(cook_id, promotion, &timeout);
+    let gates = super::cook_gate_setup::timed_out_gate_ids(promotion)
+        .iter()
+        .map(|id| format!("`{id}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
     Some(format!(
-        "stop: gate infrastructure timeout; {} Candidate preserved and unverified. Next: `{next}`",
+        "stop: gate infrastructure timeout; gate {gates} timed out. {} Candidate preserved and unverified. Next: `{next}`",
         timeout.diagnosis()
     ))
 }

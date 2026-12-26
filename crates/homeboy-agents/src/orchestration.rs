@@ -4836,7 +4836,13 @@ fn projected_cook_recovery(
         | crate::agent_task_service::CookRecoveryStep::Regate
         | crate::agent_task_service::CookRecoveryStep::RepairTarget
         | crate::agent_task_service::CookRecoveryStep::Reverify) => {
-            (None, step.next_action("homeboy", &plan.cook_id).command)
+            let command = (record.run_id == plan.run_id)
+                .then(|| {
+                    crate::agent_task_service::timed_out_regate_command(step, record, &plan.cook_id)
+                })
+                .flatten()
+                .unwrap_or_else(|| step.next_action("homeboy", &plan.cook_id).command);
+            (None, command)
         }
         step if step.is_none() => (
             None,
