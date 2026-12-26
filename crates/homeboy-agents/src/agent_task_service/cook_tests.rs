@@ -1344,6 +1344,13 @@ fn finalizing_cook_applies_intentional_no_change_policy() {
         homeboy_core::test_support::with_isolated_home(|_| {
             let (result, run_id, options) =
                 run_intentional_no_change_cook(input.0, input.1, input.2);
+            let stop_reason = result.value.stop_reason.clone();
+            assert!(
+                stop_reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("Retain the review evidence.")),
+                "{case}: {stop_reason:?}"
+            );
             assert_eq!(result.exit_code, expected.0, "{case}");
             assert_eq!(result.value.status.as_str(), expected.1, "{case}");
             assert_eq!(
@@ -1374,6 +1381,10 @@ fn finalizing_cook_applies_intentional_no_change_policy() {
                 (replay.exit_code, replay.value.status.as_str()),
                 (expected.0, expected.1),
                 "{case}: restart"
+            );
+            assert_eq!(
+                replay.value.stop_reason, stop_reason,
+                "{case}: a restart keeps the recorded reason"
             );
         });
     }

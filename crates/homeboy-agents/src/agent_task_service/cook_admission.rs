@@ -303,7 +303,8 @@ pub fn runner_reported_success(record: &agent_task_lifecycle::AgentTaskRunRecord
             .is_some_and(|terminal| terminal.result_exit_succeeded())
 }
 
-pub(crate) fn intentional_no_change_from_aggregate(
+/// The no-change verdict the agent declared and Homeboy verified.
+pub fn intentional_no_change_from_aggregate(
     aggregate: &crate::agent_task_scheduler::AgentTaskAggregate,
 ) -> Option<AgentTaskIntentionalNoChange> {
     let outcome = aggregate.selected_outcome().or_else(|| {

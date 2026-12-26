@@ -2898,11 +2898,8 @@ fn decide_cook_attempt(
         && persisted_promotion_for_attempt_in_store(lifecycle_store, &run_id)?
             .is_some_and(|promotion| promotion.applied_with_passing_verdict())
         && !matches!(review_form_from_aggregate(&aggregate), Ok(Some(form)) if form.validate(crate::agent_task_review_dossier::PrTitlePolicy::from_plan(&options.identity.initial_plan)).is_ok());
-    let recorded_status = record
-        .cook_delivery()
-        .outcome()
-        .cloned()
-        .and_then(|outcome| outcome.status);
+    let recorded_outcome = record.cook_delivery().outcome().cloned();
+    let recorded_status = recorded_outcome.as_ref().and_then(|outcome| outcome.status);
     if let Some(status @ (CookStatus::IntentionalNoChange | CookStatus::NoCandidate)) =
         recorded_status
     {
@@ -2924,15 +2921,17 @@ fn decide_cook_attempt(
         });
         let is_refusal = status == CookStatus::NoCandidate;
         let mut report = stores.report(CookReportInput {
-                cook_id,
-                status,
-                disposition: CookDisposition::Terminal,
-                attempts,
-                finalization: None,
-                stop_reason: Some("Cook restored its exact verified intentional no-change terminal result from durable state".to_string()),
-                exit_code: i32::from(is_refusal),
-                invocation_latest_run_id: Some(&run_id),
-            });
+            cook_id,
+            status,
+            disposition: CookDisposition::Terminal,
+            attempts,
+            finalization: None,
+            // The restored result is recorded again, so it keeps the reason
+            // the Cook stopped for.
+            stop_reason: recorded_outcome.and_then(|outcome| outcome.stop_reason),
+            exit_code: i32::from(is_refusal),
+            invocation_latest_run_id: Some(&run_id),
+        });
         report.value.intentional_no_change = Some(AgentTaskCookIntentionalNoChangeReport {
             declaration,
             review_form,
@@ -3118,42 +3117,39 @@ fn decide_cook_attempt(
             promotion: None,
             feedback: None,
         });
+        let outcome = if declaration.verdict == AgentTaskIntentionalNoChangeVerdict::Blocked {
+            "provider returned a verified blocked verdict; promotion and publication were skipped"
+                .to_string()
+        } else if requires_candidate {
+            format!(
+                "provider completed a verified {} review, but task policy requires a substantive candidate patch",
+                declaration.verdict
+            )
+        } else {
+            format!(
+                "provider completed a verified {} evidence-only review without a candidate patch; promotion and publication were skipped",
+                declaration.verdict
+            )
+        };
+        let next_action = if declaration.next_action.is_empty() {
+            String::new()
+        } else {
+            format!("; next action: {}", declaration.next_action)
+        };
         let mut report = stores.report(CookReportInput {
-                    cook_id,
-                    status: if requires_candidate {
-                        CookStatus::NoCandidate
-                    } else {
-                        CookStatus::IntentionalNoChange
-                    },
-                    disposition: CookDisposition::Terminal,
-                    attempts,
-                    finalization: None,
-                    stop_reason: Some(
-                        if declaration.verdict == AgentTaskIntentionalNoChangeVerdict::Blocked {
-                            format!(
-                        "provider returned a verified blocked verdict; promotion and publication were skipped{}",
-                        declaration
-                            .next_action
-                            .is_empty()
-                            .then(String::new)
-                            .unwrap_or_else(|| format!("; next action: {}", declaration.next_action))
-                    )
-                        } else if requires_candidate {
-                            format!(
-                        "provider completed a verified {} review, but task policy requires a substantive candidate patch",
-                        declaration.verdict
-                    )
-                        } else {
-                            format!(
-                        "provider completed a verified {} evidence-only review without a candidate patch; promotion and publication were skipped",
-                        declaration.verdict
-                    )
-                        },
-                    ),
-                    exit_code: i32::from(requires_candidate),
-                    invocation_latest_run_id: Some(&run_id),
-                },
-            );
+            cook_id,
+            status: if requires_candidate {
+                CookStatus::NoCandidate
+            } else {
+                CookStatus::IntentionalNoChange
+            },
+            disposition: CookDisposition::Terminal,
+            attempts,
+            finalization: None,
+            stop_reason: Some(format!("{outcome}{next_action}")),
+            exit_code: i32::from(requires_candidate),
+            invocation_latest_run_id: Some(&run_id),
+        });
         report.value.intentional_no_change = Some(AgentTaskCookIntentionalNoChangeReport {
             declaration,
             review_form,
