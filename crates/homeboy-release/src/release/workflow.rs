@@ -1166,7 +1166,7 @@ fn release_summary_for_skipped_plan() -> Vec<String> {
     ]
 }
 
-fn release_summary_from_run(run: &ReleaseRun) -> Vec<String> {
+pub(super) fn release_summary_from_run(run: &ReleaseRun) -> Vec<String> {
     let mut summary = Vec::new();
 
     if matches!(run.result.status, ReleaseStepStatus::Success) {
@@ -1175,6 +1175,9 @@ fn release_summary_from_run(run: &ReleaseRun) -> Vec<String> {
         }
     }
 
+    if let Some(line) = working_tree_refusal_line(run) {
+        summary.push(line);
+    }
     summary.push(git_commit_summary_line(run));
     summary.push(git_tag_summary_line(run));
     summary.push(github_release_summary_line(run));
@@ -1196,6 +1199,18 @@ fn release_summary_from_run(run: &ReleaseRun) -> Vec<String> {
         }));
     }
     summary
+}
+
+/// The working-tree refusal names the files in the way, so the summary shows it.
+fn working_tree_refusal_line(run: &ReleaseRun) -> Option<String> {
+    run.result
+        .steps
+        .iter()
+        .find(|step| {
+            step.step_type == "preflight.working_tree"
+                && matches!(step.status, ReleaseStepStatus::Failed)
+        })
+        .and_then(|step| step.error.clone())
 }
 
 fn release_created_line(run: &ReleaseRun) -> Option<String> {
