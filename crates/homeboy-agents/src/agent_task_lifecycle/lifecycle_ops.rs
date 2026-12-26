@@ -3518,6 +3518,31 @@ pub fn record_cook_terminal_result_with_reason_in_store(
     exit_code: i32,
     stop_reason: Option<&str>,
 ) -> Result<AgentTaskRunRecord> {
+    record_cook_terminal_with_declaration_in_store(
+        lifecycle_store,
+        run_id,
+        status,
+        exit_code,
+        stop_reason,
+        None,
+    )
+}
+
+pub(crate) fn record_cook_terminal_with_declaration_in_store(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    run_id: &str,
+    status: CookStatus,
+    exit_code: i32,
+    stop_reason: Option<&str>,
+    declaration: Option<&crate::agent_task_cook_loop::AgentTaskIntentionalNoChange>,
+) -> Result<AgentTaskRunRecord> {
+    let agent_blocked_next_action = declaration
+        .filter(|declaration| {
+            status == CookStatus::NoCandidate
+                && declaration.verdict
+                    == crate::agent_task_cook_loop::AgentTaskIntentionalNoChangeVerdict::Blocked
+        })
+        .map(|declaration| homeboy_core::redaction::redact_string(&declaration.next_action));
     let run_id = sanitize_run_id(run_id);
     let record = lifecycle_store.with_store_lock(|| {
         let mut outcome = RunExecutionState::Unknown;
@@ -3534,6 +3559,7 @@ pub fn record_cook_terminal_result_with_reason_in_store(
                     status: Some(status),
                     exit_code: Some(exit_code),
                     stop_reason: stop_reason.map(homeboy_core::redaction::redact_string),
+                    agent_blocked_next_action: agent_blocked_next_action.clone(),
                 },
             ));
             // A controller error after a completed provider is a Cook failure,

@@ -1346,11 +1346,18 @@ fn finalizing_cook_applies_intentional_no_change_policy() {
                 run_intentional_no_change_cook(input.0, input.1, input.2);
             assert_eq!(result.exit_code, expected.0, "{case}");
             assert_eq!(result.value.status.as_str(), expected.1, "{case}");
-            assert_eq!(
-                agent_task_lifecycle::exact_record(&run_id).unwrap().state(),
-                expected.2,
-                "{case}: durable terminal state"
-            );
+            let record = agent_task_lifecycle::exact_record(&run_id).unwrap();
+            assert_eq!(record.state(), expected.2, "{case}: durable terminal state");
+            if input.1 == "blocked" {
+                assert_eq!(
+                    serde_json::to_value(record.terminal_outcome()).unwrap(),
+                    serde_json::json!({"kind": "agent_declined"})
+                );
+                assert_eq!(
+                    record.agent_blocked_next_action(),
+                    Some("Retain the review evidence.")
+                );
+            }
             if expected.0 == 0 {
                 let evidence = result.value.intentional_no_change.expect(case);
                 assert_eq!(
@@ -10218,6 +10225,11 @@ fn terminal_report_classifies_real_incomplete_and_abnormal_provider_aggregates()
                     Some("no_candidate")
                 );
                 assert_eq!(report.value.stop_reason, reason);
+                let record = agent_task_lifecycle::exact_record(&run_id).unwrap();
+                assert_eq!(
+                    serde_json::to_value(record.terminal_outcome()).unwrap(),
+                    serde_json::json!({"kind": "infrastructure", "error_code": "terminal_without_delivery"})
+                );
             }
         });
     }
@@ -21866,6 +21878,7 @@ fn gated_policy_failure_candidate_publishes_instead_of_retrying() {
                     status: Some(CookStatus::PolicyFailure),
                     exit_code: Some(1),
                     stop_reason: None,
+                    agent_blocked_next_action: None,
                 },
             ));
             record.controller_record_for_test().failure = Some(crate::agent_task_lifecycle::CookControllerFailure::new(serde_json::json!({

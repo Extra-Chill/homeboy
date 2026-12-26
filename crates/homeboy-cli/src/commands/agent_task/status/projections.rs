@@ -358,6 +358,9 @@ pub(super) fn compact_control_plane_status(value: Value) -> Value {
         "current_phase": bounded_control_plane_value(value.get("current_phase").unwrap_or(&Value::Null)),
         "recoverable": value.get("recoverable"),
     });
+    if let Some(next_action) = value.get("agent_blocked_next_action") {
+        compact["agent_blocked_next_action"] = bounded_control_plane_value(next_action);
+    }
     if let Some(stall) = value.get("continuation_stall") {
         compact["continuation_stall"] = bounded_control_plane_value(stall);
     }

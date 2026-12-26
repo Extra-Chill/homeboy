@@ -729,12 +729,16 @@ pub(super) fn finish_cook_terminal_with_report(
         exit_code,
         report.disposition,
     );
-    let persistence = agent_task_lifecycle::record_cook_terminal_result_with_reason_in_store(
+    let persistence = agent_task_lifecycle::record_cook_terminal_with_declaration_in_store(
         lifecycle,
         report.latest_run_id.as_deref().unwrap_or(cook_id),
         report.status,
         exit_code,
         report.stop_reason.as_deref(),
+        report
+            .intentional_no_change
+            .as_ref()
+            .map(|report| &report.declaration),
     );
     // A terminal report is already available; a failed observation write
     // must not discard the only notification of that outcome.

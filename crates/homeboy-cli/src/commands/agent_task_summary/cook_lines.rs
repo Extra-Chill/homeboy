@@ -65,16 +65,20 @@ fn row(id: &str, payload: &Value) -> String {
         })
         .or_else(|| payload.pointer("/publication/id").and_then(Value::as_str))
         .filter(|url| url.starts_with("https://") || url.starts_with("http://"));
-    format!(
-        "{id} {} {} {location} {} {}",
-        payload["state"].as_str().unwrap_or("unknown"),
-        payload["phase"]
-            .as_str()
-            .or_else(|| payload["state"].as_str())
-            .unwrap_or("-"),
-        duration(payload["elapsed_seconds"].as_u64()),
-        pr.unwrap_or("-"),
-    )
+    let blocked = payload["agent_blocked_next_action"].as_str();
+    let status = if blocked.is_some() {
+        "blocked by agent".to_string()
+    } else {
+        let state = payload["state"].as_str();
+        let phase = payload["phase"].as_str().or(state).unwrap_or("-");
+        format!("{} {phase}", state.unwrap_or("unknown"))
+    };
+    let elapsed = duration(payload["elapsed_seconds"].as_u64());
+    let mut line = format!("{id} {status} {location} {elapsed} {}", pr.unwrap_or("-"));
+    if let Some(action) = blocked.map(plain).filter(|action| !action.is_empty()) {
+        line.push_str(&format!("; next action: {action}"));
+    }
+    line
 }
 
 fn duration(seconds: Option<u64>) -> String {

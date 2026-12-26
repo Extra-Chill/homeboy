@@ -772,9 +772,18 @@ impl HistoryReader {
         let state = projected.state();
         // A Cook mission record can stay non-terminal while its projected attempt
         // is terminal, so the projection answers when the record does not.
-        let terminal = record
-            .terminal_outcome()
-            .or_else(|| projected.terminal_outcome());
+        let terminal = record.terminal_outcome();
+        let terminal = match terminal {
+            // The detached root records the settled execution state, but
+            // only its indexed attempt carries the verified declaration.
+            Some(CookTerminalOutcome::Infrastructure { .. })
+                if projected.agent_blocked_next_action().is_some() =>
+            {
+                projected.terminal_outcome()
+            }
+            Some(_) => terminal,
+            None => projected.terminal_outcome(),
+        };
         let outcome = terminal
             .as_ref()
             .and_then(|outcome| serde_json::to_value(outcome).ok())
@@ -819,13 +828,25 @@ impl HistoryReader {
                     .and_then(|candidate| Some(candidate.candidate.as_ref()?.candidate_sha.clone()))
                     .or_else(|| delivery.publication.as_ref()?.pushed_sha.clone())
             });
-        let summary = match (&terminal, &failure_message, &pr_url) {
-            (Some(CookTerminalOutcome::GateRefused { gate }), message, _) => match message {
+        let summary = match (
+            &terminal,
+            &failure_message,
+            &pr_url,
+            projected.agent_blocked_next_action(),
+        ) {
+            (Some(CookTerminalOutcome::AgentDeclined), _, _, Some(next_action)) => {
+                if next_action.trim().is_empty() {
+                    "blocked by agent".to_string()
+                } else {
+                    format!("blocked by agent; next action: {next_action}")
+                }
+            }
+            (Some(CookTerminalOutcome::GateRefused { gate }), message, _, _) => match message {
                 Some(message) => format!("{gate} refused: {message}"),
                 None => format!("{gate} refused"),
             },
-            (_, Some(message), _) => message.clone(),
-            (_, None, Some(pr)) => format!("{outcome}: {pr}"),
+            (_, Some(message), _, _) => message.clone(),
+            (_, None, Some(pr), _) => format!("{outcome}: {pr}"),
             _ => outcome.clone(),
         };
         let cook_id = cook_id(&record).to_owned();

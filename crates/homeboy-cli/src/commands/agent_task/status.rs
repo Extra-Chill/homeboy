@@ -387,6 +387,9 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
             attach_timeline_phase(&mut value, &record);
         } else {
             value["terminal_outcome"] = json!(outcome.terminal_outcome());
+            if let Some(next_action) = outcome.agent_blocked_next_action() {
+                value["agent_blocked_next_action"] = json!(next_action);
+            }
             if let Some(revision) =
                 agent_task_service::recorded_finalization_receipt(outcome.cook_delivery())
                     .and_then(|receipt| agent_task_service::publication_receipt(receipt).revision)
