@@ -3055,9 +3055,15 @@ fn run_cleanup_category(
                                 .map(|days| days.saturating_mul(86_400)),
                         },
                         args.cursor.as_deref(),
-                        // Stop walking past retained leases while there is still
-                        // time to report, rather than being killed at the wall.
-                        runtime_tmp_scan_deadline(deadline),
+                        if storage_maintenance::categories_run_in_process() {
+                            // There is no category supervisor to reserve reporting time for.
+                            deadline.map(|end| {
+                                Instant::now()
+                                    + end.duration_since(SystemTime::now()).unwrap_or_default()
+                            })
+                        } else {
+                            runtime_tmp_scan_deadline(deadline)
+                        },
                     )?;
                     // Trees inside retained workspaces are not candidates of their
                     // own here, but the capacity they free is part of the total.

@@ -100,6 +100,9 @@ where
         spawn_local_child_reservation_reconciler(job_store.clone(), service_manager.is_some(), stop)
     });
     helpers.spawn("completion-notifier", spawn_completion_notifier);
+    if production {
+        helpers.spawn("storage-maintenance", storage_maintenance::spawn);
+    }
     helpers.spawn("orchestration-reconciler", |stop| {
         spawn_orchestration_reconciler(job_store.clone(), stop)
     });

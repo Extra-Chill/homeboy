@@ -1236,20 +1236,52 @@ pub fn cleanup(
     let index_path = index_path()?;
     let observation = ObservationStore::open_initialized()?;
     let mut recovery = RecoveryRetention::configured()?;
-    let dependency_trees =
-        dependency_trees::reclaim(&index_path, &observation, &mut recovery, options, deadline)?;
-    let mut output = cleanup_at_index(
-        &index_path,
-        &observation,
-        &recovery,
-        options,
-        cursor,
-        deadline,
-    )?;
-    output.dependency_trees = dependency_trees;
-    Ok(output)
+    with_cleanup_lock(&index_path, options.apply, deadline, || {
+        let pressure = dependency_trees::prepare(&index_path, &mut recovery)?;
+        let saved = (cursor.is_none() && options.apply)
+            .then(|| read_walk_position(&index_path))
+            .flatten();
+        let this_cursor = cursor.or(saved.as_deref());
+        let tree_cursor = this_cursor.and_then(|value| value.strip_prefix(TREE_CURSOR_PREFIX));
+        let mut output = cleanup_walk(
+            &index_path,
+            &observation,
+            &recovery,
+            options,
+            cursor,
+            deadline,
+        )?;
+        if output.has_more {
+            output.dependency_trees.recovery_window = pressure;
+        } else {
+            let (report, continuation) = dependency_trees::reclaim(
+                &index_path,
+                &observation,
+                &recovery,
+                options,
+                deadline,
+                pressure,
+                tree_cursor,
+            )?;
+            output.dependency_trees = report;
+            if let Some(continuation) = continuation {
+                let next = format!("{TREE_CURSOR_PREFIX}{continuation}");
+                output.has_more = true;
+                output.next_command = Some(cleanup_page_command(options, Some(&next)));
+                output.next_cursor = Some(next);
+            }
+            if options.apply && cursor.is_none() {
+                unless_full(
+                    &index_path,
+                    write_walk_position(&index_path, output.next_cursor.as_deref()),
+                )?;
+            }
+        }
+        Ok(output)
+    })
 }
 
+#[cfg(test)]
 fn cleanup_at_index(
     index_path: &Path,
     observation: &ObservationStore,
@@ -1258,12 +1290,46 @@ fn cleanup_at_index(
     cursor: Option<&str>,
     deadline: Option<Instant>,
 ) -> Result<ControllerScratchCleanupOutput> {
-    with_index_lock(index_path, || {
-        cleanup_unlocked(index_path, observation, recovery, options, cursor, deadline)
+    with_cleanup_lock(index_path, options.apply, deadline, || {
+        cleanup_walk(index_path, observation, recovery, options, cursor, deadline)
     })
 }
 
-fn cleanup_unlocked(
+fn with_cleanup_lock<T>(
+    index_path: &Path,
+    apply: bool,
+    deadline: Option<Instant>,
+    operation: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    // Serialize destructive passes and their shared cursor, not allocations.
+    if apply {
+        let root = index_path.parent().expect("scratch index parent");
+        fs::create_dir_all(root)?;
+        // Lock the existing directory: no additional inode is needed at ENOSPC.
+        let file = File::open(root)?;
+        let _guard = if let Some(deadline) = deadline {
+            use fs4::fs_std::FileExt;
+            while !file.try_lock_exclusive()? {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(Error::internal_io(
+                        "another controller scratch cleanup is in progress".to_string(),
+                        Some(root.display().to_string()),
+                    ));
+                }
+                std::thread::sleep(remaining.min(std::time::Duration::from_millis(25)));
+            }
+            ControllerScratchIndexLock { file }
+        } else {
+            ControllerScratchIndexLock::lock(file)?
+        };
+        operation()
+    } else {
+        operation()
+    }
+}
+
+fn cleanup_walk(
     index_path: &Path,
     observation: &ObservationStore,
     recovery: &RecoveryRetention,
@@ -1279,19 +1345,31 @@ fn cleanup_unlocked(
             None,
         ));
     }
-    let mut index = read_index_at_unlocked(index_path)?;
-    if options.apply {
-        let registered = index.resources.len();
-        let now = chrono::Utc::now();
-        index
-            .resources
-            .retain(|resource| !resource_converged(resource, recovery, now));
-        // Persist before the walk, so a pass its supervisor reaps still shrinks
-        // the index.
-        if index.resources.len() != registered {
-            write_index_at_unlocked(index_path, &index)?;
-        }
-    }
+    let mut index = if options.apply {
+        with_index_lock(index_path, || {
+            let mut index = read_index_at_unlocked(index_path)?;
+            let now = chrono::Utc::now();
+            let mut changed = false;
+            index.resources.retain_mut(|resource| {
+                if resource_converged(resource, recovery, now) {
+                    changed = true;
+                    return false;
+                }
+                if matches!(Path::new(&resource.path).try_exists(), Ok(false)) {
+                    changed |= compact_missing_resource(resource);
+                } else if let Some(state) = &mut resource.dependency_trees {
+                    changed |= state.discard_finished_inspection(Path::new(&resource.path));
+                }
+                true
+            });
+            if changed {
+                unless_full(index_path, write_index_at_unlocked(index_path, &index))?;
+            }
+            Ok(index)
+        })?
+    } else {
+        read_index_at_unlocked(index_path)?
+    };
     // Cursorless apply resumes either phase; dry runs and explicit cursors
     // never alter the saved walk position.
     let resumes_walk = cursor.is_none() && options.apply;
@@ -1301,8 +1379,9 @@ fn cleanup_unlocked(
     let resumed_cursor = saved_position.clone();
     let cursor = cursor.or(resumed_cursor.as_deref());
     let recovery_cursor = cursor.and_then(|value| value.strip_prefix(RECOVERY_CURSOR_PREFIX));
+    let tree_phase = cursor.is_some_and(|value| value.starts_with(TREE_CURSOR_PREFIX));
     let lease_cursor = cursor
-        .filter(|_| recovery_cursor.is_none())
+        .filter(|_| recovery_cursor.is_none() && !tree_phase)
         .map(|cursor| {
             LeasePosition::parse(cursor).ok_or_else(|| {
                 Error::validation_invalid_argument(
@@ -1323,7 +1402,7 @@ fn cleanup_unlocked(
         .enumerate()
         .map(|(position, resource)| (LeasePosition::of(resource), position))
         .collect();
-    if recovery_cursor.is_some() {
+    if recovery_cursor.is_some() || tree_phase {
         ordered.clear();
     } else if let Some(resume) = &lease_cursor {
         ordered.retain(|(lease, _)| lease > resume);
@@ -1346,7 +1425,6 @@ fn cleanup_unlocked(
     let mut default_policy_eligible_bytes: u64 = 0;
     let now = chrono::Utc::now();
     let mut eligible = Vec::new();
-    let mut index_changed = false;
     // Leases whose bytes are already gone but whose Git registration is not.
     // Nothing else in this function can see them: the loop below skips a
     // missing path entirely, so a registration deleted behind Git stayed
@@ -1370,6 +1448,7 @@ fn cleanup_unlocked(
     });
     let mut sizing = ScratchSizing::new(walk_deadline);
     let mut last_checkpoint = Instant::now();
+    let mut workspace_uses = None;
     for (lease, position) in &ordered {
         let position = *position;
         if eligible.len() >= options.limit
@@ -1415,23 +1494,36 @@ fn cleanup_unlocked(
         let mut unrecorded_recovery = None;
         if retry_recovery && options.apply {
             let resource = &mut index.resources[position];
-            let evidence = recover_authoritative_workspace(resource, &recovery.artifact_root);
-            let recorded = &mut resource
-                .terminal_evidence
-                .get_or_insert_with(|| serde_json::json!({}))["workspace_recovery"];
-            // Persist recovery before any removal, under the cleanup index lock.
-            // A retry that ends the same way has nothing new to persist.
-            if *recorded != evidence {
-                *recorded = evidence;
-                match write_index_at_unlocked(index_path, &index) {
-                    Err(error) if error.is_storage_exhausted() => {
-                        unrecorded_recovery = Some(format!(
-                            "workspace recovery could not be recorded before removal: {}",
-                            error.message
-                        ));
-                    }
-                    result => result?,
+            // Recovery and terminal finalization write to the same artifact paths.
+            // Serialize those writes and commit the evidence before any deletion.
+            let recorded = with_index_lock(index_path, || {
+                let mut current = read_index_at_unlocked(index_path)?;
+                let Some(row) = current.resources.iter_mut().find(|row| *row == resource) else {
+                    return Ok(false);
+                };
+                let evidence = recover_authoritative_workspace(row, &recovery.artifact_root);
+                let recorded = &mut row
+                    .terminal_evidence
+                    .get_or_insert_with(|| serde_json::json!({}))["workspace_recovery"];
+                if *recorded != evidence {
+                    *recorded = evidence;
+                    resource
+                        .terminal_evidence
+                        .clone_from(&row.terminal_evidence);
+                    write_index_at_unlocked(index_path, &current)?;
                 }
+                Ok(true)
+            });
+            match recorded {
+                Ok(true) => {}
+                Ok(false) => unrecorded_recovery = Some(REMOVAL_RACE_REASON.to_string()),
+                Err(error) if error.is_storage_exhausted() => {
+                    unrecorded_recovery = Some(format!(
+                        "workspace recovery could not be recorded before removal: {}",
+                        error.message
+                    ));
+                }
+                Err(error) => return Err(error),
             }
         }
         let resource = &index.resources[position];
@@ -1455,6 +1547,12 @@ fn cleanup_unlocked(
                 recovery.released_min_age_for(resource),
             )?
         };
+        let reason = reason.or_else(|| {
+            workspace_uses
+                .get_or_insert_with(dependency_trees::WorkspaceUses::read)
+                .block_reason(resource)
+                .map(str::to_string)
+        });
         if let Some(reason) = reason {
             record_retained_size(
                 &mut retained_bytes_by_reason,
@@ -1495,9 +1593,9 @@ fn cleanup_unlocked(
             }
             continue;
         }
-        let (size_bytes, inodes) = recovery
-            .trees
-            .workspace_size(resource, sizing.measure_tree(&path));
+        let measured = sizing.measure_tree(&path);
+        let size_bytes = resource.size_bytes.or(measured.map(|(bytes, _)| bytes));
+        let inodes = measured.map(|(_, inodes)| inodes);
         // Would this candidate also be eligible under the DEFAULT policy (no
         // override)? The override only relaxes the retention time window, and
         // every other guard has already passed, so default-eligibility reduces
@@ -1548,9 +1646,10 @@ fn cleanup_unlocked(
             if prune_stranded_worktree_registration(registration) {
                 // Clearing the record stops re-reporting a registration that is
                 // gone and lets the row converge.
+                let original = resource.clone();
                 resource.git_worktree = None;
+                update_resource(index_path, &original, resource)?;
                 stale_registrations_pruned += 1;
-                index_changed = true;
             }
         }
     }
@@ -1568,6 +1667,8 @@ fn cleanup_unlocked(
     let mut has_more = uninspected_resource_count > 0;
     let mutation_candidate_count = candidate_count;
     let mutation_candidates = eligible;
+    let mut removed = Vec::new();
+    let mut removal_error = None;
     for (attempted, candidate) in mutation_candidates.iter().enumerate() {
         // Like the walk, always make progress: the first admitted candidate
         // is removed even when the budget is already spent.
@@ -1591,28 +1692,25 @@ fn cleanup_unlocked(
                 .iter()
                 .find(|resource| resource.lease_id == candidate.lease_id)
                 .map_or(recovery.released_min_age, |resource| {
-                    recovery.released_min_age_before_removal(resource)
+                    recovery.released_min_age_for(resource)
                 });
+            // Refresh the selected row before repeating the deletion proof.
+            let current = read_index_at_unlocked(index_path)?;
             let removal = remove_candidate_from_index(
-                &mut index,
+                &current,
                 observation,
                 candidate,
                 now,
                 options.retention_override_seconds,
                 released_min_age,
             );
-            let removal = match removal {
-                Ok(removal) => removal,
-                Err(error) => {
-                    if index_changed {
-                        unless_full(index_path, write_index_at_unlocked(index_path, &index))?;
-                    }
-                    return Err(error);
-                }
-            };
             match removal {
-                ScratchRemoval::Removed => {
-                    index_changed = true;
+                Err(error) => {
+                    removal_error = Some(error);
+                    break;
+                }
+                Ok(ScratchRemoval::Removed) => {
+                    removed.push(candidate);
                     applied_count += 1;
                     unknown_reclaimed_size_count += usize::from(candidate.size_bytes.is_none());
                     let bytes = candidate.size_bytes.unwrap_or(0);
@@ -1644,7 +1742,7 @@ fn cleanup_unlocked(
                         }));
                     }
                 }
-                ScratchRemoval::Skipped(reason) => {
+                Ok(ScratchRemoval::Skipped(reason)) => {
                     record_retained_size(
                         &mut retained_bytes_by_reason,
                         &mut retained_unknown_bytes_count_by_reason,
@@ -1672,9 +1770,13 @@ fn cleanup_unlocked(
             }
         }
     }
+    record_removals(index_path, &removed)?;
+    if let Some(error) = removal_error {
+        return Err(error);
+    }
     // Recovery evidence is a second resumable phase, inspected after lease
     // removal so a reclaimed lease no longer pins its run's recovery.
-    let recoveries = if has_more {
+    let recoveries = if has_more || tree_phase {
         Vec::new()
     } else if inspected_count > 0 && deadline.is_some_and(|end| Instant::now() >= end) {
         next_cursor = Some(RECOVERY_CURSOR_PREFIX.to_string());
@@ -1725,7 +1827,36 @@ fn cleanup_unlocked(
                 has_more = true;
                 break;
             }
-            fs::remove_dir_all(&candidate.path).map_err(|error| {
+            let path = Path::new(&candidate.path);
+            let directory = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            resume = directory;
+            // The listing used a snapshot. A newly registered lease or a run
+            // reopened since then must still pin its recovery evidence.
+            let current = read_index_at_unlocked(index_path)?;
+            let mut pinned = observation
+                .get_run(&candidate.run_id)?
+                .is_some_and(|run| matches!(run.status.as_str(), "queued" | "running"));
+            for row in &current.resources {
+                if paths::sanitize_path_segment(&row.run_id) == directory {
+                    pinned |= Path::new(&row.path).exists()
+                        || observation
+                            .get_run(&row.run_id)?
+                            .is_some_and(|run| matches!(run.status.as_str(), "queued" | "running"));
+                }
+            }
+            let still_expired = fs::symlink_metadata(path).is_ok_and(|metadata| {
+                metadata.is_dir()
+                    && metadata.modified().is_ok_and(|modified| {
+                        modified.elapsed().unwrap_or_default() >= recovery.min_age
+                    })
+            });
+            if pinned || !still_expired {
+                continue;
+            }
+            fs::remove_dir_all(path).map_err(|error| {
                 Error::internal_io(
                     error.to_string(),
                     Some(format!("remove {}", candidate.path)),
@@ -1736,16 +1867,9 @@ fn cleanup_unlocked(
             reclaimed_bytes += candidate.size_bytes.unwrap_or(0);
             reclaimed_inodes += candidate.inodes.unwrap_or(0);
             unknown_reclaimed_inode_count += usize::from(candidate.inodes.is_none());
-            resume = Path::new(&candidate.path)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or_default();
         }
     }
-    if index_changed {
-        unless_full(index_path, write_index_at_unlocked(index_path, &index))?;
-    }
-    if resumes_walk && saved_position != next_cursor {
+    if resumes_walk && !tree_phase && saved_position != next_cursor {
         unless_full(
             index_path,
             write_walk_position(index_path, next_cursor.as_deref()),
@@ -2369,21 +2493,23 @@ fn remove_candidate_at(
     now: chrono::DateTime<chrono::Utc>,
     retention_override_seconds: Option<i64>,
 ) -> Result<ScratchRemoval> {
-    let mut index = read_index_at_unlocked(index_path)?;
+    let index = read_index_at_unlocked(index_path)?;
     let removal = remove_candidate_from_index(
-        &mut index,
+        &index,
         observation,
         candidate,
         now,
         retention_override_seconds,
         std::time::Duration::ZERO,
     );
-    write_index_at_unlocked(index_path, &index)?;
+    if matches!(removal, Ok(ScratchRemoval::Removed)) {
+        record_removals(index_path, &[candidate])?;
+    }
     removal
 }
 
 fn remove_candidate_from_index(
-    index: &mut ControllerScratchIndex,
+    index: &ControllerScratchIndex,
     observation: &ObservationStore,
     candidate: &ControllerScratchCandidate,
     now: chrono::DateTime<chrono::Utc>,
@@ -2414,6 +2540,11 @@ fn remove_candidate_from_index(
     {
         return Ok(ScratchRemoval::Skipped(REMOVAL_RACE_REASON.to_string()));
     }
+    if let Some(reason) =
+        dependency_trees::WorkspaceUses::read().block_reason(&index.resources[position])
+    {
+        return Ok(ScratchRemoval::Skipped(reason.to_string()));
+    }
     // Git first. A registered worktree deleted behind Git leaves a live
     // registration in a shared repository that nothing reaps (#10568).
     if let Some(reason) = unregister_scratch_git_worktrees(&path) {
@@ -2429,12 +2560,81 @@ fn remove_candidate_from_index(
             )
         })?;
     }
-    // The row stays until `resource_converged` drops it. Its Git registration
-    // no longer exists, and leaving the record behind would keep re-reporting a
-    // stranded registration that has already converged.
-    index.resources[position].git_worktree = None;
-    prune_reclaimed_attempt_dirs(index, position);
     Ok(ScratchRemoval::Removed)
+}
+
+fn update_resource(
+    index_path: &Path,
+    original: &ControllerScratchResource,
+    replacement: &ControllerScratchResource,
+) -> Result<()> {
+    with_index_lock(index_path, || {
+        let mut index = read_index_at_unlocked(index_path)?;
+        if let Some(row) = index.resources.iter_mut().find(|row| *row == original) {
+            *row = replacement.clone();
+            unless_full(index_path, write_index_at_unlocked(index_path, &index))?;
+        }
+        Ok(())
+    })
+}
+
+fn record_removals(index_path: &Path, removed: &[&ControllerScratchCandidate]) -> Result<()> {
+    if removed.is_empty() {
+        return Ok(());
+    }
+    with_index_lock(index_path, || {
+        let mut index = read_index_at_unlocked(index_path)?;
+        for candidate in removed {
+            if let Some(position) = index
+                .resources
+                .iter()
+                .position(|row| row.lease_id == candidate.lease_id && row.path == candidate.path)
+            {
+                let row = &mut index.resources[position];
+                if matches!(Path::new(&row.path).try_exists(), Ok(false)) {
+                    row.git_worktree = None;
+                    compact_missing_resource(row);
+                    prune_reclaimed_attempt_dirs(&index, position);
+                }
+            }
+        }
+        unless_full(index_path, write_index_at_unlocked(index_path, &index))
+    })
+}
+
+fn compact_missing_resource(resource: &mut ControllerScratchResource) -> bool {
+    let mut changed = resource.dependency_trees.take().is_some();
+    // An unfinalized allocation may not have materialized yet. Keep its inputs.
+    if resource.finalized_at.is_none() {
+        return changed;
+    }
+    changed |= resource.size_bytes.take().is_some();
+    changed |= resource.base_sha.take().is_some();
+    changed |= resource.source_ref.take().is_some();
+    changed |= resource.interrupted_at.take().is_some();
+    changed |= resource.terminal_reason.take().is_some();
+    // Convergence still checks recorded recovery paths, including legacy paths
+    // outside the normal per-lease recovery directory.
+    if let Some(old) = resource.terminal_evidence.take() {
+        let mut evidence = serde_json::json!({});
+        if let Some(recovery) = old.get("workspace_recovery") {
+            for key in ["patch", "candidate_patch", "commits_patch", "bundle"] {
+                if let Some(path) = recovery[key]["path"].as_str() {
+                    evidence["workspace_recovery"][key]["path"] = path.into();
+                }
+            }
+            if let Some(path) = recovery["omitted_untracked"]["list"]["path"].as_str() {
+                evidence["workspace_recovery"]["omitted_untracked"]["list"]["path"] = path.into();
+            }
+        }
+        if evidence["workspace_recovery"].is_object() {
+            changed |= evidence != old;
+            resource.terminal_evidence = Some(evidence);
+        } else {
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Directory levels below `attempts/<run>` down to a lease:
@@ -3147,6 +3347,7 @@ use homeboy_engine_primitives::content_hash::{sha256_file as file_sha256, sha256
 
 const LEASE_CURSOR_PREFIX: &str = "controller-scratch:";
 const RECOVERY_CURSOR_PREFIX: &str = "controller-scratch-recovery:";
+const TREE_CURSOR_PREFIX: &str = "controller-scratch-trees:";
 
 /// A lease's place in the cleanup walk: oldest creation time first, with the
 /// path digest as a deterministic tie-breaker.
@@ -3188,7 +3389,9 @@ fn read_walk_position(index_path: &Path) -> Option<String> {
     fs::read_to_string(walk_position_path(index_path))
         .ok()
         .filter(|cursor| {
-            cursor.starts_with(RECOVERY_CURSOR_PREFIX) || LeasePosition::parse(cursor).is_some()
+            cursor.starts_with(RECOVERY_CURSOR_PREFIX)
+                || cursor.starts_with(TREE_CURSOR_PREFIX)
+                || LeasePosition::parse(cursor).is_some()
         })
 }
 
@@ -5379,10 +5582,10 @@ mod tests {
                 assert_eq!(workspace.exists(), !reclaimable);
                 let index = read_index_at(data_root.path());
                 let evidence = index.resources[0].terminal_evidence.as_ref().unwrap();
-                assert_eq!(evidence["preserved"], true);
                 let recovery = &evidence["workspace_recovery"];
                 if reclaimable {
-                    assert_eq!(recovery["state"], "recovered");
+                    assert!(evidence.get("preserved").is_none());
+                    assert!(recovery.get("state").is_none());
                     let patch = Path::new(recovery["patch"]["path"].as_str().unwrap());
                     let patch = fs::read_to_string(patch).unwrap();
                     assert!(patch.contains(if case == "stale_unpushed" {
@@ -5392,6 +5595,7 @@ mod tests {
                     }));
                     assert!(!patch.contains("generated"));
                 } else {
+                    assert_eq!(evidence["preserved"], true);
                     assert_eq!(
                         recovery["state"],
                         if case == "stale_submodule" {
@@ -5672,6 +5876,7 @@ mod tests {
 
     #[test]
     fn thousands_of_candidates_keep_default_output_bounded_and_apply_exactly_the_limit() {
+        let _home = homeboy_core::test_support::HomeGuard::new();
         let data_root = tempfile::tempdir().expect("data root");
         let (_observation_root, observation) = observation_store();
         let root = tempfile::tempdir().expect("root");
@@ -6439,6 +6644,8 @@ mod tests {
 
     #[test]
     fn scratch_cursor_advances_past_retained_rows_and_survives_apply_deletions() {
+        // Whole-lease cleanup also reads live Cook ownership from the environment.
+        let _home = homeboy_core::test_support::HomeGuard::new();
         let data_root = tempfile::tempdir().expect("data root");
         let (_observation_root, observation) = observation_store();
         let root = tempfile::tempdir().expect("root");

@@ -87,10 +87,16 @@ pub(crate) fn register_storage_maintenance() {
 struct PerAttemptStorageMaintenance;
 
 impl StorageMaintenanceProvider for PerAttemptStorageMaintenance {
-    fn reclaim(&self, deadline: Instant) -> homeboy::core::Result<()> {
-        let failures = reclaim_per_attempt_storage(deadline)?;
-        if failures.is_empty() {
-            return Ok(());
+    fn reclaim(&self, deadline: Instant) -> homeboy::core::Result<bool> {
+        let (failures, backlog) = reclaim_per_attempt_storage(deadline)?;
+        if failures.is_empty() || backlog {
+            if !failures.is_empty() {
+                eprintln!(
+                    "homeboy daemon: per-attempt storage maintenance: {}",
+                    failures.join("; ")
+                );
+            }
+            return Ok(backlog);
         }
         Err(homeboy::core::Error::internal_unexpected(format!(
             "per-attempt storage maintenance: {}",
@@ -107,11 +113,12 @@ impl StorageMaintenanceProvider for PerAttemptStorageMaintenance {
 /// previous pass persisted for it. A category that fails is reported and the
 /// pass moves on to the next one; the returned lines name each failure for the
 /// observed daemon pass.
-fn reclaim_per_attempt_storage(deadline: Instant) -> homeboy::core::Result<Vec<String>> {
+fn reclaim_per_attempt_storage(deadline: Instant) -> homeboy::core::Result<(Vec<String>, bool)> {
     let pass_deadline = SystemTime::now()
         .checked_add(deadline.saturating_duration_since(Instant::now()))
         .unwrap_or_else(SystemTime::now);
     let mut failures = Vec::new();
+    let mut backlog = false;
     // The pass lease admits one pass at a time and holds the cursors; it is
     // released when this function returns, which the deadline bounds.
     let mut retention =
@@ -124,7 +131,7 @@ fn reclaim_per_attempt_storage(deadline: Instant) -> homeboy::core::Result<Vec<S
                 )
             }) {
             Ok(Some(pass)) => Some(pass),
-            Ok(None) => return Ok(failures),
+            Ok(None) => return Ok((failures, false)),
             // Reclaiming is most urgent exactly when the store cannot be written;
             // the pass runs without resume cursors and reports why.
             Err(error) => {
@@ -141,6 +148,10 @@ fn reclaim_per_attempt_storage(deadline: Instant) -> homeboy::core::Result<Vec<S
     let _in_process = InProcessCategories::enter();
     let mut categories: Vec<CleanupInventoryCategory> = Vec::new();
     for (index, category) in DAEMON_MAINTENANCE_CATEGORIES.into_iter().enumerate() {
+        if Instant::now() >= deadline {
+            backlog = true;
+            break;
+        }
         let name = cleanup_category_metadata(category).category;
         let remote = category == CleanupCategoryArg::RemoteLabWorkspaces;
         // Scratch checkpoints into its own index under the deletion lock.
@@ -186,6 +197,7 @@ fn reclaim_per_attempt_storage(deadline: Instant) -> homeboy::core::Result<Vec<S
         let first = categories.len();
         run_cleanup_category(&sweep, category, &mut budget, &mut categories);
         let rows = &categories[first..];
+        backlog |= rows.iter().any(is_bounded_continuation);
         for row in rows {
             if let Some(failure) = row
                 .failure
@@ -225,7 +237,7 @@ fn reclaim_per_attempt_storage(deadline: Instant) -> homeboy::core::Result<Vec<S
             failures.push(format!("persist resume cursors: {}", error.message));
         }
     }
-    Ok(failures)
+    Ok((failures, backlog))
 }
 
 #[cfg(test)]

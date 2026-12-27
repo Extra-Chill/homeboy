@@ -13,7 +13,7 @@
 //! When the scratch volume is below its configured reserve, the same proof
 //! shortens the recovery window of released workspaces with no trees left.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -28,9 +28,8 @@ use homeboy_core::Result;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    cleanup_lifecycle_block_reason, git_safety_path, read_index_at_unlocked, unless_full,
-    with_index_lock, write_index_at_unlocked, ControllerScratchCleanupOptions,
-    ControllerScratchResource, RecoveryRetention,
+    cleanup_lifecycle_block_reason, git_safety_path, read_index_at_unlocked, update_resource,
+    ControllerScratchCleanupOptions, ControllerScratchResource, LeasePosition, RecoveryRetention,
 };
 use crate::agent_task_lifecycle::{live_cook_use, AgentTaskLifecycleStore, LiveCookUse};
 use crate::agent_task_process_sweep::ProcessTable;
@@ -53,6 +52,28 @@ pub struct DependencyTreeState {
     retry: Option<Retry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     inspection: Option<CheckoutTreeInspection>,
+}
+
+impl DependencyTreeState {
+    pub(super) fn discard_finished_inspection(&mut self, lease: &Path) -> bool {
+        if self.inspection.as_ref().is_some_and(|inspection| {
+            self.settled
+                || inspection.is_complete()
+                || [lease.to_path_buf(), lease.join("workspace")]
+                    .iter()
+                    .all(|checkout| {
+                        matches!(
+                            checkout.join(&inspection.relative_path).try_exists(),
+                            Ok(false)
+                        )
+                    })
+        }) {
+            self.inspection = None;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,33 +143,47 @@ pub struct ShortenedRecoveryWindow {
 pub(super) struct TreeOutcome {
     /// Leases the shortened recovery window applies to.
     shortened: HashSet<String>,
-    /// Bytes and inodes a dry run left in place, by lease.
-    pending: HashMap<String, (u64, u64)>,
 }
 
-impl TreeOutcome {
-    /// Size of a whole-workspace candidate without the trees a dry run already
-    /// reported, because an apply removes those first.
-    pub(super) fn workspace_size(
-        &self,
-        resource: &ControllerScratchResource,
-        measured: Option<(u64, u64)>,
-    ) -> (Option<u64>, Option<u64>) {
-        let Some((bytes, inodes)) = self.pending.get(&resource.lease_id) else {
-            return (
-                resource.size_bytes.or(measured.map(|(bytes, _)| bytes)),
-                measured.map(|(_, inodes)| inodes),
-            );
-        };
-        measured
-            .map(|(all_bytes, all_inodes)| {
-                (
-                    all_bytes.saturating_sub(*bytes),
-                    all_inodes.saturating_sub(*inodes),
-                )
-            })
-            .unzip()
+/// Pressure applies to workspaces already known to have no removable trees.
+/// Newly settled workspaces qualify on the next whole-lease pass.
+pub(super) fn prepare(
+    index_path: &Path,
+    recovery: &mut RecoveryRetention,
+) -> Result<Option<ShortenedRecoveryWindow>> {
+    let root = index_path.parent().unwrap_or(index_path);
+    let capacity = preflight_capacity(
+        root,
+        "controller scratch",
+        CapacityReserve::configured_for_path(root),
+    )
+    .status;
+    if !matches!(
+        capacity,
+        CapacityStatus::Warning | CapacityStatus::Exhausted
+    ) {
+        return Ok(None);
     }
+    recovery.trees.shortened = read_index_at_unlocked(index_path)?
+        .resources
+        .into_iter()
+        .filter(|row| row.lifecycle_state == "released" && Path::new(&row.path).exists())
+        .filter(|row| {
+            row.dependency_trees
+                .as_ref()
+                .is_some_and(|state| state.settled)
+                || !may_hold_checkout(Path::new(&row.path))
+        })
+        .map(|row| row.lease_id)
+        .collect();
+    Ok(Some(ShortenedRecoveryWindow {
+        capacity,
+        seconds: recovery
+            .released_min_age
+            .min(PRESSURE_RECOVERY_WINDOW)
+            .as_secs(),
+        workspace_count: recovery.trees.shortened.len(),
+    }))
 }
 
 impl RecoveryRetention {
@@ -160,31 +195,17 @@ impl RecoveryRetention {
             self.released_min_age
         }
     }
-
-    /// The same window at the deletion boundary: a workspace that came into use
-    /// since the pass began gets its full window back.
-    pub(super) fn released_min_age_before_removal(
-        &self,
-        resource: &ControllerScratchResource,
-    ) -> Duration {
-        if self.trees.shortened.contains(&resource.lease_id)
-            && WorkspaceUses::read().block_reason(resource).is_some()
-        {
-            return self.released_min_age;
-        }
-        self.released_min_age_for(resource)
-    }
 }
 
 /// Everything that can still be using a finished attempt's workspace. Evidence
 /// that cannot be read retains the workspace.
-struct WorkspaceUses {
+pub(super) struct WorkspaceUses {
     processes: ProcessTable,
     cooks: Result<(AgentTaskLifecycleStore, LiveCookUse)>,
 }
 
 impl WorkspaceUses {
-    fn read() -> Self {
+    pub(super) fn read() -> Self {
         Self {
             processes: ProcessTable::read(),
             cooks: AgentTaskLifecycleStore::from_environment().and_then(|store| {
@@ -194,7 +215,10 @@ impl WorkspaceUses {
         }
     }
 
-    fn block_reason(&self, resource: &ControllerScratchResource) -> Option<&'static str> {
+    pub(super) fn block_reason(
+        &self,
+        resource: &ControllerScratchResource,
+    ) -> Option<&'static str> {
         let Ok(lease) = Path::new(&resource.path).canonicalize() else {
             return Some("workspace path could not be resolved");
         };
@@ -229,151 +253,132 @@ enum Visit {
     Blocked(String),
 }
 
-/// Reclaim trees of finished attempts, then decide which released workspaces
-/// the volume's free capacity no longer affords a full recovery window.
+/// Reclaim trees only after the whole-lease walk has finished.
 /// Progress is recorded per workspace, so an interrupted pass keeps it.
 pub(super) fn reclaim(
     index_path: &Path,
     observation: &ObservationStore,
-    recovery: &mut RecoveryRetention,
+    recovery: &RecoveryRetention,
     options: ControllerScratchCleanupOptions,
     deadline: Option<Instant>,
-) -> Result<DependencyTreeReport> {
-    // Leave the lease walk its share of the pass.
-    let deadline = deadline.map(|end| {
-        let now = Instant::now();
-        now + end.saturating_duration_since(now) / 2
-    });
-    with_index_lock(index_path, || {
-        let mut index = read_index_at_unlocked(index_path)?;
-        let mut pass = Pass {
+    pressure: Option<ShortenedRecoveryWindow>,
+    cursor: Option<&str>,
+) -> Result<(DependencyTreeReport, Option<String>)> {
+    let index = read_index_at_unlocked(index_path)?;
+    let mut pass = Pass {
+        observation,
+        options,
+        deadline,
+        now: chrono::Utc::now(),
+        report: DependencyTreeReport {
+            complete: true,
+            recovery_window: pressure,
+            ..Default::default()
+        },
+    };
+    let resume = cursor.and_then(LeasePosition::parse);
+    let mut order: Vec<_> = index
+        .resources
+        .iter()
+        .filter(|resource| {
+            resource
+                .dependency_trees
+                .as_ref()
+                .is_none_or(|state| !state.settled)
+        })
+        .filter(|resource| may_hold_checkout(Path::new(&resource.path)))
+        .map(|resource| (LeasePosition::of(resource), resource))
+        .filter(|(position, _)| resume.as_ref().is_none_or(|resume| position > resume))
+        .collect();
+    order.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut uses = None;
+    let mut visited = 0;
+    let mut checkpoint = cursor.unwrap_or_default().to_string();
+    for (inspected, (position, resource)) in order.into_iter().enumerate() {
+        if visited >= options.limit || (inspected > 0 && pass.expired()) {
+            pass.report.complete = false;
+            return Ok((pass.report, Some(checkpoint)));
+        }
+        let previous = std::mem::replace(&mut checkpoint, position.cursor());
+        let lease = Path::new(&resource.path);
+        if fs::symlink_metadata(lease).is_err() {
+            continue;
+        }
+        let mut state = resource.dependency_trees.clone().unwrap_or_default();
+        if let Some(reason) = pass.lifecycle_block_reason(resource)? {
+            pass.retain(resource, None, &reason);
+            continue;
+        }
+        // A dry run leaves whole candidates on disk, and an apply can
+        // leave a candidate whose destructive-boundary proof changed.
+        if super::cleanup_block_reason_with_observation(
             observation,
-            options,
-            deadline,
-            now: chrono::Utc::now(),
-            report: DependencyTreeReport {
-                complete: true,
-                ..Default::default()
-            },
-            pending: HashMap::new(),
-        };
-        let mut order: Vec<usize> = (0..index.resources.len()).collect();
-        order.sort_by(|left, right| {
-            let key = |position: usize| {
-                let resource = &index.resources[position];
-                (&resource.created_at, &resource.path)
-            };
-            key(*left).cmp(&key(*right))
-        });
-        let mut uses = None;
-        let mut visited = 0;
-        // Released leases with no tree left that a later pass could remove.
-        let mut settled = Vec::new();
-        for position in order {
-            let resource = &index.resources[position];
-            let lease = Path::new(&resource.path);
-            if fs::symlink_metadata(lease).is_err() {
-                continue;
-            }
-            let mut state = resource.dependency_trees.clone().unwrap_or_default();
-            if state.settled || !may_hold_checkout(lease) {
-                settled.push(position);
-                continue;
-            }
-            if let Some(reason) = pass.lifecycle_block_reason(resource)? {
+            resource,
+            lease,
+            pass.now,
+            options.retention_override_seconds,
+            recovery.released_min_age_for(resource),
+        )?
+        .is_none()
+        {
+            continue;
+        }
+        if let Some(retry) = state.retry.as_ref().filter(|retry| {
+            retry.reason != LEGACY_AGE_RETRY_REASON && pass.now.timestamp() < retry.at
+        }) {
+            pass.retain(resource, None, &retry.reason);
+            continue;
+        }
+        if let Some(reason) = uses
+            .get_or_insert_with(WorkspaceUses::read)
+            .block_reason(resource)
+        {
+            pass.retain(resource, None, reason);
+            continue;
+        }
+        visited += 1;
+        state.retry = None;
+        let reclaimed_before = pass.report.reclaimed_inodes;
+        let visit = pass.visit(resource, &mut state);
+        let paused = match visit {
+            Ok(Visit::Done) => false,
+            Ok(Visit::Paused) => true,
+            Ok(Visit::Blocked(reason)) => {
                 pass.retain(resource, None, &reason);
-                continue;
+                false
             }
-            if let Some(retry) = state.retry.as_ref().filter(|retry| {
-                retry.reason != LEGACY_AGE_RETRY_REASON && pass.now.timestamp() < retry.at
-            }) {
-                pass.retain(resource, None, &retry.reason);
-                continue;
+            Err(error) => {
+                let reason = "dependency trees could not be inspected";
+                pass.retain(resource, None, &format!("{reason}: {error}"));
+                state.inspection = None;
+                state.retry = Some(pass.retry_later(reason));
+                false
             }
-            if let Some(reason) = uses
-                .get_or_insert_with(WorkspaceUses::read)
-                .block_reason(resource)
+        };
+        if options.apply {
+            if state.settled
+                && resource.lifecycle_state == "released"
+                && pass.report.recovery_window.is_some()
             {
-                pass.retain(resource, None, reason);
-                continue;
-            }
-            if visited >= options.limit || (visited > 0 && pass.expired()) {
                 pass.report.complete = false;
-                break;
             }
-            visited += 1;
-            state.retry = None;
-            let reclaimed_before = pass.report.reclaimed_inodes;
-            let visit = pass.visit(resource, &mut state);
-            let paused = match visit {
-                Ok(Visit::Done) => false,
-                Ok(Visit::Paused) => true,
-                Ok(Visit::Blocked(reason)) => {
-                    pass.retain(resource, None, &reason);
-                    false
-                }
-                Err(error) => {
-                    let reason = "dependency trees could not be inspected";
-                    pass.retain(resource, None, &format!("{reason}: {error}"));
-                    state.inspection = None;
-                    state.retry = Some(pass.retry_later(reason));
-                    false
-                }
-            };
-            if state.settled {
-                settled.push(position);
+            let mut updated = resource.clone();
+            if pass.report.reclaimed_inodes != reclaimed_before {
+                // A size recorded before the trees went no longer holds.
+                updated.size_bytes = None;
             }
-            if options.apply {
-                let resource = &mut index.resources[position];
-                if pass.report.reclaimed_inodes != reclaimed_before {
-                    // A size recorded before the trees went no longer holds.
-                    resource.size_bytes = None;
-                }
-                resource.dependency_trees = Some(state);
-                // Progress only: losing it costs the next pass a rescan.
-                unless_full(index_path, write_index_at_unlocked(index_path, &index))?;
-            }
-            if paused {
-                pass.report.complete = false;
-                break;
+            updated.dependency_trees = Some(state);
+            if updated != *resource {
+                update_resource(index_path, resource, &updated)?;
             }
         }
+        if paused {
+            pass.report.complete = false;
+            return Ok((pass.report, Some(previous)));
+        }
+    }
 
-        // Freed trees count: capacity is read only after they are gone.
-        let root = index_path.parent().unwrap_or(index_path);
-        let capacity = preflight_capacity(
-            root,
-            "controller scratch",
-            CapacityReserve::configured_for_path(root),
-        )
-        .status;
-        if matches!(
-            capacity,
-            CapacityStatus::Warning | CapacityStatus::Exhausted
-        ) {
-            recovery.trees.shortened = settled
-                .into_iter()
-                .map(|position| &index.resources[position])
-                .filter(|resource| resource.lifecycle_state == "released")
-                .filter(|resource| {
-                    uses.get_or_insert_with(WorkspaceUses::read)
-                        .block_reason(resource)
-                        .is_none()
-                })
-                .map(|resource| resource.lease_id.clone())
-                .collect();
-            pass.report.recovery_window = Some(ShortenedRecoveryWindow {
-                capacity,
-                seconds: recovery
-                    .released_min_age
-                    .min(PRESSURE_RECOVERY_WINDOW)
-                    .as_secs(),
-                workspace_count: recovery.trees.shortened.len(),
-            });
-        }
-        recovery.trees.pending = pass.pending;
-        Ok(pass.report)
-    })
+    Ok((pass.report, None))
 }
 
 /// A cheap check that spares Git a call for every lease without a checkout.
@@ -396,7 +401,6 @@ struct Pass<'a> {
     deadline: Option<Instant>,
     now: chrono::DateTime<chrono::Utc>,
     report: DependencyTreeReport,
-    pending: HashMap<String, (u64, u64)>,
 }
 
 impl Pass<'_> {
@@ -483,9 +487,6 @@ impl Pass<'_> {
                 rehydrate_command: tree.rehydrate_command.clone(),
             };
             if !self.options.apply {
-                let pending = self.pending.entry(resource.lease_id.clone()).or_default();
-                pending.0 += inspection.bytes;
-                pending.1 += inspection.inodes;
                 self.present(row);
                 continue;
             }

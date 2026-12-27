@@ -1979,8 +1979,6 @@ fn record_daemon_pass_health(
     Ok(())
 }
 
-const STORAGE_MAINTENANCE_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
-
 /// Leftovers from the JSON job store, orphan recovery, the old generation
 /// registry, and the retired `recover --drain` marker. Lease write temporaries
 /// are still used, so sweep only at startup under the owner lock, before this
@@ -2125,15 +2123,6 @@ fn orchestration_tick_loop(
         isolated_tick(|| {
             observed_daemon_pass("runner_health", || {
                 runner_health::with_provider(|provider| provider.observe())
-            });
-        });
-        // Finished attempts leave per-attempt paths behind; reclaiming them is
-        // bounded so one pass never delays the next tick's reconciliation.
-        maintenance_tick(|| {
-            observed_daemon_pass("storage", || {
-                storage_maintenance::with_provider(|provider| {
-                    provider.reclaim(Instant::now() + STORAGE_MAINTENANCE_BUDGET)
-                })
             });
         });
         if shutdown.recv_timeout(interval) != Err(mpsc::RecvTimeoutError::Timeout) {

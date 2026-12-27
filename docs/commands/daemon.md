@@ -58,6 +58,10 @@ the launching CLI opens. A launch truncates the file first once it has grown
 past 4 MiB; it is never rotated. When a launch fails, the startup error's
 `daemon_log` detail carries a bounded, redacted tail of what that launch wrote.
 
+Storage maintenance runs independently of the orchestration tick. It resumes
+bounded passes after a short pause while a cleanup backlog remains, and waits
+one minute between complete passes.
+
 The daemon also logs its own cost there:
 
 - Every five minutes, a `usage` line for that interval: CPU as a percentage of
@@ -66,7 +70,7 @@ The daemon also logs its own cost there:
   report is left out. On Linux the line ends with the same CPU split by thread
   group: `request_cpu_percent` (accepting and answering requests),
   `job_cpu_percent` (job supervisors and workers), `orchestration_cpu_percent`
-  (the orchestration tick and work intent delivery), and `other_cpu_percent`
+  (the orchestration tick, work intent delivery, and storage maintenance), and `other_cpu_percent`
   for the rest, including helper threads that a group's threads start.
 - A `slow request` line for a request that took more than one second, with ids
   replaced by `:id` and the query dropped. Job watches and artifact downloads

@@ -105,14 +105,15 @@ full window.
 - `dependency_trees` in the category output reports these trees, their bytes and
   inodes, and retention reasons apart from the whole-workspace counts. The
   category's byte and inode totals include both.
-- The pass gives this work at most half of its remaining time. `complete: false`
-  means that it stopped early; the next apply resumes. A finished workspace is
-  not scanned again.
+- The pass walks whole-lease candidates first, then inspects trees only in
+  retained workspaces. If the budget runs out, the next apply resumes from the
+  saved position. A settled workspace is not scanned again.
 
 When the scratch volume is below its free-byte or free-inode reserve
 (`retention.shared_store_reserve_bytes`, `retention.shared_store_reserve_inodes`),
 the recovery window of released workspaces shortens to one day, once they have no
-removable trees left. `dependency_trees.recovery_window` reports it. Only the
+removable trees left. The shortened window applies on the next whole-lease
+walk after tree reclamation settles the workspace. `dependency_trees.recovery_window` reports it. Only the
 window changes: run, owner, dirty/unpushed, and recovery-evidence checks still
 apply, and `--older-than-days` still takes precedence.
 
@@ -127,6 +128,8 @@ Each apply first drops index rows nothing needs any more: the lease is finalized
 and past its default retention window, and its directory, Git worktree
 registration, and recovery artifacts are all gone. This covers the whole index
 whatever the cursor or `--limit`, and `--older-than-days` does not affect it.
+Rows whose directories are gone lose tree progress and unused recovery details
+on the same pass; recorded recovery artifact paths still pin those rows.
 
 The cursor walks leases oldest first and names a place in creation order,
 so deleting earlier candidates or index rows does not shift the next page. Cursorless apply

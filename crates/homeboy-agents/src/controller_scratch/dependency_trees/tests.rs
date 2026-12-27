@@ -3,7 +3,7 @@
 use super::*;
 use crate::controller_scratch::{
     abandon_attempt_for_test, allocate_attempt_at, cleanup, index_path, release_attempt,
-    ControllerScratchCleanupOutput,
+    with_index_lock, write_index_at_unlocked, ControllerScratchCleanupOutput,
 };
 use homeboy_core::observation::disk_budget::test_seam::{
     override_disk_capacity_for_test, DiskCapacityFixtureGuard,
@@ -426,6 +426,59 @@ fn an_expired_deadline_still_progresses_and_the_next_pass_resumes() {
     assert!(!workspace.join("deps").exists());
     assert!(!workspace.join("packages/app/deps").exists());
     assert_work_is_kept(&workspace);
+    let index = read_index_at_unlocked(&index_path().unwrap()).unwrap();
+    assert!(index.resources[0]
+        .dependency_trees
+        .as_ref()
+        .unwrap()
+        .inspection
+        .is_none());
+}
+
+#[test]
+fn whole_removal_skips_tree_inspection_and_compacts_missing_rows() {
+    let fixture = fixture();
+    let workspace = fixture.finished_attempt("whole");
+    let missing = fixture.finished_attempt("already-gone");
+    let index_path = index_path().unwrap();
+    let mut index = read_index_at_unlocked(&index_path).unwrap();
+    for resource in &mut index.resources {
+        resource.ephemeral = true;
+        resource.terminal_evidence =
+            Some(serde_json::json!({"large_unused_record": "x".repeat(4096)}));
+        resource.dependency_trees = Some(
+            serde_json::from_value(serde_json::json!({
+                "inspection": {
+                    "relative_path": "deps",
+                    "pending": [workspace.join("deps/library/index.js")],
+                    "bytes": 0, "inodes": 0, "nested_checkout": false
+                }
+            }))
+            .unwrap(),
+        );
+    }
+    write_index_at_unlocked(&index_path, &index).unwrap();
+    fs::remove_dir_all(missing.parent().unwrap()).unwrap();
+    let output = cleanup(
+        ControllerScratchCleanupOptions {
+            apply: true,
+            limit: 20,
+            full: true,
+            retention_override_seconds: Some(0),
+        },
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(output.applied_count, 1);
+    assert_eq!(output.dependency_trees.candidate_count, 0);
+    assert!(!workspace.parent().unwrap().exists());
+    let index = read_index_at_unlocked(&index_path).unwrap();
+    assert_eq!(index.resources.len(), 2);
+    for resource in index.resources {
+        assert!(resource.dependency_trees.is_none());
+        assert!(resource.terminal_evidence.is_none());
+    }
 }
 
 /// Inodes alone shorten the window, and only the window.
@@ -464,9 +517,15 @@ fn low_inodes_shorten_the_window_and_keep_every_guard() {
     let active = low.finished_attempt(&run.id);
 
     let preview = run_cleanup(false);
-    assert_eq!(preview.candidate_count, 1);
+    assert_eq!(preview.candidate_count, 0);
     assert!(clean.join("deps").exists());
 
+    let trees = run_cleanup(true);
+    assert!(
+        !trees.dependency_trees.complete,
+        "newly settled leases need a pressure pass"
+    );
+    assert!(clean.join("source.txt").exists());
     let output = run_cleanup(true);
     let window = output.dependency_trees.recovery_window.expect("pressure");
     assert_eq!(window.capacity, CapacityStatus::Warning);
