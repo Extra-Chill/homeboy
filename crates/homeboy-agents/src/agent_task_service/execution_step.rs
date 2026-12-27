@@ -632,6 +632,25 @@ fn step_in_flight_receipt(run_id: &str, intent_id: &str, job_id: Option<&str>) -
 /// delivery. The step withdraws its queued or running runner work on SIGTERM.
 pub const RECOVERY_STEP_CANCEL_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// A terminal attempt can own another step without changing its run state.
+/// Include the admitted intent before its daemon job is bound, and gate
+/// claims held by foreground recovery before the gate process starts.
+pub(crate) fn recovery_uses_attempt(store: &AgentTaskLifecycleStore, run_id: &str) -> Result<bool> {
+    if !store
+        .observation_db_path()
+        .try_exists()
+        .map_err(|error| Error::internal_io(error.to_string(), None))?
+        || !store.record_exists_readonly(run_id)?
+    {
+        return Ok(false);
+    }
+    let record = store.read_record_bounded(run_id)?;
+    Ok(
+        open_recovery_step(store, &record)?.is_some_and(|step| !step.finished)
+            || recovery_gate_lease_held(store, run_id)?,
+    )
+}
+
 fn recovery_gate_lease_held(store: &AgentTaskLifecycleStore, run_id: &str) -> Result<bool> {
     for key in [
         super::cook_promotion::replacement_gate_operation_key(run_id),

@@ -102,12 +102,11 @@ fn effect_id(run: &str, operation: &str) -> EffectId {
 // Failed executions remain immutable. An explicit retry gets the next
 // deterministic attempt identity; readers continue to see the latest result.
 fn latest_effect(
-    store: &AgentTaskLifecycleStore,
+    db: &homeboy_core::observation::ObservationStore,
     run: &str,
     operation: &str,
     retry: bool,
 ) -> Result<EffectId> {
-    let db = store.open_observation_initialized()?;
     let base = effect_id(run, operation);
     let mut effect = base.clone();
     for attempt in 1u64.. {
@@ -154,9 +153,9 @@ pub fn claim_operation_with_intent_in_store(
     let run = sanitize_run_id(run);
     let record = store.read_record(&run)?;
     let run = RunId::new(run).map_err(|e| Error::internal_unexpected(e.to_string()))?;
-    let effect = latest_effect(store, run.as_str(), operation, true)?;
-    let lease = lease.clamp(Duration::from_millis(60), Duration::from_secs(60));
     let db = store.open_observation_initialized()?;
+    let effect = latest_effect(&db, run.as_str(), operation, true)?;
+    let lease = lease.clamp(Duration::from_millis(60), Duration::from_secs(60));
     let request = ControlPlaneActionRequest {
         schema: CONTROL_PLANE_ACTION_REQUEST_SCHEMA.into(),
         effect_id: effect.clone(),
@@ -299,9 +298,9 @@ pub fn complete_cook_operation_in_store(
     operation: &str,
     result: Value,
 ) -> Result<()> {
-    let effect = latest_effect(store, run, operation, false)?;
-    let status = store
-        .open_observation_initialized()?
+    let db = store.open_observation_initialized()?;
+    let effect = latest_effect(&db, run, operation, false)?;
+    let status = db
         .control_plane_effect_status(&effect)?
         .ok_or_else(|| Error::internal_unexpected("operation has no outbox effect"))?;
     terminalize(store, &effect, status.lease_fence, result, false)
@@ -319,9 +318,9 @@ pub fn operation_claim_in_store(
     run: &str,
     operation: &str,
 ) -> Result<Option<OperationClaim>> {
-    Ok(store
-        .open_observation_initialized()?
-        .control_plane_effect_status(&latest_effect(store, run, operation, false)?)?
+    let db = store.open_observation_readonly()?;
+    Ok(db
+        .control_plane_effect_status(&latest_effect(&db, run, operation, false)?)?
         .map(|status| {
             let state = match status.terminal.as_ref().map(|t| t.acknowledgement.outcome) {
                 Some(ControlPlaneActionOutcome::Failed) => ClaimState::Failed,
