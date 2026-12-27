@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.570.8] - 2026-12-27
+
+### Fixed
+- attribute attempt time to the phase that ran
+
 ## [0.570.7] - 2026-12-27
 
 ### Fixed
