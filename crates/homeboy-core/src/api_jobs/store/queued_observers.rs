@@ -42,8 +42,8 @@ pub const ATTACHED_EXEC_DEADLINE_MS: u64 = 16 * 60 * 1000;
 
 impl JobStore {
     pub(crate) fn attach_exec(&self, id: Uuid) -> Result<()> {
-        self.durable_transaction(|inner| {
-            if let Some(stored) = inner.jobs.get_mut(&id) {
+        self.durable_job_transaction(id, |stored| {
+            if !stored.job.status.is_terminal() {
                 stored.attached_exec_heartbeat_ms = Some(timestamp_ms());
             }
             Ok(())
@@ -92,14 +92,11 @@ impl JobStore {
     }
 
     pub(crate) fn observe_queued_job_at(&self, job_id: Uuid, now: u64) -> Result<Job> {
-        let job = self.get(job_id)?;
-        self.durable_transaction(|inner| {
-            if let Some(stored) = inner.jobs.get_mut(&job_id) {
-                if stored.attached_exec_heartbeat_ms.is_some() {
-                    stored.attached_exec_heartbeat_ms = Some(now);
-                }
+        let job = self.durable_job_transaction(job_id, |stored| {
+            if stored.attached_exec_heartbeat_ms.is_some() && !stored.job.status.is_terminal() {
+                stored.attached_exec_heartbeat_ms = Some(now);
             }
-            Ok(())
+            Ok(stored.job.clone())
         })?;
         let mut observers = self
             .queued_observers
@@ -197,7 +194,10 @@ impl JobStore {
             // child since the scan, and an admitted job is not reaped here.
             let still_waiting = {
                 let inner = self.inner.lock().expect("job store mutex poisoned");
-                inner.jobs.get(&job_id).is_some_and(Self::awaits_admission)
+                inner
+                    .jobs
+                    .get(&job_id)
+                    .is_some_and(|stored| Self::awaits_admission(stored))
             };
             if !still_waiting {
                 continue;

@@ -7,12 +7,11 @@
 //! changed, so appending an event to one job inserts one event row and leaves
 //! every other job row untouched.
 //!
-//! `JobStoreInner` stays the in-memory view. [`SqlSyncState`] remembers what
-//! this process last read or wrote (a content digest per job, the event
-//! sequences per job, a digest per submission) so a commit can diff the
-//! in-memory view against the database without re-reading it. A mutation of
-//! one job commits through [`commit_sql_job`], which diffs only that job;
-//! [`commit_sql_store`] diffs the whole view.
+//! `JobStoreInner` stays the in-memory view. [`SqlSyncState`] holds the
+//! records this process last read or wrote, by pointer. A record the view
+//! still shares with it is unchanged, so a commit neither reads nor serializes
+//! it. A mutation of one job commits through [`commit_sql_job`];
+//! [`commit_sql_store`] commits whatever the view changed.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -25,7 +24,9 @@ use super::persistence::{
     insert_tombstone, open_ledger, open_ledger_readonly, tombstone_error,
     JobStoreCompactionEvidence, ReplayTombstone, ReplayTombstoneKind,
 };
-use super::store::{ControllerJobSubmission, DurableJobStore, RemoteRunnerSubmission, StoredJob};
+use super::store::{
+    ControllerJobSubmission, DurableJobStore, RemoteRunnerSubmission, Shared, StoredJob,
+};
 use super::types::{DaemonScope, JobEvent};
 use crate::error::{Error, Result};
 
@@ -39,31 +40,61 @@ const CONTROLLER_KIND: &str = "controller";
 pub(super) struct SqlSyncState {
     pub(super) generation: Option<i64>,
     jobs: HashMap<Uuid, SyncedJob>,
-    submissions: HashMap<(&'static str, String), u64>,
-    compaction_digest: u64,
+    submission_keys: HashMap<String, Shared<RemoteRunnerSubmission>>,
+    controller_submissions: HashMap<String, Shared<ControllerJobSubmission>>,
+    compaction: Option<JobStoreCompactionEvidence>,
 }
 
 impl SqlSyncState {
     /// Baseline for an exact historical mutation; dropped again after commit.
-    pub(super) fn include_job(&mut self, stored: &mut StoredJob) -> Result<()> {
+    pub(super) fn include_job(&mut self, stored: &Shared<StoredJob>) -> Result<()> {
         self.jobs.insert(stored.job.id, SyncedJob::of(stored)?);
         Ok(())
     }
+
+    /// Drop the baselines of history a rolled-back mutation had loaded: only
+    /// `live` jobs remain.
+    pub(super) fn retain_jobs(&mut self, live: &HashMap<Uuid, Shared<StoredJob>>) {
+        self.jobs.retain(|id, _| live.contains_key(id));
+    }
+
+    /// Whether `durable` holds exactly the records of this baseline.
+    fn matches(&self, durable: &DurableJobStore) -> bool {
+        fn same<T>(a: &HashMap<String, Shared<T>>, b: &HashMap<String, Shared<T>>) -> bool {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(key, value)| b.get(key).is_some_and(|other| value.same(other)))
+        }
+        self.generation.is_some()
+            && durable.expired_submission_keys.is_empty()
+            && durable.expired_controller_submissions.is_empty()
+            && self.compaction == durable.compaction
+            && self.jobs.len() == durable.jobs.len()
+            && durable.jobs.iter().all(|stored| {
+                self.jobs
+                    .get(&stored.job.id)
+                    .is_some_and(|synced| synced.job.same(stored))
+            })
+            && same(&self.submission_keys, &durable.submission_keys)
+            && same(
+                &self.controller_submissions,
+                &durable.controller_submissions,
+            )
+    }
 }
 
+/// A job as the database holds it.
 #[derive(Debug)]
 struct SyncedJob {
+    job: Shared<StoredJob>,
     body_digest: u64,
-    /// Event sequences persisted for this job. Events are append-only apart
-    /// from retention, which removes the oldest, so sequences identify them.
-    event_sequences: Vec<u64>,
 }
 
 impl SyncedJob {
-    fn of(stored: &mut StoredJob) -> Result<Self> {
+    fn of(stored: &Shared<StoredJob>) -> Result<Self> {
         Ok(Self {
+            job: stored.clone(),
             body_digest: digest(&job_row_body(stored)?),
-            event_sequences: stored.events.iter().map(|event| event.sequence).collect(),
         })
     }
 }
@@ -91,13 +122,14 @@ fn store_error(path: &Path, operation: &str, error: rusqlite::Error) -> Error {
 
 /// The row body of a job: the whole `StoredJob` except its events, which are
 /// rows of their own.
-fn job_row_body(stored: &mut StoredJob) -> Result<String> {
+fn job_row_body(stored: &StoredJob) -> Result<String> {
+    row_body(stored, "daemon job row")
+}
+
+fn row_body<T: serde::Serialize>(row: &T, what: &str) -> Result<String> {
     #[cfg(test)]
     ROWS_SERIALIZED.with(|rows| rows.set(rows.get() + 1));
-    let events = std::mem::take(&mut stored.events);
-    let body = serde_json::to_string(&*stored);
-    stored.events = events;
-    body.map_err(|error| serialize_error(error, "daemon job row"))
+    serde_json::to_string(row).map_err(|error| serialize_error(error, what))
 }
 
 fn store_state_exists(connection: &Connection) -> rusqlite::Result<bool> {
@@ -309,9 +341,9 @@ pub(super) fn retention_due(
         let (mut count, mut size) = terminal_totals(connection, path)?;
         for stored in ordinary_terminal() {
             count += 1;
-            size += serde_json::to_vec(stored)
-                .map_err(|error| serialize_error(error, "terminal retention"))?
-                .len();
+            size += stored
+                .payload_bytes()
+                .map_err(|error| serialize_error(error, "terminal retention"))?;
         }
         if count > 1 && (count > limit || size > bytes) {
             return Ok(true);
@@ -509,8 +541,7 @@ fn load_sql_store_view(
         .map(|raw| serde_json::from_str::<JobStoreCompactionEvidence>(&raw))
         .transpose()
         .map_err(|error| Error::config_invalid_json(path.display().to_string(), error))?;
-
-    state.compaction_digest = compaction_digest(&durable.compaction)?;
+    state.compaction = durable.compaction.clone();
 
     let mut events_by_job: HashMap<String, Vec<JobEvent>> = HashMap::new();
     {
@@ -553,17 +584,11 @@ fn load_sql_store_view(
                 row.map_err(|error| store_error(path, "read daemon job", error))?;
             let mut stored: StoredJob = serde_json::from_str(&body)
                 .map_err(|error| Error::config_invalid_json(path.display().to_string(), error))?;
-            // Digest the re-serialized value, not the stored text, so the
-            // digest matches what a later commit computes for the same value.
-            let body_digest = digest(&job_row_body(&mut stored)?);
             stored.events = events_by_job.remove(&job_id).unwrap_or_default();
-            state.jobs.insert(
-                stored.job.id,
-                SyncedJob {
-                    body_digest,
-                    event_sequences: stored.events.iter().map(|e| e.sequence).collect(),
-                },
-            );
+            let stored = Shared::from(stored);
+            // This digests the re-serialized value, not the stored text, so it
+            // matches what a later commit computes for the same value.
+            state.include_job(&stored)?;
             durable.jobs.push(stored);
         }
     }
@@ -587,22 +612,14 @@ fn load_sql_store_view(
             let invalid = |error| Error::config_invalid_json(path.display().to_string(), error);
             match kind.as_str() {
                 REMOTE_RUNNER_KIND => {
-                    let submission: RemoteRunnerSubmission =
-                        serde_json::from_str(&body).map_err(invalid)?;
-                    state.submissions.insert(
-                        (REMOTE_RUNNER_KIND, key.clone()),
-                        digest(&submission_body(&submission)?),
-                    );
-                    durable.submission_keys.insert(key, submission);
+                    durable
+                        .submission_keys
+                        .insert(key, serde_json::from_str(&body).map_err(invalid)?);
                 }
                 CONTROLLER_KIND => {
-                    let submission: ControllerJobSubmission =
-                        serde_json::from_str(&body).map_err(invalid)?;
-                    state.submissions.insert(
-                        (CONTROLLER_KIND, key.clone()),
-                        digest(&submission_body(&submission)?),
-                    );
-                    durable.controller_submissions.insert(key, submission);
+                    durable
+                        .controller_submissions
+                        .insert(key, serde_json::from_str(&body).map_err(invalid)?);
                 }
                 other => {
                     return Err(Error::internal_unexpected(format!(
@@ -612,19 +629,9 @@ fn load_sql_store_view(
             }
         }
     }
+    state.submission_keys = durable.submission_keys.clone();
+    state.controller_submissions = durable.controller_submissions.clone();
     Ok((durable, state))
-}
-
-fn compaction_digest(compaction: &Option<JobStoreCompactionEvidence>) -> Result<u64> {
-    serde_json::to_string(compaction)
-        .map(|body| digest(&body))
-        .map_err(|error| serialize_error(error, "daemon job store compaction evidence"))
-}
-
-fn submission_body<T: serde::Serialize>(submission: &T) -> Result<String> {
-    #[cfg(test)]
-    ROWS_SERIALIZED.with(|rows| rows.set(rows.get() + 1));
-    serde_json::to_string(submission).map_err(|error| serialize_error(error, "job submission"))
 }
 
 /// Replay evidence for submission keys that expired in this mutation. Written
@@ -657,7 +664,7 @@ fn expired_tombstones(durable: &DurableJobStore) -> Vec<ReplayTombstone> {
 fn write_job(
     transaction: &Transaction<'_>,
     path: &Path,
-    stored: &mut StoredJob,
+    stored: &Shared<StoredJob>,
     prior: Option<&SyncedJob>,
 ) -> Result<(SyncedJob, bool)> {
     let sql =
@@ -708,16 +715,15 @@ fn write_job(
                 .map_err(sql("write daemon job"))?;
     }
 
-    let sequences: Vec<u64> = stored.events.iter().map(|event| event.sequence).collect();
-    let prior_sequences = prior.map(|prior| prior.event_sequences.as_slice());
-    if prior_sequences != Some(sequences.as_slice()) {
+    // Events are append-only apart from retention, which removes the oldest,
+    // so sequences identify them.
+    let sequences = |stored: &StoredJob| -> HashSet<u64> {
+        stored.events.iter().map(|event| event.sequence).collect()
+    };
+    let persisted = prior.map(|prior| sequences(&prior.job)).unwrap_or_default();
+    let current = sequences(stored);
+    if persisted != current {
         changed = true;
-        let persisted: HashSet<u64> = prior_sequences
-            .unwrap_or_default()
-            .iter()
-            .copied()
-            .collect();
-        let current: HashSet<u64> = sequences.iter().copied().collect();
         for event in &stored.events {
             if persisted.contains(&event.sequence) {
                 continue;
@@ -744,24 +750,70 @@ fn write_job(
     }
     Ok((
         SyncedJob {
+            job: stored.clone(),
             body_digest,
-            event_sequences: sequences,
         },
         changed,
     ))
 }
 
+/// Write the submissions that differ from `prior`, the rows the database holds.
+/// Returns whether anything changed.
+fn write_submissions<T: serde::Serialize>(
+    transaction: &Transaction<'_>,
+    path: &Path,
+    kind: &str,
+    current: &HashMap<String, Shared<T>>,
+    prior: &HashMap<String, Shared<T>>,
+    job_id: impl Fn(&T) -> Uuid,
+) -> Result<bool> {
+    let body_of = |submission: &Shared<T>| row_body(submission, "job submission");
+    let mut changed = false;
+    for (key, submission) in current {
+        let prior = prior.get(key);
+        if prior.is_some_and(|prior| prior.same(submission)) {
+            continue;
+        }
+        let body = body_of(submission)?;
+        if prior.map(body_of).transpose()?.as_ref() == Some(&body) {
+            continue;
+        }
+        changed = true;
+        transaction
+            .prepare_cached(
+                "INSERT INTO daemon_job_submissions (kind, key, job_id, body)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(kind, key) DO UPDATE SET
+                     job_id = excluded.job_id, body = excluded.body",
+            )
+            .and_then(|mut statement| {
+                statement.execute(params![kind, key, job_id(submission).to_string(), body])
+            })
+            .map_err(|error| store_error(path, "write daemon job submission", error))?;
+    }
+    for key in prior.keys().filter(|key| !current.contains_key(*key)) {
+        changed = true;
+        transaction
+            .execute(
+                "DELETE FROM daemon_job_submissions WHERE kind = ?1 AND key = ?2",
+                params![kind, key],
+            )
+            .map_err(|error| store_error(path, "delete daemon job submission", error))?;
+    }
+    Ok(changed)
+}
+
 /// Write the difference between `durable` and the database state described by
-/// `baseline`, then bump the commit generation. Returns the new sync state.
+/// `baseline`, then bump the commit generation. Returns the new baselines of
+/// the jobs it wrote or compared, and whether anything changed.
 fn write_changes(
     transaction: &Transaction<'_>,
     path: &Path,
-    durable: &mut DurableJobStore,
+    durable: &DurableJobStore,
     baseline: &SqlSyncState,
-) -> Result<SqlSyncState> {
+) -> Result<(Vec<SyncedJob>, bool)> {
     let sql =
         |operation: &'static str| move |error: rusqlite::Error| store_error(path, operation, error);
-    let mut next = SqlSyncState::default();
     // A mutation that changes nothing commits nothing: no row is written and
     // the generation does not advance, so a reader's cached view stays valid.
     let mut changed = false;
@@ -771,17 +823,19 @@ fn write_changes(
         changed = true;
     }
 
-    for stored in &mut durable.jobs {
-        let id = stored.job.id;
-        let (synced, job_changed) = write_job(transaction, path, stored, baseline.jobs.get(&id))?;
-        changed |= job_changed;
-        next.jobs.insert(id, synced);
-    }
-
-    for id in baseline.jobs.keys() {
-        if next.jobs.contains_key(id) {
+    let mut visited = Vec::new();
+    for stored in &durable.jobs {
+        let prior = baseline.jobs.get(&stored.job.id);
+        if prior.is_some_and(|prior| prior.job.same(stored)) {
             continue;
         }
+        let (synced, job_changed) = write_job(transaction, path, stored, prior)?;
+        changed |= job_changed;
+        visited.push(synced);
+    }
+
+    let present: HashSet<Uuid> = durable.jobs.iter().map(|stored| stored.job.id).collect();
+    for id in baseline.jobs.keys().filter(|id| !present.contains(id)) {
         changed = true;
         let id_text = id.to_string();
         // The job-delete trigger accounts for all its retained events once.
@@ -796,59 +850,24 @@ fn write_changes(
             .map_err(sql("delete daemon job events"))?;
     }
 
-    let mut live_submissions: Vec<(&'static str, &String, String, Uuid)> = Vec::new();
-    for (key, submission) in &durable.submission_keys {
-        live_submissions.push((
-            REMOTE_RUNNER_KIND,
-            key,
-            submission_body(submission)?,
-            submission.job_id,
-        ));
-    }
-    for (key, submission) in &durable.controller_submissions {
-        live_submissions.push((
-            CONTROLLER_KIND,
-            key,
-            submission_body(submission)?,
-            submission.job_id,
-        ));
-    }
-    for (kind, key, body, job_id) in live_submissions {
-        let body_digest = digest(&body);
-        let entry = (kind, key.clone());
-        if baseline.submissions.get(&entry) != Some(&body_digest) {
-            changed = true;
-            transaction
-                .prepare_cached(
-                    "INSERT INTO daemon_job_submissions (kind, key, job_id, body)
-                     VALUES (?1, ?2, ?3, ?4)
-                     ON CONFLICT(kind, key) DO UPDATE SET
-                         job_id = excluded.job_id, body = excluded.body",
-                )
-                .and_then(|mut statement| {
-                    statement.execute(params![kind, key, job_id.to_string(), body])
-                })
-                .map_err(sql("write daemon job submission"))?;
-        }
-        next.submissions.insert(entry, body_digest);
-    }
-    for (kind, key) in baseline.submissions.keys() {
-        if next.submissions.contains_key(&(*kind, key.clone())) {
-            continue;
-        }
-        changed = true;
-        transaction
-            .execute(
-                "DELETE FROM daemon_job_submissions WHERE kind = ?1 AND key = ?2",
-                params![kind, key],
-            )
-            .map_err(sql("delete daemon job submission"))?;
-    }
+    changed |= write_submissions(
+        transaction,
+        path,
+        REMOTE_RUNNER_KIND,
+        &durable.submission_keys,
+        &baseline.submission_keys,
+        |submission| submission.job_id,
+    )?;
+    changed |= write_submissions(
+        transaction,
+        path,
+        CONTROLLER_KIND,
+        &durable.controller_submissions,
+        &baseline.controller_submissions,
+        |submission| submission.job_id,
+    )?;
 
-    next.compaction_digest = compaction_digest(&durable.compaction)?;
-    if next.compaction_digest != baseline.compaction_digest {
-        changed = true;
-    }
+    changed |= durable.compaction != baseline.compaction;
     if changed {
         let compaction = durable
             .compaction
@@ -863,15 +882,16 @@ fn write_changes(
             )
             .map_err(sql("advance daemon job store generation"))?;
     }
-    next.generation =
-        read_store_generation(transaction).map_err(sql("read daemon job store generation"))?;
-    Ok(next)
+    Ok((visited, changed))
 }
 
-/// Commit `durable` as one SQLite transaction. `synced` describes the database
-/// state this process last observed; if the database has moved on (or the
-/// state is unknown) the baseline is re-read inside the transaction, so a
-/// stale cache can only cost extra reads, never a lost row.
+/// Commit `durable` as one SQLite transaction and return whether it changed
+/// anything. A view that still shares every record with `synced` opens no
+/// transaction. `synced` describes the database state this process last
+/// observed; if the database has moved on (or the state is unknown) the
+/// baseline is re-read inside the transaction, so a stale cache can only cost
+/// extra reads, never a lost row. On error neither the database nor `synced`
+/// changes.
 ///
 /// Expired submission keys are written as replay tombstones in the same
 /// transaction and cleared from `durable` once it commits.
@@ -881,22 +901,47 @@ pub(super) fn commit_sql_store(
     durable: &mut DurableJobStore,
     synced: &std::sync::Mutex<SqlSyncState>,
     terminal_deliveries: &[crate::daemon::step_job::StepTerminalDelivery],
-) -> Result<()> {
-    let known = std::mem::take(&mut *synced.lock().expect("store sync mutex poisoned"));
+) -> Result<bool> {
+    let mut synced = synced.lock().expect("store sync mutex poisoned");
+    if terminal_deliveries.is_empty() && synced.matches(durable) {
+        return Ok(false);
+    }
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| store_error(path, "begin daemon job store commit", error))?;
-    let database_generation = read_store_generation(&transaction)
-        .map_err(|error| store_error(path, "read daemon job store generation", error))?;
-    let baseline = if known.generation.is_some() && known.generation == database_generation {
-        known
+    let read_generation = || {
+        read_store_generation(&transaction)
+            .map_err(|error| store_error(path, "read daemon job store generation", error))
+    };
+    let reread = if synced.generation.is_some() && synced.generation == read_generation()? {
+        None
     } else {
-        load_sql_store(&transaction, path)?.1
+        Some(load_sql_store(&transaction, path)?.1)
     };
     for delivery in terminal_deliveries {
         super::store::terminal_delivery::retain_on(&transaction, delivery, false)?;
     }
-    let mut next = write_changes(&transaction, path, durable, &baseline)?;
+    let (visited, changed) = write_changes(
+        &transaction,
+        path,
+        durable,
+        reread.as_ref().unwrap_or(&synced),
+    )?;
+    let generation = read_generation()?;
+    transaction
+        .commit()
+        .map_err(|error| store_error(path, "commit daemon job store", error))?;
+    durable.expired_submission_keys.clear();
+    durable.expired_controller_submissions.clear();
+    if let Some(reread) = reread {
+        *synced = reread;
+    }
+    synced.generation = generation;
+    synced.jobs.extend(
+        visited
+            .into_iter()
+            .map(|synced| (synced.job.job.id, synced)),
+    );
     // Terminal rows remain durable, but are no longer part of the live baseline.
     let live_ids: HashSet<_> = durable
         .jobs
@@ -904,28 +949,26 @@ pub(super) fn commit_sql_store(
         .filter(|stored| !stored.job.status.is_terminal())
         .map(|stored| stored.job.id)
         .collect();
-    next.jobs.retain(|id, _| live_ids.contains(id));
-    transaction
-        .commit()
-        .map_err(|error| store_error(path, "commit daemon job store", error))?;
-    durable.expired_submission_keys.clear();
-    durable.expired_controller_submissions.clear();
-    *synced.lock().expect("store sync mutex poisoned") = next;
-    Ok(())
+    synced.jobs.retain(|id, _| live_ids.contains(id));
+    synced.submission_keys = durable.submission_keys.clone();
+    synced.controller_submissions = durable.controller_submissions.clone();
+    synced.compaction = durable.compaction.clone();
+    Ok(changed)
 }
 
 /// Commit one job as one SQLite transaction, leaving every other row alone.
 /// `synced` advances with the commit while it still describes the database.
 /// When another process has written since, the job's prior state is re-read
 /// here and the sync state is invalidated, so the next transaction reloads.
-/// On error neither the database nor `synced` changes.
+/// On error neither the database nor `synced` changes. Returns whether
+/// anything changed.
 pub(super) fn commit_sql_job(
     connection: &mut Connection,
     path: &Path,
-    stored: &mut StoredJob,
+    stored: &Shared<StoredJob>,
     synced: &std::sync::Mutex<SqlSyncState>,
     terminal_delivery: Option<&crate::daemon::step_job::StepTerminalDelivery>,
-) -> Result<()> {
+) -> Result<bool> {
     let mut synced = synced.lock().expect("store sync mutex poisoned");
     let id = stored.job.id;
     let transaction = connection
@@ -941,7 +984,7 @@ pub(super) fn commit_sql_job(
         Some(prior) => Some(prior),
         None => {
             reread = read_job_readonly(&transaction, path, id, true)?
-                .map(|mut stored| SyncedJob::of(&mut stored))
+                .map(|stored| SyncedJob::of(&stored.into()))
                 .transpose()?;
             reread.as_ref()
         }
@@ -969,7 +1012,7 @@ pub(super) fn commit_sql_job(
     } else {
         synced.jobs.insert(id, next);
     }
-    Ok(())
+    Ok(changed)
 }
 
 /// Read the durable store without initializing or reconciling it. `None`
@@ -1205,8 +1248,12 @@ pub(super) fn ledger_snapshot(path: &Path) -> Result<Vec<u8>> {
                 .sort_by_key(|stored| (stored.job.created_at_ms, stored.job.id));
             // Submission maps are HashMaps; route through a Value so object
             // keys serialize sorted and equal stores yield identical bytes.
-            let value = serde_json::to_value(&durable)
+            let mut value = serde_json::to_value(&durable)
                 .map_err(|error| serialize_error(error, "daemon job ledger snapshot"))?;
+            for (index, stored) in durable.jobs.iter().enumerate() {
+                value["jobs"][index]["events"] = serde_json::to_value(&stored.events)
+                    .map_err(|error| serialize_error(error, "daemon job ledger snapshot"))?;
+            }
             serde_json::to_vec_pretty(&value)
                 .map_err(|error| serialize_error(error, "daemon job ledger snapshot"))
         }

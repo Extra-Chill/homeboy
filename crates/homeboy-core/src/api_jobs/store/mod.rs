@@ -49,8 +49,10 @@ mod reconciliation;
 mod restart_disposition;
 #[cfg(test)]
 mod retention_io_tests;
+mod shared;
 
 pub(crate) use restart_disposition::ControllerRestart;
+pub(super) use shared::Shared;
 pub(super) mod terminal_delivery;
 
 /// A reservation bounds the silence between durable admission and persisting a
@@ -267,7 +269,7 @@ pub(super) struct JobStorePersistence {
     /// What this process last read from or wrote to the SQL store, kept under
     /// the transaction lock. While the database still reports the recorded
     /// generation the in-memory snapshot is authoritative and the reload is
-    /// skipped; the per-job digests let a commit write only changed rows.
+    /// skipped; records the snapshot still shares with it are unchanged.
     pub(super) synced: Mutex<SqlSyncState>,
     connection: Mutex<Option<rusqlite::Connection>>,
 }
@@ -330,11 +332,11 @@ pub(super) struct DurableStoreTransaction {
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct JobStoreInner {
-    pub(super) jobs: HashMap<Uuid, StoredJob>,
-    pub(super) submission_keys: HashMap<String, RemoteRunnerSubmission>,
-    pub(super) expired_submission_keys: HashMap<String, RemoteRunnerSubmission>,
-    pub(super) controller_submissions: HashMap<String, ControllerJobSubmission>,
-    pub(super) expired_controller_submissions: HashMap<String, ControllerJobSubmission>,
+    pub(super) jobs: HashMap<Uuid, Shared<StoredJob>>,
+    pub(super) submission_keys: HashMap<String, Shared<RemoteRunnerSubmission>>,
+    pub(super) expired_submission_keys: HashMap<String, Shared<RemoteRunnerSubmission>>,
+    pub(super) controller_submissions: HashMap<String, Shared<ControllerJobSubmission>>,
+    pub(super) expired_controller_submissions: HashMap<String, Shared<ControllerJobSubmission>>,
     pub(super) compaction: Option<JobStoreCompactionEvidence>,
     /// Terminal history a retention pass measured in SQL but left unloaded,
     /// as `(jobs, bytes)`. It counts against the budgets in the next commit,
@@ -425,9 +427,8 @@ pub(crate) struct StoredJob {
     pub(crate) pending_execution_envelope:
         Option<crate::runner_execution_envelope::RunnerExecutionEnvelope>,
     pub(super) job: Job,
-    /// Rows of their own in the SQL store, so a job row deserializes without
-    /// them.
-    #[serde(default)]
+    /// Rows of their own in the SQL store, never part of the job row.
+    #[serde(default, skip_serializing)]
     pub(super) events: Vec<JobEvent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) admission_idempotency_key: Option<String>,
@@ -451,6 +452,15 @@ pub(crate) struct StoredJob {
 }
 
 impl StoredJob {
+    /// Bytes this job and its events occupy as stored JSON payloads.
+    pub(super) fn payload_bytes(&self) -> serde_json::Result<usize> {
+        let mut bytes = serde_json::to_vec(self)?.len();
+        for event in &self.events {
+            bytes += serde_json::to_vec(event)?.len();
+        }
+        Ok(bytes)
+    }
+
     /// The recorded PID and kernel start identity a restarted daemon re-adopts
     /// this job's child by. A platform without a start discriminator records
     /// none, and such a child cannot be re-adopted.
@@ -569,15 +579,15 @@ impl LocalChildStartDiscriminator {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(super) struct DurableJobStore {
-    pub(super) jobs: Vec<StoredJob>,
+    pub(super) jobs: Vec<Shared<StoredJob>>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub(super) submission_keys: HashMap<String, RemoteRunnerSubmission>,
+    pub(super) submission_keys: HashMap<String, Shared<RemoteRunnerSubmission>>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub(super) expired_submission_keys: HashMap<String, RemoteRunnerSubmission>,
+    pub(super) expired_submission_keys: HashMap<String, Shared<RemoteRunnerSubmission>>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub(super) controller_submissions: HashMap<String, ControllerJobSubmission>,
+    pub(super) controller_submissions: HashMap<String, Shared<ControllerJobSubmission>>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub(super) expired_controller_submissions: HashMap<String, ControllerJobSubmission>,
+    pub(super) expired_controller_submissions: HashMap<String, Shared<ControllerJobSubmission>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) compaction: Option<JobStoreCompactionEvidence>,
 }
@@ -706,6 +716,7 @@ impl JobStore {
             persistence.record_synced_state(state);
         }
         self.install_durable_snapshot(inner, durable);
+        self.health_revision.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -742,30 +753,31 @@ impl JobStore {
         if let Some(persistence) = &self.persistence {
             self.reload_durable_snapshot_already_locked(&persistence.path, &mut inner)?;
         }
+        // Pointers only: the mutation copies the records it touches.
         let prior = inner.clone();
-        let output = match mutation(&mut inner) {
-            Ok(output) => output,
-            Err(error) => {
-                *inner = prior;
-                if let Some(persistence) = &self.persistence {
-                    persistence.forget_synced_state();
-                }
-                return Err(error);
-            }
-        };
-        if transaction.is_some() {
-            if let Err(error) = self.persist_inner_already_locked(&mut inner) {
-                *inner = prior;
-                if let Some(persistence) = &self.persistence {
-                    persistence.forget_synced_state();
-                }
-                return Err(error);
-            }
+        let output = mutation(&mut inner).and_then(|output| {
+            self.persist_inner_already_locked(&mut inner)
+                .map(|()| output)
+        });
+        if output.is_err() {
+            self.roll_back(&mut inner, prior);
         }
         drop(inner);
         drop(transaction);
-        self.health_revision.fetch_add(1, Ordering::Release);
-        Ok(output)
+        output
+    }
+
+    /// Restore the view a failed transaction started from. Nothing reached the
+    /// database, so the sync baseline still holds for the restored jobs.
+    pub(super) fn roll_back(&self, inner: &mut JobStoreInner, prior: JobStoreInner) {
+        *inner = prior;
+        if let Some(persistence) = &self.persistence {
+            persistence
+                .synced
+                .lock()
+                .expect("store sync mutex poisoned")
+                .retain_jobs(&inner.jobs);
+        }
     }
 
     /// Compact retained terminal history when it exceeds its budget.
@@ -838,11 +850,12 @@ impl JobStore {
             collection_deadline,
             workflow_deadline,
         )? {
-            let Some(mut stored) =
+            let Some(stored) =
                 sql_store::read_job_readonly(connection, &persistence.path, job_id, true)?
             else {
                 continue;
             };
+            let stored = Shared::from(stored);
             if let Some(bytes) = bytes {
                 unloaded = unloaded
                     .0
@@ -856,7 +869,7 @@ impl JobStore {
                 .synced
                 .lock()
                 .expect("store sync mutex poisoned")
-                .include_job(&mut stored)?;
+                .include_job(&stored)?;
             inner.jobs.entry(job_id).or_insert(stored);
         }
         inner.unloaded_terminal_history = unloaded;
@@ -865,30 +878,42 @@ impl JobStore {
 
     /// Mutate one exact job, live or retained, and commit only that job.
     /// The mutation works on a copy that replaces the live entry once it is
-    /// durable, so a failure needs no rollback.
+    /// durable, so a failure needs no rollback. The copy is made on the first
+    /// `&mut` access, and a mutation that never takes one commits nothing.
     pub(super) fn durable_job_transaction<T>(
         &self,
         job_id: Uuid,
-        mutation: impl FnOnce(&mut StoredJob) -> Result<T>,
+        mutation: impl FnOnce(&mut Shared<StoredJob>) -> Result<T>,
     ) -> Result<T> {
         let transaction = self.begin_durable_transaction()?;
         let mut inner = self.inner.lock().expect("job store mutex poisoned");
         if let Some(persistence) = &self.persistence {
             self.reload_durable_snapshot_already_locked(&persistence.path, &mut inner)?;
         }
-        let mut stored = self.read_stored_job(&inner, job_id, true)?.into_owned();
+        let prior = match inner.jobs.get(&job_id) {
+            Some(live) => live.clone(),
+            None => self
+                .read_stored_job(&inner, job_id, true)?
+                .into_owned()
+                .into(),
+        };
+        let mut stored = prior.clone();
         let output = mutation(&mut stored)?;
+        if stored.same(&prior) {
+            return Ok(output);
+        }
+        let mut changed = true;
         if let Some(persistence) = &self.persistence {
             #[cfg(test)]
             self.take_injected_write_failure()?;
             let terminal_delivery = step_terminal_delivery(&stored)?;
-            sql_store::commit_sql_job(
+            changed = sql_store::commit_sql_job(
                 persistence
                     .connection()?
                     .as_mut()
                     .expect("initialized store connection"),
                 &persistence.path,
-                &mut stored,
+                &stored,
                 &persistence.synced,
                 terminal_delivery.as_ref(),
             )?;
@@ -900,7 +925,9 @@ impl JobStore {
         }
         drop(inner);
         drop(transaction);
-        self.health_revision.fetch_add(1, Ordering::Release);
+        if changed {
+            self.health_revision.fetch_add(1, Ordering::Release);
+        }
         Ok(output)
     }
 
@@ -924,6 +951,7 @@ impl JobStore {
     /// acquires either lock.
     pub(super) fn persist_inner_already_locked(&self, inner: &mut JobStoreInner) -> Result<()> {
         let Some(persistence) = &self.persistence else {
+            self.health_revision.fetch_add(1, Ordering::Release);
             return Ok(());
         };
         #[cfg(test)]
@@ -976,10 +1004,10 @@ impl JobStore {
         inner.controller_submissions = durable.controller_submissions;
         inner.expired_controller_submissions = durable.expired_controller_submissions;
         inner.compaction = durable.compaction;
-        if committed.is_ok() {
+        if committed? {
             self.health_revision.fetch_add(1, Ordering::Release);
         }
-        committed
+        Ok(())
     }
 
     /// The durable file this store persists to, if any.
@@ -1086,11 +1114,7 @@ impl JobStore {
         let job_bytes = durable
             .jobs
             .iter()
-            .map(|job| {
-                serde_json::to_vec(job)
-                    .map(|bytes| bytes.len())
-                    .unwrap_or(0)
-            })
+            .map(|job| job.payload_bytes().unwrap_or(0))
             .sum::<usize>();
         let active_count = durable
             .jobs
@@ -1512,6 +1536,7 @@ impl JobStore {
                         None,
                     ));
                 }
+                let stored: &mut StoredJob = stored;
                 let lease = stored.admission_lease.as_mut().ok_or_else(|| {
                     Error::internal_unexpected("active admission reservation is missing its lease")
                 })?;
@@ -1621,11 +1646,7 @@ impl JobStore {
         renewed_owner_lease: Option<crate::workspace_claim::WorkspaceOwnerLease>,
         now: u64,
     ) -> Result<AdmissionReservation> {
-        self.durable_transaction(|inner| {
-            let stored = inner
-                .jobs
-                .get_mut(&job_id)
-                .ok_or_else(|| job_not_found(job_id))?;
+        self.durable_job_transaction(job_id, |stored| {
             let current_owner_lease = stored.local_runner.as_ref().ok_or_else(|| {
                 Error::validation_invalid_argument(
                     "job_id",
@@ -1643,7 +1664,11 @@ impl JobStore {
                 ));
             }
             let (reservation_token, expires_at_ms) = {
-                let lease = Self::admission_lease_for_live_job(stored, token, now)?;
+                Self::admission_lease_for_live_job(stored, token, now)?;
+                let lease = stored
+                    .admission_lease
+                    .as_mut()
+                    .expect("admission lease was checked");
                 lease.expires_at_ms = now.saturating_add(ADMISSION_RESERVATION_LEASE_MS);
                 lease.renewals = lease.renewals.saturating_add(1);
                 (lease.token.clone(), lease.expires_at_ms)
@@ -1673,10 +1698,10 @@ impl JobStore {
         expected_owner_lease: Option<&crate::workspace_claim::WorkspaceOwnerLease>,
         now: u64,
     ) -> Result<()> {
-        let mut inner = self.inner.lock().expect("job store mutex poisoned");
+        let inner = self.inner.lock().expect("job store mutex poisoned");
         let stored = inner
             .jobs
-            .get_mut(&job_id)
+            .get(&job_id)
             .ok_or_else(|| job_not_found(job_id))?;
         let current_owner_lease = stored.local_runner.as_ref().ok_or_else(|| {
             Error::validation_invalid_argument(
@@ -1709,11 +1734,7 @@ impl JobStore {
         error: &Error,
         now: u64,
     ) -> Result<()> {
-        self.durable_transaction(|inner| {
-            let stored = inner
-                .jobs
-                .get_mut(&job_id)
-                .ok_or_else(|| job_not_found(job_id))?;
+        self.durable_job_transaction(job_id, |stored| {
             let current_owner_lease = stored.local_runner.as_ref().ok_or_else(|| {
                 Error::validation_invalid_argument(
                     "job_id",
@@ -1736,10 +1757,8 @@ impl JobStore {
                 .as_mut()
                 .expect("admission local runner was checked")
                 .workspace_owner_lease = None;
-            Self::append_event_already_locked(
-                self,
-                inner,
-                job_id,
+            self.append_event_to(
+                stored,
                 JobEventKind::Error,
                 Some("workspace owner lease renewal could not be persisted".to_string()),
                 Some(serde_json::json!({
@@ -1748,7 +1767,6 @@ impl JobStore {
                     "error": error.to_string(),
                 })),
             )?;
-            let stored = inner.jobs.get_mut(&job_id).expect("admission job exists");
             stored.job.status = JobStatus::Failed;
             stored.job.updated_at_ms = now;
             stored.job.finished_at_ms = Some(now);
@@ -1759,11 +1777,7 @@ impl JobStore {
     }
 
     pub(crate) fn release_admission_at(&self, job_id: Uuid, token: &str, now: u64) -> Result<Job> {
-        self.durable_transaction(|inner| {
-            let stored = inner
-                .jobs
-                .get_mut(&job_id)
-                .ok_or_else(|| job_not_found(job_id))?;
+        self.durable_job_transaction(job_id, |stored| {
             let lease = stored.admission_lease.as_ref().ok_or_else(|| {
                 Error::validation_invalid_argument(
                     "job_id",
@@ -1947,7 +1961,7 @@ impl JobStore {
             .and_then(|value| serde_json::from_value(value.clone()).ok());
         inner.jobs.insert(
             job.id,
-            StoredJob {
+            Shared::from(StoredJob {
                 attached_exec_heartbeat_ms: None,
                 // The worker's first admission probe records any wait.
                 pending_admission_reason: None,
@@ -1961,7 +1975,7 @@ impl JobStore {
                 local_runner,
                 local_child: None,
                 daemon_scope: self.daemon_scope.clone(),
-            },
+            }),
         );
         if let (Some(idempotency_key), true) =
             (admission_idempotency_key.as_deref(), consumes_admission)
@@ -2000,11 +2014,11 @@ impl JobStore {
     }
 
     fn admission_lease_for_live_job<'a>(
-        stored: &'a mut StoredJob,
+        stored: &'a StoredJob,
         token: &str,
         now: u64,
-    ) -> Result<&'a mut AdmissionLease> {
-        let lease = stored.admission_lease.as_mut().ok_or_else(|| {
+    ) -> Result<&'a AdmissionLease> {
+        let lease = stored.admission_lease.as_ref().ok_or_else(|| {
             Error::validation_invalid_argument(
                 "job_id",
                 "job is not an admission reservation",
@@ -2076,7 +2090,7 @@ impl JobStore {
         &self,
         inner: &JobStoreInner,
         filter: sql_store::TerminalJobs<'_>,
-    ) -> Result<HashMap<Uuid, StoredJob>> {
+    ) -> Result<HashMap<Uuid, Shared<StoredJob>>> {
         let mut jobs = HashMap::new();
         if let Some(persistence) = &self.persistence {
             jobs.extend(
@@ -2089,7 +2103,7 @@ impl JobStore {
                     filter,
                 )?
                 .into_iter()
-                .map(|stored| (stored.job.id, stored)),
+                .map(|stored| (stored.job.id, stored.into())),
             );
         }
         jobs.extend(inner.jobs.iter().map(|(id, stored)| (*id, stored.clone())));
@@ -2144,7 +2158,7 @@ impl JobStore {
             .jobs_with_history(&inner, sql_store::TerminalJobs::All)
             .unwrap_or_else(|_| inner.jobs.clone())
             .into_values()
-            .map(|stored| stored.job)
+            .map(|stored| stored.job.clone())
             .collect();
         jobs.sort_by_key(|job| (job.created_at_ms, job.id));
         jobs
@@ -2279,13 +2293,13 @@ impl JobStore {
         // one-job transaction. A retained job already holds its answer.
         self.durable_transaction(|inner| {
             if !inner.jobs.contains_key(&job_id) {
-                let mut stored = self.read_stored_job(inner, job_id, true)?.into_owned();
+                let stored = Shared::from(self.read_stored_job(inner, job_id, true)?.into_owned());
                 if let Some(persistence) = &self.persistence {
                     persistence
                         .synced
                         .lock()
                         .expect("store sync mutex poisoned")
-                        .include_job(&mut stored)?;
+                        .include_job(&stored)?;
                 }
                 inner.jobs.insert(job_id, stored);
             }
@@ -2323,7 +2337,7 @@ impl JobStore {
                 .jobs
                 .get_mut(&job_id)
                 .ok_or_else(|| job_not_found(job_id))?;
-            let controller = stored.controller_job.as_mut().ok_or_else(|| {
+            let controller = stored.controller_job.as_ref().ok_or_else(|| {
                 Error::validation_invalid_argument(
                     "job_id",
                     "job is not a controller job",
@@ -2347,6 +2361,11 @@ impl JobStore {
             if stored.job.status.is_terminal() {
                 return Ok(stored.job.clone());
             }
+            let stored: &mut StoredJob = stored;
+            let controller = stored
+                .controller_job
+                .as_mut()
+                .expect("controller job state");
             // Persist the intent before releasing this lock. Dispatchers only observe
             // cancellation through this durable state, never through a transient flag.
             if !controller.cancellation_requested {
@@ -2436,6 +2455,7 @@ impl JobStore {
                 .jobs
                 .get_mut(&job_id)
                 .ok_or_else(|| job_not_found(job_id))?;
+            let stored: &mut StoredJob = stored;
             let controller = stored.controller_job.as_mut().ok_or_else(|| {
                 Error::internal_unexpected("controller worker lost its typed state")
             })?;
@@ -2529,7 +2549,7 @@ impl JobStore {
                     for stored in sql_store::read_jobs_readonly(connection, &persistence.path, &ids)
                         .unwrap_or_default()
                     {
-                        records.insert(stored.job.id, stored);
+                        records.insert(stored.job.id, Shared::from(stored));
                     }
                 }
             }
@@ -2733,16 +2753,13 @@ impl JobStore {
     }
 
     pub(crate) fn record_controller_prepared(&self, job_id: Uuid, prepared: Value) -> Result<()> {
-        self.durable_transaction(|inner| {
-            let controller = inner
-                .jobs
-                .get_mut(&job_id)
-                .ok_or_else(|| job_not_found(job_id))?
-                .controller_job
-                .as_mut()
-                .ok_or_else(|| {
-                    Error::internal_unexpected("controller worker lost its typed state")
-                })?;
+        self.durable_job_transaction(job_id, |stored| {
+            if stored.job.status.is_terminal() {
+                return Err(job_not_found(job_id));
+            }
+            let controller = stored.controller_job.as_mut().ok_or_else(|| {
+                Error::internal_unexpected("controller worker lost its typed state")
+            })?;
             controller.checkpoint = Some(prepared);
             Ok(())
         })
@@ -2751,16 +2768,11 @@ impl JobStore {
     /// Amend a live controller job's private request (a workflow upgrade).
     /// The submission fingerprint is unchanged, so its key still names the job.
     pub(crate) fn replace_controller_request(&self, job_id: Uuid, request: Value) -> Result<()> {
-        self.durable_transaction(|inner| {
-            let stored = inner
-                .jobs
-                .get_mut(&job_id)
-                .ok_or_else(|| job_not_found(job_id))?;
-            let terminal = stored.job.status.is_terminal();
-            let controller = stored.controller_job.as_mut().ok_or_else(|| {
+        self.durable_job_transaction(job_id, |stored| {
+            let controller = stored.controller_job.as_ref().ok_or_else(|| {
                 Error::internal_unexpected("controller worker lost its typed state")
             })?;
-            if terminal || controller.cancellation_requested {
+            if stored.job.status.is_terminal() || controller.cancellation_requested {
                 return Err(Error::validation_invalid_argument(
                     "job_id",
                     "controller job is cancelled or terminal; its request is final",
@@ -2768,7 +2780,11 @@ impl JobStore {
                     None,
                 ));
             }
-            controller.request = request;
+            stored
+                .controller_job
+                .as_mut()
+                .expect("controller job state")
+                .request = request;
             Ok(())
         })
     }
@@ -3017,14 +3033,14 @@ impl JobStore {
                 daemon_scope: self.daemon_scope.clone(),
             };
             stored.job.event_count = stored.events.len();
-            inner.jobs.insert(job_id, stored);
+            inner.jobs.insert(job_id, Shared::from(stored));
             inner.controller_submissions.insert(
                 idempotency_key.clone(),
-                ControllerJobSubmission {
+                Shared::from(ControllerJobSubmission {
                     fingerprint,
                     job_id,
                     terminal_job: None,
-                },
+                }),
             );
             Ok(ControllerJobSubmissionOutcome::Submitted(job_id))
         }
@@ -3054,7 +3070,7 @@ impl JobStore {
             let repeat_recovery_is_safe = recovery
                 && stored_job_execution_liveness(stored, &local_child_liveness)
                     .allows_repeat_recovery(stored.local_child.is_some());
-            let controller = stored.controller_job.as_mut().ok_or_else(|| {
+            let controller = stored.controller_job.as_ref().ok_or_else(|| {
                 Error::validation_invalid_argument(
                     "job_id",
                     "job is not a controller job",
@@ -3090,6 +3106,8 @@ impl JobStore {
                     None,
                 ));
             }
+            let stored: &mut StoredJob = stored;
+            let controller = stored.controller_job.as_mut().expect("controller job state");
             controller.execution_claim_id = Some(Uuid::new_v4().to_string());
             controller.recovery_attempted |= recovery;
             self.stamp_executing_lease(&mut stored.job);
@@ -3112,7 +3130,7 @@ impl JobStore {
             if self.controller_completion_pending(job_id)? {
                 return Err(Error::validation_invalid_argument("job_id", "completed controller execution is awaiting terminal persistence; refusing replay", Some(job_id.to_string()), None));
             }
-            let controller = stored.controller_job.as_mut().ok_or_else(|| {
+            let controller = stored.controller_job.as_ref().ok_or_else(|| {
                 Error::validation_invalid_argument(
                     "job_id",
                     "job is not a controller job",
@@ -3126,6 +3144,8 @@ impl JobStore {
             {
                 return Ok(ControllerJobStartOutcome::Existing);
             }
+            let stored: &mut StoredJob = stored;
+            let controller = stored.controller_job.as_mut().expect("controller job state");
             controller.execution_claim_id = Some(Uuid::new_v4().to_string());
             controller.pending_admission_reason = None;
             self.stamp_executing_lease(&mut stored.job);
@@ -3192,12 +3212,10 @@ impl JobStore {
         let lease_id = self.daemon_lease_id.clone().ok_or_else(|| {
             Error::internal_unexpected("re-adopting a runner exec job requires a daemon lease")
         })?;
-        self.durable_transaction(|inner| {
-            let stored = inner
-                .jobs
-                .get_mut(&job_id)
-                .filter(|stored| stored.job.status == JobStatus::Running && self.owns(stored))
-                .ok_or_else(|| job_not_found(job_id))?;
+        self.durable_job_transaction(job_id, |stored| {
+            if stored.job.status != JobStatus::Running || !self.owns(stored) {
+                return Err(job_not_found(job_id));
+            }
             if self.restart_disposition(stored).child_adoption.is_none() {
                 return Err(Error::internal_unexpected(
                     "cannot re-adopt runner exec job without a verifiable child identity",
@@ -3787,12 +3805,13 @@ impl JobStore {
         job_id: Uuid,
         reason: Option<String>,
     ) -> Result<()> {
-        self.durable_transaction(|inner| {
-            let stored = inner
-                .jobs
-                .get_mut(&job_id)
-                .ok_or_else(|| Error::internal_unexpected("missing queued execution"))?;
-            if stored.job.status == JobStatus::Queued {
+        self.durable_job_transaction(job_id, |stored| {
+            let recorded = stored.pending_admission_reason == reason
+                && stored
+                    .controller_job
+                    .as_ref()
+                    .is_none_or(|controller| controller.pending_admission_reason == reason);
+            if stored.job.status == JobStatus::Queued && !recorded {
                 stored.pending_admission_reason = reason.clone();
                 if let Some(controller) = stored.controller_job.as_mut() {
                     controller.pending_admission_reason = reason.clone();
@@ -3982,11 +4001,7 @@ impl JobStore {
         expected: &crate::workspace_claim::WorkspaceOwnerLease,
         renewed: crate::workspace_claim::WorkspaceOwnerLease,
     ) -> Result<()> {
-        self.durable_transaction(|inner| {
-            let stored = inner
-                .jobs
-                .get_mut(&job_id)
-                .ok_or_else(|| job_not_found(job_id))?;
+        self.durable_job_transaction(job_id, |stored| {
             if stored.job.status.is_terminal() {
                 return Err(Error::validation_invalid_argument(
                     "workspace_owner_lease",
@@ -3995,7 +4010,7 @@ impl JobStore {
                     None,
                 ));
             }
-            let local = stored.local_runner.as_mut().ok_or_else(|| {
+            let local = stored.local_runner.as_ref().ok_or_else(|| {
                 Error::validation_invalid_argument(
                     "workspace_owner_lease",
                     "job has no direct workspace owner lease",
@@ -4011,7 +4026,11 @@ impl JobStore {
                     None,
                 ));
             }
-            local.workspace_owner_lease = Some(renewed);
+            stored
+                .local_runner
+                .as_mut()
+                .expect("local runner was checked")
+                .workspace_owner_lease = Some(renewed);
             stored.job.updated_at_ms = timestamp_ms();
             Ok(())
         })
@@ -4112,6 +4131,7 @@ impl JobStore {
                     None,
                 ));
             }
+            let stored: &mut StoredJob = stored;
             stored.pending_admission_reason = None;
             stored.local_child = Some(LocalChildExecution {
                 reservation_id: reservation_id.clone(),
@@ -4255,7 +4275,8 @@ impl JobStore {
             }
 
             for job_id in &expired {
-                let stored = inner.jobs.get_mut(job_id).expect("expired job exists");
+                let stored: &mut StoredJob =
+                    inner.jobs.get_mut(job_id).expect("expired job exists");
                 let child = stored
                     .local_child
                     .as_ref()
@@ -4314,12 +4335,7 @@ impl JobStore {
         process_group_id: Option<u32>,
         discriminator: LocalChildStartDiscriminator,
     ) -> Result<Job> {
-        self.durable_transaction(|inner| {
-        let started = {
-            let stored = inner
-                .jobs
-                .get_mut(&job_id)
-                .ok_or_else(|| job_not_found(job_id))?;
+        self.durable_job_transaction(job_id, |stored| {
             validate_transition(stored.job.status, JobStatus::Running)?;
             let local_child = stored.local_child.as_mut().ok_or_else(|| {
                 Error::internal_unexpected("local child spawned without a durable reservation")
@@ -4352,9 +4368,7 @@ impl JobStore {
             });
             apply_event_retention(&mut stored.events, self.event_retention_limit());
             stored.job.event_count = stored.events.len();
-            stored.job.clone()
-        };
-        Ok(started)
+            Ok(stored.job.clone())
         })
     }
 
@@ -4477,7 +4491,7 @@ impl JobStore {
         self.append_event_to(stored, kind, message, data)
     }
 
-    fn append_event_to(
+    pub(super) fn append_event_to(
         &self,
         stored: &mut StoredJob,
         kind: JobEventKind,

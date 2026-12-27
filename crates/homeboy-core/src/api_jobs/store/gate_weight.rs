@@ -100,7 +100,7 @@ impl JobStore {
                 .count();
             return light_lane_admission_reason(running, light_lane_slots());
         }
-        let heavy = |peer: &&StoredJob| !light_lane(peer, host.cpus);
+        let heavy = |peer: &&super::Shared<StoredJob>| !light_lane(peer, host.cpus);
         let admitted_weight = peers()
             .filter(|peer| admitted(peer))
             .filter(heavy)
