@@ -431,9 +431,11 @@ pub(crate) struct UpstreamAdvance {
 ///
 /// Returns `None` when `floor..head` holds no upstream commit, or when the
 /// agent's commits are rooted on `floor` itself (the agent explicitly merged
-/// upstream into its work, which the candidate keeps, #17346). Otherwise the
-/// agent's commits must sit on exactly one upstream commit, the returned tip;
-/// anything else cannot be isolated and is refused.
+/// upstream into its work, which the candidate keeps, #17346). Otherwise,
+/// roots that are ancestors of another root are dropped. The remaining root
+/// must be a single upstream tip so `tip..head` isolates the agent's change;
+/// independent roots are refused. If there are no agent commits, `head` is
+/// the tip. The returned commits are `floor..tip`, newest first.
 pub(crate) fn upstream_advance(
     root: &Path,
     floor: &str,
@@ -479,6 +481,13 @@ pub(crate) fn upstream_advance(
     if roots.contains(&floor_sha.as_str()) {
         return Ok(None);
     }
+    let independent;
+    if roots.len() > 1 {
+        let mut args = vec!["merge-base", "--independent"];
+        args.extend_from_slice(&roots);
+        independent = run_git_trimmed(root, &args)?;
+        roots = independent.lines().collect();
+    }
     let tip = match roots.as_slice() {
         [] => head.to_string(),
         [tip] if upstream.iter().any(|sha| sha == tip) => tip.to_string(),
@@ -494,10 +503,11 @@ pub(crate) fn upstream_advance(
             })
         }
     };
-    Ok(Some(UpstreamAdvance {
-        tip,
-        commits: upstream,
-    }))
+    let commits = run_git_trimmed(root, &["rev-list", &tip, &range[1]])?
+        .lines()
+        .map(str::to_string)
+        .collect();
+    Ok(Some(UpstreamAdvance { tip, commits }))
 }
 
 /// The tree of `onto` plus only the change `advance.tip..change` (#19697).
@@ -2876,13 +2886,24 @@ mod committed_harvest_tests {
         }
     }
 
-    /// #19697: the provider fast-forwarded onto a moved origin/main before
-    /// committing. The candidate carries only the agent's change on the base.
+    /// #19697, #21353: isolate the agent's change after a fast-forward or
+    /// merge, and refuse to replay it when there is no single upstream tip
+    /// or when the delta conflicts with the base.
     #[test]
     fn upstream_commits_the_provider_fetched_are_not_candidate_work() {
-        for case in ["committed", "dirty", "conflict"] {
+        for case in [
+            "nested_roots",
+            "divergent_roots",
+            "committed",
+            "dirty",
+            "conflict",
+        ] {
             let temp = tempfile::tempdir().expect("tempdir");
             let (workspace, base) = fetched_upstream_attempt(temp.path());
+            if matches!(case, "nested_roots" | "divergent_roots") {
+                assert_merged_upstream_roots(&workspace, &base, case == "divergent_roots");
+                continue;
+            }
             let touched = if case == "conflict" {
                 "upstream.txt"
             } else {
@@ -2971,6 +2992,63 @@ mod committed_harvest_tests {
                 std::fs::read_to_string(outcome.artifacts[0].path.as_ref().unwrap()).unwrap();
             assert!(!patch.contains("upstream.txt"), "{case}: {patch}");
         }
+    }
+
+    /// #21353: the Cook base predates the PR fork, and the agent merges a
+    /// newer target. The two upstream parents need not be independent.
+    fn assert_merged_upstream_roots(workspace: &Path, base: &str, divergent: bool) {
+        let mut fork = git(workspace, &["rev-parse", "HEAD"]);
+        std::fs::write(workspace.join("target.txt"), "new target work\n").unwrap();
+        git(workspace, &["add", "target.txt"]);
+        git(workspace, &["commit", "-m", "advance target"]);
+        let tip = git(workspace, &["rev-parse", "HEAD"]);
+        git(workspace, &["update-ref", "refs/remotes/origin/main", &tip]);
+        if divergent {
+            git(workspace, &["checkout", "-b", "other-upstream", base]);
+            std::fs::write(workspace.join("other.txt"), "other upstream work\n").unwrap();
+            git(workspace, &["add", "other.txt"]);
+            git(workspace, &["commit", "-m", "advance other upstream"]);
+            fork = git(workspace, &["rev-parse", "HEAD"]);
+            git(
+                workspace,
+                &["update-ref", "refs/remotes/origin/other", &fork],
+            );
+        }
+        git(workspace, &["checkout", "-b", "pr", &fork]);
+        std::fs::write(workspace.join("pr.txt"), "published PR work\n").unwrap();
+        git(workspace, &["add", "pr.txt"]);
+        git(workspace, &["commit", "-m", "published PR work"]);
+        let own_ref = "refs/remotes/origin/pr";
+        git(workspace, &["update-ref", own_ref, "HEAD"]);
+        std::fs::write(workspace.join("file.txt"), "agent work\n").unwrap();
+        git(workspace, &["commit", "-am", "agent work"]);
+        git(workspace, &["merge", "--no-ff", "--no-edit", "origin/main"]);
+        let head = git(workspace, &["rev-parse", "HEAD"]);
+
+        let result = upstream_advance(workspace, base, &head, Some(own_ref));
+        if divergent {
+            let Err(HarvestError::CandidateBaseAdvanced { reason, .. }) = result else {
+                panic!("divergent upstream roots must be refused, got {result:?}");
+            };
+            assert!(reason.contains(&fork) && reason.contains(&tip), "{reason}");
+            return;
+        }
+        let advance = result.expect("nested upstream roots are accepted").unwrap();
+        assert_eq!(advance.tip, tip);
+        assert_eq!(advance.commits, vec![tip, fork]);
+        let tree = replay_agent_delta(workspace, &advance, base, &head).expect("replay PR work");
+        assert_eq!(
+            git(workspace, &["diff", "--name-only", base, &tree]),
+            "file.txt\npr.txt"
+        );
+        assert_eq!(
+            git(workspace, &["show", &format!("{tree}:file.txt")]),
+            "agent work"
+        );
+        assert_eq!(
+            git(workspace, &["show", &format!("{tree}:pr.txt")]),
+            "published PR work"
+        );
     }
 
     /// An attempt pinned on `base` (which tracks a generated `dist/x.mjs`)
