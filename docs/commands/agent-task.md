@@ -1078,6 +1078,11 @@ action. Shell builtins, keywords, dynamic expansions, and path-style commands
 scripts. This check does not execute gate commands or infer runtimes hidden
 behind extension commands.
 
+An admitted Lab gate waits through a runner outage and rechecks the runner's
+admission before submitting the gate. If the admission deadline expires, Cook
+preserves the candidate and reports the runner and the next command to run.
+This does not make a disconnected runner eligible for a fresh submission.
+
 ### Verification evidence
 
 Cook agents report verification observations in `review_form.evidence` (`summary`

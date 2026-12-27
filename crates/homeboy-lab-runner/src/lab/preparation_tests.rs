@@ -86,7 +86,7 @@ fn successful_auto_connect_reprobes_count_skew_and_admits_queued_work() {
     let daemon = std::thread::spawn(move || {
         let inconsistent = preflight_describe_body(0, true);
         let queued = preflight_describe_body(1, true);
-        for body in [&inconsistent, &inconsistent, &queued] {
+        for body in [&inconsistent, &queued] {
             serve_preflight_probe(&listener, "/health", PREFLIGHT_HEALTH);
             serve_preflight_probe(&listener, "/runner/describe", body);
         }
@@ -129,6 +129,7 @@ fn successful_auto_connect_reprobes_count_skew_and_admits_queued_work() {
         mode: RunnerTunnelMode::DirectSsh,
     };
     let mut observations = 0;
+    let connections = std::cell::Cell::new(0);
     let (availability, admitted) = homeboy_core::substrate_wait::wait_through(
         "Lab handoff",
         std::time::Duration::from_secs(10),
@@ -136,20 +137,41 @@ fn successful_auto_connect_reprobes_count_skew_and_admits_queued_work() {
         |error, _| {
             observations += 1;
             assert_eq!(error.retryable, Some(true));
-            assert!(error.message.contains("count and job identities disagree"));
+            let expected = if observations == 1 {
+                "did not converge"
+            } else {
+                "count and job identities disagree"
+            };
+            assert!(error.message.contains(expected), "{error:?}");
         },
         || {
+            let LabRunnerPreparation::Ready { connect_authority } =
+                prepare_lab_runner_for_offload_with(
+                    &selection,
+                    |_| Ok(stale_projection.clone()),
+                    |_| {
+                        let mut observed = connect.clone();
+                        if connections.replace(connections.get() + 1) == 0 {
+                            observed.remote_daemon_pid = Some(42);
+                        }
+                        Ok((observed, 0))
+                    },
+                )?
+            else {
+                panic!("fixture runner connected");
+            };
             preflight_lab_runner_availability_from_status_with_transport(
                 &selection,
                 |_| Ok(stale_projection.clone()),
                 Some(2),
-                Some(&connect),
+                connect_authority.as_ref(),
                 true,
             )
         },
     )
-    .expect("successful connect remains authoritative for this preflight");
+    .expect("fresh connect evidence becomes authoritative on retry");
     assert_eq!(observations, 2);
+    assert_eq!(connections.get(), 3);
 
     daemon.join().expect("daemon");
     assert!(admitted.connected);
@@ -511,10 +533,191 @@ fn disconnected_projection_is_only_authorized_by_matching_connect_evidence() {
     let error = authoritative_status_for_preflight_with_transport(
         unreachable_health_status("lab", false),
         Some(&connected_direct_connect_report("lab")),
-        false,
+        true,
     )
-    .expect_err("different endpoint evidence is not admitted");
+    .expect_err("nonconverged daemon evidence is not admitted");
     assert!(error.message.contains("did not converge"));
+}
+
+#[test]
+fn an_unreachable_runner_waits_and_an_incompatible_one_refuses() {
+    use crate::lab::offload::metadata::{
+        capability_admission_error, direct_runner_capability_handshake, stale_runner_homeboy_error,
+    };
+    use homeboy_core::admission_verdict::AdmissionVerdict;
+    use homeboy_lab_contract::{negotiate_lab_capability_handshake, LAB_CONTRACT_VERSION};
+
+    let stopped = crate::test_support::RefusedEndpoint::reserve();
+    let endpoint = stopped.url();
+    let mut status = unreachable_health_status("lab", false);
+    let session = status.session.as_mut().unwrap();
+    session.local_url = Some(endpoint.clone());
+    session.local_port = reqwest::Url::parse(&endpoint).unwrap().port();
+    session.remote_daemon_pid = Some(1467759);
+    session.remote_daemon_lease_id = Some("lease-fresh".into());
+    status.daemon_freshness = Some(fresh_daemon_freshness());
+    let mut connect = connected_direct_connect_report("lab");
+    connect.local_url = Some(endpoint.clone());
+    connect.remote_daemon_pid = Some(1467759);
+    let preflight = |status, connect: &RunnerConnectReport, loopback| {
+        authoritative_status_for_preflight_with_transport(status, Some(connect), loopback)
+            .unwrap_err()
+    };
+
+    // A local runner does not need an SSH command observation, so the actual
+    // daemon version probe is the first network operation in this fixture.
+    let mut runner = crate::test_support::ssh_runner();
+    runner.kind = crate::RunnerKind::Local;
+    let daemon_version =
+        direct_runner_capability_handshake(&runner, &status, "homeboy").unwrap_err();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let responding = format!("http://{}", listener.local_addr().unwrap());
+    let daemon = std::thread::spawn(move || {
+        let body = serde_json::json!({
+            "version": "incompatible-daemon",
+            "lab_contract_version": LAB_CONTRACT_VERSION + 1,
+        });
+        for _ in 0..2 {
+            serve_preflight_probe(&listener, "/version", &body.to_string());
+        }
+    });
+    let (capabilities, contract_version) =
+        crate::daemon_http_lab_handoff_capabilities(&responding).unwrap();
+    let mut no_session = status.clone();
+    no_session.session = None;
+    let mut handshake =
+        direct_runner_capability_handshake(&runner, &no_session, "homeboy").unwrap();
+    handshake.daemon.lab_contract_version = contract_version;
+    handshake.daemon_capabilities = capabilities;
+    let incompatible = negotiate_lab_capability_handshake(&handshake);
+    assert_eq!(
+        incompatible.rejection_code,
+        Some(homeboy_lab_contract::LabAdmissionRejection::LabContractVersionMismatch)
+    );
+    let missing_telemetry =
+        crate::execution::daemon::require_lab_telemetry(&responding, "lab").unwrap_err();
+    daemon.join().unwrap();
+
+    let mut not_converged = connect.clone();
+    not_converged.remote_daemon_pid = Some(42);
+    let mut unowned_status = status.clone();
+    let session = unowned_status.session.as_mut().unwrap();
+    session.tunnel_pid = Some(std::process::id());
+    session.tunnel_process_start_identity = Some(RunnerTunnelProcessStartIdentity::Macos {
+        start_seconds: 1,
+        start_microseconds: 2,
+    });
+    let mut unowned_connect = connect.clone();
+    unowned_connect.tunnel_pid = session.tunnel_pid;
+    let mut stale_paths = status.clone();
+    stale_paths.stale_daemon = Some(stale_runtime_path_warning("lab"));
+    let stale_binary = stale_runner_homeboy_error("lab", "homeboy", &status);
+    let fresh_submission = crate::lab_selection::lab_runner_availability_error(
+        "cook",
+        Some(&crate::RunnerAvailability::from_status_parts(
+            "lab",
+            false,
+            false,
+            0,
+            &RunnerActiveJobState::NotQueried,
+            None,
+        )),
+        Some(&status),
+        Vec::new(),
+    );
+
+    use ErrorCode::{RunnerCapabilityMissing, RunnerLabUnavailable, ValidationInvalidArgument};
+    for (case, error, wait, code) in [
+        (
+            "daemon version probe",
+            daemon_version,
+            true,
+            RunnerLabUnavailable,
+        ),
+        (
+            "runner command probe",
+            crate::connection::admission_probe_unavailable("runner_command", "SSH unavailable"),
+            true,
+            RunnerLabUnavailable,
+        ),
+        (
+            "telemetry probe",
+            crate::execution::daemon::require_lab_telemetry(&endpoint, "lab").unwrap_err(),
+            true,
+            RunnerLabUnavailable,
+        ),
+        (
+            "nonconverged evidence",
+            preflight(status.clone(), &not_converged, true),
+            true,
+            RunnerLabUnavailable,
+        ),
+        (
+            "unowned tunnel",
+            preflight(unowned_status, &unowned_connect, false),
+            true,
+            RunnerLabUnavailable,
+        ),
+        (
+            "health probe",
+            preflight(status.clone(), &connect, true),
+            true,
+            RunnerLabUnavailable,
+        ),
+        (
+            "incompatible daemon",
+            capability_admission_error("lab", &incompatible, false),
+            false,
+            RunnerCapabilityMissing,
+        ),
+        (
+            "missing telemetry",
+            missing_telemetry,
+            false,
+            RunnerCapabilityMissing,
+        ),
+        (
+            "version drift",
+            stale_binary,
+            false,
+            ValidationInvalidArgument,
+        ),
+        (
+            "stale runtime paths",
+            preflight(stale_paths, &connect, true),
+            false,
+            ValidationInvalidArgument,
+        ),
+        (
+            "mixed tunnel",
+            preflight(status.clone(), &unowned_connect, true),
+            false,
+            ValidationInvalidArgument,
+        ),
+        (
+            "missing remote tunnel PID",
+            preflight(status, &connect, false),
+            false,
+            ValidationInvalidArgument,
+        ),
+        (
+            "fresh disconnected submission",
+            fresh_submission,
+            false,
+            ValidationInvalidArgument,
+        ),
+    ] {
+        assert_eq!(error.code, code, "{case}: {error:?}");
+        assert_eq!(
+            AdmissionVerdict::for_error(&error).is_wait(),
+            wait,
+            "{case}: {error:?}"
+        );
+        if wait {
+            assert_eq!(error.details["substrate_wait"], "runner_connect", "{case}");
+            assert_eq!(error.retryable, Some(true), "{case}");
+        }
+    }
 }
 
 #[test]

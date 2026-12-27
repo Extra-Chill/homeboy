@@ -334,6 +334,8 @@ pub fn execute_lab_offload(request: LabOffloadRequest<'_>) -> Result<LabOffloadO
             .build(),
     );
 
+    // A Cook admission retry re-enters this dispatch: observe (and if needed
+    // reconnect) before taking new operation-scoped connect evidence.
     let preparation = observation.timer.time("stage.lab.preflight", || {
         prepare_lab_runner_for_offload(&selection)
     })?;

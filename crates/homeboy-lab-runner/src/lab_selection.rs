@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use crate::daemon_repair;
+use crate::{connection::transient_connect_refusal, daemon_repair};
 use homeboy_core::daemon::DaemonRepairStep;
 use homeboy_core::error::{ActionSafety, ExecutableAction};
 use homeboy_core::lab_offload::{LabRefusal, LabRefusalRunnerState, LabRefusingCheck};
@@ -841,41 +841,34 @@ pub(super) fn authoritative_status_for_preflight_with_transport(
     connect_authority: Option<&RunnerConnectReport>,
     loopback_transport: bool,
 ) -> Result<RunnerStatusReport> {
-    if observation_unavailable(&status) {
-        // The status probe can observe drift before the operation-scoped
-        // connect check runs. Preserve it as a wait, not an identity refusal.
-        let reason = status.active_job_error.as_ref().map_or_else(
-            || "runner job observation is unavailable".to_string(),
-            |error| error.message.clone(),
-        );
-        return Err(transient_connect_refusal(
-            crate::observation_health::observation_unavailable_error(reason),
-        ));
-    }
+    let observation_unavailable_error = || {
+        observation_unavailable(&status).then(|| {
+            let reason = status.active_job_error.as_ref().map_or_else(
+                || "runner job observation is unavailable".to_string(),
+                |error| error.message.clone(),
+            );
+            transient_connect_refusal(crate::observation_health::observation_unavailable_error(
+                reason,
+            ))
+        })
+    };
     let Some(connect_authority) = connect_authority else {
-        return Ok(status);
+        return match observation_unavailable_error() {
+            Some(error) => Err(error),
+            None => Ok(status),
+        };
     };
     let session = status.session.as_ref().ok_or_else(|| {
-        Error::internal_unexpected(
+        transient_connect_refusal(Error::new(
+            ErrorCode::RunnerLabUnavailable,
             "runner connect succeeded but the subsequent status omitted its session",
-        )
+            serde_json::json!({"runner_id": connect_authority.runner_id}),
+        ))
     })?;
-    let same_endpoint = session.local_url == connect_authority.local_url
-        && session.remote_daemon_pid == connect_authority.remote_daemon_pid;
-    let daemon_is_fresh = status.daemon_freshness.as_ref().is_some_and(|freshness| {
-        freshness.fresh
-            && freshness.pid == connect_authority.remote_daemon_pid
-            && freshness.lease_id == session.remote_daemon_lease_id
-            && status.admission_blocking_stale_daemon().is_none()
-    });
-    if !connect_authority.connected
-        || session.mode != RunnerTunnelMode::DirectSsh
-        || !same_endpoint
-        || !daemon_is_fresh
-    {
+    if let Some(warning) = status.admission_blocking_stale_daemon() {
         return Err(Error::validation_invalid_argument(
             "runner",
-            "runner connect evidence did not converge to a matching fresh daemon and available job admission",
+            &warning.message,
             Some(connect_authority.runner_id.clone()),
             None,
         ));
@@ -899,18 +892,16 @@ pub(super) fn authoritative_status_for_preflight_with_transport(
                 tunnel_identity,
             );
             if !owned {
-                return Err(Error::new(
-                    ErrorCode::ValidationInvalidArgument,
-                    "Invalid argument 'runner': verified runner tunnel is no longer owned; reconnect before admission",
+                return Err(transient_connect_refusal(Error::new(
+                    ErrorCode::RunnerLabUnavailable,
+                    "verified runner tunnel is no longer owned; reconnect before admission",
                     serde_json::json!({
-                        "field": "runner",
-                        "id": connect_authority.runner_id,
-                        "problem": "verified runner tunnel is no longer owned; reconnect before admission",
+                        "runner_id": connect_authority.runner_id,
                         "tunnel_ownership": ownership,
                         "session_tunnel_pid": tunnel_pid,
                         "connect_tunnel_pid": connect_tunnel_pid,
                     }),
-                ));
+                )));
             }
         }
         (None, None) if loopback_transport && session.tunnel_process_start_identity.is_none() => {}
@@ -931,15 +922,35 @@ pub(super) fn authoritative_status_for_preflight_with_transport(
             ));
         }
     }
+    if let Some(error) = observation_unavailable_error() {
+        return Err(error);
+    }
+    let same_endpoint = session.local_url == connect_authority.local_url
+        && session.remote_daemon_pid == connect_authority.remote_daemon_pid;
+    let daemon_is_fresh = status.daemon_freshness.as_ref().is_some_and(|freshness| {
+        freshness.fresh
+            && freshness.pid == connect_authority.remote_daemon_pid
+            && freshness.lease_id == session.remote_daemon_lease_id
+    });
+    if !connect_authority.connected
+        || session.mode != RunnerTunnelMode::DirectSsh
+        || !same_endpoint
+        || !daemon_is_fresh
+    {
+        return Err(transient_connect_refusal(Error::new(
+            ErrorCode::RunnerLabUnavailable,
+            "runner connect evidence did not converge to a matching fresh daemon and available job admission",
+            serde_json::json!({"runner_id": connect_authority.runner_id}),
+        )));
+    }
     let local_url = verified_loopback_local_url(session, connect_authority)?;
     let health =
         crate::connection::probe_verified_direct_daemon_health(&local_url).map_err(|error| {
-            Error::validation_invalid_argument(
-                "runner",
+            transient_connect_refusal(Error::new(
+                ErrorCode::RunnerLabUnavailable,
                 format!("verified runner daemon health probe failed: {error}"),
-                Some(connect_authority.runner_id.clone()),
-                None,
-            )
+                serde_json::json!({"runner_id": connect_authority.runner_id}),
+            ))
         })?;
     let recorded_build_identities = [
         session.homeboy_build_identity.as_deref(),
@@ -1499,16 +1510,6 @@ pub(super) fn prepare_lab_runner_for_offload_with(
             error
         }
     })
-}
-
-/// A runner that is configured but momentarily unreachable or unobserved is a
-/// substrate wait for queued work, not a terminal refusal (#17765).
-fn transient_connect_refusal(mut error: Error) -> Error {
-    if !error.details.is_object() {
-        error.details = serde_json::json!({});
-    }
-    error.details["substrate_wait"] = serde_json::json!("runner_connect");
-    error.with_retryable(true)
 }
 
 fn handoff_connect_lock(runner_id: &str) -> Result<Arc<Mutex<()>>> {

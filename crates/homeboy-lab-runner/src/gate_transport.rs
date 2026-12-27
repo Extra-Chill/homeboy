@@ -25,10 +25,7 @@ impl LabGateTransport for NativeLabGateTransport {
             if runner.kind != crate::RunnerKind::Ssh || runner.workspace_root.is_none() {
                 return None;
             }
-            let (admission, snapshot) = observe_gate_admission(&runner.id).ok()?;
-            if !admission.accepts_jobs || admission.freshness != LabGateFreshness::Fresh {
-                return None;
-            }
+            let snapshot = observe_ready_gate_runner(&runner).ok()??;
             if !features.is_empty() {
                 let capabilities =
                     observe_gate_runner_capabilities(snapshot.status.session.as_ref());
@@ -57,16 +54,24 @@ impl LabGateTransport for NativeLabGateTransport {
     }
     fn recovery_runner(&self) -> Option<String> {
         crate::list().ok()?.into_iter().find_map(|runner| {
-            let admission = observe_gate_admission(&runner.id).ok()?.0;
-            (admission.accepts_jobs && admission.freshness == LabGateFreshness::Fresh)
-                .then_some(runner.id)
+            observe_ready_gate_runner(&runner).ok()??;
+            Some(runner.id)
         })
     }
     fn declared_runner(&self, command: &str) -> Result<Option<String>> {
         crate::cli_resolver::resolve_gate_runner(command)
     }
-    fn admission(&self, runner_id: &str) -> Result<LabGateAdmission> {
-        observe_gate_admission(runner_id).map(|(admission, _)| admission)
+    fn on_admission_wait(&self, runner_id: &str, error: &Error) {
+        let reasons = error.details["reasons"].as_array();
+        if homeboy_core::substrate_wait::runner_reconnect_warranted(
+            true,
+            reasons
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str),
+        ) {
+            crate::availability_provider::attempt_reconnect(runner_id);
+        }
     }
     fn gate_job(&self, runner_id: &str, job_id: &str) -> Result<Option<LabGateJobState>> {
         let job = crate::execution::read_daemon_job(runner_id, job_id)?;
@@ -897,65 +902,34 @@ fn gate_candidate_materialization_error(mut error: Error) -> Error {
     gate_materialization_error(error)
 }
 
-/// Observe the runner once and project the gate admission from it. Whether
-/// the gate is admitted is unchanged (accepting, connected, fresh daemon); the
-/// reasons come from the `RunnerAvailability` projection `runner status`
-/// reports, so a refusal names why and whether waiting can clear it.
-fn observe_gate_admission(
-    runner_id: &str,
-) -> Result<(LabGateAdmission, crate::RunnerAdmissionSnapshot)> {
-    let runner = crate::load(runner_id)?;
-    let exact = crate::lab::offload::metadata::require_exact_runner_version(&runner.settings);
+/// Placement discovery only offers runners that are ready now; it does not
+/// wait or reconnect on behalf of a gate that has not been placed yet.
+fn observe_ready_gate_runner(
+    runner: &crate::Runner,
+) -> Result<Option<crate::RunnerAdmissionSnapshot>> {
     let snapshot = crate::runner_admission_snapshot(
-        runner_id,
+        &runner.id,
         None,
         crate::RunnerAdmissionReadiness::Observation,
     )?;
-    let status = &snapshot.status;
-    // Capabilities are not part of gate admission, so they are not projected
-    // as a refusal reason here.
-    let projected = crate::runner_admission_snapshot_for_status(
-        status.clone(),
-        crate::RunnerAdmissionReadiness::Policy(crate::RunnerAdmissionPolicy {
-            capacity: runner.settings.concurrency_limit,
-            capabilities_ready: true,
-            exact_version: exact,
-        }),
-    );
+    let exact = crate::lab::offload::metadata::require_exact_runner_version(&runner.settings);
+    Ok((snapshot.summary.accepting_jobs
+        && snapshot.status.connected
+        && gate_freshness(&snapshot.status, exact) == LabGateFreshness::Fresh)
+        .then_some(snapshot))
+}
+
+fn gate_freshness(status: &crate::RunnerStatusReport, exact: bool) -> LabGateFreshness {
     use crate::lab::offload::metadata::{lab_runner_admission_refusal, LabRunnerAdmissionRefusal};
-    let freshness = match lab_runner_admission_refusal(status, exact) {
+    match lab_runner_admission_refusal(status, exact) {
         None => LabGateFreshness::Fresh,
-        Some(LabRunnerAdmissionRefusal::LeaseNotFresh {
-            transient: true, ..
-        }) => LabGateFreshness::NotObserved,
+        Some(LabRunnerAdmissionRefusal::LeaseNotFresh { transient, .. })
+            if transient || !status.connected =>
+        {
+            LabGateFreshness::NotObserved
+        }
         Some(refusal) => LabGateFreshness::Refused(refusal.code().to_string()),
-    };
-    let mut reasons = projected.summary.reasons;
-    let disk_pressure = homeboy_core::lab_capacity::WORKSPACE_DISK_PRESSURE;
-    if snapshot
-        .summary
-        .reasons
-        .iter()
-        .any(|reason| reason == disk_pressure)
-    {
-        reasons.push(disk_pressure.into());
     }
-    if !status.connected && !reasons.iter().any(|reason| reason == "not_connected") {
-        reasons.insert(0, "not_connected".to_string());
-    }
-    let accepts_jobs = snapshot.summary.accepting_jobs
-        && status.connected
-        && status
-            .daemon_freshness
-            .as_ref()
-            .is_some_and(|freshness| freshness.fresh);
-    let admission = LabGateAdmission {
-        accepts_jobs,
-        reasons,
-        freshness,
-        next_action: snapshot.summary.next_action.clone(),
-    };
-    Ok((admission, snapshot))
 }
 
 /// Stage admitted data once per digest, independently of candidate workspaces.
@@ -1147,7 +1121,9 @@ fn execute_owned(
     supervision: Option<&GateSupervision>,
     run_id: &str,
 ) -> Result<LabGateReceipt> {
-    if gate_stop_requested(supervision) {
+    if gate_stop_requested(supervision)
+        || supervision.is_some_and(|policy| policy.replaces_lab_runner(&request.runner_id))
+    {
         let mut error =
             Error::invalid_argument("gate.placement", "Lab gate was cancelled before admission");
         error.details["gate_disposition"] = serde_json::json!("cancelled");
@@ -1162,22 +1138,29 @@ fn execute_owned(
         None,
         crate::RunnerAdmissionReadiness::Observation,
     )?;
-    let refusal = crate::lab::offload::metadata::lab_runner_admission_refusal(
+    let freshness = gate_freshness(
         &snapshot.status,
         crate::lab::offload::metadata::require_exact_runner_version(&runner.settings),
     );
-    if !snapshot.status.connected || refusal.is_some() {
+    if !snapshot.status.connected || freshness != LabGateFreshness::Fresh {
+        let disconnected = !snapshot.status.connected;
+        let outage = disconnected && !matches!(freshness, LabGateFreshness::Refused(_));
         let admission = LabGateAdmission {
             accepts_jobs: false,
-            reasons: if snapshot.status.connected {
-                Vec::new()
-            } else {
+            reasons: if disconnected {
                 vec!["not_connected".to_string()]
+            } else {
+                Vec::new()
             },
-            freshness: refusal.map_or(LabGateFreshness::Fresh, |reason| {
-                LabGateFreshness::Refused(reason.code().to_string())
-            }),
-            next_action: snapshot.summary.next_action.clone(),
+            freshness,
+            next_action: if outage {
+                Some(homeboy_core::substrate_wait::runner_wait_next_action(
+                    &request.runner_id,
+                    "not_connected",
+                ))
+            } else {
+                snapshot.summary.next_action.clone()
+            },
         };
         return Err(admission.refusal(&request.runner_id, None));
     }
@@ -2640,17 +2623,35 @@ mod public_error_tests {
     }
 
     #[test]
-    fn pressure_refusal_stays_transient_through_the_public_error() {
-        let admission = LabGateAdmission {
-            accepts_jobs: false,
-            reasons: vec!["pressure".to_string()],
-            freshness: LabGateFreshness::Fresh,
-            next_action: None,
-        };
-        let refusal = admission.refusal("homeboy-lab", None);
-        let public = lab_gate_public_error(&refusal, "homeboy://run/x/artifact/y".into());
-
-        assert!(homeboy_core::admission_verdict::AdmissionVerdict::for_error(&public).is_wait());
+    fn gate_admission_verdict_survives_the_public_error() {
+        for (reason, freshness, waits) in [
+            ("pressure", LabGateFreshness::Fresh, true),
+            ("not_connected", LabGateFreshness::NotObserved, true),
+            (
+                "not_connected",
+                LabGateFreshness::Refused("version_drift".into()),
+                false,
+            ),
+            (
+                "not_connected",
+                LabGateFreshness::Refused("stale_runtime_paths".into()),
+                false,
+            ),
+        ] {
+            let refusal = LabGateAdmission {
+                accepts_jobs: false,
+                reasons: vec![reason.into()],
+                freshness,
+                next_action: None,
+            }
+            .refusal("homeboy-lab", None);
+            let public = lab_gate_public_error(&refusal, "homeboy://run/x/artifact/y".into());
+            assert_eq!(
+                homeboy_core::admission_verdict::AdmissionVerdict::for_error(&public).is_wait(),
+                waits,
+                "{public:?}"
+            );
+        }
     }
 
     #[test]
