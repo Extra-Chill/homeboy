@@ -6,8 +6,9 @@
 //!
 //! Every dispatch, retry and Cook continuation prepares its own checkout, so a
 //! finished attempt's trees are never a later attempt's input. A Cook that is
-//! still live can nonetheless promote from, gate or continue this workspace, so
-//! any live Cook reference or process retains it.
+//! still live can nonetheless promote from, gate or continue this workspace.
+//! Recovery steps and gate claims can keep using a terminal attempt without
+//! reopening its run, so they also retain it.
 //!
 //! When the scratch volume is below its configured reserve, the same proof
 //! shortens the recovery window of released workspaces with no trees left.
@@ -38,6 +39,8 @@ use crate::agent_task_process_sweep::ProcessTable;
 const PRESSURE_RECOVERY_WINDOW: Duration = Duration::from_secs(86_400);
 /// How long a workspace that failed or was busy waits before another scan.
 const RETRY_AFTER_SECONDS: i64 = 3_600;
+/// Older leases may still have a retry for the retired age gate.
+const LEGACY_AGE_RETRY_REASON: &str = "tree is younger than its declared minimum age";
 
 /// Progress recorded on a lease, so a settled workspace is never rescanned and
 /// an interrupted inspection continues.
@@ -177,15 +180,17 @@ impl RecoveryRetention {
 /// that cannot be read retains the workspace.
 struct WorkspaceUses {
     processes: ProcessTable,
-    cooks: Result<LiveCookUse>,
+    cooks: Result<(AgentTaskLifecycleStore, LiveCookUse)>,
 }
 
 impl WorkspaceUses {
     fn read() -> Self {
         Self {
             processes: ProcessTable::read(),
-            cooks: AgentTaskLifecycleStore::from_environment()
-                .and_then(|store| live_cook_use(&store)),
+            cooks: AgentTaskLifecycleStore::from_environment().and_then(|store| {
+                let uses = live_cook_use(&store)?;
+                Ok((store, uses))
+            }),
         }
     }
 
@@ -193,7 +198,7 @@ impl WorkspaceUses {
         let Ok(lease) = Path::new(&resource.path).canonicalize() else {
             return Some("workspace path could not be resolved");
         };
-        let Ok(cooks) = &self.cooks else {
+        let Ok((store, cooks)) = &self.cooks else {
             return Some("live Cook ownership could not be read");
         };
         if cooks.runs.contains(&resource.run_id) {
@@ -201,6 +206,11 @@ impl WorkspaceUses {
         }
         if cooks.paths.iter().any(|path| path.starts_with(&lease)) {
             return Some("a live Cook or gate uses this workspace");
+        }
+        match crate::agent_task_service::recovery_uses_attempt(store, &resource.run_id) {
+            Ok(true) => return Some("a live Cook recovery uses this workspace"),
+            Err(_) => return Some("live Cook ownership could not be read"),
+            Ok(false) => {}
         }
         match self.processes.using(&lease) {
             Err(reason) => Some(reason),
@@ -274,11 +284,9 @@ pub(super) fn reclaim(
                 pass.retain(resource, None, &reason);
                 continue;
             }
-            if let Some(retry) = state
-                .retry
-                .as_ref()
-                .filter(|retry| pass.now.timestamp() < retry.at)
-            {
+            if let Some(retry) = state.retry.as_ref().filter(|retry| {
+                retry.reason != LEGACY_AGE_RETRY_REASON && pass.now.timestamp() < retry.at
+            }) {
                 pass.retain(resource, None, &retry.reason);
                 continue;
             }
@@ -458,19 +466,6 @@ impl Pass<'_> {
             }
             if let Some(reason) = inspection.block_reason() {
                 self.retain(resource, Some(&tree.relative_path), reason);
-                continue;
-            }
-            let eligible_at = inspection.eligible_at(tree.min_age_days.unwrap_or(0));
-            if eligible_at > self.now.timestamp() {
-                let reason = "tree is younger than its declared minimum age";
-                self.retain(resource, Some(&tree.relative_path), reason);
-                retry = earliest(
-                    retry,
-                    Retry {
-                        at: eligible_at,
-                        reason: reason.to_string(),
-                    },
-                );
                 continue;
             }
             self.report.candidate_count += 1;

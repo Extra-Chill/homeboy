@@ -95,9 +95,10 @@ unpushed. Source, `.git`, untracked work, and recovery evidence stay for the
 full window.
 
 - The `repo-artifacts` declarations decide what is reconstructable, including
-  nested install scopes and a declared minimum age. A tree that contains tracked
-  files, untracked files Git does not ignore, or a nested Git checkout stays, and
-  so does a tree that is a symlink or is reached through one.
+  nested install scopes. Declared minimum ages still apply to ordinary checkout
+  cleanup, not to finished attempt workspaces. A tree that contains tracked files,
+  untracked files Git does not ignore, or a nested Git checkout stays, and so does
+  a tree that is a symlink or is reached through one.
 - A workspace stays untouched while a process works in it or names it, or while a
   live Cook, a waiting continuation, or a gate can use it. This is checked again
   immediately before each tree is removed. Unreadable evidence also retains it.
