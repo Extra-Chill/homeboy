@@ -1549,6 +1549,7 @@ impl<'a> CookDeliveryContext<'a, '_> {
                 self.cook_id,
                 &record,
                 Some(&blocker),
+                false,
             ) {
                 Ok(receipt) if receipt["state"] == "queued" => {
                     return Ok(ControlFlow::Break(self.target_repair_pending()));

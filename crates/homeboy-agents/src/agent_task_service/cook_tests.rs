@@ -22051,9 +22051,15 @@ fn a_target_conflict_with_no_budget_left_ends_with_its_blocker() {
     recover_recorded_target_move_conflict(TargetMoveFixture::Automatic { max_attempts: 1 });
 }
 
+#[test]
+fn recover_queues_a_target_repair_again_after_it_could_not_start() {
+    recover_recorded_target_move_conflict(TargetMoveFixture::AutomaticRefused);
+}
+
 #[derive(Clone, Copy)]
 enum TargetMoveFixture {
     Automatic { max_attempts: u32 },
+    AutomaticRefused,
     DestinationAdvanced,
     Retained,
     TipNotRecorded,
@@ -22140,7 +22146,10 @@ fn drive_target_move_fixture(fixture: TargetMoveFixture) {
 
         let cook_id = "cook-target-conflict";
         let mut options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
-        let automatic = matches!(fixture, TargetMoveFixture::Automatic { .. });
+        let automatic = matches!(
+            fixture,
+            TargetMoveFixture::Automatic { .. } | TargetMoveFixture::AutomaticRefused
+        );
         options.retry_policy.max_attempts = match fixture {
             TargetMoveFixture::Automatic { max_attempts } => max_attempts,
             _ => 2,
@@ -22265,6 +22274,45 @@ fn drive_target_move_fixture(fixture: TargetMoveFixture) {
             let status = crate::orchestration::run_from_current_environment(cook_id).unwrap();
             assert!(!status.state.is_terminal(), "{status:?}");
             assert!(status.blocker.is_none());
+            if matches!(fixture, TargetMoveFixture::AutomaticRefused) {
+                let feedback = CookFeedbackStore::new(store.data_root());
+                let mut intents = vec![intent.id];
+                for _ in 0..2 {
+                    let finding = feedback.list(cook_id).unwrap().pop().unwrap();
+                    feedback
+                        .record_continuation_refusal(
+                            cook_id,
+                            &finding.idempotency_key,
+                            run_id,
+                            "runner unavailable",
+                        )
+                        .unwrap();
+                    // Delivery does not repeat a refused repair by itself.
+                    let blocked = super::super::cook_delivery::ensure_published(
+                        &mut delivery,
+                        promotion.clone(),
+                    )
+                    .unwrap();
+                    assert_eq!(blocked.value.status, CookStatus::Blocked);
+                    let (report, code) = super::super::recover_cook(
+                        run_id,
+                        Default::default(),
+                        &crate::recovery_action::ControlPlaneRecoveryPerformer,
+                    )
+                    .unwrap();
+                    assert_eq!(code, 0, "{:?}", report.failure);
+                    assert_eq!(report.status, "queued");
+                    let id = report.result.unwrap()["recovery"]["intent_id"]
+                        .as_str()
+                        .unwrap()
+                        .to_string();
+                    assert!(!intents.contains(&id), "{id} was already refused");
+                    intents.push(id);
+                    let record = store.read_record(run_id).unwrap();
+                    assert!(super::super::target_repair_queued(&store, &record).unwrap());
+                }
+                return;
+            }
             serde_json::json!({"recovery": {"intent_id": intent.id}})
         } else {
             if retained {

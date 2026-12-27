@@ -276,11 +276,14 @@ pub(super) fn repairable_gates(
     })
 }
 
+/// Queue the repair a delivery verdict calls for. A verdict queues one repair;
+/// `retry_refused` lets an operator queue another after that one could not start.
 pub(super) fn submit_delivery_feedback(
     recipes: &super::CookRecipeStore,
     cook_id: &str,
     record: &agent_task_lifecycle::AgentTaskRunRecord,
     blocker: Option<&super::CookDeliveryBlocker>,
+    retry_refused: bool,
 ) -> Result<Value> {
     let run_id = &record.run_id;
     let lifecycle = recipes.lifecycle_store();
@@ -307,22 +310,11 @@ pub(super) fn submit_delivery_feedback(
         if let Some(output) = &blocker.output {
             text.push_str(&format!("\nRe-verification output:\n{output}"));
         }
-        let key = delivery_repair_key(blocker);
-        // The same verdict may be rendered with different diagnostics. Keep
-        // the first finding rather than binding the key to the new wording.
-        let existing = if let Some(key) = &key {
-            CookFeedbackStore::new(lifecycle.data_root())
-                .list(cook_id)?
-                .into_iter()
-                .find(|finding| &finding.idempotency_key == key)
-        } else {
-            None
-        };
         (
             candidate,
             "delivery_blocker",
-            existing.map_or(text, |finding| finding.text),
-            key,
+            text,
+            delivery_repair_key(blocker),
         )
     } else {
         let missing = || refusal(cook_id, "no retained candidate gate verdict");
@@ -346,6 +338,29 @@ pub(super) fn submit_delivery_feedback(
             None,
         )
     };
+    let mut text = homeboy_core::redaction::redact_string(&text);
+    let base = key.unwrap_or_else(|| {
+        format!(
+            "gate-repair-{}",
+            digest(&json!([candidate, text]).to_string())
+        )
+    });
+    let mut key = base.clone();
+    let findings = CookFeedbackStore::new(lifecycle.data_root()).list(cook_id)?;
+    let earlier: Vec<_> = findings
+        .iter()
+        .filter(|finding| finding.idempotency_key.starts_with(&base))
+        .collect();
+    if let Some(last) = earlier.last() {
+        // The same verdict may be rendered with different diagnostics. Keep
+        // the first finding rather than binding the key to the new wording.
+        text = last.text.clone();
+        key = if retry_refused && last.continuation_refusal.is_some() {
+            format!("{base}-{}", earlier.len() + 1)
+        } else {
+            last.idempotency_key.clone()
+        };
+    }
     let recipe = recipes.load_recipe(cook_id)?;
     let next = recipe
         .attempts
@@ -361,8 +376,8 @@ pub(super) fn submit_delivery_feedback(
             candidate: Some(candidate),
             author: "homeboy".into(),
             source: source.into(),
-            text: homeboy_core::redaction::redact_string(&text),
-            idempotency_key: key,
+            text,
+            idempotency_key: Some(key),
         },
         None,
     )

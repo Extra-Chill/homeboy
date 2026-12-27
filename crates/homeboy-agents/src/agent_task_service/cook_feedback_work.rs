@@ -67,10 +67,9 @@ pub(crate) fn target_repair_queued(
         return Ok(false);
     }
     let feedback = CookFeedbackStore::new(lifecycle.data_root()).list(cook_id)?;
-    let Some(finding) = feedback
-        .iter()
-        .find(|item| item.idempotency_key == key && item.state == FeedbackState::Pending)
-    else {
+    let Some(finding) = feedback.iter().find(|item| {
+        item.idempotency_key.starts_with(&key) && item.state == FeedbackState::Pending
+    }) else {
         return Ok(false);
     };
     Ok(lifecycle

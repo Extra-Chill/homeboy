@@ -3261,6 +3261,7 @@ fn recover_cook_once(
                         &report.cook_id,
                         &record,
                         blocker.as_ref(),
+                        true,
                     )?,
                     0,
                 )
