@@ -4421,7 +4421,7 @@ fn concrete_provider_model(value: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
-fn selected_outcome_for_attempt_in_store(
+pub(super) fn selected_outcome_for_attempt_in_store(
     lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
     run_id: &str,
 ) -> Result<crate::agent_task::AgentTaskOutcome> {

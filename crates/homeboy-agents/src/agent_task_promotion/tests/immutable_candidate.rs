@@ -235,6 +235,161 @@ fn ignored_local_pr_head_is_preserved_and_aligned_but_unrelated_movement_is_refu
 }
 
 #[test]
+fn gate_fix_on_a_moved_pr_head_promotes() {
+    use crate::agent_task_scheduler::{
+        AgentTaskExecutionContext, AgentTaskExecutorAdapter, AgentTaskPlan, AgentTaskScheduler,
+    };
+
+    struct EditCandidate(String);
+    impl AgentTaskExecutorAdapter for EditCandidate {
+        fn execute(
+            &self,
+            request: crate::agent_task::AgentTaskRequest,
+            _: AgentTaskExecutionContext,
+        ) -> AgentTaskOutcome {
+            let root = Path::new(request.workspace.root.as_deref().unwrap());
+            assert_eq!(git_head(root, "HEAD"), self.0);
+            std::fs::write(root.join("dirty"), "uncommitted\n").unwrap();
+            AgentTaskOutcome {
+                task_id: request.task_id,
+                status: AgentTaskOutcomeStatus::Succeeded,
+                ..Default::default()
+            }
+        }
+    }
+
+    fixture(|repo, _, store| {
+        let fork = git_head(repo, "HEAD");
+        std::fs::write(repo.join("pr"), "rewritten PR work\n").unwrap();
+        git(repo, &["add", "pr"]);
+        git(repo, &["commit", "-m", "rewritten PR head"]);
+        let pr_head = git_head(repo, "HEAD");
+        let remote = tempfile::tempdir().unwrap();
+        git(repo, &["init", "--bare", remote.path().to_str().unwrap()]);
+        git(
+            repo,
+            &["remote", "add", "origin", remote.path().to_str().unwrap()],
+        );
+        git(
+            repo,
+            &["push", "origin", "HEAD:main", "HEAD:refs/pull/42/head"],
+        );
+        git(repo, &["checkout", "-b", "launch", &fork]);
+        git(repo, &["commit", "--allow-empty", "-m", "old PR head"]);
+        let launch = git_head(repo, "HEAD");
+        let task = serde_json::from_value(json!({
+            "task_id": "test",
+            "executor": { "backend": "test" },
+            "instructions": "edit the PR",
+            "workspace": {
+                "root": repo,
+                "task_url": "https://github.com/example/repo/pull/42",
+            },
+        }))
+        .unwrap();
+        let plan = AgentTaskPlan::new("test", vec![task]);
+        crate::agent_task_lifecycle::submit_plan(&plan, Some("attempt-1")).unwrap();
+        let aggregate =
+            AgentTaskScheduler::new(std::sync::Arc::new(EditCandidate(pr_head.clone())))
+                .with_run_id("attempt-1")
+                .run(plan);
+        let outcome = &aggregate.outcomes[0];
+        let candidate = outcome
+            .candidate
+            .as_ref()
+            .unwrap_or_else(|| panic!("expected a harvested PR candidate: {outcome:#?}"));
+        assert_eq!(candidate.base_sha, pr_head);
+        let mut first = request(repo, None);
+        first.source_run_id = Some("attempt-1".into());
+        first.source = serde_json::to_string(outcome).unwrap();
+        let gate = "grep -qx corrected dirty";
+        first.gates.verify = vec![gate.into()];
+        let mut provider = FakePromotionWorkspaceProvider {
+            workspace_path: Some(repo.into()),
+            run_verify_command: true,
+            ..Default::default()
+        };
+        let mut promote = |options| {
+            promote_with_provider_and_checkpoint_in_observation_store(
+                options,
+                &mut provider,
+                &mut |_| Ok(()),
+                store,
+            )
+        };
+        let failed = promote(first).unwrap();
+        assert_eq!(
+            failed.status,
+            AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
+        );
+        assert_eq!(git_head(repo, "HEAD"), pr_head);
+
+        let recipe = serde_json::from_value(json!({
+            "schema": "homeboy/agent-task-cook-recipe/v1",
+            "cook_id": "test",
+            "attempts": [],
+            "promotion_transport": null,
+            "gate_policy": null,
+            "retry_budget": null,
+            "finalization": { "task_base_sha": launch },
+            "source_refs": [],
+            "runtime_generation": "test",
+            "sensitive_mappings": [],
+            "harvest_context": {},
+        }))
+        .unwrap();
+        let follow_up = serde_json::from_value(json!({
+            "task_id": "test-gate-fix-2",
+            "executor": { "backend": "test" },
+            "instructions": "fix the gate",
+            "inputs": { "cook_loop": { "gate_guided_candidate": failed.candidate } },
+        }))
+        .unwrap();
+        crate::agent_task_service::cook_attempt_workspace::prepare_gate_guided_attempt_workspace(
+            &recipe,
+            &follow_up,
+            repo,
+            "attempt-2",
+        )
+        .unwrap();
+        let repair = tempfile::tempdir().unwrap();
+        let checkout = repair.path().join("repair");
+        git(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                checkout.to_str().unwrap(),
+                &candidate.candidate_sha,
+            ],
+        );
+        std::fs::write(checkout.join("dirty"), "corrected\n").unwrap();
+        let corrected_tree = crate::agent_task_candidate_tree::workspace_tree(&checkout).unwrap();
+        let corrected = AgentTaskCandidate {
+            candidate_sha: crate::agent_task_candidate_tree::commit_on(
+                repo,
+                &pr_head,
+                &corrected_tree,
+            )
+            .unwrap(),
+            tree_sha: corrected_tree,
+            ..candidate.clone()
+        };
+        let mut second = request(repo, Some(corrected.clone()));
+        second.source_run_id = Some("attempt-2".into());
+        second.gates.verify = vec![gate.into()];
+        let mut source: Value = serde_json::from_str(&second.source).unwrap();
+        source["gate_feedback_baseline"] = json!(candidate);
+        second.source = source.to_string();
+        let promoted = promote(second).expect("gate fix promotes on the PR head");
+        assert_eq!(promoted.status, AgentTaskPromotionStatus::Applied);
+        assert_eq!(git_head(repo, "HEAD"), pr_head);
+        assert_eq!(write_tree(repo), corrected.tree_sha);
+    });
+}
+
+#[test]
 fn moved_destination_is_a_typed_error_and_never_materializes() {
     fixture(|repo, candidate, store| {
         git(

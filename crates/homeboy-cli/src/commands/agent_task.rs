@@ -442,19 +442,17 @@ pub(crate) fn run_with_cook_progress_and_provenance(
         }
         AgentTaskCommand::Gate { cook_id, id } => {
             use homeboy::agents::agent_task_gate;
-            let recipe = if let Some(root) =
-                std::env::var_os(homeboy::core::paths::COOK_OPERATOR_DATA_ROOT_ENV)
+            use homeboy::agents::agent_task_lifecycle::AgentTaskLifecycleStore;
+            use homeboy::agents::agent_task_service::CookRecipeStore;
+            let recipes = match std::env::var_os(homeboy::core::paths::COOK_OPERATOR_DATA_ROOT_ENV)
             {
-                homeboy::agents::agent_task_service::CookRecipeStore::from_data_root(
-                    std::path::PathBuf::from(root),
-                )
-                .load_recipe(&cook_id)?
-            } else {
-                homeboy::agents::agent_task_service::load_recipe(&cook_id)?
+                Some(root) => CookRecipeStore::from_data_root(root.into()),
+                None => CookRecipeStore::from_environment()?,
             };
-            // Bind the generated lint gate to the recorded base, as the Cook's
-            // own gate runs do (#18388).
-            let cook_base = homeboy::agents::agent_task_service::gate_cook_base(&recipe);
+            let recipe = recipes.load_recipe(&cook_id)?;
+            let lifecycle = AgentTaskLifecycleStore::new(recipes.roots().clone());
+            let cook_base =
+                homeboy::agents::agent_task_service::gate_cook_base(&lifecycle, &recipe);
             let cook_target = homeboy::agents::agent_task_service::gate_cook_target_branch(&recipe);
             let gates: agent_task_gate::VerifyGateOptions =
                 serde_json::from_value(recipe.gate_policy).map_err(|error| {

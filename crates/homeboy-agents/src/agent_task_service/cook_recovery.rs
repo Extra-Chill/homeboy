@@ -3279,8 +3279,9 @@ fn recover_cook_once(
                     }
                     && crate::agent_task_feedback::has_pending(&store, &report.cook_id);
                 if !feedback_revision && latest_published_attempt(&store, &recipe)?.is_none() {
+                    let source = store.read_record_bounded(run_id)?;
                     super::cook_attempt_workspace::prepare_fresh_attempt_workspace_for_cook(
-                        &recipe, run_id,
+                        &recipe, &source,
                     )?;
                 }
                 performer.retry(run_id)?
