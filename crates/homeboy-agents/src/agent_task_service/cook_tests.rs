@@ -21765,7 +21765,9 @@ esac
                             super::super::super::publication_receipt(receipt).worktree_warning
                         });
                 if obstructed {
-                    let warning = warning.expect("the published receipt records the refusal");
+                    let warning = warning
+                        .as_deref()
+                        .expect("the published receipt records the refusal");
                     assert!(warning.contains("ignored file added.txt"), "{warning}");
                     assert_eq!(output(&destination, &["rev-parse", "HEAD"]), base);
                     assert_eq!(
@@ -21778,8 +21780,17 @@ esac
                     );
                     let error =
                         feedback().expect_err("feedback must not reuse the refused checkout");
-                    assert!(error.message.contains(&warning), "{error}");
-                    continue;
+                    assert!(error.message.contains(warning), "{error}");
+                    assert!(
+                        error.message.contains("fast-forward the worktree"),
+                        "{error}"
+                    );
+
+                    // Clear the obstruction, leaving the staged candidate intact.
+                    std::fs::remove_file(destination.join("added.txt")).unwrap();
+                    git(&destination, &["merge", "--ff-only", "origin/fix/8058"]);
+                } else {
+                    assert!(warning.is_none(), "{warning:?}");
                 }
 
                 assert_eq!(
@@ -21787,7 +21798,6 @@ esac
                     published,
                     "{warning:?}"
                 );
-                assert!(warning.is_none(), "{warning:?}");
                 assert_eq!(
                     output(&destination, &["write-tree"]),
                     output(&destination, &["rev-parse", "HEAD^{tree}"])
@@ -22128,13 +22138,25 @@ esac
                 .unwrap();
             succeed(&first);
             let published = earlier_rework(cook_id, &first);
-            publish(&published, "54b806b");
+            let root = promotion_worktree_path();
+            let root = Path::new(&root);
+            use homeboy_test_support::git::{output, run as git};
+            git(root, &["init"]);
+            git(root, &["config", "user.name", "Test"]);
+            git(root, &["config", "user.email", "test@example.test"]);
+            git(root, &["commit", "--allow-empty", "-m", "published"]);
+            let head = output(root, &["rev-parse", "HEAD"]);
+            publish(&published, &head);
+            git(
+                root,
+                &["commit", "--allow-empty", "-m", "newer local commit"],
+            );
 
             let result =
                 super::super::super::submit_cook_feedback(submission(cook_id, "Rework the PR"))
                     .expect("feedback lands on the published Cook");
 
-            assert_eq!(result["feedback"]["candidate_sha"], "54b806b");
+            assert_eq!(result["feedback"]["candidate_sha"], head);
             assert_ne!(dispatch_feedback(&result)["run_id"], published.as_str());
         });
     }
