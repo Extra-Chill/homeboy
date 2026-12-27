@@ -3494,7 +3494,10 @@ fn diagnose_and_recover_share_the_gate_recovery_step() {
 }
 
 fn assert_gate_recovery_steps() {
-    use homeboy::agents::{agent_task_feedback::CookFeedbackStore, agent_task_service as service};
+    use homeboy::agents::{
+        agent_task_feedback::{CookFeedbackStore, FeedbackState},
+        agent_task_service as service,
+    };
     for (status, classification, override_gates, expected) in [
         ("failed", "candidate_code", false, "repair"),
         ("failed", "environment", false, "regate"),
@@ -3586,11 +3589,15 @@ fn assert_gate_recovery_steps() {
                 .list(cook_id)
                 .unwrap();
             if expected == "repair" {
-                let successor = report["run_id"].as_str().unwrap();
-                assert_ne!(successor, run_id);
-                let plan = store.read_controller_plan(successor).unwrap();
-                assert_eq!(plan.tasks[0].inputs["cook_loop"]["operator_feedback"], true);
+                // Recover queues the repair; its worker reserves the next attempt.
+                assert_eq!(report["status"], "queued", "{report:#}");
+                assert!(
+                    report["result"]["recovery"]["intent_id"].is_string(),
+                    "{report:#}"
+                );
+                assert_eq!(recipes.load_recipe(cook_id).unwrap().attempts.len(), 1);
                 assert_eq!(feedback.len(), 1);
+                assert_eq!(feedback[0].state, FeedbackState::Pending);
                 assert_eq!(feedback[0].candidate_sha, sha);
                 assert!(feedback[0].text.contains(message));
             } else {
