@@ -398,11 +398,30 @@ pub(crate) fn dispatch_cook_follow_up(
                 provider_rotations_used: Some(1),
             });
     }
-    if let Some(bound) = recipe.attempts.iter().rev().find(|bound| {
-        bound.attempt > attempt
-            && super::cook_lineage::execution_lineage(bound, &recipe.attempts).as_ref()
-                == Some(&requested_edge)
+    if let Some((bound, edge)) = recipe.attempts.iter().rev().find_map(|bound| {
+        super::cook_lineage::execution_lineage(bound, &recipe.attempts)
+            .filter(|edge| edge.source_run_id == source_run_id)
+            .or_else(|| {
+                super::cook_lineage::recipe_attempt_lineage(bound)
+                    .filter(|edge| edge.source_run_id == source_run_id)
+            })
+            .map(|edge| (bound, edge))
     }) {
+        if edge.kind != requested_edge.kind {
+            // Another repair already owns this source. Its admission path,
+            // not the gate-fix dispatcher, owns materialization and execution.
+            return Ok(CookFollowUpDispatch::Dispatched {
+                run_id: bound.run_id.clone(),
+            });
+        }
+        if edge != requested_edge {
+            return Err(Error::validation_invalid_argument(
+                "cook_recipe.attempts",
+                "persisted follow-up source patch differs from replay",
+                Some(bound.run_id.clone()),
+                None,
+            ));
+        }
         let authority = &bound.plan.tasks[0].inputs["cook_loop"]["execution_budget_authority"];
         let scope_matches = if budget_scope == CookFollowUpBudgetScope::Cook {
             authority.is_null()
@@ -458,10 +477,6 @@ pub(crate) fn dispatch_cook_follow_up(
             );
         }
     }
-    let related_attempts = recipe.attempts.iter().filter(|recipe_attempt| {
-        super::cook_lineage::execution_lineage(recipe_attempt, &recipe.attempts)
-            .is_some_and(|lineage| lineage.source_run_id == source_run_id)
-    });
     let persisted_budget_authority = plan
         .tasks
         .first()
@@ -494,26 +509,14 @@ pub(crate) fn dispatch_cook_follow_up(
                 .map(|edge| edge.source_run_id);
         }
     }
-    for recipe_attempt in recipe.attempts.iter().filter(|recipe_attempt| {
-        authority_run_ids.contains(recipe_attempt.run_id.as_str())
-            || (persisted_budget_authority.is_none()
-                && super::cook_lineage::execution_lineage(recipe_attempt, &recipe.attempts)
-                    .is_some_and(|edge| edge.source_run_id == source_run_id))
-    }) {
+    for recipe_attempt in recipe
+        .attempts
+        .iter()
+        .filter(|recipe_attempt| authority_run_ids.contains(recipe_attempt.run_id.as_str()))
+    {
         if let Ok(aggregate) = lifecycle_store.read_aggregate(&recipe_attempt.run_id) {
             durable_budget_used.add(execution_budget_usage(&aggregate));
         }
-    }
-    if known_same_executor {
-        durable_budget_used.same_provider_retries =
-            durable_budget_used.same_provider_retries.saturating_add(
-                related_attempts
-                    .map(|recipe_attempt| recipe_attempt.attempt)
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .len()
-                    .try_into()
-                    .unwrap_or(u32::MAX),
-            );
     }
     let Some(remaining_budget) = budget_remaining(&budget_limit, durable_budget_used) else {
         return Ok(CookFollowUpDispatch::BudgetExhausted {

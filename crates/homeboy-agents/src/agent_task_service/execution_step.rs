@@ -1127,6 +1127,11 @@ pub(super) fn consume_execution_terminal_in_store(
         value["details"]["execution_step_disposition"] == "runner_ineligible"
             || value["data"]["execution_step_disposition"] == "runner_ineligible"
     });
+    let driver_contention = diagnostic.as_ref().is_some_and(|value| {
+        [&value["details"], &value["data"]]
+            .into_iter()
+            .any(super::is_cook_driver_contention)
+    });
     // A connected runner whose readiness is unobserved waits through the same
     // `runner_wait` requeue, bounded by consecutive failed observations.
     let readiness_unobserved = diagnostic
@@ -1153,7 +1158,8 @@ pub(super) fn consume_execution_terminal_in_store(
         }
         homeboy_core::redaction::redact_json(&record)
     };
-    let recoverable = runner_ineligible
+    let recoverable = driver_contention
+        || runner_ineligible
         || readiness_unobserved
         || delivery.outcome == StepTerminalOutcome::SpawnInterrupted
         || (delivery.outcome == StepTerminalOutcome::Exited && command.is_none())
@@ -1267,12 +1273,13 @@ pub(super) fn consume_execution_terminal_in_store(
         };
         let readiness_exhausted = unobserved >= EXECUTION_RECOVERY_LIMIT;
         let runner_ineligible = runner_ineligible || (readiness_unobserved && !readiness_exhausted);
+        let deferred = runner_ineligible || driver_contention;
         let transport_retry = transient_transport.then(|| transport_retry_after_failure(stored));
         if delivery.cancelled
             || !recoverable
             || readiness_exhausted
             || transport_retry.as_ref().is_some_and(|retry| retry.attempts >= TRANSPORT_ATTEMPT_LIMIT)
-            || (transport_retry.is_none() && !runner_ineligible && failures + 1 >= EXECUTION_RECOVERY_LIMIT)
+            || (transport_retry.is_none() && !deferred && failures + 1 >= EXECUTION_RECOVERY_LIMIT)
         {
             disposition = if delivery.cancelled {
                 "cancelled"
@@ -1329,7 +1336,7 @@ pub(super) fn consume_execution_terminal_in_store(
             });
             next.step.wait.runner_eligible = next.runner.clone();
         }
-        if runner_ineligible {
+        if deferred {
             let Some(epoch) = next.epoch.checked_add(1) else {
                 failure = Some(invalid("execution scheduling epoch exhausted"));
                 return None;
@@ -1342,7 +1349,7 @@ pub(super) fn consume_execution_terminal_in_store(
         next.intent_id = intent_id(&next.subject_id, next.epoch, next.recovery_attempt);
         next.not_before = Some(
             (chrono::Utc::now()
-                + chrono::Duration::seconds(if runner_ineligible {
+                + chrono::Duration::seconds(if deferred {
                     2
                 } else {
                     recovery_backoff_secs() * (1i64 << failures.min(5))
@@ -1377,7 +1384,7 @@ pub(super) fn consume_execution_terminal_in_store(
         scheduling.current_intent_id = Some(next.intent_id.clone());
         scheduling.epoch = next.epoch;
         scheduling.recovery_failures =
-            failures + u64::from(!runner_ineligible && !transient_transport);
+            failures + u64::from(!deferred && !transient_transport);
         if let Some(retry) = transport_retry {
             scheduling.transport_attempts = Some(retry.attempts);
         }
@@ -1402,6 +1409,8 @@ pub(super) fn consume_execution_terminal_in_store(
         ));
         disposition = if runner_ineligible {
             "runner_wait"
+        } else if driver_contention {
+            "driver_wait"
         } else {
             "recovered"
         };
@@ -1598,7 +1607,8 @@ pub fn execute_execution_step_reported(
     else {
         return Ok((Value::Null, 0));
     };
-    if !intent.authorizes(&store.read_record(&intent.subject_id)?) {
+    let record = store.read_record(&intent.subject_id)?;
+    if !intent.authorizes(&record) {
         return Ok((Value::Null, 0));
     }
     #[cfg(feature = "test-support")]
@@ -1631,6 +1641,18 @@ pub fn execute_execution_step_reported(
             })?
         }
         ExecutionStepMode::QueuedRun { retry_preparation } => {
+            // Don't claim or prepare the intent until we own its Cook. The
+            // terminal delivery can then defer contention without unwinding
+            // any provider execution or spending a recovery attempt.
+            let recipes = super::CookRecipeStore::for_lifecycle_store(&store);
+            let _driver = if let Some(cook_id) = record.cook_id() {
+                let Some(driver) = recipes.try_acquire_cook_driver(cook_id)? else {
+                    return Err(recipes.cook_driver_contention(cook_id)?);
+                };
+                Some(driver)
+            } else {
+                None
+            };
             if let Some(preparation) = retry_preparation {
                 super::execution::prepare_reserved_cook_retry(
                     &store,

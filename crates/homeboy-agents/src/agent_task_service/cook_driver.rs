@@ -191,11 +191,14 @@ pub(crate) fn run_cook(ctx: CookContext<'_>) -> Result<AgentTaskRunResult<AgentT
     run_cook_with_runtime(
         ctx.options,
         ctx.executor,
-        &store,
-        &lifecycle_store,
+        CookStores {
+            recipe: &store,
+            lifecycle: &lifecycle_store,
+        },
         &mut side_effects,
         observer,
         ctx.replay_keeps_recorded_transport,
+        false,
     )
 }
 
@@ -207,6 +210,16 @@ impl CookService {
     pub fn run(
         request: CookRequest,
         runtime: CookRuntime<'_>,
+    ) -> Result<AgentTaskRunResult<AgentTaskCookReport>> {
+        Self::run_with_wait(request, runtime, || {
+            std::thread::sleep(WORKFLOW_STEP_COOK_POLL_INTERVAL)
+        })
+    }
+
+    pub(super) fn run_with_wait(
+        request: CookRequest,
+        runtime: CookRuntime<'_>,
+        wait: impl FnMut(),
     ) -> Result<AgentTaskRunResult<AgentTaskCookReport>> {
         let CookRuntime {
             executor,
@@ -224,18 +237,21 @@ impl CookService {
                 run_cook_with_runtime(
                     request.clone(),
                     executor.clone(),
-                    store,
-                    lifecycle_store,
+                    CookStores {
+                        recipe: store,
+                        lifecycle: lifecycle_store,
+                    },
                     &mut side_effects,
                     durable_observer,
                     replay_keeps_recorded_transport,
+                    workflow_instance.is_some(),
                 )
                 .map(|result| {
                     let disposition = result.value.disposition;
                     (result, disposition)
                 })
             },
-            || std::thread::sleep(WORKFLOW_STEP_COOK_POLL_INTERVAL),
+            wait,
         )
     }
 
@@ -479,15 +495,19 @@ mod workflow_step_tests {
     }
 }
 
-pub(super) fn run_cook_with_runtime(
+fn run_cook_with_runtime(
     mut options: CookRequest,
     executor: SharedAgentTaskExecutor,
-    store: &CookRecipeStore,
-    lifecycle_store: &AgentTaskLifecycleStore,
+    stores: CookStores<'_>,
     side_effects: &mut CookSideEffects<'_>,
     durable_observer: &CookProgressObserver<'_>,
     replay_keeps_recorded_transport: bool,
+    workflow_step: bool,
 ) -> Result<AgentTaskRunResult<AgentTaskCookReport>> {
+    let CookStores {
+        recipe: store,
+        lifecycle: lifecycle_store,
+    } = stores;
     // A repro also gates the candidate (#17653).
     options.gates.include_repro_in_candidate_gates();
     // One controller drives a Cook at a time (#15566). Held for the whole
@@ -496,24 +516,46 @@ pub(super) fn run_cook_with_runtime(
     let Some(driver) = store.try_acquire_cook_driver(&options.identity.cook_id)? else {
         return Err(store.cook_driver_contention(&options.identity.cook_id)?);
     };
-    // Polling drivers can observe the wait but cannot bypass the outbox's
-    // deadline. The exact execution step claims the run before replaying it.
-    if let Ok(record) = lifecycle_store.read_record(&options.identity.initial_run_id) {
-        if record.state() == homeboy_lifecycle_contract::RunExecutionState::Queued
-            && record.execution_scheduling().is_some_and(|scheduling| {
+    if workflow_step {
+        bind_current_workflow_attempt(stores, &mut options)?;
+    }
+    if lifecycle_store.record_exists(&options.identity.initial_run_id)? {
+        let record = lifecycle_store.read_record_bounded(&options.identity.initial_run_id)?;
+        if super::cook_feedback_work::target_repair_queued(lifecycle_store, &record)? {
+            return Ok(super::cook_delivery::target_repair_pending(
+                stores,
+                &options.identity.cook_id,
+                &record.run_id,
+                Vec::new(),
+            ));
+        }
+        // A workflow observes an outbox-owned attempt without claiming it or
+        // bypassing its scheduling deadline. The exact child holds the driver
+        // lock from before its claim through execution.
+        if record.state() == homeboy_lifecycle_contract::RunExecutionState::Queued {
+            if record.execution_scheduling().is_some_and(|scheduling| {
                 scheduling.runtime_deferred
                     && scheduling.transport_attempts.is_some()
                     && scheduling.current_intent_id.is_some()
-            })
-        {
-            return Ok(super::cook_pre_execution::queued_for_transport_retry(
-                CookStores {
-                    recipe: store,
-                    lifecycle: lifecycle_store,
-                },
-                &options.identity.cook_id,
-                &record.run_id,
-            ));
+            }) {
+                return Ok(super::cook_pre_execution::queued_for_transport_retry(
+                    stores,
+                    &options.identity.cook_id,
+                    &record.run_id,
+                ));
+            }
+            if workflow_step && record.current_execution_intent_id().is_some() {
+                return Ok(stores.report(CookReportInput {
+                    cook_id: options.identity.cook_id.clone(),
+                    status: homeboy_core::cook_status::CookStatus::Queued,
+                    disposition: CookDisposition::InFlight,
+                    attempts: Vec::new(),
+                    finalization: None,
+                    stop_reason: None,
+                    exit_code: 0,
+                    invocation_latest_run_id: Some(&record.run_id),
+                }));
+            }
         }
     }
     if options
@@ -538,13 +580,13 @@ pub(super) fn run_cook_with_runtime(
             .into_guard("cook.execution")
     });
     let mut result = run_cook_reported(
-        store,
-        lifecycle_store,
+        stores,
         options,
         executor,
         side_effects,
         Some(durable_observer),
         replay_keeps_recorded_transport,
+        workflow_step,
     );
     if let Ok(result) = &mut result {
         // A CI-deferred Cook resolves here, without an operator `recover`:
@@ -652,6 +694,32 @@ pub(super) fn run_cook_with_runtime(
         drop(driver);
     }
     result
+}
+
+/// Select the current attempt before the spine can validate or judge the
+/// original attempt. The caller holds the Cook driver lock across selection
+/// and execution, and still owns the request's transport adapter.
+fn bind_current_workflow_attempt(stores: CookStores<'_>, options: &mut CookRequest) -> Result<()> {
+    if !stores.recipe.recipe_exists(&options.identity.cook_id) {
+        return Ok(());
+    }
+    let recipe = stores.recipe.load_recipe(&options.identity.cook_id)?;
+    if recipe
+        .attempts
+        .iter()
+        .any(|attempt| attempt.run_id == options.identity.initial_run_id)
+    {
+        // Admission can be interrupted before the first index entry exists.
+        // Match the original request until there is an indexed successor.
+        let latest =
+            agent_task_lifecycle::resolve_run_id_in_store(stores.lifecycle, &recipe.cook_id)?;
+        if latest != recipe.cook_id && latest != options.identity.initial_run_id {
+            let attempt = recipe_attempt(&recipe, &latest)?;
+            options.identity.initial_run_id = attempt.run_id.clone();
+            options.identity.initial_plan = attempt.plan.clone();
+        }
+    }
+    Ok(())
 }
 
 /// Settle and announce a Cook only once its end-to-end outcome is terminal.
@@ -789,28 +857,28 @@ pub(crate) fn exhausted_budget_guidance(
 /// Report the spine's outcome against explicit roots: convert a post-
 /// materialization controller error into the durable Cook result contract, then
 /// publish terminal progress for the attempt that produced it.
-pub(super) fn run_cook_reported(
-    store: &CookRecipeStore,
-    lifecycle_store: &AgentTaskLifecycleStore,
+fn run_cook_reported(
+    stores: CookStores<'_>,
     options: CookRequest,
     executor: SharedAgentTaskExecutor,
     side_effects: &mut CookSideEffects<'_>,
     durable_observer: Option<&CookProgressObserver<'_>>,
     replay_keeps_recorded_transport: bool,
+    workflow_step: bool,
 ) -> Result<AgentTaskRunResult<AgentTaskCookReport>> {
-    let stores = CookStores {
+    let CookStores {
         recipe: store,
         lifecycle: lifecycle_store,
-    };
+    } = stores;
     let mut failure_options = options.clone();
     let mut result = match run_cook_spine(
-        store,
-        lifecycle_store,
+        stores,
         options,
         executor,
         side_effects,
         durable_observer,
         replay_keeps_recorded_transport,
+        workflow_step,
     ) {
         Ok(result) => result,
         Err(mut error) => {
