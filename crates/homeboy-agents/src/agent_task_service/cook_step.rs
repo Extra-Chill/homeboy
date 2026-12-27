@@ -485,7 +485,11 @@ fn observe_launch_exit(cook_id: &str, exit: &StepTerminalDelivery) -> Result<()>
     let attempt = index.latest_run_id;
     let record = store.read_record(&attempt)?;
     if !record.state().is_terminal() {
-        agent_task_lifecycle::record_interrupted_local_owner_in_store(&store, &attempt)?;
+        agent_task_lifecycle::record_interrupted_local_owner_in_store(
+            &store,
+            &attempt,
+            Some(exit),
+        )?;
     }
     super::finish_cook_terminal(&store, cook_id)
 }

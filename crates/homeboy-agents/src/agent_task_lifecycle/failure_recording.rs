@@ -1,5 +1,6 @@
 use super::store::read_plan_path;
 use super::*;
+use homeboy_core::daemon::step_job::{StepTerminalDelivery, MEMORY_LIMIT_EXCEEDED};
 use homeboy_engine_primitives::content_hash;
 use sha2::Digest;
 use std::path::{Path, PathBuf};
@@ -94,6 +95,7 @@ pub fn record_pre_execution_failure_in_store(
 pub fn record_interrupted_local_owner_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     run_id: &str,
+    delivery: Option<&StepTerminalDelivery>,
 ) -> Result<AgentTaskRunRecord> {
     let run_id = sanitize_run_id(run_id);
     let (mut record, aggregate) = lifecycle_store.with_store_lock(|| {
@@ -122,7 +124,7 @@ pub fn record_interrupted_local_owner_in_store(
                 .expect("live owner renewal");
             return Ok((committed, None));
         }
-        record_interrupted_local_owner_locked(lifecycle_store, record, decision)
+        record_interrupted_local_owner_locked(lifecycle_store, record, decision, delivery)
     })?;
     if let Some(aggregate) = aggregate {
         record_terminal_artifact_projection_in_store(lifecycle_store, &mut record, &aggregate)?;
@@ -148,22 +150,23 @@ fn is_queued_behind_runtime_admission(record: &AgentTaskRunRecord) -> bool {
         })
 }
 
-/// The stop reason an interrupted local owner records. An observer lost
-/// before any provider started produced no work, and says so.
-fn interrupted_owner_stop_reason(provider_executions_consumed: u64) -> &'static str {
-    if provider_executions_consumed == 0 {
-        "local Cook observer was interrupted before the provider started; no work was produced"
+/// The machine cause and stop reason for a local owner that did not finish.
+fn interrupted_owner_reason(
+    consumed: usize,
+    delivery: Option<&StepTerminalDelivery>,
+) -> (&'static str, &str) {
+    if let Some(message) = delivery.and_then(StepTerminalDelivery::memory_kill_message) {
+        (MEMORY_LIMIT_EXCEEDED, message)
+    } else if consumed == 0 {
+        (
+            "observer_interrupted_before_provider_execution",
+            "local Cook observer was interrupted before the provider started; no work was produced",
+        )
     } else {
-        "local Cook observer was interrupted during provider execution"
-    }
-}
-
-/// The machine cause matching [`interrupted_owner_stop_reason`].
-fn interrupted_owner_cause(provider_executions_consumed: u64) -> &'static str {
-    if provider_executions_consumed == 0 {
-        "observer_interrupted_before_provider_execution"
-    } else {
-        "observer_interrupted_during_provider_execution"
+        (
+            "observer_interrupted_during_provider_execution",
+            "local Cook observer was interrupted during provider execution",
+        )
     }
 }
 
@@ -171,6 +174,7 @@ fn record_interrupted_local_owner_locked(
     lifecycle_store: &AgentTaskLifecycleStore,
     mut record: AgentTaskRunRecord,
     decision: LocalProviderOwnerDecision,
+    delivery: Option<&StepTerminalDelivery>,
 ) -> Result<(AgentTaskRunRecord, Option<AgentTaskAggregate>)> {
     let plan = lifecycle_store.read_controller_plan(&record.run_id)?;
     let now = now_timestamp();
@@ -194,7 +198,7 @@ fn record_interrupted_local_owner_locked(
     let in_flight = lifecycle_store.prepare_transition(&mut record, |record, write| {
         record.finish_running_provider_executions(write, ProviderExecutionState::Failed, &now)
     });
-    let stop_reason = interrupted_owner_stop_reason(consumed as u64).to_string();
+    let (cause, stop_reason) = interrupted_owner_reason(consumed, delivery);
     let outcomes = plan
         .tasks
         .iter()
@@ -206,7 +210,7 @@ fn record_interrupted_local_owner_locked(
                 has_cancelled,
                 consumed,
                 in_flight,
-                &stop_reason,
+                stop_reason,
             )
         })
         .collect::<Vec<_>>();
@@ -240,7 +244,7 @@ fn record_interrupted_local_owner_locked(
                     ControlPlaneState::Failed
                 },
                 attempt: 1,
-                message: Some(stop_reason.clone()),
+                message: Some(stop_reason.to_string()),
             })
             .collect(),
         artifact_lineage: Vec::new(),
@@ -278,8 +282,8 @@ fn record_interrupted_local_owner_locked(
         });
         record.terminal_evidence_mut(write).interrupted_owner = Some(InterruptedOwner {
             schema: "homeboy/agent-task-interrupted-owner/v1".to_string(),
-            cause: interrupted_owner_cause(consumed as u64).to_string(),
-            stop_reason,
+            cause: cause.to_string(),
+            stop_reason: stop_reason.to_string(),
             provider_executions_consumed: consumed as u64,
             provider_budget_consumed: consumed > 0,
             in_flight_work_may_be_duplicated: in_flight || consumed > 0,

@@ -4,6 +4,13 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.570.12] - 2026-12-27
+
+### Fixed
+- recognize local step binding after materialization
+- report kernel memory kills on interrupted attempts
+- finish interrupted Cook baseline removals
+
 ## [0.570.11] - 2026-12-27
 
 ### Fixed

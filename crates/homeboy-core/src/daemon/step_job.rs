@@ -40,7 +40,7 @@ use crate::daemon::step_processes::StepProcesses;
 use crate::engine::temp::WorkloadScratch;
 use crate::env_materialization_plan::{EnvMaterializationPlan, EnvSecretRef};
 use crate::error::{Error, Result};
-use crate::job_cgroup::JobCgroup;
+use crate::job_cgroup::{JobCgroup, JobCgroupCounters};
 use crate::process::ProcessStartIdentity;
 use crate::substrate_wait::CONTROLLER_SESSION_LOST;
 
@@ -71,6 +71,7 @@ pub const STEP_EXIT_FILE: &str = "exit.json";
 /// exit: the wrapper records every exit in [`STEP_EXIT_FILE`], so a child
 /// that left no record was killed (#19282).
 pub const STEP_OUTCOME_SIGNALED: &str = "terminated_by_signal";
+pub const MEMORY_LIMIT_EXCEEDED: &str = "memory_limit_exceeded";
 /// The step's exact usage from its job cgroup, read before the cgroup goes.
 const STEP_USAGE_FILE: &str = "usage.json";
 
@@ -554,6 +555,18 @@ pub struct StepTerminalDelivery {
     pub daemon_scope: Option<crate::api_jobs::DaemonScope>,
 }
 
+impl StepTerminalDelivery {
+    /// The diagnostic from a supervisor that observed a kernel memory kill.
+    pub fn memory_kill_message(&self) -> Option<&str> {
+        let error = self.error.as_ref()?;
+        if error["data"]["reason"] == MEMORY_LIMIT_EXCEEDED {
+            error["message"].as_str()
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StepTerminalOutcome {
@@ -967,6 +980,7 @@ impl ControllerJobDriver for StepJobDriver {
                 "exit_code": error.details.get("exit_code").cloned().unwrap_or(Value::Null),
                 "step_outcome": error.details.get("step_outcome").cloned().unwrap_or(Value::Null),
                 "exit_signal": error.details.get("exit_signal").cloned().unwrap_or(Value::Null),
+                "reason": error.details.get("reason").cloned().unwrap_or(Value::Null),
                 "log_bytes": error.details.get("log_bytes").cloned().unwrap_or(Value::Null),
                 "wait_reason": error.details.get("wait_reason").cloned().unwrap_or(Value::Null),
                 "runner_id": error.details.get("runner_id").cloned().unwrap_or(Value::Null),
@@ -1086,7 +1100,7 @@ fn run_step(checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> Result<
 fn resume_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> Result<Value> {
     let job_id = job.job_id();
     match checkpoint.phase {
-        StepPhase::Exited => return finish(&job_id, checkpoint),
+        StepPhase::Exited => return finish(&job_id, checkpoint, &JobCgroupCounters::default()),
         StepPhase::Spawning => {
             // The daemon stopped between starting a spawn and recording the
             // child. Its identity is unknowable, so never spawn a second one.
@@ -1108,11 +1122,11 @@ fn resume_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> 
             let result = supervise_adopted(&step, job);
             wait.complete(result.is_err());
             result?;
-            stop_finished_cgroup(&job_id, cgroup.as_ref());
+            let counters = stop_finished_cgroup(&job_id, cgroup.as_ref());
             checkpoint.exit_code = recorded_step_exit_code(&job_id);
             checkpoint.phase = StepPhase::Exited;
             job.checkpoint(to_value(&checkpoint)?)?;
-            return finish(&job_id, checkpoint);
+            return finish(&job_id, checkpoint, &counters);
         }
         StepPhase::Waiting => unreachable!("waiting step is not resumed"),
     }
@@ -1389,7 +1403,9 @@ fn supervise_launched(
     let mut child_wait = step_child_wait(&checkpoint.request);
     loop {
         if super::replacement_stop::cancellation_actionable(job.job()) {
-            record_cgroup_usage(&job_id, step.cgroup);
+            if let Some(cgroup) = step.cgroup {
+                record_cgroup_usage(&job_id, cgroup, &cgroup.counters());
+            }
             let _ = step.stop();
             let _ = process.wait();
             checkpoint.phase = StepPhase::Exited;
@@ -1409,13 +1425,13 @@ fn supervise_launched(
     child_wait.complete(checkpoint.exit_code != Some(0));
     // Descendants the child left behind end with their step.
     let cpu_grant = cpu_grant();
-    stop_finished_cgroup(&job_id, step.cgroup);
+    let counters = stop_finished_cgroup(&job_id, step.cgroup);
     checkpoint.phase = StepPhase::Exited;
     job.checkpoint(to_value(&checkpoint)?)?;
     let mut progress = checkpoint.progress();
     progress["cpu_grant"] = json!(cpu_grant);
     job.progress(progress)?;
-    finish(&job_id, checkpoint)
+    finish(&job_id, checkpoint, &counters)
 }
 
 fn step_child_wait(
@@ -1426,7 +1442,11 @@ fn step_child_wait(
         .with_child_run(request.phase_child_run().map(str::to_owned))
 }
 
-fn finish(job_id: &str, checkpoint: StepJobCheckpoint) -> Result<Value> {
+fn finish(
+    job_id: &str,
+    checkpoint: StepJobCheckpoint,
+    counters: &JobCgroupCounters,
+) -> Result<Value> {
     match checkpoint.exit_code {
         Some(0) => Ok(checkpoint.result()),
         Some(code) => {
@@ -1450,7 +1470,11 @@ fn finish(job_id: &str, checkpoint: StepJobCheckpoint) -> Result<Value> {
             error.details["exit_code"] = json!(code);
             Err(error)
         }
-        None => Err(signaled_step_error(job_id, checkpoint.exit_signal)),
+        None => Err(signaled_step_error(
+            job_id,
+            checkpoint.exit_signal,
+            counters,
+        )),
     }
 }
 
@@ -1458,16 +1482,33 @@ fn finish(job_id: &str, checkpoint: StepJobCheckpoint) -> Result<Value> {
 /// this daemon reaped it, otherwise before its wrapper could record an exit
 /// (a daemon adopting a child cannot observe the signal). The error names
 /// the outcome and what the child wrote, so an empty log is explained.
-fn signaled_step_error(job_id: &str, signal: Option<i32>) -> Error {
+fn signaled_step_error(job_id: &str, signal: Option<i32>, counters: &JobCgroupCounters) -> Error {
     let log_bytes = step_job_dir(job_id)
         .ok()
         .and_then(|dir| std::fs::metadata(dir.join(STEP_LOG_FILE)).ok())
         .map(|metadata| metadata.len());
-    let killed = match signal {
-        Some(signal) => format!("step child was killed by signal {signal}"),
-        None => "step child was killed before it recorded an exit status (its process tree was \
-                 signalled, e.g. when the daemon that launched it stopped)"
-            .to_string(),
+    let memory_kill = counters.oom_kill.unwrap_or(0) > 0;
+    let killed = if memory_kill {
+        let bytes = |value: Option<u64>| {
+            value.map_or_else(
+                || "not reported".to_string(),
+                |value| format!("{value} bytes"),
+            )
+        };
+        format!(
+            "step child was killed by the kernel for memory (job peak: {}; job pool limit: {})",
+            bytes(counters.memory_peak),
+            bytes(counters.memory_limit),
+        )
+    } else {
+        match signal {
+            Some(signal) => format!("step child was killed by signal {signal}"),
+            None => {
+                "step child was killed before it recorded an exit status (its process tree was \
+                     signalled, e.g. when the daemon that launched it stopped)"
+                    .to_string()
+            }
+        }
     };
     let output = match log_bytes {
         Some(0) => "; it wrote no output",
@@ -1477,6 +1518,9 @@ fn signaled_step_error(job_id: &str, signal: Option<i32>) -> Error {
     error.details["step_outcome"] = json!(STEP_OUTCOME_SIGNALED);
     error.details["exit_signal"] = json!(signal);
     error.details["log_bytes"] = json!(log_bytes);
+    if memory_kill {
+        error.details["reason"] = json!(MEMORY_LIMIT_EXCEEDED);
+    }
     error
 }
 
@@ -1925,10 +1969,11 @@ fn adopted_cgroup(child: &StepChild) -> Option<JobCgroup> {
 
 /// Record the step's exact usage from its cgroup's counters, which go with
 /// the cgroup (#18461). Steps without a cgroup keep the wrapper's estimate.
-fn record_cgroup_usage(job_id: &str, cgroup: Option<&JobCgroup>) {
-    let Some(usage) = cgroup.and_then(|cgroup| cgroup.usage(0)) else {
+fn record_cgroup_usage(job_id: &str, cgroup: &JobCgroup, counters: &JobCgroupCounters) {
+    let Some(mut usage) = counters.usage(0) else {
         return;
     };
+    usage.cpu_grant = Some(cgroup.cpu_grant_from(counters));
     let written = step_job_dir(job_id).and_then(|dir| {
         homeboy_engine_primitives::local_files::write_json_file(&dir.join(STEP_USAGE_FILE), &usage)
     });
@@ -1939,13 +1984,16 @@ fn record_cgroup_usage(job_id: &str, cgroup: Option<&JobCgroup>) {
 
 /// A finished step's cgroup holds only descendants that outlived the child.
 /// Its counters are read first: they cover the whole step.
-fn stop_finished_cgroup(job_id: &str, cgroup: Option<&JobCgroup>) {
-    record_cgroup_usage(job_id, cgroup);
-    if let Some(cgroup) = cgroup {
-        if let Err(error) = cgroup.stop() {
-            crate::log_status!("step", "Could not stop a finished step's cgroup: {}", error);
-        }
+fn stop_finished_cgroup(job_id: &str, cgroup: Option<&JobCgroup>) -> JobCgroupCounters {
+    let Some(cgroup) = cgroup else {
+        return JobCgroupCounters::default();
+    };
+    let counters = cgroup.counters();
+    record_cgroup_usage(job_id, cgroup, &counters);
+    if let Err(error) = cgroup.stop() {
+        crate::log_status!("step", "Could not stop a finished step's cgroup: {}", error);
     }
+    counters
 }
 
 /// The wrapper survives the daemon and publishes the status before it exits.
@@ -3525,6 +3573,53 @@ mod tests {
                 error["message"].as_str(),
                 Some("step child exited with status 1: adopted child crashed")
             );
+        });
+    }
+
+    #[test]
+    fn a_step_killed_for_memory_names_the_memory_limit() {
+        with_isolated_home(|_| {
+            let job_id = "memory-kill";
+            let dir = step_job_dir(job_id).unwrap();
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(STEP_LOG_FILE), "").unwrap();
+            let mut checkpoint = StepJobCheckpoint::waiting(request("", Default::default()));
+            checkpoint.phase = StepPhase::Exited;
+            let mut counters = JobCgroupCounters {
+                memory_peak: Some(1000),
+                memory_limit: Some(1024),
+                oom_kill: Some(1),
+                ..Default::default()
+            };
+            // The launching daemon can reap the signal; the adopting daemon cannot.
+            for signal in [Some(9), None] {
+                checkpoint.exit_signal = signal;
+                let error = finish(job_id, checkpoint.clone(), &counters).unwrap_err();
+                let error = StepJobDriver.public_error(&error);
+                assert_eq!(error.data["reason"], "memory_limit_exceeded");
+                assert_eq!(error.data["step_outcome"], STEP_OUTCOME_SIGNALED);
+                assert_eq!(error.data["exit_signal"], json!(signal));
+                assert_eq!(error.message, "step child was killed by the kernel for memory (job peak: 1000 bytes; job pool limit: 1024 bytes); it wrote no output");
+            }
+            checkpoint.exit_code = Some(0);
+            assert!(finish(job_id, checkpoint.clone(), &counters).is_ok());
+            checkpoint.exit_code = Some(1);
+            let error = finish(job_id, checkpoint.clone(), &counters).unwrap_err();
+            assert_eq!(error.message, "step child exited with status 1");
+            assert!(error.details.get("reason").is_none());
+
+            checkpoint.exit_code = None;
+            checkpoint.exit_signal = Some(9);
+            for count in [None, Some(0)] {
+                counters.oom_kill = count;
+                let error = finish(job_id, checkpoint.clone(), &counters).unwrap_err();
+                let error = StepJobDriver.public_error(&error);
+                assert_eq!(
+                    error.message,
+                    "step child was killed by signal 9; it wrote no output"
+                );
+                assert!(error.data["reason"].is_null());
+            }
         });
     }
 

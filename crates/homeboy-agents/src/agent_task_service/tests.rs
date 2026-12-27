@@ -1535,7 +1535,7 @@ fn execution_step_materialized_zero_execution_requeues_and_can_be_claimed_again(
         // Re-delivering the parent loss cannot replace the child's new owner.
         consume_execution_terminal_in_store(&store, &delivery).unwrap();
         assert_eq!(store.read_record(child).unwrap().revision, queued.revision);
-        agent_task_lifecycle::record_interrupted_local_owner_in_store(&store, child).unwrap();
+        agent_task_lifecycle::record_interrupted_local_owner_in_store(&store, child, None).unwrap();
         assert_eq!(
             store.read_record(child).unwrap().state(),
             RunExecutionState::Queued
@@ -1589,30 +1589,51 @@ fn execution_step_materialized_remote_zero_execution_is_not_replayed() {
 }
 
 #[test]
-fn execution_step_materialized_provider_progress_still_interrupts_owner() {
-    with_isolated_home(|_| {
-        let store = test_lifecycle_store();
-        let delivery = published_interrupted_delivery(&store);
-        let child = "lost-materialized-attempt-1";
-        store
-            .rewrite_record_for_test(child, |record| {
-                record.set_provider_execution_for_test(
-                    crate::agent_task_lifecycle::ProviderExecutionState::Succeeded,
-                );
-            })
-            .unwrap();
-        assert_eq!(
-            consume_execution_terminal_in_store(&store, &delivery).unwrap()["disposition"],
-            "execution_owned"
-        );
-        let record = store.read_record(child).unwrap();
-        assert!(record.state().is_terminal());
-        assert!(record.terminal_evidence().interrupted_owner.is_some());
-        assert!(
-            serde_json::to_value(record.execution_scheduling()).unwrap()["runtime_deferred"]
-                .is_null()
-        );
-    });
+fn an_attempt_killed_for_memory_records_that_cause() {
+    for (reason, message, expected_cause, expected_stop_reason) in [
+        (
+            Some("memory_limit_exceeded"),
+            "step child was killed by the kernel for memory (job peak: 1000 bytes; job pool limit: 1024 bytes)",
+            "memory_limit_exceeded",
+            "step child was killed by the kernel for memory (job peak: 1000 bytes; job pool limit: 1024 bytes)",
+        ),
+        (
+            None,
+            "step child was killed by signal 9",
+            "observer_interrupted_during_provider_execution",
+            "local Cook observer was interrupted during provider execution",
+        ),
+    ] {
+        with_isolated_home(|_| {
+            let store = test_lifecycle_store();
+            let mut delivery = published_interrupted_delivery(&store);
+            delivery.error = Some(serde_json::json!({
+                "message": message,
+                "data": {"step_outcome": "terminated_by_signal", "exit_signal": 9, "reason": reason},
+            }));
+            let child = "lost-materialized-attempt-1";
+            store
+                .rewrite_record_for_test(child, |record| {
+                    record.set_provider_execution_for_test(
+                        crate::agent_task_lifecycle::ProviderExecutionState::Succeeded,
+                    );
+                })
+                .unwrap();
+            assert_eq!(
+                consume_execution_terminal_in_store(&store, &delivery).unwrap()["disposition"],
+                "execution_owned"
+            );
+            let record = store.read_record(child).unwrap();
+            assert!(record.state().is_terminal());
+            let interrupted = record.terminal_evidence().interrupted_owner.as_ref().unwrap();
+            assert_eq!(interrupted.cause, expected_cause);
+            assert_eq!(interrupted.stop_reason, expected_stop_reason);
+            assert!(
+                serde_json::to_value(record.execution_scheduling()).unwrap()["runtime_deferred"]
+                    .is_null()
+            );
+        });
+    }
 }
 
 #[test]

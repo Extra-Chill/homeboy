@@ -4669,7 +4669,8 @@ fn reconcile_resolved_run_state_in_store(
         })? {
             record = committed;
         } else if interrupted {
-            record = record_interrupted_local_owner_in_store(lifecycle_store, resolved_run_id)?;
+            record =
+                record_interrupted_local_owner_in_store(lifecycle_store, resolved_run_id, None)?;
         }
     }
     // The only genuinely-remote step. Skipping it for a controller-local

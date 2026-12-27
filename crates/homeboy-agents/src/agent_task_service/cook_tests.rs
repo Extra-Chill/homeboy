@@ -20576,9 +20576,10 @@ fn launch_exit_after_runtime_admission_deferral_keeps_attempt_queued_until_relea
         assert!(parent.controller_failure().is_none());
 
         // The owner itself refuses to interrupt a queued, intent-held attempt.
-        let untouched =
-            agent_task_lifecycle::record_interrupted_local_owner_in_store(&lifecycle, &run_id)
-                .expect("interrupt is a no-op");
+        let untouched = agent_task_lifecycle::record_interrupted_local_owner_in_store(
+            &lifecycle, &run_id, None,
+        )
+        .expect("interrupt is a no-op");
         assert_eq!(untouched.state(), RunExecutionState::Queued);
         assert_eq!(untouched.revision, queued.revision);
 
