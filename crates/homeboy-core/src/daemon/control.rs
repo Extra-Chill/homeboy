@@ -174,6 +174,52 @@ pub struct ArtifactFetchOutcome {
     pub sha256: Option<String>,
 }
 
+/// Find a live service daemon for a client with no daemon in its own scope.
+/// This is attachment only: the discovered scope is never started or restarted.
+pub(super) fn resolve_client_peer(
+    inventory: impl FnOnce() -> Vec<super::store_peers::StorePeer>,
+) -> Result<Option<DaemonStartResult>> {
+    if crate::paths::daemon_state_dir_override().is_some() {
+        return Ok(None);
+    }
+    let local_path = crate::paths::daemon_state_file()?;
+    if !matches!(
+        super::probe_daemon_owner_lock_at(&local_path),
+        Ok(super::DaemonOwnerLockProbe::Free)
+    ) {
+        return Ok(None);
+    }
+    let peers = inventory();
+    let Some((pid, dir)) = super::service_manager::client_store_peer(&peers) else {
+        return Ok(None);
+    };
+    // Discovery is best effort. An unusable peer leaves the client in its
+    // configured scope; only the spawn path applies the managed-spawn guard.
+    let Ok(status) = super::read_status_for_state_path(dir.join("state.json")) else {
+        return Ok(None);
+    };
+    let serving = status.admits_work();
+    Ok(status
+        .state
+        .filter(|state| serving && state.pid == pid)
+        .map(|state| DaemonStartResult {
+            pid: state.pid,
+            address: state.address,
+            state_path: status.state_path,
+            lease_id: state.lease_id,
+        }))
+}
+
+pub(super) fn ensure_running_for_client(
+    addr: &str,
+    inventory: impl FnOnce() -> Vec<super::store_peers::StorePeer>,
+) -> Result<DaemonStartResult> {
+    match resolve_client_peer(inventory)? {
+        Some(daemon) => Ok(daemon),
+        None => ensure_running(addr),
+    }
+}
+
 /// Return a live daemon under the lifecycle lock, or start one when its lease
 /// is absent or its recorded PID is dead. An incompatible live daemon is
 /// restarted in place, re-adopting running work from the same store.
@@ -1578,6 +1624,9 @@ fn join_test_runner_process_group(_command: &mut Command, _group: &std::ffi::OsS
 fn resolve_daemon_url(daemon_url: Option<String>) -> Result<String> {
     if let Some(url) = daemon_url.filter(|url| !url.trim().is_empty()) {
         return Ok(url);
+    }
+    if let Some(daemon) = resolve_client_peer(super::store_peers::store_peers)? {
+        return Ok(format!("http://{}", daemon.address));
     }
     let status = read_status()?;
     let admits_work = status.admits_work();

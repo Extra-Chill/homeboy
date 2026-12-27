@@ -149,8 +149,8 @@ path refuses to spawn another daemon. The serving daemon records its holder
 identity (PID, process start identity, startup token) in `owner.lock`, and
 `daemon status` derives liveness from it as `owner_lock`: a free lock with a
 present `state.json` proves the lease writer is dead; a held lock names the
-live owner. Holding the lock without a live lease blocks replacement. Homeboy
-does not scan the process table for daemon candidates.
+live owner. Holding the lock without a live lease blocks replacement. A process
+table entry alone never establishes ownership of a daemon state directory.
 
 ## One daemon store
 
@@ -158,13 +158,23 @@ Homeboy runs one local daemon per state directory, with one durable SQLite job
 store. The state directory is `HOMEBOY_DAEMON_STATE_DIR` when set, otherwise
 `<config root>/daemon` (normally `~/.config/homeboy/daemon/`). It must be an
 absolute path; a relative one is refused rather than resolved against the
-current directory. The lease (`state.json`), job store, `owner.lock`, and
-`admission.lock` all live there.
+current directory. The lease (`state.json`), `owner.lock`, and `admission.lock`
+live in that directory; daemons for the same Homeboy store share the SQLite job
+ledger.
 
-Every reader and writer resolves that same store: `daemon status`, `daemon
-plan`, `daemon recover`, `daemon jobs`,
-`self`, discovery, and controller completion custody. A second
-`ensure-running` while a live daemon owns the store returns that daemon.
+On Linux, local clients such as `homeboy runs list --kind workflow` and
+`homeboy workflow cancel` don't need to export `HOMEBOY_DAEMON_STATE_DIR` when
+there is no daemon in the default directory and exactly one service-managed
+peer on the same store has a known state directory and a live, usable lease.
+The client connects to that daemon without starting another one. If it cannot
+select a usable peer, a read-only lookup checks the default lease, and a
+command that would start another daemon is still refused while a managed peer
+serves the store. Set `HOMEBOY_DAEMON_STATE_DIR` to the intended service's
+absolute state directory to select it explicitly. An explicit directory is
+never redirected.
+
+Daemon lifecycle commands such as `daemon ensure-running`, `daemon stop`, and
+`daemon recover` still act only on their configured state directory.
 
 The main continuity mechanism is restart-resume: a replacement daemon in the
 same directory recovers its scope's controller jobs at startup and re-adopts

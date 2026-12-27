@@ -16,7 +16,7 @@ fn cook_terminal_with(
     report: &AgentTaskCookReport,
     component: Option<&str>,
     exit_code: i32,
-    resolved_tracker: impl FnOnce(&str) -> Option<String>,
+    resolved_tracker: impl Fn(&str) -> Option<String>,
 ) {
     let store = crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment().unwrap();
     cook_terminal_in_store_with(&store, report, component, exit_code, resolved_tracker);
@@ -1358,11 +1358,22 @@ fn routed_terminal_outcomes_enqueue_once_and_a_resolved_tracker_completes_them()
         homeboy_core::test_support::with_isolated_home(|_| {
             install_transport("extension", vec!["false"]);
             seed_run_with_route("cook-abc", "request-thread");
+            let feedback = crate::agent_task_feedback::CookFeedbackStore::new(
+                test_lifecycle_store().data_root(),
+            );
             let mut report = report(status, None);
             report.stop_reason = Some(format!("blocker in {status}"));
             if tracker.is_some() {
                 // The Cook's own outcome is already recorded when it announces.
                 report.latest_run_id = Some("cook-abc".into());
+                // A finding this attempt returns must not page for resolved work.
+                feedback
+                    .submit("cook-abc", "candidate", "reviewer", "cli", "fix it", "key")
+                    .unwrap();
+                let findings = feedback.list("cook-abc").unwrap();
+                feedback
+                    .acknowledge_attempt("cook-abc", &findings, Some("cook-abc"))
+                    .unwrap();
                 crate::agent_task_lifecycle::record_cook_terminal_result_with_reason_in_store(
                     &test_lifecycle_store(),
                     "cook-abc",
@@ -1371,6 +1382,10 @@ fn routed_terminal_outcomes_enqueue_once_and_a_resolved_tracker_completes_them()
                     report.stop_reason.as_deref(),
                 )
                 .unwrap();
+                assert_eq!(
+                    feedback.list("cook-abc").unwrap()[0].state,
+                    crate::agent_task_feedback::FeedbackState::Pending
+                );
             }
             for _ in 0..2 {
                 cook_terminal_with(&report, None, exit, |_| tracker.map(str::to_string));
@@ -1420,7 +1435,9 @@ fn terminal_outcome_suppresses_continuation_alerts_across_attempts() {
             let store = test_lifecycle_store();
             let cook_id = "cook-abc";
 
-            cook_terminal_with(&report("durable_failure", None), None, 1, |_| tracker);
+            cook_terminal_with(&report("durable_failure", None), None, 1, |_| {
+                tracker.clone()
+            });
             assert_eq!(latest_delivery(cook_id)["status"], status);
             assert!(cook_terminal_announced(cook_id), "{status}");
             cook_continuation_failed(cook_id, "cook-abc-attempt-3", "failed");

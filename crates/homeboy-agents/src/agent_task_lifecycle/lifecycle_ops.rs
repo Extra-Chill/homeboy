@@ -3657,6 +3657,10 @@ fn settle_cook_root_locked(
     attempt: &AgentTaskRunRecord,
     mut outcome: RunExecutionState,
 ) -> Result<RunExecutionState> {
+    // Settle the attempt even if its Cook has already advanced. The ledger
+    // only returns findings that still name this exact attempt.
+    crate::agent_task_feedback::CookFeedbackStore::new(lifecycle_store.data_root())
+        .settle_attempt(cook_id, attempt)?;
     if lifecycle_store
         .read_cook_index(cook_id)
         .is_ok_and(|index| index.latest_run_id != attempt.run_id)
@@ -6165,6 +6169,10 @@ pub(crate) fn record_cook_attempt_locked_in_store(
         .and_then(|aggregate| {
             substantive_candidate_from_aggregate(&run_id, attempt, &aggregate, None)
         });
+    let previous_latest = lifecycle_store
+        .read_cook_index(&cook_id)
+        .ok()
+        .map(|index| index.latest_run_id);
     let index = lifecycle_store.write_cook_index_attempt_locked(
         &cook_id,
         attempt,
@@ -6172,6 +6180,15 @@ pub(crate) fn record_cook_attempt_locked_in_store(
         recorded_at,
         candidate,
     )?;
+    // An admitted successor ends the previous attempt's delivery, even if
+    // the Cook stays in flight and never writes a terminal mission report.
+    if let Some(previous) = previous_latest.filter(|previous| previous != &index.latest_run_id) {
+        let previous = lifecycle_store.read_record(&previous)?;
+        if !super::CookRunState::is_live_attempt_in_store(lifecycle_store, &previous) {
+            crate::agent_task_feedback::CookFeedbackStore::new(lifecycle_store.data_root())
+                .settle_attempt(&cook_id, &previous)?;
+        }
+    }
     Ok(CookAttemptRegistration { index, run_id })
 }
 

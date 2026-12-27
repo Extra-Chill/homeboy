@@ -377,7 +377,9 @@ While a provider is running, `status` shows its last recorded tool and worktree 
 
 `agent-task status --summary` prints `state`, `phase`, `stop_reason`, `pr_url`, and `published_sha` (`-` when absent). It is a snapshot, not a live runner check. Use `--output` to save the structured fields as JSON.
 
-`agent-task list --task-url <url>` matches the original task URL or the URL of a PR the Cook published. `--repo` can narrow either search. `agent-task list --active` reads a bounded page of indexed active records on the controller, without recomputing per-Cook status or contacting runners. Attempt records fold into the Cook named by their `cook_id`, so each row under `data.entities` is one Cook: `cook_id`, `repo`, `task_url`, the Cook `phase` (for example `gating`, `publishing`, or a controller setup phase such as `workspace_base_capture`) rather than the lifecycle state, `waiting_for` and `waiting_detail` when the Cook is held, `liveness`, the folded `attempts`, `age_seconds` since admission, and `last_update_age_seconds`. By default, each Cook prints as one status line, with any capacity wait appended on that line. `--limit N` bounds the number of recent run records inspected (default 50, maximum 100). Filters and Cook folding apply within that window, so a page can have fewer matches or repeat a Cook from an earlier page. When `next_cursor` is present, pass its JSON value to `--cursor` to continue, even after an empty page. Use `--json` for the structured list.
+`agent-task list --task-url <url>` matches the original task URL or the URL of a PR the Cook published. `--repo` can narrow either search. Attempt records fold into one row per Cook under `data.entities`. Each row uses the same state, phase, and placement projection as `status` for the current attempt, even if that attempt is outside the page. `--active` starts from indexed work candidates and filters out Cooks whose current attempt projects as settled. Listing does not contact runners.
+
+Rows also show the task and repo, the folded `attempts`, `liveness`, `age_seconds` since admission, and `last_update_age_seconds`. Before an attempt starts, `waiting_for` and `waiting_detail` describe a hold. By default, each Cook prints as one status line with any capacity wait appended. `--limit N` bounds the physical page of recent run records (default 50, maximum 100). Filters and Cook folding apply within that window, so a page can have fewer matches or repeat a Cook from an earlier page. When `next_cursor` is present, pass its JSON value to `--cursor` to continue, even after an empty page. Use `--json` for the structured list.
 
 `agent-task history --task-url <url>` returns one entry per Cook record (`kind: "cook"`) and attempt (`kind: "attempt"`) with `cook_id`, `run_id`, `admitted_at`, `finished_at`, `state`, `outcome` (the terminal outcome kind, else the lifecycle state), `failure_class`, `candidate_head_sha`, `pr_url`, and a `summary` bounded to 280 characters. A PR URL also matches the Cook that published that PR, so `--task-url <pr>` returns the original Cook and every PR-task rework of it; cap rework from this count rather than from tracker comments. Detached Cooks are included, and only matching records count toward the page limit. `next_cursor` is present only when more matches remain; otherwise `search_status` is `complete`. Daemon clients read the same page over `GET /v1/control-plane/task-history?task_url=<url>[&limit=N][&cursor=C]`.
 
@@ -2062,12 +2064,18 @@ not a replay of the previous attempt's gate-repair baseline. A feedback attempt
 that fails before provider execution can still be replaced in the same budget
 slot. Normal gates and publication apply. A queued
 receipt confirms storage, not that GitHub accepted the rework or that another
-attempt has started. The continuation waits for the finding to be consumed.
-If admission is refused, the successor finishes without consuming it, or the
-24-hour delivery window expires, the finding becomes `stale` with a reason.
-The continuation job fails and its work intent records the error. `agent-task
-status` and `agent-task diagnose <cook>` show the refusal, and `agent-task ship`
-blocks a child waiting on that repair instead of waiting for its timeout.
+attempt has started. If admission is refused, the successor finishes without
+consuming the finding, or the 24-hour delivery window expires, the finding
+becomes `stale` with a reason. The continuation job fails and its work intent
+records the error. `agent-task status` and `agent-task diagnose <cook>` show
+that refusal.
+
+If the attempt consumes the finding but ends without publishing, the finding
+returns to `pending` and still names that attempt. Status shows it as
+undelivered with the attempt's diagnostic. This does not start another
+attempt by itself: the next attempt can pick it up, or `recover` can act on
+it. If recovery publishes the candidate that already carried the finding,
+publication consumes it again.
 
 When a promotion's gates fail, Cook converts the promotion report and the
 original `AgentTaskRequest` into a provider-neutral feedback decision

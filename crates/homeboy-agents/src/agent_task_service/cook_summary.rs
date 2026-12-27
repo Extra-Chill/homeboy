@@ -180,6 +180,7 @@ fn attempt_line(attempt: u32, record: &AgentTaskRunRecord, latest: bool) -> Stri
             record
                 .annotation(RunAnnotation::AgentNoChangeReason)
                 .and_then(Value::as_str)
+                .or_else(|| record.cook_delivery().outcome()?.stop_reason.as_deref())
                 .and_then(bounded_attempt_reason)
         })
         .flatten()
@@ -200,7 +201,7 @@ pub struct CookStatusSummary {
 }
 
 pub fn cook_status_summary(id: &str) -> homeboy_core::Result<CookStatusSummary> {
-    let record = AgentTaskLifecycleStore::from_environment()?.read_cook_status_record(id)?;
+    let (record, _) = AgentTaskLifecycleStore::from_environment()?.read_cook_status_record(id)?;
     let state = CookRunState::of(&record);
     let delivery = record.cook_delivery().delivery();
     let publication = delivery

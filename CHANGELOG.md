@@ -4,6 +4,18 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.570.6] - 2026-12-27
+
+### Fixed
+- skip vanished temp entries and report retention failure causes
+- project the current Cook attempt in list
+- connect local clients to the service daemon on their store
+
+## [0.570.5] - 2026-12-27
+
+### Fixed
+- return feedback when its attempt ends unpublished
+
 ## [0.570.4] - 2026-12-27
 
 ### Fixed

@@ -16,8 +16,7 @@ use super::discovery::{
 use crate::agent_task_lifecycle::cook_run_state::classify_liveness;
 use crate::agent_task_lifecycle::run_owner::SupervisorJobs;
 use crate::agent_task_lifecycle::{
-    cook_live_phase_at, AgentTaskLifecycleStore, AgentTaskRunRecord, CookRunPhase,
-    UnmaterializedAdmissionState,
+    AgentTaskLifecycleStore, AgentTaskRunRecord, CookRunState, UnmaterializedAdmissionState,
 };
 
 pub const COOK_LIST_SCHEMA: &str = "homeboy/agent-task-cook-list/v1";
@@ -88,11 +87,7 @@ pub fn list_cooks(options: CookListOptions) -> Result<CookList> {
     let limit = options.limit.unwrap_or(50).clamp(1, 100);
     let (records, _, _, next_cursor) =
         store.read_filtered_record_keyset_page(options.after.clone(), limit, options.active)?;
-    let records = records
-        .into_iter()
-        .map(|entry| entry.record)
-        .filter(|record| !options.active || !record.state().is_terminal())
-        .collect();
+    let records = records.into_iter().map(|entry| entry.record).collect();
     let mut page = fold_cooks(
         &store,
         records,
@@ -182,7 +177,22 @@ fn cook_row(
     {
         return None;
     }
-    let (phase, waiting_for, waiting_detail) = cook_phase(&records, now);
+    // A Cook whose current attempt cannot be read stays listed by the record
+    // this page holds.
+    let (current, fence) = store
+        .read_cook_status_record(&cook_id)
+        .unwrap_or_else(|_| (owner.clone(), None));
+    let mut summary =
+        crate::orchestration::project_run_summary(&current, None, fence.as_ref()).ok()?;
+    if options.active && summary.state.is_terminal() {
+        return None;
+    }
+    super::refine_cook_phase(store, &current, &mut summary.phase, now);
+    let (waiting_for, waiting_detail) = if current.cook_attempt().is_none() {
+        cook_wait(&current, now)
+    } else {
+        (None, None)
+    };
     let submitted_at = records
         .iter()
         .map(|record| record.submitted_at.as_str())
@@ -195,27 +205,22 @@ fn cook_row(
         .max_by_key(|at| parse(at));
     let admission_wait =
         homeboy_core::local_gate_admission::waiting_cook(local, &[&cook_id, &owner.run_id])
-            .or_else(|| records.iter().find_map(super::admission_queue_blocker));
-    // A detached Cook's root stores the settled state, not the declaration.
-    // Follow the durable alias: its current attempt may be outside this page.
-    let agent_blocked_next_action = if owner.state().is_terminal() && owner.run_id == cook_id {
-        store
-            .read_cook_status_record(&cook_id)
-            .ok()
-            .as_ref()
-            .unwrap_or(owner)
-            .agent_blocked_next_action()
-            .map(str::to_owned)
-    } else {
-        owner.agent_blocked_next_action().map(str::to_owned)
-    };
+            .or_else(|| {
+                records.iter().find_map(|record| {
+                    super::lab_admission::admission_queue_blocker_with(record, |_| {
+                        serde_json::Value::Null
+                    })
+                })
+            });
     Some(CookListRow {
-        agent_blocked_next_action,
+        agent_blocked_next_action: current.agent_blocked_next_action().map(str::to_owned),
         repo: identity.repo,
         task_url: identity.task_url,
-        phase,
-        state: crate::orchestration::run_state(owner),
-        placement: serde_json::to_value(crate::orchestration::placement(owner)).unwrap_or_default(),
+        phase: summary
+            .phase
+            .unwrap_or_else(|| CookRunState::of(&current).phase.as_str().to_string()),
+        state: summary.state,
+        placement: serde_json::to_value(summary.placement).unwrap_or_default(),
         elapsed_seconds: cook_elapsed_seconds(owner, now),
         pr_url: records.iter().find_map(published_pr_url),
         waiting_for,
@@ -235,56 +240,26 @@ fn cook_row(
     })
 }
 
-/// The Cook phase and, when it is held, what it waits on. The first record
-/// (Cook, then attempts) that names a wait or a live phase decides.
-fn cook_phase(
-    records: &[AgentTaskRunRecord],
-    now: DateTime<Utc>,
-) -> (String, Option<String>, Option<String>) {
-    for record in records {
-        if let Some(admission) = record.unmaterialized_admission() {
-            if let Some(wait) = claimed_admission_step(record, admission.state) {
-                return wait;
-            }
-            let held = matches!(
-                admission.state,
-                UnmaterializedAdmissionState::BlockedRunnerUnavailable
-                    | UnmaterializedAdmissionState::BlockedRunnerStale
-            );
-            return (
-                "admission".to_string(),
-                Some(admission.state.as_str().to_string()),
-                held.then(|| admission.reason.clone())
-                    .filter(|reason| !reason.is_empty()),
-            );
+/// What a Cook that has not started an attempt is waiting for.
+fn cook_wait(record: &AgentTaskRunRecord, now: DateTime<Utc>) -> (Option<String>, Option<String>) {
+    if let Some(admission) = record.unmaterialized_admission() {
+        if let Some(detail) = claimed_admission_step(record, admission.state) {
+            return (Some("admission_step".into()), Some(detail));
         }
-        if let Some(wait) = cook_pre_provider_wait_at(record, now) {
-            let text = |key: &str| wait[key].as_str().map(str::to_string);
-            return (
-                text("phase").unwrap_or_else(|| "setup".to_string()),
-                text("waiting_for"),
-                text("detail"),
-            );
-        }
-        if let Some(live) = cook_live_phase_at(record, now) {
-            return (live.phase, None, None);
-        }
-        if let Some(phase) = crate::orchestration::phase(record) {
-            return (phase, None, None);
-        }
+        let held = matches!(
+            admission.state,
+            UnmaterializedAdmissionState::BlockedRunnerUnavailable
+                | UnmaterializedAdmissionState::BlockedRunnerStale
+        );
+        return (
+            Some(admission.state.as_str().to_string()),
+            held.then(|| admission.reason.clone())
+                .filter(|reason| !reason.is_empty()),
+        );
     }
-    let mut phase = CookRunPhase::of_execution(records[0].state());
-    for record in records {
-        match CookRunPhase::of_execution(record.state()) {
-            CookRunPhase::Running => {
-                phase = CookRunPhase::Running;
-                break;
-            }
-            CookRunPhase::Queued => phase = CookRunPhase::Queued,
-            _ => {}
-        }
-    }
-    (phase.as_str().to_string(), None, None)
+    let wait = cook_pre_provider_wait_at(record, now).unwrap_or_default();
+    let text = |key: &str| wait[key].as_str().map(str::to_string);
+    (text("waiting_for"), text("detail"))
 }
 
 /// A queued admission that a live execution step has already claimed is not
@@ -295,23 +270,20 @@ fn cook_phase(
 fn claimed_admission_step(
     record: &AgentTaskRunRecord,
     state: UnmaterializedAdmissionState,
-) -> Option<(String, Option<String>, Option<String>)> {
+) -> Option<String> {
     if state != UnmaterializedAdmissionState::Queued
         || record.state() != homeboy_lifecycle_contract::RunExecutionState::Running
         || !record.has_live_execution_step_owner()
     {
         return None;
     }
-    let detail = record
-        .current_execution_step_process()
-        .and_then(|step| step.job_id.as_deref())
-        .map(|job| format!("admission step running pre-attempt setup (step job {job})"))
-        .unwrap_or_else(|| "admission step running pre-attempt setup".to_string());
-    Some((
-        "admission".to_string(),
-        Some("admission_step".to_string()),
-        Some(detail),
-    ))
+    Some(
+        record
+            .current_execution_step_process()
+            .and_then(|step| step.job_id.as_deref())
+            .map(|job| format!("admission step running pre-attempt setup (step job {job})"))
+            .unwrap_or_else(|| "admission step running pre-attempt setup".to_string()),
+    )
 }
 
 pub fn cook_elapsed_seconds(record: &AgentTaskRunRecord, now: DateTime<Utc>) -> Option<u64> {
@@ -363,8 +335,7 @@ mod tests {
     #[test]
     fn queued_admission_claimed_by_a_live_step_is_not_reported_as_queued() {
         let record = admission_root(RunExecutionState::Running, true);
-        let (phase, waiting_for, detail) = cook_phase(&[record], Utc::now());
-        assert_eq!(phase, "admission");
+        let (waiting_for, detail) = cook_wait(&record, Utc::now());
         assert_eq!(waiting_for.as_deref(), Some("admission_step"));
         assert!(detail.unwrap().contains("fixture-job"));
     }
@@ -372,8 +343,7 @@ mod tests {
     #[test]
     fn unclaimed_queued_admission_still_reports_queued() {
         let record = admission_root(RunExecutionState::Queued, false);
-        let (phase, waiting_for, _) = cook_phase(&[record], Utc::now());
-        assert_eq!(phase, "admission");
+        let (waiting_for, _) = cook_wait(&record, Utc::now());
         assert_eq!(waiting_for.as_deref(), Some("queued"));
     }
 }

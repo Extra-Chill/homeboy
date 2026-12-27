@@ -909,7 +909,7 @@ fn recovery_inventory_page(
     sizing: &mut ScratchSizing,
 ) -> Result<(Vec<ControllerScratchRecovery>, Option<String>)> {
     let root = retention.artifact_root.join(RECOVERY_DIR);
-    let entries = match fs::read_dir(&root) {
+    let listing = match fs::read_dir(&root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok((Vec::new(), None))
@@ -921,11 +921,19 @@ fn recovery_inventory_page(
             ))
         }
     };
-    let mut entries = entries
-        .collect::<std::io::Result<Vec<_>>>()
-        .map_err(|error| {
-            Error::internal_io(error.to_string(), Some(format!("read {}", root.display())))
-        })?;
+    let mut entries = Vec::new();
+    for entry in listing {
+        match entry {
+            Ok(entry) => entries.push(entry),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(Error::from_io_error(
+                    &error,
+                    Some(format!("read {}", root.display())),
+                ));
+            }
+        }
+    }
     entries.sort_by_key(|entry| entry.file_name());
     // Sanitizing every lease id for every recovery made evidence collection
     // quadratic in the store size. Build the ownership lookup once per page.
@@ -953,9 +961,16 @@ fn recovery_inventory_page(
         inspected += 1;
         last = name;
         let path = entry.path();
-        let metadata = fs::symlink_metadata(&path).map_err(|error| {
-            Error::internal_io(error.to_string(), Some(format!("stat {}", path.display())))
-        })?;
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(Error::from_io_error(
+                    &error,
+                    Some(format!("stat {}", path.display())),
+                ));
+            }
+        };
         if !metadata.is_dir() {
             continue;
         }

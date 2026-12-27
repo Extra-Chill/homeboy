@@ -1,6 +1,50 @@
 use super::*;
 
 #[test]
+fn runtime_tmp_entry_removed_during_the_scan_does_not_fail_the_pass() {
+    with_isolated_home(|_| {
+        let root = owned_runtime_tmp_root();
+        env::set_var(runtime_tmpdir_env(), root.path());
+
+        // Managed entries are read newest first; unmanaged entries by name.
+        let managed_gone = root.path().join("managed-2");
+        let managed_kept = root.path().join("managed-1");
+        fs::rename(failed_run("managed", 1), &managed_gone).expect("first managed entry");
+        fs::rename(failed_run("managed", 1), &managed_kept).expect("second managed entry");
+        let unmanaged_gone = root.path().join("unmanaged-a");
+        let unmanaged_kept = root.path().join("unmanaged-b");
+        fs::create_dir(&unmanaged_gone).expect("first unmanaged entry");
+        fs::create_dir(&unmanaged_kept).expect("second unmanaged entry");
+
+        let output = cleanup_runtime_tmp_root(
+            root.path().to_path_buf(),
+            RuntimeTempCleanupOptions {
+                older_than_days: 0,
+                ..bounded_options(true, None)
+            },
+            remove_runtime_tmp_entry,
+            RootSweepScope::All,
+            || {
+                fs::remove_dir_all(&managed_gone).expect("concurrent managed deletion");
+                fs::remove_dir_all(&unmanaged_gone).expect("concurrent unmanaged deletion");
+            },
+        )
+        .expect("sweep continues after both disappearances");
+
+        assert_eq!(output.planned_count, 2);
+        assert_eq!(output.removed_count, 2);
+        assert_eq!(output.rows.len(), 2);
+        for path in [managed_kept, unmanaged_kept] {
+            assert!(!path.exists());
+            assert!(output
+                .rows
+                .iter()
+                .any(|row| row.path == path.to_string_lossy() && row.action == "removed"));
+        }
+    });
+}
+
+#[test]
 fn short_budget_plans_succeeded_dead_owners_after_expensive_retained_entries() {
     with_isolated_home(|_| {
         let root = owned_runtime_tmp_root();
@@ -222,7 +266,10 @@ fn failed_runs_converge_under_count_and_byte_bounds() {
 fn apply_reports_verified_bytes_and_is_idempotent() {
     with_isolated_home(|_| {
         let path = failed_run("homeboy-run-accounting", 257);
-        let expected = path_storage_measure(&path).expect("size").logical_bytes;
+        let expected = path_storage_measure(&path)
+            .expect("size")
+            .expect("entry exists")
+            .logical_bytes;
         let mut options = bounded_options(true, Some("homeboy-run-accounting"));
         options.older_than_days = 0;
 
@@ -573,7 +620,9 @@ fn storage_accounting_handles_sparse_hardlink_and_symlink_entries() {
             .expect("sparse length");
         fs::hard_link(&sparse, path.join("hardlink.bin")).expect("hardlink");
         symlink(&sparse, path.join("symlink.bin")).expect("symlink");
-        let measure = path_storage_measure(&path).expect("storage measure");
+        let measure = path_storage_measure(&path)
+            .expect("storage measure")
+            .expect("entry exists");
 
         assert!(measure.logical_bytes >= 8 * 1024 * 1024);
         assert!(measure.logical_bytes < 16 * 1024 * 1024);
@@ -718,6 +767,7 @@ fn external_hardlink_is_not_reported_as_reclaimable_allocation() {
         assert_eq!(
             path_storage_measure(&payload)
                 .expect("payload measure")
+                .expect("payload exists")
                 .allocated_bytes,
             0
         );

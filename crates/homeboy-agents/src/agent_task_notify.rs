@@ -783,7 +783,7 @@ fn cook_terminal_in_store_with(
     report: &AgentTaskCookReport,
     component: Option<&str>,
     exit_code: i32,
-    resolved_tracker: impl FnOnce(&str) -> Option<String>,
+    resolved_tracker: impl Fn(&str) -> Option<String>,
 ) {
     // A live continuation owner still carries the attempt (waiting on CI,
     // consuming feedback), so the Cook has not stopped. Defer to the owner,
@@ -797,16 +797,25 @@ fn cook_terminal_in_store_with(
     ) {
         return;
     }
+    // Resolved work owes no rework, so its returned finding needs no alert.
+    let returned = returned_feedback_fact(lifecycle_store, &report.cook_id, record_id)
+        .filter(|_| resolved_tracker(&report.cook_id).is_none());
+    // A rework can end after the Cook's original publication was announced.
+    // Use the existing per-attempt continuation claim for that outcome.
+    let claimed = if returned.is_some() {
+        lifecycle_store.claim_cook_continuation_failed_notification(&report.cook_id, record_id)
+    } else {
+        crate::agent_task_lifecycle::claim_cook_terminal_notification_in_store(
+            lifecycle_store,
+            &report.cook_id,
+            COOK_TERMINAL_DELIVERED_BY,
+        )
+    }
+    .unwrap_or(false);
     // Claim before building the payload, and treat a failed claim the same as a
     // lost one: the runner-direct and daemon-backstop paths also decline to
     // dispatch when their marker cannot be established, because a duplicated
     // terminal notification is worse than a missing one.
-    let claimed = crate::agent_task_lifecycle::claim_cook_terminal_notification_in_store(
-        &lifecycle_store,
-        &report.cook_id,
-        COOK_TERMINAL_DELIVERED_BY,
-    )
-    .unwrap_or(false);
     if !claimed {
         return;
     }
@@ -829,6 +838,28 @@ fn cook_terminal_in_store_with(
             parent.notification_route()
         });
     let mut payload = terminal_payload(report, component, exit_code);
+    if let Some(fact) = returned {
+        if !homeboy_core::daemon::workflow_job::announced_by_live_instance(&report.cook_id) {
+            payload = payload.with_fact("Undelivered feedback", fact);
+            let event =
+                NotifyEvent::lifecycle(payload.kind, &report.cook_id, report.status.as_str())
+                    .with_title(payload.title.clone().unwrap_or_default())
+                    .with_payload(payload);
+            let dispatch =
+                notify_outbox::dispatch_with_outbox(&event.with_route(route.as_ref()), None);
+            if let Some(state) = consumed_state(&dispatch) {
+                let _ = lifecycle_store.confirm_cook_continuation_failed_notification(
+                    &report.cook_id,
+                    record_id,
+                    state,
+                );
+                return;
+            }
+        }
+        let _ = lifecycle_store
+            .release_cook_continuation_failed_notification_claim(&report.cook_id, record_id);
+        return;
+    }
     // A Cook whose task or pull request is already resolved is superseded,
     // not in need of attention (#15984, #20363).
     let resolved = (payload.kind == NotifyEventKind::NeedsAttention)
@@ -928,6 +959,33 @@ fn cook_terminal_in_store_with(
     }
 }
 
+fn returned_feedback_fact(
+    store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
+    cook_id: &str,
+    run_id: &str,
+) -> Option<String> {
+    use crate::agent_task_feedback::{returned_delivery, CookFeedbackStore, FeedbackDelivery};
+    let record = store.read_record_bounded(run_id).ok()?;
+    let findings = CookFeedbackStore::new(store.data_root())
+        .list(cook_id)
+        .ok()?;
+    let mut returned = findings.iter().filter_map(|finding| {
+        let FeedbackDelivery::Undelivered { diagnostic, .. } =
+            returned_delivery(store, &record, finding)?
+        else {
+            return None;
+        };
+        Some((&finding.idempotency_key, diagnostic))
+    });
+    let (key, diagnostic) = returned.next()?;
+    let other = returned.count();
+    Some(if other == 0 {
+        format!("{key}: {diagnostic}")
+    } else {
+        format!("{key} and {other} more: {diagnostic}")
+    })
+}
+
 pub(crate) fn terminal_attempt_report(
     cook_id: &str,
     attempt_run_id: &str,
@@ -993,7 +1051,7 @@ fn cook_continuation_failed_with(
     cook_id: &str,
     run_id: &str,
     diagnostic: &str,
-    resolved_tracker: impl FnOnce(&str) -> Option<String>,
+    resolved_tracker: impl Fn(&str) -> Option<String>,
 ) {
     let Ok(lifecycle_store) =
         crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()

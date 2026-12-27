@@ -2054,7 +2054,9 @@ fn automatic_repo_artifacts(
                 "status": "busy",
                 "reason": "automatic artifact retention is already running",
             }),
-            Err(error) => serde_json::json!({ "status": "retained", "reason": error.message }),
+            Err(error) => {
+                serde_json::json!({ "status": "retained", "reason": cleanup_error_message(&error) })
+            }
         },
     )
 }
@@ -2171,7 +2173,7 @@ fn automatic_retention() -> CmdResult<Value> {
                                     }
                                     Err(error) => serde_json::json!({
                                         "status": "retained",
-                                        "reason": error.message,
+                                        "reason": cleanup_error_message(&error),
                                     }),
                                 };
                             }
@@ -2198,28 +2200,35 @@ fn automatic_retention() -> CmdResult<Value> {
         || repo_artifacts["scan_complete"] == false
         || repo_artifacts["status"] == "busy"
         || !rotation.deferred.is_empty();
-    let status = if reconciliation.failed > 0 {
+    let failure = reconciliation
+        .failure_summary()
+        .map(|message| {
+            serde_json::json!({
+                "code": "cleanup.reconciliation_failed",
+                "message": message,
+            })
+        })
+        .or_else(|| {
+            cleanup
+                .output
+                .get("failure")
+                .filter(|failure| failure.is_object())
+                .cloned()
+        })
+        .or_else(|| retention_phase_failure(&runtime_tmp, &repo_artifacts));
+    let status = if failure.is_some() || cleanup_exit_code != 0 {
         "partial_failure"
-    } else if cleanup_exit_code == 0 {
-        if runtime_tmp["status"] == "retained"
-            || repo_artifacts["status"] == "retained"
-            || repo_artifacts["failure_count"].as_u64().unwrap_or_default() > 0
-        {
-            "partial_failure"
-        } else if cleanup_continuation_required
-            || (runtime_tmp["continuation_required"] == true
-                && cargo_targets
-                    .as_ref()
-                    .is_some_and(|output| output.status == "completed"))
-        {
-            "partial"
-        } else {
-            cargo_targets
+    } else if cleanup_continuation_required
+        || (runtime_tmp["continuation_required"] == true
+            && cargo_targets
                 .as_ref()
-                .map_or("partial", |output| output.status)
-        }
+                .is_some_and(|output| output.status == "completed"))
+    {
+        "partial"
     } else {
-        "partial_failure"
+        cargo_targets
+            .as_ref()
+            .map_or("partial", |output| output.status)
     };
     let next_phase = rotation.next_phase.map(str::to_string);
     let output = AutomaticRetentionControllerOutput {
@@ -2227,12 +2236,7 @@ fn automatic_retention() -> CmdResult<Value> {
         status,
         state_key,
         resume_command: "homeboy cleanup automatic-retention",
-        failure: reconciliation.failure_summary().map(|message| {
-            serde_json::json!({
-                "code": "cleanup.reconciliation_failed",
-                "message": message,
-            })
-        }),
+        failure,
         reconciliation,
         rotation,
         repo_artifacts,
@@ -2251,6 +2255,33 @@ fn automatic_retention() -> CmdResult<Value> {
     let exit_code = (status == "partial_failure") as i32;
     pass.finish(status, next_phase)?;
     Ok((retention_output::present(value, exit_code)?, exit_code))
+}
+
+fn retention_phase_failure(runtime_tmp: &Value, repo_artifacts: &Value) -> Option<Value> {
+    let (code, message) = if runtime_tmp["status"] == "retained" {
+        (
+            "cleanup.runtime_tmp_retained",
+            format!("runtime_tmp: {}", runtime_tmp["reason"].as_str()?),
+        )
+    } else if repo_artifacts["status"] == "retained" {
+        (
+            "cleanup.repo_artifacts_retained",
+            format!("repo_artifacts: {}", repo_artifacts["reason"].as_str()?),
+        )
+    } else if repo_artifacts["status"] == "partial_failure" {
+        let first = repo_artifacts["failed"].get(0)?;
+        (
+            "cleanup.repo_artifacts_failed",
+            format!(
+                "repo_artifacts: remove {}: {}",
+                first["path"].as_str()?,
+                first["error"].as_str()?
+            ),
+        )
+    } else {
+        return None;
+    };
+    Some(serde_json::json!({ "code": code, "message": message }))
 }
 
 fn cleanup_inventory(args: CleanupArgs) -> homeboy::core::Result<CleanupInventoryResult> {
@@ -4222,6 +4253,20 @@ fn store_unavailable_category(
     }
 }
 
+fn cleanup_error_message(error: &homeboy::core::Error) -> String {
+    if error.code == homeboy::core::error::ErrorCode::InternalIoError
+        || error.is_storage_exhausted()
+    {
+        if let Some(cause) = error.details["error"].as_str() {
+            return match error.details["context"].as_str() {
+                Some(context) => format!("{context}: {cause}"),
+                None => cause.to_string(),
+            };
+        }
+    }
+    error.message.clone()
+}
+
 fn cleanup_category_failure(
     metadata: CleanupInventoryCategoryMetadata,
     apply: bool,
@@ -4241,6 +4286,7 @@ fn cleanup_category_failure(
     } else {
         specialist_command.to_string()
     };
+    let message = cleanup_error_message(&error);
     CleanupInventoryCategory {
         category: metadata.category.to_string(),
         canonical_cleanup_command,
@@ -4248,10 +4294,10 @@ fn cleanup_category_failure(
         specialist_command,
         included: true,
         skipped: true,
-        skip_reason: Some(error.message.clone()),
+        skip_reason: Some(message.clone()),
         failure: Some(CleanupInventoryCategoryFailure {
             code: error.code.as_str().to_string(),
-            message: error.message,
+            message,
             retryable: error.retryable,
         }),
         outcome: "failed".to_string(),
@@ -7486,7 +7532,7 @@ mod tests {
     }
 
     #[test]
-    fn automatic_retention_propagates_aggregate_partial_failure() {
+    fn automatic_retention_failure_names_the_failed_category() {
         homeboy::test_support::with_isolated_home(|root| {
             let blocked_root = root.path().join("runtime-tmp-file");
             std::fs::write(&blocked_root, "not a directory").expect("runtime temp fixture");
@@ -7510,6 +7556,28 @@ mod tests {
             assert_eq!(output["status"], "partial_failure");
             assert_eq!(output["cleanup"]["categories"]["status"], "partial_failure");
             assert_eq!(output["state_key"], "automatic-retention/controller");
+            assert_eq!(
+                output["failure"],
+                output["cleanup"]["categories"]["failure"]
+            );
+            let envelope =
+                crate::commands::utils::response::cli_response_for_json_result_for_identity(
+                    &Ok(output),
+                    exit_code,
+                    &crate::commands::utils::response::CommandIdentity {
+                        command: "cleanup".into(),
+                        operation: Some("automatic-retention".into()),
+                    },
+                    None,
+                );
+            let summary = envelope.summary.expect("failure summary");
+            assert!(summary.contains("runtime_tmp"), "{summary}");
+            assert!(
+                summary.contains(&*blocked_root.to_string_lossy()),
+                "{summary}"
+            );
+            let cause = std::fs::create_dir_all(&blocked_root).expect_err("path is a file");
+            assert!(summary.contains(&cause.to_string()), "{summary}");
             let store =
                 homeboy::core::observation::ObservationStore::open_initialized().expect("store");
             let record = store

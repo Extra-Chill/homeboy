@@ -1555,10 +1555,13 @@ impl AgentTaskLifecycleStore {
 
     /// Read the record named by a durable Cook alias or an exact attempt ID.
     /// The compact delivery projection is inline; do not hydrate report artifacts.
-    pub(crate) fn read_cook_status_record(&self, id: &str) -> Result<AgentTaskRunRecord> {
+    pub(crate) fn read_cook_status_record(
+        &self,
+        id: &str,
+    ) -> Result<(AgentTaskRunRecord, Option<Value>)> {
         let id = sanitize_run_id(id);
         let store = self.open_observation_readonly()?;
-        let run = store
+        let (run, fence) = store
             .get_run_by_alias(&id, "agent_task_run")?
             .ok_or_else(|| {
                 Error::validation_invalid_argument(
@@ -1568,7 +1571,7 @@ impl AgentTaskLifecycleStore {
                     None,
                 )
             })?;
-        stored_snapshot(&store, run)
+        Ok((stored_snapshot(&store, run)?, fence))
     }
 
     /// Decode a row of this store that a caller already holds.
@@ -2122,6 +2125,9 @@ impl AgentTaskLifecycleStore {
             return Ok(Err(conflict(stored.revision, Some(stored.state()))));
         }
         let from = stored.state();
+        let continuation_failed = stored
+            .cook_continuation_work()
+            .is_some_and(|work| matches!(work.stage, super::CookContinuationStage::Failed { .. }));
         let stored_aggregate = read_mirrored_aggregate_in_store(self, &run_id)?;
         let (next, aggregate) = transition.apply(stored, stored_aggregate, &SealedWrite(()))?;
         let guard = RecordWriteGuard {
@@ -2142,7 +2148,19 @@ impl AgentTaskLifecycleStore {
                 actual_revision,
                 actual_state,
             } => Ok(Err(conflict(actual_revision, actual_state))),
-            GuardedRecordWrite::Committed(committed) => Ok(Ok(committed)),
+            GuardedRecordWrite::Committed(committed) => {
+                let cancelled = from != RunExecutionState::Cancelled
+                    && committed.state() == RunExecutionState::Cancelled;
+                let failed = !continuation_failed
+                    && committed.cook_continuation_work().is_some_and(|work| {
+                        matches!(work.stage, super::CookContinuationStage::Failed { .. })
+                    });
+                if let Some(cook_id) = committed.cook_id().filter(|_| cancelled || failed) {
+                    crate::agent_task_feedback::CookFeedbackStore::new(self.data_root())
+                        .settle_attempt(cook_id, &committed)?;
+                }
+                Ok(Ok(committed))
+            }
         }
     }
 
@@ -3313,13 +3331,17 @@ pub(crate) fn record_keyset_page_from_observations(
     limit: usize,
     active: bool,
 ) -> Result<RecordKeysetPage> {
-    let page = store.list_runs_page(RunListFilter {
-        kind: Some("agent-task".to_string()),
-        status: active.then(|| "running".to_string()),
-        limit: Some(i64::try_from(limit.clamp(1, 101)).expect("bounded page limit")),
-        after,
-        ..Default::default()
-    })?;
+    let limit = limit.clamp(1, 101);
+    let page = if active {
+        store.list_active_agent_task_candidates_page(after.as_ref(), limit)?
+    } else {
+        store.list_runs_page(RunListFilter {
+            kind: Some("agent-task".to_string()),
+            limit: Some(i64::try_from(limit).expect("bounded page limit")),
+            after,
+            ..Default::default()
+        })?
+    };
     let physical_count = page.runs.len();
     let records = page_records(store, page.runs)?;
     Ok((records, physical_count, page.truncated, page.next_cursor))

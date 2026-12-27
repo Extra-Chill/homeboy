@@ -6812,14 +6812,19 @@ fn cook_recovery_operator_feedback_reaches_dispatch_and_survives_pre_execution_f
             }
             let attempt_id = performer.consumed_attempt.borrow();
             let feedback = store.list(cook_id).unwrap();
-            assert!(feedback.iter().all(|item| if dispatch {
-                item.state == FeedbackState::Consumed
-                    && item.consumed_by_attempt_id.as_deref() == Some(attempt_id.as_str())
-            } else {
-                item.state == FeedbackState::Pending
-                    && item.consumed_at.is_none()
-                    && item.consumed_by_attempt_id.is_none()
-            }));
+            // The direct scheduler fixture stops at provider exit. The full
+            // Cook retry settles without publishing and returns the findings.
+            assert!(
+                feedback.iter().all(|item| item.state
+                    == if continue_attempt {
+                        FeedbackState::Consumed
+                    } else {
+                        FeedbackState::Pending
+                    }
+                    && item.consumed_by_attempt_id.as_deref()
+                        == dispatch.then_some(attempt_id.as_str())),
+                "continue={continue_attempt}, dispatch={dispatch}: {feedback:?}"
+            );
         });
     }
 }
@@ -21709,6 +21714,115 @@ esac
                 feedback[0].state,
                 crate::agent_task_feedback::FeedbackState::Pending
             );
+        });
+    }
+
+    #[test]
+    fn feedback_returns_to_pending_when_its_attempt_ends_unpublished() {
+        use crate::agent_task_feedback::{
+            feedback_delivery, CookFeedbackStore, FeedbackDelivery, FeedbackState,
+        };
+
+        homeboy_core::test_support::with_isolated_home(|home| {
+            let _gh = open_pr_gh(home);
+            let lifecycle = test_lifecycle_store();
+            let feedback = CookFeedbackStore::new(lifecycle.data_root());
+            for (case, status) in [
+                ("provider failed", Some(CookStatus::DurableFailure)),
+                ("discarded without candidate", Some(CookStatus::NoCandidate)),
+                ("red gates", Some(CookStatus::Gate(GateVerdict::GateFailed))),
+                ("published", Some(CookStatus::ReviewReady)),
+                ("live", None),
+            ] {
+                let cook_id = format!("feedback-{}", case.replace(' ', "-"));
+                let source = cook(&cook_id, 3);
+                publish(&source, "54b806b");
+                let receipt =
+                    super::super::super::submit_cook_feedback(submission(&cook_id, case)).unwrap();
+                let delivery = dispatch_feedback(&receipt);
+                let attempt = delivery["run_id"].as_str().unwrap();
+                let snapshot = feedback.list(&cook_id).unwrap();
+                let key = &snapshot[0].idempotency_key;
+                feedback
+                    .acknowledge_attempt(&cook_id, &snapshot, Some(attempt))
+                    .unwrap();
+                let record_terminal = || {
+                    if let Some(status) = status {
+                        agent_task_lifecycle::record_cook_terminal_result_with_reason_in_store(
+                            &lifecycle,
+                            attempt,
+                            status,
+                            i32::from(case != "published"),
+                            Some(case),
+                        )
+                        .unwrap();
+                    }
+                };
+                if case == "published" {
+                    publish(attempt, "64b806b");
+                }
+                record_terminal();
+                let returned = status.is_some() && case != "published";
+                assert_eq!(
+                    feedback.list(&cook_id).unwrap()[0].state,
+                    if returned {
+                        FeedbackState::Pending
+                    } else {
+                        FeedbackState::Consumed
+                    },
+                    "{case}"
+                );
+                if !returned {
+                    continue;
+                }
+                assert!(matches!(feedback_delivery(&cook_id, key, &source).unwrap(),
+                    FeedbackDelivery::Undelivered { run_id, diagnostic } if run_id == attempt && diagnostic.contains(case)));
+                assert_eq!(
+                    feedback.status_value(&cook_id).unwrap()["undelivered"][0]["run_id"],
+                    attempt
+                );
+                assert!(matches!(
+                    advance_feedback(feedback_work(&receipt)).unwrap(),
+                    WorkJobStep::Complete(_)
+                ));
+                assert_eq!(load_recipe(&cook_id).unwrap().attempts.len(), 2);
+
+                if case == "discarded without candidate" {
+                    let successor = super::super::super::retry(attempt, Default::default())
+                        .unwrap()
+                        .record
+                        .run_id;
+                    let mut request = lifecycle
+                        .read_controller_plan(&successor)
+                        .unwrap()
+                        .tasks
+                        .remove(0);
+                    let context = crate::agent_task_schedule::AgentTaskExecutionContext {
+                        plan_id: "feedback".into(),
+                        run_id: Some(successor.clone()),
+                        attempt: 1,
+                        cancellation: Default::default(),
+                        lifecycle_store: Some(lifecycle.clone()),
+                        provider_capacity_key: None,
+                        cook_attempt_scratch: None,
+                    };
+                    let (_, _, prepared) =
+                        crate::agent_task_feedback::prepare_request(&mut request, &context)
+                            .unwrap()
+                            .unwrap();
+                    assert_eq!(request.inputs["homeboy"]["cook_feedback"][0]["text"], case);
+                    feedback
+                        .acknowledge_attempt(&cook_id, &prepared, Some(&successor))
+                        .unwrap();
+                    record_terminal();
+                    let finding = &feedback.list(&cook_id).unwrap()[0];
+                    assert_eq!(finding.state, FeedbackState::Consumed);
+                    assert_eq!(
+                        finding.consumed_by_attempt_id.as_deref(),
+                        Some(successor.as_str())
+                    );
+                }
+            }
         });
     }
 

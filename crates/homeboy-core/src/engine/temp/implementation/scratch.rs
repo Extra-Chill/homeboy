@@ -117,15 +117,11 @@ fn allocate(owner: &str, purpose: &str, ttl: Duration, short: bool) -> Result<Sc
 /// Every scratch allocation on this host, oldest first.
 pub fn list_scratch(measure: bool) -> Result<Vec<ScratchAllocation>> {
     let root = runtime_root()?;
-    let entries = match fs::read_dir(&root) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => {
-            return Err(Error::internal_io(
-                error.to_string(),
-                Some(format!("read runtime tmp {}", root.display())),
-            ))
-        }
+    let Some(entries) = read_existing(fs::read_dir(&root), || {
+        format!("read runtime tmp {}", root.display())
+    })?
+    else {
+        return Ok(Vec::new());
     };
     let mut allocations = entries
         .flatten()
@@ -270,7 +266,7 @@ fn allocation(path: &Path, owner: &RuntimeRunOwner, measure: bool) -> ScratchAll
         reclaimable: lease.protection().is_none(),
         lease,
         size_bytes: measure
-            .then(|| path_storage_measure(path).ok())
+            .then(|| path_storage_measure(path).ok().flatten())
             .flatten()
             .map(|storage| storage.allocated_bytes),
     }

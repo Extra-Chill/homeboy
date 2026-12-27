@@ -109,7 +109,15 @@ fn summarize(mut value: Value, budget: OutputBudget, resume: &str, export: &str)
         }
     }
     if budget.max_items == 0 {
+        // Keep the controller's cause even when category diagnostics move to disk.
+        let mut failure = value["failure"].clone();
+        if let Some(message) = failure["message"].as_str() {
+            failure["message"] = Value::String(message.chars().take(4000).collect());
+        }
         retain_progress(&mut value);
+        if failure.is_object() {
+            value["failure"] = failure;
+        }
     }
     value["cleanup"]["categories"]["categories"] = categories;
     value["rotation"] = rotation;

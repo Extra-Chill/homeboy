@@ -58,7 +58,11 @@ fn list_readers_decode_a_record_with_a_referenced_typed_field() {
     let (page, _, _) = store.read_record_page(None, 10).unwrap();
     assert_eq!(page[0].plan_path, expected);
     assert_eq!(
-        store.read_cook_status_record("attempt").unwrap().plan_path,
+        store
+            .read_cook_status_record("attempt")
+            .unwrap()
+            .0
+            .plan_path,
         expected
     );
     let (listed, health) = store.read_records_with_health_bounded(10).unwrap();

@@ -85,10 +85,36 @@ pub fn cook_timeline_phase_in_store(
     let spans = store
         .open_observation_readonly()
         .ok()?
-        .phase_spans(&record.run_id)
+        .recorded_phase_spans(&record.run_id)
         .ok()?
         .spans;
     cook_timeline_phase_at(record, &spans, now)
+}
+
+/// Refine the shared run phase with the Cook's live observations.
+pub fn refine_cook_phase(
+    store: &AgentTaskLifecycleStore,
+    record: &AgentTaskRunRecord,
+    phase: &mut Option<String>,
+    now: DateTime<Utc>,
+) -> Option<CookTimelinePhase> {
+    if !crate::agent_task_lifecycle::CookRunState::of(record).is_provisional() {
+        return None;
+    }
+    if record.state().is_terminal() {
+        return None;
+    }
+    if record.provider_activity.is_some()
+        && record.runner_phase().phase.as_deref() != Some("provider_done")
+    {
+        *phase = Some("provider_execution".into());
+    }
+    if phase.is_none() || phase.as_deref() != record.cook_progress_phase() {
+        return None;
+    }
+    let current = cook_timeline_phase_in_store(store, record, now)?;
+    *phase = Some(current.phase.clone());
+    Some(current)
 }
 
 /// The phase `spans` show running after `record`'s last lifecycle phase

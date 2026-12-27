@@ -54,6 +54,66 @@ fn serve_here(
     (shutdown, server)
 }
 
+#[test]
+fn client_reaches_the_managed_daemon_in_another_state_directory() {
+    with_isolated_home(|home| {
+        let dir = home.path().join("service-daemon");
+        std::fs::create_dir(&dir).unwrap();
+        let peer_inventory = || {
+            // The test daemon is a thread, not a process in a systemd cgroup.
+            vec![store_peers::StorePeer {
+                pid: std::process::id(),
+                service: Some("homeboy-runner.service".to_string()),
+                state_dirs: vec![dir.clone()],
+            }]
+        };
+        {
+            let _default_dir = EnvVarGuard::unset(paths::DAEMON_STATE_DIR_ENV);
+            assert!(control::resolve_client_peer(peer_inventory)
+                .unwrap()
+                .is_none());
+        }
+        let service_dir = EnvVarGuard::set(paths::DAEMON_STATE_DIR_ENV, &dir);
+        assert!(
+            control::resolve_client_peer(|| panic!("explicit scope must skip inventory"))
+                .unwrap()
+                .is_none()
+        );
+        let state_path = dir.join("state.json");
+        let (stop, server) = serve_here(Some(DaemonServiceManager::Systemd));
+        wait(&|| read_status_for_state_path(state_path.clone()).is_ok_and(|s| s.admits_work()));
+        // The lease is published before startup recovery. Wait for a response
+        // before clearing the fixture's environment for the client call.
+        LocalControllerJobClient::connect_existing_job("readiness")
+            .unwrap()
+            .workflow_list()
+            .unwrap();
+
+        let result = {
+            let _default_dir = EnvVarGuard::unset(paths::DAEMON_STATE_DIR_ENV);
+            // Inject only the inventory; lease validation and HTTP are real.
+            let client = LocalControllerJobClient::connect_with_inventory(peer_inventory);
+            let default_path = paths::daemon_state_file().unwrap();
+            let default_unused = !default_path.exists()
+                && !default_path.with_file_name(DAEMON_OWNER_LOCK_FILE).exists();
+            client.and_then(|client| {
+                client.workflow_list()?;
+                Ok((client.state_path, default_unused))
+            })
+        };
+
+        stop.store(true, Ordering::Release);
+        server.join().unwrap().unwrap();
+        drop(service_dir);
+        let (connected_path, default_unused) = result.unwrap();
+        assert_eq!(connected_path, state_path);
+        assert!(
+            default_unused,
+            "the client must not spawn in its default scope"
+        );
+    });
+}
+
 /// Daemon A stops mid-workflow. The managed daemon B, in another state
 /// directory, finishes the workflow without running the first step again.
 #[test]

@@ -236,11 +236,11 @@ impl CookFeedbackStore {
     ) -> Result<()> {
         self.with_lock(cook_id, || {
             let mut document = self.load(cook_id)?;
-            if let Some(feedback) = document
-                .feedback
-                .iter_mut()
-                .find(|item| item.idempotency_key == key && item.state == FeedbackState::Pending)
-            {
+            if let Some(feedback) = document.feedback.iter_mut().find(|item| {
+                item.idempotency_key == key
+                    && item.state == FeedbackState::Pending
+                    && item.consumed_by_attempt_id.is_none()
+            }) {
                 let reason = homeboy_core::redaction::redact_string(reason);
                 feedback.state = FeedbackState::Stale;
                 feedback.stale_reason = Some(reason.clone());
@@ -298,17 +298,23 @@ impl CookFeedbackStore {
         })
     }
 
-    /// Return the findings `attempt_id` consumed to `Pending` because its
-    /// candidate settled without publishing (#19693). They keep naming the
-    /// attempt, so publishing its candidate consumes them again
-    /// ([`Self::acknowledge_carried`]) and a fresh attempt still receives them.
-    pub fn requeue_attempt(&self, cook_id: &str, attempt_id: &str) -> Result<Vec<CookFeedback>> {
-        self.move_attempt_feedback(
-            cook_id,
-            attempt_id,
-            FeedbackState::Consumed,
-            FeedbackState::Pending,
-        )
+    /// Return findings at the Cook's terminal boundary, not at provider exit:
+    /// the provider can finish while the Cook is still gating or publishing.
+    pub(crate) fn settle_attempt(&self, cook_id: &str, attempt: &AgentTaskRunRecord) -> Result<()> {
+        if attempt.state().is_terminal()
+            && !attempt
+                .cook_delivery()
+                .delivery()
+                .is_some_and(|delivery| delivery.published())
+        {
+            self.move_attempt_feedback(
+                cook_id,
+                &attempt.run_id,
+                FeedbackState::Consumed,
+                FeedbackState::Pending,
+            )?;
+        }
+        Ok(())
     }
 
     /// Consume the findings `attempt_id`'s candidate carried once that
@@ -422,10 +428,22 @@ impl CookFeedbackStore {
     }
 
     pub fn status_value(&self, cook_id: &str) -> Result<Value> {
+        let feedback = self.list(cook_id)?;
+        let lifecycle = crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_data_root(
+            self.data_root.clone(),
+        );
+        let undelivered = feedback.iter().filter_map(|finding| {
+            let record = lifecycle.read_record_bounded(finding.consumed_by_attempt_id.as_deref()?).ok()?;
+            let FeedbackDelivery::Undelivered { run_id, diagnostic } = returned_delivery(&lifecycle, &record, finding)? else {
+                return None;
+            };
+            Some(serde_json::json!({"idempotency_key": finding.idempotency_key, "run_id": run_id, "diagnostic": diagnostic}))
+        }).collect::<Vec<_>>();
         Ok(serde_json::json!({
             "schema": "homeboy/agent-task-cook-feedback-status/v1",
             "cook_id": cook_id,
-            "feedback": self.list(cook_id)?,
+            "feedback": feedback,
+            "undelivered": undelivered,
         }))
     }
 }
@@ -535,9 +553,8 @@ pub enum FeedbackDelivery {
 const DELIVERY_DIAGNOSTIC_LIMIT: usize = 600;
 
 /// Whether the finding keyed `idempotency_key` reached a provider. A finding
-/// is undelivered once an attempt newer than `queued_after_run` (the Cook's
-/// latest attempt when the finding was queued) has terminated, no live owner
-/// holds the Cook, and the finding is still pending and not carried by it.
+/// is undelivered once its consuming attempt returns it, or once an attempt
+/// newer than `queued_after_run` ends without taking it.
 pub fn feedback_delivery(
     cook_id: &str,
     idempotency_key: &str,
@@ -564,15 +581,18 @@ pub fn feedback_delivery(
         }
         FeedbackState::Pending => {}
     }
+    if let Some(carrier) = feedback.consumed_by_attempt_id.as_deref() {
+        let record = lifecycle.read_record_bounded(carrier)?;
+        if let Some(delivery) = returned_delivery(&lifecycle, &record, &feedback) {
+            return Ok(delivery);
+        }
+    }
     let index = lifecycle.read_cook_index(cook_id)?;
     let latest = index.latest_run_id;
     let refusal = feedback
         .continuation_refusal
         .filter(|refusal| refusal.run_id == latest);
-    if refusal.is_none()
-        && (latest == queued_after_run
-            || feedback.consumed_by_attempt_id.as_deref() == Some(&latest))
-    {
+    if refusal.is_none() && latest == queued_after_run {
         return Ok(FeedbackDelivery::Awaiting);
     }
     if let Some(refusal) = refusal
@@ -582,23 +602,45 @@ pub fn feedback_delivery(
         return Ok(FeedbackDelivery::Refused(refusal.clone()));
     }
     let record = lifecycle.read_record_bounded(&latest)?;
-    if !record.state().is_terminal()
-        || crate::agent_task_lifecycle::CookRunState::is_live_attempt_in_store(&lifecycle, &record)
-    {
-        return Ok(FeedbackDelivery::Awaiting);
-    }
-    if let Some(refusal) = refusal {
-        return Ok(FeedbackDelivery::Refused(refusal));
-    }
-    Ok(FeedbackDelivery::Undelivered {
-        diagnostic: attempt_diagnostic(&record),
-        run_id: latest,
+    let delivery = ended_delivery(&lifecycle, &record);
+    Ok(match (delivery, refusal) {
+        (FeedbackDelivery::Undelivered { .. }, Some(refusal)) => FeedbackDelivery::Refused(refusal),
+        (delivery, _) => delivery,
     })
+}
+
+pub(crate) fn returned_delivery(
+    lifecycle: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
+    record: &AgentTaskRunRecord,
+    finding: &CookFeedback,
+) -> Option<FeedbackDelivery> {
+    (finding.state == FeedbackState::Pending
+        && finding.consumed_by_attempt_id.as_deref() == Some(record.run_id.as_str()))
+    .then(|| ended_delivery(lifecycle, record))
+}
+
+fn ended_delivery(
+    lifecycle: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
+    record: &AgentTaskRunRecord,
+) -> FeedbackDelivery {
+    if !record.state().is_terminal()
+        || crate::agent_task_lifecycle::CookRunState::is_live_attempt_in_store(lifecycle, record)
+    {
+        return FeedbackDelivery::Awaiting;
+    }
+    FeedbackDelivery::Undelivered {
+        diagnostic: attempt_diagnostic(record),
+        run_id: record.run_id.clone(),
+    }
 }
 
 /// The attempt's recorded failure, bounded for a one-line blocker.
 pub(crate) fn attempt_diagnostic(record: &AgentTaskRunRecord) -> String {
     let phase = record.runner_phase();
+    let outcome = record
+        .cook_delivery()
+        .outcome()
+        .and_then(|outcome| outcome.stop_reason.as_deref());
     let recorded = [
         &phase.pre_execution_failure,
         &phase.transport_follow_up_failure,
@@ -616,6 +658,21 @@ pub(crate) fn attempt_diagnostic(record: &AgentTaskRunRecord) -> String {
         .ok()
         .and_then(|state| state.as_str().map(str::to_string))
         .unwrap_or_else(|| "terminal".into());
+    let recorded = outcome
+        .map(str::to_string)
+        .or(recorded)
+        .or_else(|| {
+            record
+                .controller_failure()
+                .map(|failure| failure.message.clone())
+        })
+        .or_else(|| match &record.cook_continuation_work()?.stage {
+            crate::agent_task_lifecycle::CookContinuationStage::Failed { diagnostic } => {
+                Some(diagnostic.clone())
+            }
+            _ => None,
+        })
+        .or_else(|| record.cancellation_reason().map(str::to_string));
     let diagnostic = match recorded {
         Some(message) => format!("{state}: {message}"),
         None => format!("{state} with no recorded failure diagnostic"),
@@ -761,7 +818,22 @@ pub(crate) fn has_pending(
                 .max_by_key(|attempt| attempt.attempt)
         })
         .map(|attempt| attempt.run_id);
-    !unconsumed(lifecycle, cook_id, latest.as_deref()).is_empty()
+    let carrier = latest.as_deref().filter(|run_id| {
+        lifecycle.read_record_bounded(run_id).is_ok_and(|record| {
+            record.has_harvested_candidate() || candidate_sha(&record).is_some()
+        })
+    });
+    !unconsumed(lifecycle, cook_id, carrier).is_empty()
+}
+
+/// Automatic continuation is only owed for a finding not yet handed off.
+pub(crate) fn has_new_feedback(
+    lifecycle: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
+    cook_id: &str,
+) -> bool {
+    unconsumed(lifecycle, cook_id, None)
+        .iter()
+        .any(|item| item.consumed_by_attempt_id.is_none())
 }
 
 /// The Cook's pending operator feedback, except the findings `carrier`
