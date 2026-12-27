@@ -54,7 +54,7 @@ abandoned admission before removing its reservation.
 
 | Step | When | What `recover` does |
 | --- | --- | --- |
-| `Continue { rearm }` | A continuation is admitted (also a disconnected runner); `rearm` is true when the terminal continuation failed. | Re-enters the Cook spine from the durable recipe, rearming the failed continuation first when `rearm` is set. |
+| `Continue { rearm }` | A continuation is admitted (also a disconnected runner); `rearm` is true when the terminal continuation failed or was cancelled. | Re-enters the Cook spine from the durable recipe, rearming the continuation first when `rearm` is set. Cancellation never triggers automatic rearm, even after verification. |
 | `Regate` | The candidate is ready to re-verify. | Re-runs the recorded gates on the existing candidate, then publishes. With operator gates (`--regate --verify …`) it re-verifies an applied candidate whose gates failed, deferred or timed out, recording the commands as the proof's operator authorization; with `--promotion` and `--reason` it records external candidate-bound proof instead. Rerunning interrupted gates also requires `--reason`; adopting a matching finished receipt does not. |
 | `Repair` | A retained deterministic gate verdict rejects the candidate code. | Submits candidate-bound, provider-visible failure evidence through the same path as `cook-feedback`, subject to its admission and attempt budget. |
 | `Retry { replaces_checkpoint }` | Retry admission accepts a fresh attempt; `replaces_checkpoint` is true when the exact checkpoint no longer matches its destination. | Reserves and runs a successor attempt. A checkpoint replacement keeps the evidence and refuses continuation overrides. |

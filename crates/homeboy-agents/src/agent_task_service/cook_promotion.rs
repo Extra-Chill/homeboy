@@ -5972,7 +5972,9 @@ pub(crate) fn cook_failure_context_with_probe_policy(
                 retry_refusal.as_deref(),
                 involuntary_cancellation_retry_admitted,
                 exact_checkpoint_candidate_mismatch(&diagnostic),
-                settlement.as_ref().is_some_and(|s| s.failed()),
+                settlement
+                    .as_ref()
+                    .is_some_and(|s| s.requires_explicit_rearm()),
                 settlement.as_ref().is_some_and(|s| s.completed()),
                 continuation_refusal.as_deref(),
                 provider_outcome_missing,

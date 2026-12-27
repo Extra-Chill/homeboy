@@ -86,9 +86,34 @@ pub enum CookContinuationStage {
         cancel_requested: bool,
     },
     Completed,
+    Cancelled {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stopped_worker: Option<CookContinuationStoppedWorker>,
+    },
     Failed {
         diagnostic: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CookContinuationStoppedWorker {
+    pub pid: u32,
+    pub signal: String,
+}
+
+impl CookContinuationStage {
+    pub fn cancellation_message(&self) -> Option<String> {
+        let Self::Cancelled { stopped_worker } = self else {
+            return None;
+        };
+        Some(match stopped_worker {
+            Some(worker) => format!(
+                "Cook continuation cancelled; worker pid {} stopped by {}",
+                worker.pid, worker.signal
+            ),
+            None => "Cook continuation cancelled".into(),
+        })
+    }
 }
 
 impl CookContinuationWork {

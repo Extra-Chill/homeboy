@@ -5312,6 +5312,18 @@ fn blocker(
     delivery: Option<&CookDelivery>,
     step_wait: Option<Value>,
 ) -> Option<ControlPlaneBlocker> {
+    if let Some(message) = record.cook_continuation_cancellation() {
+        return Some(ControlPlaneBlocker {
+            code: Some("cook_continuation_cancelled".into()),
+            reason: Some(message.clone()),
+            message,
+            state: Some("cancelled".into()),
+            details: None,
+            retry: None,
+            daemon: None,
+            output: None,
+        });
+    }
     if let Some(wait) = step_wait {
         return Some(ControlPlaneBlocker {
             details: Some(wait.clone()),

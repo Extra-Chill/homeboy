@@ -791,8 +791,9 @@ fn cook_terminal_in_store_with(
     let record_id = report.latest_run_id.as_deref().unwrap_or(&report.cook_id);
     if crate::agent_task_lifecycle::status_in_store(lifecycle_store, record_id).is_ok_and(
         |record| {
-            crate::agent_task_lifecycle::CookRunState::of(&record).phase
-                == crate::agent_task_lifecycle::CookRunPhase::Continuing
+            record.cook_continuation_cancellation().is_some()
+                || crate::agent_task_lifecycle::CookRunState::of(&record).phase
+                    == crate::agent_task_lifecycle::CookRunPhase::Continuing
         },
     ) {
         return;

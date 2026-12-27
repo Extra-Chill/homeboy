@@ -272,7 +272,7 @@ fn termination_evidence(termination: &homeboy_core::process::ProcessTreeTerminat
 /// Cancel the continuation, not the attempt's retained candidate.
 ///
 /// A live claim held by another verifiable process is terminated (SIGTERM,
-/// then SIGKILL after the bounded grace) and its work settles failed in the
+/// then SIGKILL after the bounded grace) and its work settles cancelled in the
 /// same call, releasing the claim (#19829). A claim this process holds, or one
 /// without exact start evidence, is only asked to stop: its owner still owns
 /// cleanup of its gate and must settle before recovery can replace it.
@@ -339,14 +339,11 @@ pub(crate) fn request_cook_continuation_cancel(
             }
             CookContinuationStage::Claimed { .. } | CookContinuationStage::Pending { .. } => {
                 accepted = true;
-                work.stage = CookContinuationStage::Failed {
-                    diagnostic: match killed {
-                        Some(termination) => format!(
-                            "Cook continuation cancelled by operator; worker pid {} stopped by {}",
-                            termination.owner_pid, termination.signal
-                        ),
-                        None => "Cook continuation cancelled by operator".into(),
-                    },
+                work.stage = CookContinuationStage::Cancelled {
+                    stopped_worker: killed.map(|termination| CookContinuationStoppedWorker {
+                        pid: termination.owner_pid,
+                        signal: termination.signal.into(),
+                    }),
                 };
                 true
             }

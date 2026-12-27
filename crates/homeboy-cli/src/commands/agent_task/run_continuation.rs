@@ -885,6 +885,13 @@ pub(super) fn cook_terminal_continuation_status(
                 "command": agent_task_service::cook_recover_command(None, run_id),
             }),
         ),
+        agent_task_service::CookContinuationState::Cancelled => (
+            "continuation_cancelled",
+            serde_json::json!({
+                "action": "inspect_cancelled_continuation",
+                "command": format!("homeboy agent-task status {run_id}"),
+            }),
+        ),
         agent_task_service::CookContinuationState::Completed => (
             "continuation_completed",
             serde_json::json!({
