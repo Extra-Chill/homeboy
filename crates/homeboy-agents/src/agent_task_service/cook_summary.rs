@@ -200,7 +200,7 @@ pub struct CookStatusSummary {
 }
 
 pub fn cook_status_summary(id: &str) -> homeboy_core::Result<CookStatusSummary> {
-    let record = AgentTaskLifecycleStore::from_environment()?.read_cook_status_record(id)?;
+    let (record, _) = AgentTaskLifecycleStore::from_environment()?.read_cook_status_record(id)?;
     let state = CookRunState::of(&record);
     let delivery = record.cook_delivery().delivery();
     let publication = delivery

@@ -183,8 +183,9 @@ fn project_gate(index: usize, gate: &Value, cancellation: Option<&Value>) -> Val
     });
     let first_error = output_tail.as_deref().and_then(first_error_line);
     let output_tail = output_tail.as_deref().map(meaningful_output_tail);
-    let transport = (unavailable && fenced.is_none())
-        .then(|| transport_diagnostic(&gate["lab_receipt"]))
+    let transport = fenced
+        .is_none()
+        .then(|| gate_transport_diagnostic(gate))
         .flatten();
     // A materialized `--verify @file` program is named by its content hash,
     // which means nothing to a reviewer; name the gate by its command instead.
@@ -503,6 +504,12 @@ fn strip_escaped_ansi(text: &str) -> String {
 }
 
 // Follow only diagnostic wrappers, never arbitrary output or user data.
+pub(super) fn gate_transport_diagnostic(gate: &Value) -> Option<&Value> {
+    matches!(gate["status"].as_str(), Some("unavailable" | "deferred"))
+        .then(|| transport_diagnostic(&gate["lab_receipt"]))
+        .flatten()
+}
+
 fn transport_diagnostic(value: &Value) -> Option<&Value> {
     if value["code"] == "runner.lab_transport_failure" {
         return Some(value);
@@ -512,7 +519,7 @@ fn transport_diagnostic(value: &Value) -> Option<&Value> {
         .find_map(|key| value.get(key).and_then(transport_diagnostic))
 }
 
-fn transport_next_action(value: &Value) -> Option<&str> {
+pub(super) fn transport_next_action(value: &Value) -> Option<&str> {
     value["next_action"]
         .as_str()
         .filter(|s| !s.is_empty())

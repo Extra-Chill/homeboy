@@ -1144,7 +1144,12 @@ impl AgentTaskLifecycleStore {
         after: Option<ObservationRunCursor>,
         limit: usize,
     ) -> Result<RecordKeysetPage> {
-        self.read_filtered_record_keyset_page(after, limit, false)
+        record_keyset_page_from_observations(
+            &self.open_observation_readonly()?,
+            after,
+            limit,
+            false,
+        )
     }
 
     pub(crate) fn read_filtered_record_keyset_page(
@@ -1153,12 +1158,20 @@ impl AgentTaskLifecycleStore {
         limit: usize,
         active: bool,
     ) -> Result<RecordKeysetPage> {
-        record_keyset_page_from_observations(
-            &self.open_observation_readonly()?,
-            after,
-            limit,
-            active,
-        )
+        let store = self.open_observation_readonly()?;
+        let page = agent_task_record_page(&store, after, limit, active)?;
+        let physical_count = page.runs.len();
+        let records = page
+            .runs
+            .iter()
+            .filter_map(|run| {
+                let cursor = ObservationRunCursor::from_run(run);
+                snapshot_from_run(run)
+                    .ok()
+                    .map(|record| AgentTaskRecordPageRecord { record, cursor })
+            })
+            .collect();
+        Ok((records, physical_count, page.truncated, page.next_cursor))
     }
 
     pub(crate) fn read_mission_record_page(
@@ -1555,10 +1568,13 @@ impl AgentTaskLifecycleStore {
 
     /// Read the record named by a durable Cook alias or an exact attempt ID.
     /// The compact delivery projection is inline; do not hydrate report artifacts.
-    pub(crate) fn read_cook_status_record(&self, id: &str) -> Result<AgentTaskRunRecord> {
+    pub(crate) fn read_cook_status_record(
+        &self,
+        id: &str,
+    ) -> Result<(AgentTaskRunRecord, Option<Value>)> {
         let id = sanitize_run_id(id);
         let store = self.open_observation_readonly()?;
-        let run = store
+        let (run, fence) = store
             .get_run_by_alias(&id, "agent_task_run")?
             .ok_or_else(|| {
                 Error::validation_invalid_argument(
@@ -1568,7 +1584,7 @@ impl AgentTaskLifecycleStore {
                     None,
                 )
             })?;
-        stored_snapshot(&store, run)
+        Ok((snapshot_from_run(&run)?, fence))
     }
 
     /// Decode a row of this store that a caller already holds.
@@ -3313,16 +3329,27 @@ pub(crate) fn record_keyset_page_from_observations(
     limit: usize,
     active: bool,
 ) -> Result<RecordKeysetPage> {
-    let page = store.list_runs_page(RunListFilter {
-        kind: Some("agent-task".to_string()),
-        status: active.then(|| "running".to_string()),
-        limit: Some(i64::try_from(limit.clamp(1, 101)).expect("bounded page limit")),
-        after,
-        ..Default::default()
-    })?;
+    let page = agent_task_record_page(store, after, limit, active)?;
     let physical_count = page.runs.len();
     let records = page_records(store, page.runs)?;
     Ok((records, physical_count, page.truncated, page.next_cursor))
+}
+
+fn agent_task_record_page(
+    store: &ObservationStore,
+    after: Option<ObservationRunCursor>,
+    limit: usize,
+    active: bool,
+) -> Result<homeboy_core::observation::RunPage> {
+    if active {
+        return store.list_active_agent_task_candidates_page(after.as_ref(), limit.clamp(1, 101));
+    }
+    store.list_runs_page(RunListFilter {
+        kind: Some("agent-task".to_string()),
+        limit: Some(i64::try_from(limit.clamp(1, 101)).expect("bounded page limit")),
+        after,
+        ..Default::default()
+    })
 }
 
 /// Preserve readable rows and their exact observation ordering keys.

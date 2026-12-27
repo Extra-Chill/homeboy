@@ -59,7 +59,7 @@ pub use cook_pre_provider_wait::{
 mod cook_timeline_phase;
 pub use cook_timeline_phase::{
     cook_timeline_phase_at, cook_timeline_phase_in_store, cook_timeline_phase_line,
-    CookTimelinePhase, COOK_TIMELINE_PHASE_SCHEMA,
+    refine_cook_phase, CookTimelinePhase, COOK_TIMELINE_PHASE_SCHEMA,
 };
 mod cook_budget;
 mod cook_delivery;

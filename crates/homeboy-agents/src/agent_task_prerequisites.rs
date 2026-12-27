@@ -144,6 +144,7 @@ impl PrerequisiteResolver for DefaultPrerequisiteResolver {
                 let record = self
                     .store
                     .read_cook_status_record(id)
+                    .map(|(record, _)| record)
                     .or_else(|_| self.store.read_record_bounded(id))
                     .ok();
                 run_status(id, record.as_ref())

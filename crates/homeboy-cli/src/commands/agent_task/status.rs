@@ -578,9 +578,6 @@ fn attach_attempt_timings(value: &mut Value, cook_id: &str) {
 fn attach_live_cook_observation(value: &mut Value, record: &AgentTaskRunRecord) {
     value["provisional"] = json!(true);
     attach_provider_activity(value, record);
-    if value["provider_activity"].is_object() {
-        value["phase"] = json!("provider_execution");
-    }
     if let Some(phase) = agent_task_lifecycle::cook_live_phase(record) {
         value["live_phase"] = json!(phase);
     }
@@ -618,17 +615,16 @@ fn attach_provider_activity(value: &mut Value, record: &AgentTaskRunRecord) {
 /// still its last recorded lifecycle phase (#20632): a Lab-dispatched Cook
 /// keeps the `provider_start` phase while its runner gates.
 fn attach_timeline_phase(value: &mut Value, record: &AgentTaskRunRecord) {
-    let phase = value["phase"].as_str();
-    if phase.is_none() || phase != record.cook_progress_phase() {
-        return;
-    }
+    let mut phase = value["phase"].as_str().map(str::to_owned);
     let Ok(store) = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment() else {
         return;
     };
-    if let Some(current) =
-        agent_task_service::cook_timeline_phase_in_store(&store, record, chrono::Utc::now())
-    {
-        value["phase"] = json!(current.phase);
+    let current =
+        agent_task_service::refine_cook_phase(&store, record, &mut phase, chrono::Utc::now());
+    if let Some(phase) = phase {
+        value["phase"] = json!(phase);
+    }
+    if let Some(current) = current {
         value["current_phase"] = json!(current);
     }
 }
