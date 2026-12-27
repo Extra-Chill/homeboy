@@ -341,6 +341,8 @@ pub(super) fn compact_terminal_jobs(
                 .finished_at_ms
                 .unwrap_or(stored.job.updated_at_ms),
         ) >= collection_window_ms
+            // Workspace retention reclaims only on this record.
+            && !stored.has_lab_workspace_on_disk()
     };
     let ordinary_terminal = |stored: &StoredJob| {
         stored.job.status.is_terminal()

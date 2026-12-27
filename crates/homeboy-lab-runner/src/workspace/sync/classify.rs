@@ -99,6 +99,16 @@ pub fn classify_workspace(
             Path::new(&checkout),
         ) {
             None => decided(RETAINED, "source_path_present"),
+            Some(_)
+                if super::host_jobs::settled_within(
+                    &runner,
+                    metadata,
+                    Path::new(&checkout),
+                    retention_hours.saturating_mul(3600),
+                ) =>
+            {
+                decided(RETAINED, "younger_than_min_age")
+            }
             Some(reason) => {
                 let liveness = super::workspace_liveness_with_size_observation(
                     &runner,

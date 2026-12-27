@@ -41,6 +41,8 @@ mod direct_admission_tests;
 mod gate_weight;
 #[cfg(test)]
 mod gate_weight_tests;
+mod lab_workspace_jobs;
+pub use lab_workspace_jobs::LabWorkspaceJob;
 pub(super) mod queued_observers;
 mod readiness_lane;
 #[cfg(test)]
@@ -1370,6 +1372,42 @@ impl JobStore {
     #[cfg(any(test, feature = "test-support"))]
     pub fn create(&self, operation: impl Into<String>) -> Job {
         self.create_with_source_snapshot(operation, None)
+    }
+
+    /// A daemon-local job of `run_id` that ran in `cwd` and is now `status`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn create_local_run_in(
+        &self,
+        run_id: &str,
+        cwd: &std::path::Path,
+        status: JobStatus,
+    ) -> Result<Job> {
+        let job = self.create_with_source_snapshot_metadata_path_materialization_and_local_runner(
+            "runner.exec",
+            None,
+            None,
+            None,
+            Some(LocalRunnerJob {
+                runner_id: "fixture".to_string(),
+                command: vec!["true".to_string()],
+                cwd: Some(cwd.display().to_string()),
+                lifecycle: Some(super::remote_runner::RunnerJobLifecycleMetadata {
+                    source: None,
+                    kind: None,
+                    durable_run_id: Some(run_id.to_string()),
+                    active_child_count: None,
+                    active_cell_count: None,
+                    setup_step: None,
+                }),
+                workspace_owner_lease: None,
+            }),
+        );
+        self.start(job.id)?;
+        match status {
+            JobStatus::Failed => self.fail(job.id, "failed"),
+            JobStatus::Succeeded => self.complete(job.id, None),
+            _ => self.get(job.id),
+        }
     }
 
     /// Create an already-running fixture in one durable write, without exposing

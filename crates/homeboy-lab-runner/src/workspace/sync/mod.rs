@@ -65,6 +65,7 @@ pub use cook_cost::{estimate_cook_materialization, CookMaterializationEstimate};
 mod classify;
 pub use classify::classify_workspace;
 mod gate_tree;
+mod host_jobs;
 mod lab_host_roots;
 pub(crate) use lab_host_roots::lab_host_runner_in_roots;
 pub use lab_host_roots::{lab_host_runner_id, lab_host_workspace_roots, record_lab_workspace};
@@ -112,6 +113,9 @@ const WORKSPACE_METADATA_OUTPUT_LIMIT: usize = 4 * 1024;
 const WORKSPACE_PRUNE_TIMEOUT: Duration = Duration::from_secs(30);
 const STALE_MATERIALIZED_WORKSPACE_REASON: &str = "stale_materialized_workspace_lifecycle";
 const TERMINAL_RESOURCE_LIFECYCLE_REASON: &str = "terminal_resource_lifecycle";
+/// Candidate reason in this host's own Lab roots: the host's own job records
+/// decide. The outcome does not matter, so failed runs expire too.
+const TERMINAL_RUNNER_JOB_REASON: &str = "terminal_runner_job";
 // A page must leave time for its transport timeout and advance past a directory
 // whose size cannot be measured. Size is advisory, never a deletion proof.
 const WORKSPACE_PRUNE_SCAN_BUDGET: Duration = Duration::from_secs(20);
@@ -2006,7 +2010,7 @@ fn prune_candidates_for_runner(
         scan.scanned_workspace_count += page.scanned_workspace_count;
         let mut planned = Vec::new();
         for row in page.rows {
-            match classify_prune_scan_row(runner, row) {
+            match classify_prune_scan_row(runner, row, min_age) {
                 PruneScanOutcome::Planned(entry) => planned.push(entry),
                 PruneScanOutcome::Retained(reason) => {
                     *scan.retained.entry(reason.to_string()).or_default() += 1
@@ -2020,7 +2024,7 @@ fn prune_candidates_for_runner(
                 }),
             }
         }
-        settle_planned_entries(runner, &run, planned, &mut scan);
+        settle_planned_entries(runner, &run, planned, options.apply, &mut scan);
         match page.last_inspected {
             None => {
                 scan.scan_complete = true;
@@ -3199,6 +3203,11 @@ fn workspace_liveness(
     metadata: &serde_json::Value,
     path: &Path,
 ) -> RunnerWorkspaceLivenessEvidence {
+    match host_jobs::host_jobs(runner, metadata, path) {
+        Some(host_jobs::HostJobs::Terminal { .. }) => return process_liveness(runner, path),
+        Some(host_jobs::HostJobs::Held(evidence)) => return evidence,
+        None => {}
+    }
     let job_id = metadata
         .get("job_id")
         .and_then(|value| value.as_str())
@@ -3907,7 +3916,11 @@ pub(crate) fn workspace_owner(metadata: Option<&serde_json::Value>) -> String {
 /// An entry with no ownership proof is reported as unknown, unless it carries
 /// a Homeboy name stamp and is older than [`UNOWNED_ENTRY_MIN_AGE_SECONDS`];
 /// then it is planned on liveness alone.
-fn classify_prune_scan_row(runner: &super::super::Runner, row: PruneScanRow) -> PruneScanOutcome {
+fn classify_prune_scan_row(
+    runner: &super::super::Runner,
+    row: PruneScanRow,
+    min_age: u64,
+) -> PruneScanOutcome {
     let planned = |remote_path: String, source_path: String, age_seconds: u64, reason: String| {
         RunnerWorkspacePruneEntry {
             remote_path,
@@ -3976,6 +3989,9 @@ fn classify_prune_scan_row(runner: &super::super::Runner, row: PruneScanRow) -> 
             ) else {
                 return PruneScanOutcome::Retained("source_path_present".to_string());
             };
+            if host_jobs::settled_within(runner, &metadata, Path::new(&remote_path), min_age) {
+                return PruneScanOutcome::Retained("younger_than_min_age".to_string());
+            }
             let text = |key: &str| {
                 metadata
                     .get(key)
@@ -4000,11 +4016,13 @@ fn classify_prune_scan_row(runner: &super::super::Runner, row: PruneScanRow) -> 
 
 /// Size and liveness for one page of planned entries. Sizes are measured in
 /// one bounded round trip, then each entry's liveness decides whether it is a
-/// candidate or withheld.
+/// candidate or withheld. Applying in this host's own Lab roots skips the
+/// measurement: walking a tree about to be deleted would spend the pass on it.
 fn settle_planned_entries(
     runner: &super::super::Runner,
     run: &dyn Fn(&str) -> CommandOutput,
     planned: Vec<PlannedPruneEntry>,
+    apply: bool,
     scan: &mut PruneCandidateScan,
 ) {
     if planned.is_empty() {
@@ -4014,11 +4032,15 @@ fn settle_planned_entries(
         .iter()
         .map(|planned| planned.entry.remote_path.as_str())
         .collect::<Vec<_>>();
-    let output = run(&prune_size_command(&paths));
-    let sizes = if output.success {
-        parse_prune_sizes(&output.stdout)
-    } else {
+    let sizes = if apply && lab_host_roots::is_lab_host_runner(&runner.id) {
         Default::default()
+    } else {
+        let output = run(&prune_size_command(&paths));
+        if output.success {
+            parse_prune_sizes(&output.stdout)
+        } else {
+            Default::default()
+        }
     };
     for PlannedPruneEntry {
         mut entry,
@@ -4073,6 +4095,10 @@ fn prune_candidate_reason_from_decoded_metadata(
     age_seconds: u64,
     path: &Path,
 ) -> Option<String> {
+    // The dispatching controller's source path means nothing on this host.
+    if host_jobs::host_jobs(runner, metadata, path).is_some() {
+        return Some(TERMINAL_RUNNER_JOB_REASON.to_string());
+    }
     if let Some(resource) = metadata.get("resource_lifecycle") {
         if resource
             .get("cleanup_policy")
