@@ -345,8 +345,12 @@ the same shape for the same reason.
 `homeboy cleanup retained-storage` explains where disk went without deleting
 anything. It accumulates read-only plans from the controller-runtime,
 shared-Cargo-target, controller-scratch, and runtime-temp categories, from the
-SQLite observation index, and from the artifact root itself through
-`persisted-run-artifacts`, `runner-downloads`, and `orphaned-artifact-bytes`.
+SQLite observation index, and from the artifact root itself through the operator's `runs artifact
+cleanup-persisted` planner and the `runner-downloads` and
+`orphaned-artifact-bytes` planners. This read-only accounting is separate from
+aggregate and automatic cleanup: `terminal-runs` removes run rows and their
+stored artifacts, while `persisted-run-artifacts` sweeps only unreferenced
+metadata payloads and expired executor evidence.
 
 Records carry a `liveness`, and `reclaimable` is reported separately from the
 retained totals. "Cleanup cannot free this" and "cleanup has not freed this yet"

@@ -63,17 +63,17 @@ impl CookRetentionProvider for CookSettlementVerdict {
         let Ok(record) = lifecycle_in_root(data_root).decode_run(run) else {
             return true;
         };
-        if !attempt_ended(data_root, &record) {
+        let delivery = record.cook_delivery().delivery();
+        let publication = delivery
+            .as_ref()
+            .and_then(|delivery| Some((delivery, delivery.pr_url()?)));
+        if publication.is_none() && record.state() == RunExecutionState::CandidateRecoverable {
             return true;
         }
-        let delivery = record.cook_delivery().delivery();
-        let Some((delivery, pr)) = delivery
-            .as_ref()
-            .and_then(|delivery| Some((delivery, delivery.pr_url()?)))
-        else {
-            return record.state() == RunExecutionState::CandidateRecoverable;
-        };
-        !publication_carries_candidate(&record, delivery) || !publication_settled(pr, walk)
+        !attempt_ended(data_root, &record)
+            || publication.is_some_and(|(delivery, pr)| {
+                !publication_carries_candidate(&record, delivery) || !publication_settled(pr, walk)
+            })
     }
 }
 

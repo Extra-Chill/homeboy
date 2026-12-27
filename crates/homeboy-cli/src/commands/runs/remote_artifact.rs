@@ -699,7 +699,7 @@ pub(crate) fn cleanup_downloads(args: RunsArtifactCleanupDownloadsArgs) -> CmdRe
 }
 
 pub(crate) fn cleanup_persisted(args: RunsArtifactCleanupPersistedArgs) -> CmdResult<RunsOutput> {
-    // Same resolver as `homeboy cleanup --include persisted-run-artifacts`.
+    // Same age resolver as `homeboy cleanup --include terminal-runs`.
     // The narrowing filters below (`--run-id`, `--kind`, `--type`,
     // `--run-kind`, `--component`) are what keep this specialist alive; the
     // retention window is not one of them (#10316).
