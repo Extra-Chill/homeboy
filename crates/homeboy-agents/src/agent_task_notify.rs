@@ -783,7 +783,7 @@ fn cook_terminal_in_store_with(
     report: &AgentTaskCookReport,
     component: Option<&str>,
     exit_code: i32,
-    resolved_tracker: impl FnOnce(&str) -> Option<String>,
+    resolved_tracker: impl Fn(&str) -> Option<String>,
 ) {
     // A live continuation owner still carries the attempt (waiting on CI,
     // consuming feedback), so the Cook has not stopped. Defer to the owner,
@@ -797,7 +797,9 @@ fn cook_terminal_in_store_with(
     ) {
         return;
     }
-    let returned = returned_feedback_fact(lifecycle_store, &report.cook_id, record_id);
+    // Resolved work owes no rework, so its returned finding needs no alert.
+    let returned = returned_feedback_fact(lifecycle_store, &report.cook_id, record_id)
+        .filter(|_| resolved_tracker(&report.cook_id).is_none());
     // A rework can end after the Cook's original publication was announced.
     // Use the existing per-attempt continuation claim for that outcome.
     let claimed = if returned.is_some() {
@@ -1049,7 +1051,7 @@ fn cook_continuation_failed_with(
     cook_id: &str,
     run_id: &str,
     diagnostic: &str,
-    resolved_tracker: impl FnOnce(&str) -> Option<String>,
+    resolved_tracker: impl Fn(&str) -> Option<String>,
 ) {
     let Ok(lifecycle_store) =
         crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
