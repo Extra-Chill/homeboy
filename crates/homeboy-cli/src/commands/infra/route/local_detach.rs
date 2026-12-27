@@ -514,25 +514,26 @@ fn intercept_local_detached_cook_once(
     }
     controller_client.start(&job_id)?;
     pause_after_controller_start_for_test()?;
-    let store = &admission.store;
-    let bound = await_step_binding(&controller_client, &job_id, handoff_timeout(), || {
-        store
-            .read_record_bounded(&cook_id)
-            .map(|record| {
-                record.detached_handoff().is_some_and(|handoff| {
-                    handoff.admission == agent_task_lifecycle::DetachedAdmission::Supervising
-                        && handoff.supervisor_job_id.as_deref() == Some(job_id.as_str())
-                })
-            })
-            .unwrap_or(false)
+    let binding = await_step_binding(&controller_client, &job_id, handoff_timeout(), || {
+        step_bound_handoff(&admission.store, &cook_id, &job_id)
     })?;
-    if !bound {
-        let _ = controller_client.cancel(&job_id, "detached Cook step did not bind its handoff");
+    let problem = match binding {
+        StepBinding::Bound => None,
+        StepBinding::Ended => Some("detached Cook step ended without binding its handoff"),
+        StepBinding::TimedOut => {
+            let _ =
+                controller_client.cancel(&job_id, "detached Cook step did not bind its handoff");
+            Some(
+                "detached Cook step did not bind its handoff before the bounded admission deadline",
+            )
+        }
+    };
+    if let Some(problem) = problem {
         return Err(detached_child_pre_admission_error(
             &job_id,
             durable_run_id_for_cook(&cook_id, Some(&job_id)).as_deref(),
             &step_log_path(&job_id),
-            "detached Cook step did not bind its handoff before the bounded admission deadline",
+            problem,
         ));
     }
     // The step child owns the handoff now. Later client-side observation
@@ -608,24 +609,45 @@ pub(super) fn submit_step(
     Ok(job_id)
 }
 
-/// Wait until `bound` observes the step child's binding, the step ends, or the
-/// bound elapses. Returns whether the binding was observed.
+fn step_bound_handoff(
+    store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    cook_id: &str,
+    job_id: &str,
+) -> bool {
+    store.read_record_bounded(cook_id).is_ok_and(|record| {
+        record
+            .detached_handoff()
+            .is_some_and(|handoff| handoff.was_supervised_by(job_id))
+    })
+}
+
+enum StepBinding {
+    Bound,
+    Ended,
+    TimedOut,
+}
+
+/// Observe binding even if the step materializes or ends between polls.
 fn await_step_binding(
     client: &homeboy::core::daemon::LocalControllerJobClient,
     job_id: &str,
     timeout: Duration,
     bound: impl Fn() -> bool,
-) -> homeboy::core::Result<bool> {
+) -> homeboy::core::Result<StepBinding> {
     let started = Instant::now();
     loop {
         if bound() {
-            return Ok(true);
+            return Ok(StepBinding::Bound);
         }
         if client.status(job_id)?.status.is_terminal() {
-            return Ok(bound());
+            return Ok(if bound() {
+                StepBinding::Bound
+            } else {
+                StepBinding::Ended
+            });
         }
         if started.elapsed() >= timeout {
-            return Ok(false);
+            return Ok(StepBinding::TimedOut);
         }
         std::thread::sleep(HANDOFF_POLL);
     }
@@ -861,8 +883,10 @@ fn detached_child_pre_admission_error(
     let (message, child_diagnostic, diagnostic_unavailable_reason) = match diagnostic {
         Ok(diagnostic) => (
             format!(
-                "detached Cook failed before durable admission: {}",
-                diagnostic["message"].as_str().unwrap_or(problem)
+                "{problem}: {}",
+                diagnostic["message"]
+                    .as_str()
+                    .unwrap_or("child diagnostic unavailable")
             ),
             Some(diagnostic),
             None,
@@ -981,8 +1005,7 @@ fn durable_run_id_for_cook(cook_id: &str, supervisor_job_id: Option<&str>) -> Op
             record
                 .execution_supervisor()
                 .is_some_and(|supervisor| supervisor.job_id() == job_id)
-                || handoff
-                    .is_some_and(|handoff| handoff.supervisor_job_id.as_deref() == Some(job_id))
+                || handoff.is_some_and(|handoff| handoff.was_supervised_by(job_id))
         })
         .then_some(run_id)
 }
@@ -1585,6 +1608,73 @@ mod tests {
                 record.detached_handoff().is_none(),
                 "collision must not overwrite unrelated metadata"
             );
+        });
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn step_binding_survives_handoff_materialization() {
+        use agent_task_lifecycle::{
+            claim_detached_cook_handoff_parent_in_store,
+            fail_detached_cook_handoff_parent_in_store,
+            record_claimed_detached_cook_handoff_supervision_in_store,
+            record_cook_attempt_in_store, submit_plan,
+        };
+
+        crate::test_support::with_isolated_home(|_| {
+            let store = test_lifecycle_store();
+            let (pid, identity) = own_process_identity().expect("process identity");
+            let job = "launcher-step";
+            let plan = homeboy::agents::agent_task_schedule::AgentTaskPlan::new("attempt", vec![]);
+            for (cook_id, owner, phase, expected) in [
+                ("supervising", job, "supervising", true),
+                ("materialized-by-this-job", job, "materialized", true),
+                (
+                    "materialized-by-another-job",
+                    "other-step",
+                    "materialized",
+                    false,
+                ),
+                ("failed", job, "failed", false),
+            ] {
+                claim_detached_cook_handoff_parent_in_store(&store, cook_id, "launcher")
+                    .expect("claim handoff");
+                record_claimed_detached_cook_handoff_supervision_in_store(
+                    &store,
+                    cook_id,
+                    "launcher",
+                    pid,
+                    identity.clone(),
+                    owner,
+                )
+                .expect("bind handoff");
+                match phase {
+                    "failed" => {
+                        fail_detached_cook_handoff_parent_in_store(&store, cook_id, "step failed")
+                            .expect("fail supervised handoff");
+                    }
+                    "materialized" => {
+                        let attempt_id = format!("{cook_id}-attempt-1");
+                        submit_plan(&plan, Some(&attempt_id)).expect("persist attempt");
+                        record_cook_attempt_in_store(&store, cook_id, 1, &attempt_id)
+                            .expect("materialize handoff");
+                    }
+                    _ => {}
+                }
+                let parent = store.read_record_bounded(cook_id).expect("read handoff");
+                let handoff = parent.detached_handoff().expect("handoff metadata");
+                assert_eq!(handoff.admission.label(), phase, "{cook_id}");
+                assert_eq!(
+                    handoff.supervisor_job_id.as_deref(),
+                    Some(owner),
+                    "{cook_id}"
+                );
+                assert_eq!(
+                    step_bound_handoff(&store, cook_id, job),
+                    expected,
+                    "{cook_id}"
+                );
+            }
         });
     }
 

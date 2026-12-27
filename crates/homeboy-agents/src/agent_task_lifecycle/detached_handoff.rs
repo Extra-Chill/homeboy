@@ -88,6 +88,14 @@ impl DetachedHandoff {
             .or(self.materializing_attempt_run_id.as_deref())
     }
 
+    /// Whether this job bound supervision, even after publishing an attempt.
+    pub fn was_supervised_by(&self, job_id: &str) -> bool {
+        matches!(
+            self.admission,
+            DetachedAdmission::Supervising | DetachedAdmission::Materialized
+        ) && self.supervisor_job_id.as_deref() == Some(job_id)
+    }
+
     /// What holds the submitted Cook before its controller step binds.
     pub fn step_wait(&self) -> Option<(&'static str, &'static str)> {
         (self.admission == DetachedAdmission::StepAdmitted).then_some((
