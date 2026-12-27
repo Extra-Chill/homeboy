@@ -76,8 +76,8 @@ so a request stays on one release.
 6. Run `after_switch_command` (best-effort, as before).
 7. Garbage-collect old releases (best-effort, see below).
 
-A component that declares `release_layout` never falls back to the in-place
-flow (#20290). Every failure exits non-zero with an `ERROR:` line, leaves the
+Once selected, `release_layout` never falls back to the in-place flow
+(#20290). Every staging failure exits non-zero with an `ERROR:` line, leaves the
 live target untouched, and discards any release directory prepared for this
 deploy.
 
@@ -138,8 +138,9 @@ component deploy fails with the target unchanged, when:
 The FastCGI client has a single source,
 `extensions/wordpress/scripts/deploy/fpm-fastcgi.php`.
 `node extensions/wordpress/scripts/deploy/archive-runtime-commands.js --write`
-regenerates both `after_switch_command` and `release_layout.precondition_command`
-in `wordpress.json`, and the opcache smoke test fails if they drift.
+regenerates the archive runtime commands in `wordpress.json`, including the
+Studio direct-install probe, which shares the FastCGI socket discovery paths.
+The opcache smoke test fails if the generated commands drift.
 
 ### Operator requirement
 

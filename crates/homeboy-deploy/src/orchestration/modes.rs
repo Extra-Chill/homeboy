@@ -321,6 +321,7 @@ pub(super) fn run_release_package_preview(
     config: &DeployConfig,
     store: &mut ReleaseArtifactStore,
     command_targets: &crate::command_target::CommandTargets,
+    client: &SshClient,
 ) -> Result<DeployOrchestrationResult> {
     let mut results = Vec::with_capacity(planned.components.len());
     for component in &planned.components {
@@ -346,7 +347,12 @@ pub(super) fn run_release_package_preview(
                     config,
                     command_targets,
                 )?
-                .results,
+                .results
+                .into_iter()
+                .map(|mut row| {
+                    check_dry_run_install(&mut row, component, project, base_path, client);
+                    row
+                }),
             );
             continue;
         }
@@ -405,6 +411,7 @@ pub(super) fn run_release_package_preview(
         } else {
             row = row.with_deployment_log(component, remote.cloned(), Some(&path));
         }
+        check_dry_run_install(&mut row, component, project, base_path, client);
         results.push(row);
     }
     Ok(DeployOrchestrationResult {
@@ -532,6 +539,74 @@ pub(super) fn run_dry_run_mode(
         },
         deploy_run_id: None,
     })
+}
+
+/// Check the runtime route without staging an archive. An unresolved remote
+/// path is left to the existing path validation, outside this runtime check.
+pub(super) fn check_dry_run_install(
+    row: &mut ComponentDeployResult,
+    component: &Component,
+    project: &Project,
+    base_path: &str,
+    client: &SshClient,
+) {
+    use crate::version_overrides::{install_runtime_vars, resolve_install_override};
+    use homeboy_core::engine::template::{render_map, TemplateVars};
+    use homeboy_core::error::posix_quote_arg;
+
+    if row.status != "planned" {
+        return;
+    }
+    let Some(target) = row.remote_path.as_deref() else {
+        return;
+    };
+    let Some(install) = resolve_install_override(component, project, target, base_path, client)
+    else {
+        return;
+    };
+    let Some(policy) = install.archive else {
+        return;
+    };
+    let Some(layout) = policy.release_layout else {
+        row.warnings
+            .push("archive install route: direct directory install".into());
+        return;
+    };
+    row.warnings
+        .push("archive install route: release layout".into());
+    homeboy_core::log_status!("deploy", "{}: release layout", component.id);
+    let precondition = layout.validate().and_then(|()| {
+        let Some(command) = layout.precondition_command.as_deref() else {
+            return Ok(());
+        };
+        let vars = install_runtime_vars(component, project, target, base_path, &install.extension);
+        let command = format!(
+            "target={}\nparent={}\n( {}\n)",
+            posix_quote_arg(target),
+            posix_quote_arg(&vars[TemplateVars::TARGET_PARENT_DIR]),
+            render_map(command, &vars),
+        );
+        let output = client.execute(&command);
+        if output.success {
+            Ok(())
+        } else {
+            Err(format!(
+                "exit {}: {} {}",
+                output.exit_code,
+                output.stdout.trim(),
+                output.stderr.trim()
+            )
+            .trim_end()
+            .to_owned())
+        }
+    });
+    if let Err(error) = precondition {
+        row.status = "failed".into();
+        row.error = Some(format!(
+            "component `{}` in project `{}`: release layout precondition failed: {error}",
+            component.id, project.id
+        ));
+    }
 }
 
 fn with_dry_run_artifact_plan(

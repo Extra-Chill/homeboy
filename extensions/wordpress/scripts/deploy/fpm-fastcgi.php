@@ -1,7 +1,7 @@
 <?php
 // Homeboy WordPress archive deploy: run a check or an action inside PHP-FPM.
-// Source of truth for the archive_install after_switch_command and the
-// release_layout precondition_command in wordpress.json. Regenerate with:
+// Source of truth for the archive_install runtime commands in wordpress.json.
+// Regenerate with:
 //   node scripts/deploy/archive-runtime-commands.js --write
 // opcache_reset()/opcache_invalidate()/ini_get() from the CLI SAPI only see the
 // CLI's own settings and cache, so this talks FastCGI straight to each FPM
@@ -19,12 +19,12 @@
 // disabled or revalidate_path is On. Fails closed: no php, no socket, an
 // unreachable socket, or any other answer exits non-zero.
 $precondition = 'release-precondition' === getenv('HOMEBOY_FPM_MODE');
+$target = rtrim((string) getenv('HOMEBOY_OPCACHE_TARGET'), '/');
 $label = $precondition ? 'release precondition' : 'opcache';
 $stop = function ($message) use ($precondition, $label) {
     echo "{$label}: {$message}" . ($precondition ? '; failing closed' : '; skipped') . "\n";
     exit($precondition ? 1 : 0);
 };
-$target = rtrim((string) getenv('HOMEBOY_OPCACHE_TARGET'), '/');
 if ($precondition) {
     // The target may not exist yet (first install); the worker lives beside it.
     $dir = '' === $target ? false : realpath(dirname($target));
@@ -71,7 +71,7 @@ if ('' !== $configured) {
         }
     }
 } else {
-    foreach (array('/run/php/*.sock', '/var/run/php/*.sock', '/run/php-fpm/*.sock', '/var/run/php-fpm/*.sock', '/run/php*-fpm.sock', '/var/run/php*-fpm.sock') as $pattern) {
+    foreach (array(/* HOMEBOY_FPM_SOCKET_PATTERNS */) as $pattern) {
         foreach ((array) glob($pattern) as $socket) {
             $real = realpath($socket);
             if (false !== $real && is_writable($real)) {

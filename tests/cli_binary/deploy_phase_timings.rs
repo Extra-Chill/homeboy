@@ -534,6 +534,146 @@ fn check_reports_misconfigured_skip_reason_and_fails() {
     assert!(stdout.contains("nothing was compared"), "{stdout}");
 }
 
+#[test]
+fn studio_deploy_uses_direct_install() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let source = temp.path().join("source");
+    let site = temp.path().join("studio-site");
+    let plugins = site.join("wp-content/plugins");
+    let target = plugins.join("studio-fixture");
+    let loader = site.join("wp-content/mu-plugins/99-studio-loader.php");
+    let extension = home.join(".config/homeboy/extensions/wordpress");
+    for dir in [&source, &target, loader.parent().unwrap(), &extension] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(&loader, "<?php\n").unwrap();
+    // The host may run PHP-FPM: look for sockets under the fixture instead.
+    let sockets = temp.path().join("php").display().to_string();
+    let manifest = include_str!("../../extensions/wordpress/wordpress.json")
+        .replace("/var/run/php", &sockets)
+        .replace("/run/php", &sockets);
+    std::fs::write(extension.join("wordpress.json"), manifest).unwrap();
+    let installed = target.join("studio-fixture.php");
+    let old = "<?php\n/* Plugin Name: Fixture\nVersion: 1.0.0 */\n";
+    let new = "<?php\n/* Plugin Name: Fixture\nVersion: 2.0.0 */\n";
+    std::fs::write(&installed, old).unwrap();
+    std::fs::write(source.join("studio-fixture.php"), new).unwrap();
+    std::fs::write(source.join(".gitignore"), "build/\n").unwrap();
+    std::fs::write(
+        source.join("homeboy.json"),
+        serde_json::json!({
+            "id": "studio-fixture",
+            "remote_path": "wp-content/plugins/studio-fixture",
+            "build_artifact": "build/studio-fixture.zip",
+            "version_targets": [{"file": "studio-fixture.php", "pattern": "Version:\\s*([0-9.]+)"}],
+            "scripts": {"build": ["mkdir -p build && git archive --format=zip --prefix=studio-fixture/ --output=build/studio-fixture.zip HEAD studio-fixture.php"]}
+        }).to_string(),
+    ).unwrap();
+    git(&source, &["init", "-q"]);
+    git(&source, &["add", "-A"]);
+    git(&source, &["commit", "-qm", "plugin"]);
+    git(&source, &["tag", "v2.0.0"]);
+    let run = |args: &[&str], success: bool| {
+        let output = Command::new(homeboy_bin())
+            .args(args)
+            .env("HOME", &home)
+            .env("HOMEBOY_CONFIG_ROOT", home.join(".config/homeboy"))
+            .env("HOMEBOY_DATA_DIR", home.join(".local/share/homeboy"))
+            .env_remove("HOMEBOY_PHP_FPM_SOCKET")
+            .env("HOMEBOY_NO_UPDATE_CHECK", "1")
+            .env("HOMEBOY_STATUS", "1")
+            .output()
+            .unwrap();
+        let diagnostic = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            output.status.success(),
+            success,
+            "homeboy {args:?}: {diagnostic}"
+        );
+        diagnostic
+    };
+    run(
+        &[
+            "server",
+            "create",
+            "local",
+            "--host",
+            "localhost",
+            "--user",
+            "test",
+        ],
+        true,
+    );
+    run(
+        &[
+            "project",
+            "create",
+            "studio-site",
+            "--server-id",
+            "local",
+            "--base-path",
+            site.to_str().unwrap(),
+            "studio.test",
+        ],
+        true,
+    );
+    run(
+        &[
+            "project",
+            "components",
+            "attach-path",
+            "studio-site",
+            source.to_str().unwrap(),
+        ],
+        true,
+    );
+
+    let deploy = ["deploy", "studio-site", "studio-fixture", "--no-pull"];
+    let mut dry_run = deploy.to_vec();
+    dry_run.push("--dry-run");
+    let preview = run(&dry_run, true);
+    assert!(
+        preview.contains("studio-fixture: direct directory install"),
+        "{preview}"
+    );
+    assert!(!source.join("build").exists());
+    assert_eq!(std::fs::read_to_string(&installed).unwrap(), old);
+    assert_eq!(std::fs::read_dir(&plugins).unwrap().count(), 1);
+
+    let applied = run(&deploy, true);
+    assert!(
+        applied.contains("studio-fixture: direct directory install"),
+        "{applied}"
+    );
+    assert!(std::fs::symlink_metadata(&target).unwrap().is_dir());
+    assert_eq!(std::fs::read_to_string(&installed).unwrap(), new);
+
+    std::fs::remove_file(&loader).unwrap();
+    let marker = target.join("local-marker");
+    std::fs::write(&marker, "must survive a rejected deploy").unwrap();
+    let preview = run(&dry_run, false);
+    assert!(preview.contains("component `studio-fixture` in project `studio-site`: release layout precondition failed"), "{preview}");
+    for diagnostic in [preview, run(&deploy, false)] {
+        assert!(
+            diagnostic.contains("no writable PHP-FPM socket found"),
+            "{diagnostic}"
+        );
+        assert!(
+            diagnostic.contains("release layout precondition failed"),
+            "{diagnostic}"
+        );
+    }
+    assert!(std::fs::symlink_metadata(&target).unwrap().is_dir());
+    assert_eq!(std::fs::read_to_string(&installed).unwrap(), new);
+    assert_eq!(std::fs::read_dir(&plugins).unwrap().count(), 1);
+    assert!(marker.is_file());
+}
+
 fn homeboy(home: &Path, args: &[&str]) -> Output {
     let output = homeboy_unchecked(home, args);
     assert!(
