@@ -548,11 +548,12 @@ fn studio_deploy_uses_direct_install() {
         std::fs::create_dir_all(dir).unwrap();
     }
     std::fs::write(&loader, "<?php\n").unwrap();
-    std::fs::write(
-        extension.join("wordpress.json"),
-        include_str!("../../extensions/wordpress/wordpress.json"),
-    )
-    .unwrap();
+    // The host may run PHP-FPM: look for sockets under the fixture instead.
+    let sockets = temp.path().join("php").display().to_string();
+    let manifest = include_str!("../../extensions/wordpress/wordpress.json")
+        .replace("/var/run/php", &sockets)
+        .replace("/run/php", &sockets);
+    std::fs::write(extension.join("wordpress.json"), manifest).unwrap();
     let installed = target.join("studio-fixture.php");
     let old = "<?php\n/* Plugin Name: Fixture\nVersion: 1.0.0 */\n";
     let new = "<?php\n/* Plugin Name: Fixture\nVersion: 2.0.0 */\n";
