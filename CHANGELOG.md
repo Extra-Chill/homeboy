@@ -4,6 +4,13 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.570.11] - 2026-12-27
+
+### Fixed
+- let retries publish to their Cook’s destination after transport replacement
+- stop retrying repairs for superseded PR heads
+- refresh the destination index before publication reset
+
 ## [0.570.10] - 2026-12-27
 
 ### Fixed
