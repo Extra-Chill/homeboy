@@ -33,6 +33,19 @@ pub(super) fn execute_release_plan_step(
         return Ok(None);
     }
 
+    if matches!(step.kind.as_str(), "github.release" | "deploy")
+        || step.kind.starts_with("publish.")
+    {
+        if let Err(error) =
+            executor::artifacts::require_tagged_artifacts(context.component, &context.state)
+        {
+            if step.kind.starts_with("publish.") {
+                context.publish_failed = true;
+            }
+            return Ok(Some(failed_result(&step.id, &step.kind, error)));
+        }
+    }
+
     let tracked_dirty_before = tracked_dirty_snapshot_for_step(step, context)?;
     let result = match step.kind.as_str() {
         "preflight.default_branch" => Ok(Some(run_default_branch_preflight(step, context))),
@@ -156,8 +169,12 @@ pub(super) fn execute_release_plan_step(
             executor::run_git_commit(context.component, context.component_id, &context.state)
                 .map(Some)
         }
-        "package" => Ok(Some(
-            executor::run_package(
+        "package" => {
+            let path = &context.component.local_path;
+            let commit = git::is_git_repo(path)
+                .then(|| git::get_head_commit(path))
+                .transpose()?;
+            let mut result = executor::run_package(
                 &context.roots,
                 context.extensions,
                 &mut context.state,
@@ -185,8 +202,17 @@ pub(super) fn execute_release_plan_step(
                 }
                 Ok(result)
             })
-            .unwrap_or_else(|err| failed_result("package", "package", err)),
-        )),
+            .unwrap_or_else(|err| failed_result("package", "package", err));
+            if result.status == ReleaseStepStatus::Success {
+                context.state.artifact_commit = commit;
+                if let (Some(data), Some(commit)) =
+                    (&mut result.data, &context.state.artifact_commit)
+                {
+                    data["build_commit"] = serde_json::json!(commit);
+                }
+            }
+            Ok(Some(result))
+        }
         "artifacts.inventory" => {
             let dir = step
                 .inputs
@@ -265,11 +291,6 @@ pub(super) fn execute_release_plan_step(
             .map(Some)
         }
         "git.push" => {
-            let release_tag = context
-                .state
-                .tag
-                .clone()
-                .or_else(|| context.state.version.as_deref().map(|v| format!("v{v}")));
             let push_branch = step.inputs.get("branch").and_then(|value| value.as_str());
             if step
                 .inputs
@@ -292,13 +313,9 @@ pub(super) fn execute_release_plan_step(
                 executor::run_git_branch_push(context.component, context.component_id, branch)
                     .map(Some)
             } else {
-                executor::run_git_push(
-                    context.component,
-                    context.component_id,
-                    release_tag.as_deref(),
-                    push_branch,
-                )
-                .map(Some)
+                Err(Error::internal_unexpected(
+                    "atomic release push requires the release plan",
+                ))
             }
         }
         "git.subtree.publish" => {
@@ -916,7 +933,7 @@ fn step_config_string_array(step: &PlanStep, key: &str) -> Vec<String> {
 }
 
 /// Convert a step error into a failed `ReleaseStepResult`.
-fn failed_result(id: &str, step_type: &str, err: Error) -> ReleaseStepResult {
+pub(super) fn failed_result(id: &str, step_type: &str, err: Error) -> ReleaseStepResult {
     ReleaseStepResult {
         id: id.to_string(),
         step_type: step_type.to_string(),

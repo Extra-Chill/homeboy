@@ -426,33 +426,6 @@ fn build_head_release_steps(
     let package_step_needed = options.pipeline.from_artifacts.is_none()
         && head_package_step_needed(component, extensions, publish_targets, options);
 
-    if options.pipeline.protected_branch {
-        let tag_name = release_scope.tag_name(version);
-        steps.push(homeboy_core::plan::PlanStep::ready_labeled(
-            "git.tag",
-            "git.tag",
-            format!("Tag merged release {}", tag_name),
-            vec![artifact_need.clone()],
-            string_config("name", tag_name.clone()),
-        ));
-        steps.push(homeboy_core::plan::PlanStep::ready_labeled(
-            "git.push",
-            "git.push",
-            format!("Push release tag {}", tag_name),
-            vec!["git.tag".to_string()],
-            StepConfig::new()
-                .bool("tag_only", true)
-                .string("tag", tag_name),
-        ));
-        artifact_need = "git.push".to_string();
-    }
-
-    let publication_step =
-        add_subtree_publication_step(&mut steps, component, &artifact_need, options);
-    if let Some(step_id) = publication_step {
-        artifact_need = step_id;
-    }
-
     if registry_publish_enabled
         && !publish_targets.is_empty()
         && !options.pipeline.skip_publish
@@ -511,6 +484,33 @@ fn build_head_release_steps(
         warnings,
     )? {
         artifact_need = gate_step;
+    }
+
+    if options.pipeline.protected_branch {
+        let tag_name = release_scope.tag_name(version);
+        steps.push(homeboy_core::plan::PlanStep::ready_labeled(
+            "git.tag",
+            "git.tag",
+            format!("Tag merged release {}", tag_name),
+            vec![artifact_need.clone()],
+            string_config("name", tag_name.clone()),
+        ));
+        steps.push(homeboy_core::plan::PlanStep::ready_labeled(
+            "git.push",
+            "git.push",
+            format!("Push release tag {}", tag_name),
+            vec!["git.tag".to_string()],
+            StepConfig::new()
+                .bool("tag_only", true)
+                .string("tag", tag_name),
+        ));
+        artifact_need = "git.push".to_string();
+    }
+
+    if let Some(step_id) =
+        add_subtree_publication_step(&mut steps, component, &artifact_need, options)
+    {
+        artifact_need = step_id;
     }
 
     if options.pipeline.skip_publish && !publish_targets.is_empty() {
