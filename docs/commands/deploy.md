@@ -406,8 +406,13 @@ ordered plan and separate release batches.
 The batch is not a transaction: a failed flip stops later flips but does not
 roll back earlier ones, and an in-flight request can still straddle two flips.
 
-An extension `precondition_command` decides whether the layout is safe on
-the target. When the precondition fails, or the layout cannot be used, the
+An extension can declare a read-only `direct_install_probe_command`. Homeboy
+runs it on the target before choosing the install route or grouping release
+batches. Exit 0 selects a direct directory install, without the release layout
+or `after_switch_command`. Any other exit preserves the declared policy.
+
+An extension `precondition_command` decides whether the selected layout is safe
+on the target. When the precondition fails, or the layout cannot be used, the
 component deploy fails closed: it never falls back to the in-place exchange,
 the live target is left untouched, the staged release is discarded, and the
 error carries the reason:
@@ -416,7 +421,18 @@ error carries the reason:
 ERROR: release layout precondition failed (exit 1); …/wp-content/plugins/my-plugin is unchanged: release precondition: /run/php/php8.4-fpm.sock: revalidate_path=off …
 ```
 
-The bundled WordPress extension enables the layout for plugins.
+`--dry-run` reports the selected archive install route and runs the same
+release-layout precondition when applicable. A failed precondition reports the
+component, project, and command output. These checks do not stage or publish an
+archive; the WordPress precondition creates and removes its temporary PHP worker
+when testing FPM.
+
+The bundled WordPress extension enables the layout for plugins. For plugins and
+themes on a WordPress Studio site, it selects a direct directory install without
+FPM cache refresh when the target's site has
+`wp-content/mu-plugins/99-studio-loader.php`, no PHP-FPM socket is detected (even
+an unwritable one keeps the default policy), and `HOMEBOY_PHP_FPM_SOCKET` is
+unset. This does not require a project `cli_path`.
 Themes keep the in-place flow: WordPress core and themes include theme files
 through the unresolved `get_template_directory()` path, and PHP caches realpaths
 per path with independent expiry, so different theme files could resolve to

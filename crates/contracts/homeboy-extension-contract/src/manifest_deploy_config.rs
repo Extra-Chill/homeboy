@@ -15,11 +15,14 @@ pub struct DeployArchiveInstallPolicy {
     /// Best-effort runtime cache refresh, inline immediately after publication.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_switch_command: Option<String>,
+    /// Read-only target probe. Exit 0 selects the in-place directory install
+    /// without a release layout or after-switch command. Any other exit leaves
+    /// the policy unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_install_probe_command: Option<String>,
     /// Opt-in versioned release directories with an atomic symlink flip.
-    /// Absent means the in-place exchange flow (the default for every
-    /// extension that does not declare it). When present, the deploy never
-    /// falls back to the in-place flow: any reason the layout cannot be used
-    /// fails the component deploy and leaves the live target untouched.
+    /// Absent means the in-place exchange flow. Once selected, a layout failure
+    /// fails the component deploy rather than falling back to an in-place swap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_layout: Option<DeployReleaseLayoutPolicy>,
 }

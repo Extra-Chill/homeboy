@@ -17,7 +17,7 @@ use super::super::safety_and_artifact::{
 };
 use super::super::types::{ComponentDeployResult, DeployConfig, DeployResult};
 use super::super::version_overrides::{
-    find_deploy_override, find_deploy_verification, is_self_deploy, run_post_deploy_hooks,
+    find_deploy_verification, is_self_deploy, run_post_deploy_hooks, InstallOverride,
 };
 use super::prepare::PreparedComponentDeploy;
 
@@ -382,6 +382,7 @@ fn failed_file_deploy_result(
 /// Deploy a component via artifact upload (rsync / extension override).
 pub(super) fn execute_artifact_deploy(
     prepared: &PreparedComponentDeploy,
+    install_override: Option<&InstallOverride>,
     ctx: &RemoteProjectContext,
     base_path: &str,
     project: &Project,
@@ -398,11 +399,10 @@ pub(super) fn execute_artifact_deploy(
     };
     let install_dir = &prepared.install_dir;
     let verification = find_deploy_verification(install_dir);
-    let deploy_override = find_deploy_override(install_dir);
-    let install = match &deploy_override {
-        Some((config, extension, _)) => ArtifactInstall::Override(OverrideInstall {
-            config,
-            extension,
+    let install = match install_override {
+        Some(install) => ArtifactInstall::Override(OverrideInstall {
+            config: &install.config,
+            extension: &install.extension,
             site_root: Some(base_path),
             domain: project.domain.as_deref(),
             cli_path: component.cli_path.as_deref(),

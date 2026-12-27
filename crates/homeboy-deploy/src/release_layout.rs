@@ -20,8 +20,8 @@
 //! script. It knows nothing about any runtime: whether a runtime is safe to
 //! serve through a flipped symlink is the extension's `precondition_command`.
 //!
-//! Fail closed (#20290). A declared layout is never replaced by the in-place
-//! exchange flow. Any reason the layout cannot be used (invalid
+//! Fail closed (#20290). Once selected, a layout never falls back to the
+//! in-place exchange flow. Any reason the layout cannot be used (invalid
 //! configuration, a failed precondition, a migration with no atomic exchange,
 //! a target that is neither a directory nor a symlink, a symlink that cannot
 //! be placed) fails the component deploy with an `ERROR:` line. The live
