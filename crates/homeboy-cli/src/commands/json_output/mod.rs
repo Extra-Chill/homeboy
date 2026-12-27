@@ -516,7 +516,7 @@ fn bounded_release_projection(payload: &Value, exit_code: i32, output_file: Opti
         "phase": result.get("phase").and_then(Value::as_str).map(bounded_release_text),
         "old_version": version.and_then(|data| data.get("old_version")).and_then(Value::as_str).map(bounded_release_text),
         "new_version": result.get("new_version").and_then(Value::as_str).map(bounded_release_text),
-        "release_commit": step_data("git.commit").and_then(|data| data.get("commit").or_else(|| data.get("sha"))).or_else(|| step_data("git.tag").and_then(|data| data.get("head"))).and_then(Value::as_str).map(bounded_release_text).or_else(|| rollback_str("release_commit")),
+        "release_commit": step_data("git.tag").and_then(|data| data.get("head")).or_else(|| step_data("git.commit").and_then(|data| data.get("commit").or_else(|| data.get("sha")))).and_then(Value::as_str).map(bounded_release_text).or_else(|| rollback_str("release_commit")),
         "tag": result.get("tag").and_then(Value::as_str).map(bounded_release_text),
         "push_target": step_data("git.push").and_then(|data| data.get("target").or_else(|| data.get("remote"))).and_then(Value::as_str).map(bounded_release_text),
         "artifacts": artifacts,
@@ -1485,7 +1485,7 @@ mod tests {
                     "steps": [
                         { "id": "version", "type": "version", "status": "success", "data": { "old_version": "1.2.2", "new_version": "1.2.3", "notes": large } },
                         { "id": "git.commit", "type": "git.commit", "status": "success", "data": { "sha": "abc123" } },
-                        { "id": "git.tag", "type": "git.tag", "status": "success", "data": { "head": "abc123" } },
+                        { "id": "git.tag", "type": "git.tag", "status": "success", "data": { "head": "def456" } },
                         { "id": "git.push", "type": "git.push", "status": "success", "data": { "target": "origin/main" } },
                         { "id": "package", "type": "package", "status": "success", "data": { "action": "release.package", "response": { "log": large } } },
                         { "id": "artifacts.authority", "type": "artifacts.authority", "status": "success", "data": { "artifacts": (0..100).map(|i| serde_json::json!({ "path": format!("dist/fixture-{i}.tgz"), "sha256": "a".repeat(64), "log": large })).collect::<Vec<_>>() } },
@@ -1520,7 +1520,7 @@ mod tests {
         assert_eq!(run.stdout_result.as_ref().unwrap()["component"], "fixture");
         assert_eq!(
             run.stdout_result.as_ref().unwrap()["release_commit"],
-            "abc123"
+            "def456"
         );
         assert_eq!(
             run.stdout_result.as_ref().unwrap()["push_target"],

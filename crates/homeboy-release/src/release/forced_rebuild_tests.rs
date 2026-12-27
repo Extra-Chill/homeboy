@@ -10,7 +10,7 @@ use std::path::Path;
 /// with no commits touching it since. With `sibling_release_at_head`, HEAD is
 /// another component's release commit (the monorepo case); otherwise HEAD is
 /// the component's own tagged release commit.
-fn fixture(root: &Path, component_dir: &str, sibling_release_at_head: bool) -> String {
+pub(super) fn fixture(root: &Path, component_dir: &str, sibling_release_at_head: bool) -> String {
     let remote = root.join("remote.git");
     let repo = root.join("repo");
     std::fs::create_dir_all(&repo).unwrap();

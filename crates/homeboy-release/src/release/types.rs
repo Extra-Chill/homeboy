@@ -377,6 +377,8 @@ pub(crate) struct ReleaseState {
     /// A manifest-bound final GitHub Release body recovered without regeneration.
     pub(crate) exact_release_notes: Option<ExactReleaseNotes>,
     pub(crate) artifacts: Vec<ReleaseArtifact>,
+    /// Source commit of the current package or validated external inventory.
+    pub(crate) artifact_commit: Option<String>,
     /// Component-relative checkout paths proven absent before packaging and
     /// created by the current package invocation.
     pub(crate) package_owned_paths: Vec<String>,

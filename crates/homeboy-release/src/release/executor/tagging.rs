@@ -93,6 +93,15 @@ pub(crate) fn run_git_tag(
 
     let tag_state = inspect_release_tag_state(component, tag_name)?;
     let head_commit = tag_state.head_commit.clone();
+    if let Err(error) = super::artifacts::require_artifact_commit(state, &head_commit, "HEAD") {
+        return Ok(step_failed(
+            "git.tag",
+            "git.tag",
+            None,
+            Some(error.message),
+            error.hints,
+        ));
+    }
     let local_tag_commit = tag_state.local_tag_commit.clone();
     let remote_tag_commit = tag_state.remote_tag_commit.clone();
 

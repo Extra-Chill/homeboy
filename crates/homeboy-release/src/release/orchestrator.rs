@@ -240,7 +240,9 @@ fn run_with_plan_inner(
     })?;
 
     let mut run = finalize(component_id, results);
-    run.result.warnings.clone_from(&release_plan.plan.warnings);
+    run.result
+        .warnings
+        .splice(..0, release_plan.plan.warnings.iter().cloned());
     restore_checkout_after_failed_run(checkout_guard, &mut run)?;
 
     Ok((release_plan, run))
@@ -272,6 +274,18 @@ fn ensure_readiness_passed(options: &ReleaseOptions) -> Result<()> {
 fn finalize(component_id: &str, results: Vec<ReleaseStepResult>) -> ReleaseRun {
     let status = derive_overall_status(&results);
     let summary = build_summary(component_id, &results, &status);
+    let warnings = results
+        .iter()
+        .filter(|step| step.step_type == "git.push")
+        .filter_map(|step| {
+            let data = step.data.as_ref()?;
+            let range = data["concurrent_advance"]["range"].as_str()?;
+            let target = data["target"].as_str()?;
+            Some(format!(
+                "Concurrent advance on {target} during release ({range})"
+            ))
+        })
+        .collect();
 
     ReleaseRun {
         component_id: component_id.to_string(),
@@ -279,7 +293,7 @@ fn finalize(component_id: &str, results: Vec<ReleaseStepResult>) -> ReleaseRun {
         result: ReleaseRunResult {
             steps: results,
             status,
-            warnings: Vec::new(),
+            warnings,
             summary: Some(summary),
             rollback: None,
         },
@@ -309,6 +323,14 @@ fn restore_checkout_after_failed_run(
         // orphaned release identity. Rollback owns undoing what the run did, so
         // delete the tag here rather than leaving an operator to find it (#14577).
         let tag_state = match created_local_tag(run) {
+            Some(tag)
+                if matches!(
+                    homeboy_core::git::tag_exists_locally(checkout_guard.path(), &tag),
+                    Ok(false)
+                ) =>
+            {
+                "deleted"
+            }
             Some(tag) => match homeboy_core::git::delete_local_tag(checkout_guard.path(), &tag) {
                 Ok(output) if output.success => "deleted",
                 // A tag that survives is the operator's problem to see, not to
@@ -376,6 +398,9 @@ fn release_was_pushed(steps: &[ReleaseStepResult]) -> bool {
         step.step_type == "git.push" && matches!(step.status, ReleaseStepStatus::Success)
     })
 }
+
+#[cfg(all(test, unix))]
+mod advance_tests;
 
 #[cfg(test)]
 mod tests {

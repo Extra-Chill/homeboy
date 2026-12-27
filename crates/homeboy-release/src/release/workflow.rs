@@ -1181,6 +1181,7 @@ pub(super) fn release_summary_from_run(run: &ReleaseRun) -> Vec<String> {
     summary.push(git_commit_summary_line(run));
     summary.push(git_tag_summary_line(run));
     summary.push(github_release_summary_line(run));
+    summary.extend(run.result.warnings.iter().cloned());
     if let Some(rollback) = &run.result.rollback {
         summary.push(format!(
             "Rollback evidence ({}): original HEAD {}; release commit {}; final HEAD {}; tag state {}",

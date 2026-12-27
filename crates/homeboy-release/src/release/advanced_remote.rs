@@ -10,47 +10,18 @@
 //! - the proactive `--recover` flow ([`super::workflow_recover`]), which finds
 //!   the same partial state after the fact.
 //!
-//! Both replay the local release commit onto the advanced remote head and
-//! re-push the branch ref — never a force-push over divergent history. This
-//! module owns that shared "rebase onto the advanced remote → optionally move
-//! the tag → push the branch" mechanic so the two callers cannot drift. Each
-//! caller keeps its own pre-checks (how it discovers the divergence) and its own
-//! result contract (the push step reports a recovery payload; recover returns a
-//! human action string), and maps a rebase conflict ([`Ok(None)`]) onto its own
-//! failure path.
+//! This module owns the shared rebase and changelog update. The live release
+//! reruns its artifact steps before retrying the atomic branch-and-tag push;
+//! `--recover` reconciles only the branch.
 
 use homeboy_core::component::Component;
-use homeboy_core::error::{Error, Result};
+use homeboy_core::error::Result;
 use homeboy_core::git;
-use homeboy_engine_primitives::text::short_sha;
 
 use crate::release::changelog;
 
-/// Outcome of recovering a release push from an advanced remote branch.
-///
-/// Carries the final push output plus the newly-included commit range that
-/// landed on the remote during the release window. The range is surfaced both as
-/// a prominent operator warning and in structured step output so downstream
-/// summaries can state exactly what changed since the dry-run plan (issue #6141).
-pub(crate) struct AdvancedRemoteRecovery {
-    pub(crate) push: git::GitOutput,
-    pub(crate) advance: ConcurrentAdvance,
-}
-
-impl AdvancedRemoteRecovery {
-    /// Recovery that did not actually rebase over an advance (already reconciled
-    /// or a spurious rejection): there is no newly-included range to report.
-    pub(crate) fn without_advance(push: git::GitOutput) -> Self {
-        Self {
-            push,
-            advance: ConcurrentAdvance::default(),
-        }
-    }
-}
-
 /// Describes the commits that landed on the remote branch between the reviewed
 /// dry-run/preflight plan and the final tag/notes creation (issue #6141).
-#[derive(Default)]
 pub(crate) struct ConcurrentAdvance {
     /// The pre-rebase release HEAD — the tip the dry-run plan was built against.
     base: String,
@@ -63,12 +34,6 @@ pub(crate) struct ConcurrentAdvance {
 impl ConcurrentAdvance {
     fn short(rev: &str) -> &str {
         &rev[..rev.len().min(8)]
-    }
-
-    /// True when no actual advance was recorded (e.g. an already-reconciled retry
-    /// or a spurious non-fast-forward rejection) — nothing new was auto-included.
-    pub(crate) fn is_noop(&self) -> bool {
-        self.base.is_empty() && self.remote_head.is_empty()
     }
 
     /// Structured representation for the step `data` payload so downstream
@@ -85,51 +50,25 @@ impl ConcurrentAdvance {
                 .collect::<Vec<_>>(),
         })
     }
-
-    /// Emit a prominent warning listing the newly-included commits so an operator
-    /// reviewing the release sees that the published contents differ from the
-    /// reviewed dry-run plan (issue #6141).
-    pub(crate) fn warn(&self, branch: &str) {
-        homeboy_core::log_status!(
-            "release",
-            "⚠ CONCURRENT MAIN ADVANCE: remote '{}' advanced during the release. \
-             The final published release content CHANGED since the dry-run/preflight plan.",
-            branch
-        );
-        homeboy_core::log_status!(
-            "release",
-            "⚠ Auto-included {} commit(s) ({}..{}) not present in the reviewed dry-run plan:",
-            self.commits.len(),
-            Self::short(&self.base),
-            Self::short(&self.remote_head)
-        );
-        if self.commits.is_empty() {
-            homeboy_core::log_status!(
-                "release",
-                "⚠   (remote advanced but no new commits were resolved in the recovered range)"
-            );
-        } else {
-            for commit in &self.commits {
-                homeboy_core::log_status!("release", "⚠   {} {}", commit.hash, commit.subject);
-            }
-        }
-    }
 }
 
-/// Push the release branch (HEAD) and tags to `origin`.
-///
-/// Shared by both reconciliation paths and the initial release push so the
-/// branch refspec (`HEAD:refs/heads/<branch>`) and tag-follow behavior cannot
-/// drift between them. The branch is never force-pushed.
+/// Push the release branch (HEAD), atomically with its tags for a live release.
+/// Branch reconciliation for `--recover` does not publish tags.
 pub(crate) fn push_release_branch(
     component: &Component,
     component_id: &str,
     branch: &str,
+    tag: Option<&str>,
 ) -> Result<git::GitOutput> {
     git::push_at(
         Some(component_id),
         git::PushOptions {
-            tags: true,
+            // Explicitly request the tag so an existing conflicting remote tag
+            // rejects the whole transaction instead of being skipped by --follow-tags.
+            additional_refspecs: tag
+                .into_iter()
+                .map(|tag| format!("refs/tags/{tag}:refs/tags/{tag}"))
+                .collect(),
             // The branch and the release tag must land together or not at all.
             // A remote that rejects the branch per-ref -- branch protection
             // requiring a pull request, or a non-fast-forward after the remote
@@ -145,29 +84,14 @@ pub(crate) fn push_release_branch(
     )
 }
 
-/// Rebase the local release commit onto an already-known advanced remote head,
-/// optionally move the release tag onto the rebased commit, and push the branch.
-///
-/// Callers invoke this only after they have established that the histories
-/// diverged (the remote advanced past a shared ancestor); the caller-side
-/// ancestor checks are intentionally not duplicated here. The commits the remote
-/// gained during the release window are captured for issue #6141 reporting,
-/// HEAD is rebased onto `remote_commit`, the branch is pushed, and — only after
-/// that push succeeds — `retag` is moved onto the reachable release commit
-/// (issues #5502 and #14251).
-///
-/// Returns `Ok(None)` when the rebase conflicts (it is aborted to leave a clean
-/// tree) so each caller can map the un-automatable state onto its own failure
-/// contract. The returned [`AdvancedRemoteRecovery`] carries the push output;
-/// callers that must surface a failed post-rebase push inspect `push.success`.
-pub(crate) fn rebase_onto_advanced_remote_and_push(
+/// Rebase onto the advanced remote head and update the changelog, without
+/// touching any tags or pushing. A conflicting rebase is aborted.
+pub(crate) fn rebase_onto_advanced_remote(
     component: &Component,
     component_id: &str,
-    branch: &str,
     head_commit: &str,
     remote_commit: &str,
-    retag: Option<&str>,
-) -> Result<Option<AdvancedRemoteRecovery>> {
+) -> Result<Option<ConcurrentAdvance>> {
     let path = &component.local_path;
 
     // Capture the commits that landed on the remote between the pre-rebase
@@ -198,28 +122,15 @@ pub(crate) fn rebase_onto_advanced_remote_and_push(
         return Ok(None);
     }
 
-    // The advanced commits now ship in this release, and the moved tag puts them
-    // before the next release's range, so this is their only changelog chance.
     record_advanced_commits_in_changelog(component, component_id, head_commit);
-
-    // A second remote advance can reject this bounded recovery push. Publish
-    // the moved tag only after the branch accepts the rebased release commit;
-    // otherwise the retry itself can strand a fresh tag off-branch (#14251).
-    let push = push_release_branch(component, component_id, branch)?;
-    if push.success {
-        if let Some(tag_name) = retag {
-            retag_rebased_release(component, component_id, branch, tag_name)?;
-        }
-    }
-
-    Ok(Some(AdvancedRemoteRecovery { push, advance }))
+    Ok(Some(advance))
 }
 
 /// Add changelog entries for the releasable commits the rebase pulled into this
 /// release, amending them into the replayed release commit.
 ///
-/// The changelog was generated before the remote advanced, and once the tag
-/// moves onto the rebased commit the next release starts after these commits,
+/// The changelog was generated before the remote advanced. If this release is
+/// tagged at the rebased commit, the next release starts after these commits,
 /// so without this they never reach the changelog (issue #15448). Uses the
 /// same release scope and entry rules as the planner. Best-effort: a failure
 /// is logged and the release still pushes.
@@ -312,142 +223,5 @@ fn resolve_concurrent_advance(path: &str, base: &str, remote_head: &str) -> Conc
         base: base.to_string(),
         remote_head: remote_head.to_string(),
         commits,
-    }
-}
-
-/// Re-point the release tag at the post-rebase HEAD (the release commit that is
-/// now on the branch line) and force-push the tag.
-///
-/// After [`rebase_onto_advanced_remote_and_push`] rebases the release commit
-/// onto the advanced remote head, the original tagged commit is orphaned
-/// off-branch. This deletes the stale local tag, recreates the annotated tag at
-/// HEAD, and force-pushes only the tag ref — guaranteeing the tag is an ancestor
-/// of the pushed branch and that no second release commit with the same version
-/// is left stranded (issue #5502). The branch itself is never force-pushed.
-fn retag_rebased_release(
-    component: &Component,
-    component_id: &str,
-    branch: &str,
-    tag_name: &str,
-) -> Result<()> {
-    let path = &component.local_path;
-    let head_commit = git::get_head_commit(path)?;
-    require_unpublished_github_tag(component, tag_name)?;
-
-    // If the tag already points at the rebased HEAD there is nothing to move.
-    if git::tag_exists_locally(path, tag_name).unwrap_or(false) {
-        let current = git::get_tag_commit(path, tag_name)?;
-        if current == head_commit {
-            return Ok(());
-        }
-        git::delete_local_tag(path, tag_name)?;
-    }
-
-    homeboy_core::log_status!(
-        "release",
-        "Moving release tag {} onto the rebased release commit on {} ({})...",
-        tag_name,
-        branch,
-        short_sha(&head_commit)
-    );
-
-    let message = format!("Release {}", tag_name);
-    let tag_output = git::tag_at(
-        Some(component_id),
-        Some(tag_name),
-        Some(&message),
-        Some(path),
-    )?;
-    if !tag_output.success {
-        return Err(Error::git_command_failed(format!(
-            "Failed to recreate release tag {} at the rebased HEAD: {}",
-            tag_name,
-            tag_output.stderr.trim()
-        )));
-    }
-
-    // Re-publish the tag ref only (never the branch). If the orphaned tag was
-    // already pushed (the initial `--follow-tags` push lands the tag even when
-    // the branch is rejected), delete it on the remote first so the fresh tag
-    // publishes as a clean, non-forced update. Tags are deliberately moved here:
-    // the rebased commit supersedes the orphaned one within the same release.
-    if git::tag_exists_on_remote(path, tag_name).unwrap_or(false) {
-        require_unpublished_github_tag(component, tag_name)?;
-        let delete = git::delete_remote_tag(path, tag_name)?;
-        if !delete.success {
-            return Err(Error::git_command_failed(format!(
-                "Failed to delete the orphaned remote release tag {} before retagging: {}",
-                tag_name,
-                delete.stderr.trim()
-            )));
-        }
-    }
-
-    let push = git::push_at(
-        Some(component_id),
-        git::PushOptions {
-            refspec: Some(format!("refs/tags/{tag_name}:refs/tags/{tag_name}")),
-            ..Default::default()
-        },
-        Some(path),
-    )?;
-    if !push.success {
-        return Err(Error::git_command_failed(format!(
-            "Failed to push the moved release tag {}: {}",
-            tag_name,
-            push.stderr.trim()
-        )));
-    }
-
-    Ok(())
-}
-
-fn require_unpublished_github_tag(component: &Component, tag_name: &str) -> Result<()> {
-    let github_remote = component
-        .remote_url
-        .clone()
-        .or_else(|| {
-            git::release_download::detect_remote_url(std::path::Path::new(&component.local_path))
-        })
-        .and_then(|url| git::release_download::parse_github_url(&url));
-    if github_remote.is_none() {
-        return Ok(());
-    }
-
-    match super::executor::github_release_lookup_for_tag(component, tag_name) {
-        // A non-GitHub remote short-circuits above, so `None` here means the
-        // remote stopped resolving mid-recovery. Refuse rather than assume.
-        Some(super::executor::GhReleaseLookup::Absent) => Ok(()),
-        None => Err(Error::validation_invalid_argument(
-            "tag",
-            format!(
-                "Refusing to move '{}': could not verify whether a GitHub Release exists because no GitHub remote resolved for this component",
-                tag_name
-            ),
-            None,
-            Some(vec![
-                "Confirm the component's GitHub remote is reachable, then retry release recovery."
-                    .to_string(),
-            ]),
-        )),
-        Some(super::executor::GhReleaseLookup::Published) => Err(Error::validation_invalid_argument(
-            "tag",
-            format!(
-                "Refusing to move '{}': a GitHub Release already exists for this tag",
-                tag_name
-            ),
-            None,
-            None,
-        )),
-        Some(super::executor::GhReleaseLookup::Indeterminate(blocker)) => Err(Error::validation_invalid_argument(
-            "tag",
-            format!(
-                "Refusing to move '{}': could not verify whether a GitHub Release exists because {}",
-                tag_name,
-                blocker.describe()
-            ),
-            None,
-            Some(vec![blocker.remedy()]),
-        )),
     }
 }

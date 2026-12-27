@@ -52,6 +52,8 @@ pub struct PushOptions {
     pub token: Option<String>,
     /// Explicit source/destination refspec, e.g. `HEAD:refs/heads/branch`.
     pub refspec: Option<String>,
+    /// Additional explicit refs in the same push.
+    pub additional_refspecs: Vec<String>,
     /// Clear the GitHub Actions checkout extraheader so URL auth wins.
     pub strip_extraheader: bool,
     /// Run non-interactively: no terminal prompts and SSH `BatchMode=yes`
@@ -140,12 +142,13 @@ fn push_at_inner(id: String, path: String, options: PushOptions) -> Result<GitOu
     }
     if let Some(remote) = remote_url {
         args.push(remote);
-    } else if options.refspec.is_some() {
+    } else if options.refspec.is_some() || !options.additional_refspecs.is_empty() {
         args.push(super::resolve_default_remote(std::path::Path::new(&path)));
     }
     if let Some(refspec) = options.refspec {
         args.push(refspec);
     }
+    args.extend(options.additional_refspecs);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     if options.non_interactive {
         return non_interactive_bounded_push(&id, &path, &arg_refs, options.timeout);
@@ -257,6 +260,7 @@ pub fn push_bulk(json_spec: &str) -> Result<BulkResult<GitOutput>> {
                 remote_url: remote_url.clone(),
                 token: token.clone(),
                 refspec: refspec.clone(),
+                additional_refspecs: Vec::new(),
                 strip_extraheader,
                 non_interactive: false,
                 timeout: None,

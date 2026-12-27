@@ -8,137 +8,80 @@ use homeboy_core::component::Component;
 use homeboy_core::error::{Error, Result};
 use homeboy_engine_primitives::text::short_sha;
 
-use super::super::advanced_remote::{
-    push_release_branch, rebase_onto_advanced_remote_and_push, AdvancedRemoteRecovery,
-};
+use super::super::advanced_remote::{push_release_branch, rebase_onto_advanced_remote};
 use super::super::types::ReleaseStepResult;
 use super::{step_failed, step_success};
+use homeboy_core::git;
 
 pub(crate) fn run_git_push(
     component: &Component,
     component_id: &str,
-    release_tag: Option<&str>,
     target_branch: Option<&str>,
+    tag: Option<&str>,
+    supplied_artifacts: bool,
+    prepare_retry: impl FnOnce() -> Result<()>,
 ) -> Result<ReleaseStepResult> {
-    let current_branch = homeboy_core::git::current_branch(std::path::Path::new(
-        &component.local_path,
-    ))
-    .ok_or_else(|| {
-        Error::validation_invalid_argument(
-            "branch",
-            "Release push requires a checked-out branch",
-            Some(component.local_path.clone()),
-            Some(vec![
-                "Check out the release branch before running `homeboy release`.".to_string(),
-            ]),
-        )
+    let path = &component.local_path;
+    let current_branch = git::current_branch(std::path::Path::new(path)).ok_or_else(|| {
+        Error::invalid_argument("branch", "Release push requires a checked-out branch")
     })?;
     let branch = target_branch.unwrap_or(&current_branch);
-    if branch != current_branch {
-        homeboy_core::log_status!(
-            "release",
-            "Pushing release commit from local branch '{}' to default branch '{}'.",
-            current_branch,
-            branch
-        );
+    let mut output = push_release_branch(component, component_id, branch, tag)?;
+    let mut advance = None;
+    let mut retry_error = None;
+    if !output.success && is_non_fast_forward_rejection(&output.stderr) {
+        let retry = (|| {
+            git::fetch_origin(path)?;
+            let Some(remote) = git::remote_branch_commit(path, branch)? else {
+                return Ok(None);
+            };
+            let head = git::get_head_commit(path)?;
+            if !git::is_ancestor(path, &remote, &head)? {
+                if supplied_artifacts {
+                    return Err(Error::invalid_argument(
+                        "from-artifacts",
+                        format!("Remote {branch} advanced; supplied artifacts cannot be rebuilt"),
+                    ));
+                }
+                homeboy_core::log_status!(
+                    "release",
+                    "Rebasing release commit onto advanced remote {} ({})...",
+                    branch,
+                    short_sha(&remote)
+                );
+                advance = rebase_onto_advanced_remote(component, component_id, &head, &remote)?;
+                if advance.is_none() {
+                    return Err(Error::git_command_failed("Release rebase hit a conflict"));
+                }
+                prepare_retry()?;
+            }
+            push_release_branch(component, component_id, branch, tag).map(Some)
+        })();
+        match retry {
+            Ok(Some(retry_output)) => output = retry_output,
+            Ok(None) => {}
+            Err(error) => retry_error = Some(error.message),
+        }
     }
-    let output = push_release_branch(component, component_id, branch)?;
+
     let mut data = serde_json::to_value(&output)
         .map_err(|e| Error::internal_json(e.to_string(), Some("git push output".to_string())))?;
     data["target"] = serde_json::json!(format!("origin/{branch}"));
-
-    if output.success {
-        return Ok(step_success("git.push", "git.push", Some(data), Vec::new()));
+    if let Some(advance) = advance {
+        data["recovered"] = serde_json::json!("advanced-remote-rebased");
+        data["concurrent_advance"] = advance.to_json();
     }
-
-    // The branch push was rejected. When the remote branch advanced after the
-    // release commit + tag were created (issue #3611), git rejects the branch
-    // ref as non-fast-forward — typically leaving the tag pushed but the branch
-    // behind. Attempt a clean, non-force recovery: fetch, rebase the release
-    // commit onto the advanced remote head, and re-push the branch.
-    if is_non_fast_forward_rejection(&output.stderr) {
-        match recover_advanced_remote_push(component, component_id, branch, release_tag) {
-            Ok(Some(recovered)) => {
-                let AdvancedRemoteRecovery { push, advance } = recovered;
-                let recovered_data = serde_json::to_value(&push).map_err(|e| {
-                    Error::internal_json(e.to_string(), Some("git push output".to_string()))
-                })?;
-                // Recovery is deliberately bounded to one fetch/rebase/re-push.
-                // A second concurrent advance must remain a failed release step,
-                // rather than turning a rejected re-push into false success.
-                if !push.success {
-                    let mut data = serde_json::json!({
-                        "success": false,
-                        "recovered": "advanced-remote-rebased",
-                        "branch": branch,
-                        "target": format!("origin/{branch}"),
-                        "push": recovered_data,
-                    });
-                    if !advance.is_noop() {
-                        data["concurrent_advance"] = advance.to_json();
-                    }
-                    return Ok(step_failed(
-                        "git.push",
-                        "git.push",
-                        Some(data),
-                        Some(push_error_message(&push)),
-                        non_fast_forward_recovery_hints(component_id, branch),
-                    ));
-                }
-                // Make the race loud: the reviewed dry-run plan no longer matches
-                // the published release contents (issue #6141). Skip the warning
-                // for no-op recoveries (already reconciled / spurious rejection).
-                if !advance.is_noop() {
-                    advance.warn(branch);
-                }
-                homeboy_core::log_status!(
-                    "release",
-                    "Remote {} advanced during release — rebased the release commit onto the new head and re-pushed.",
-                    branch
-                );
-                let mut data = serde_json::json!({
-                    "success": true,
-                    "recovered": "advanced-remote-rebased",
-                    "branch": branch,
-                    "target": format!("origin/{branch}"),
-                    "push": recovered_data,
-                });
-                if !advance.is_noop() {
-                    data["concurrent_advance"] = advance.to_json();
-                }
-                return Ok(step_success("git.push", "git.push", Some(data), Vec::new()));
-            }
-            Ok(None) => {
-                // Recovery was not safe to perform automatically; fall through
-                // to the failure path with explicit recovery guidance.
-            }
-            Err(recover_err) => {
-                homeboy_core::log_status!(
-                    "release",
-                    "⚠ Automatic recovery from advanced remote failed: {}",
-                    recover_err
-                );
-            }
-        }
-
-        let error = push_error_message(&output);
-        return Ok(step_failed(
+    if output.success {
+        Ok(step_success("git.push", "git.push", Some(data), Vec::new()))
+    } else {
+        Ok(step_failed(
             "git.push",
             "git.push",
             Some(data),
-            Some(error),
-            non_fast_forward_recovery_hints(component_id, branch),
-        ));
+            Some(retry_error.unwrap_or_else(|| push_error_message(&output))),
+            Vec::new(),
+        ))
     }
-
-    let error = push_error_message(&output);
-    Ok(step_failed(
-        "git.push",
-        "git.push",
-        Some(data),
-        Some(error),
-        Vec::new(),
-    ))
 }
 
 /// Push exactly one annotated release tag without updating any branch ref.
@@ -242,66 +185,6 @@ pub(crate) fn run_git_branch_push(
     }
 }
 
-/// Recover from a non-fast-forward branch rejection caused by the remote
-/// advancing after the release commit/tag were created (issues #3611, #5502).
-///
-/// Fetches `origin`, then classifies the local/remote relationship: an
-/// already-reconciled or spurious rejection (remote head equal to or contained
-/// in HEAD) is re-pushed directly; a genuine divergence is reconciled by
-/// [`rebase_onto_advanced_remote_and_push`], which rebases HEAD onto the advanced
-/// remote head, moves the release tag onto the rebased commit (issue #5502), and
-/// re-pushes the branch.
-///
-/// Returns:
-/// - `Ok(Some(recovery))` when the re-push (with or without a rebase) was issued,
-/// - `Ok(None)` when automatic recovery is unsafe (rebase conflict, or the remote
-///   branch is unexpectedly gone) — the caller emits manual guidance,
-/// - `Err(_)` on an unexpected git failure.
-fn recover_advanced_remote_push(
-    component: &Component,
-    component_id: &str,
-    branch: &str,
-    release_tag: Option<&str>,
-) -> Result<Option<AdvancedRemoteRecovery>> {
-    let path = &component.local_path;
-    homeboy_core::git::fetch_origin(path)?;
-
-    let Some(remote_commit) = homeboy_core::git::remote_branch_commit(path, branch)? else {
-        // The branch is not on the remote at all — non-fast-forward against a
-        // missing branch is unexpected; don't guess, defer to manual recovery.
-        return Ok(None);
-    };
-    let head_commit = homeboy_core::git::get_head_commit(path)?;
-
-    // Already reconciled (a retry after a manual fix), or the remote head is
-    // already contained in HEAD (spurious rejection): re-push directly without a
-    // rebase. Confirming an ancestor relationship also guards against replaying
-    // onto unrelated history in the divergent branch below.
-    if remote_commit == head_commit
-        || homeboy_core::git::is_ancestor(path, &remote_commit, &head_commit)?
-    {
-        return push_release_branch(component, component_id, branch)
-            .map(|push| Some(AdvancedRemoteRecovery::without_advance(push)));
-    }
-
-    // Histories diverged: the remote advanced after the release commit. Rebase
-    // the release commit onto the advanced remote head and re-push (never force).
-    homeboy_core::log_status!(
-        "release",
-        "Rebasing release commit onto advanced remote {} ({})...",
-        branch,
-        short_sha(&remote_commit)
-    );
-    rebase_onto_advanced_remote_and_push(
-        component,
-        component_id,
-        branch,
-        &head_commit,
-        &remote_commit,
-        release_tag,
-    )
-}
-
 /// True when git's stderr indicates a non-fast-forward / stale-remote branch
 /// rejection — the signature of the advanced-remote race in issue #3611.
 pub(crate) fn is_non_fast_forward_rejection(stderr: &str) -> bool {
@@ -323,34 +206,6 @@ fn push_error_message(output: &homeboy_core::git::GitOutput) -> String {
         return stdout.to_string();
     }
     "git push failed".to_string()
-}
-
-/// Hints emitted when the branch push was rejected as non-fast-forward and
-/// automatic recovery did not complete. They give the operator a deterministic,
-/// non-force recovery path (issue #3611).
-fn non_fast_forward_recovery_hints(
-    component_id: &str,
-    branch: &str,
-) -> Vec<homeboy_core::error::Hint> {
-    vec![
-        homeboy_core::error::Hint {
-            message: format!(
-                "Remote '{}' advanced after the release commit/tag were created. The tag may already be pushed; the branch was rejected as non-fast-forward.",
-                branch
-            ),
-        },
-        homeboy_core::error::Hint {
-            message: format!(
-                "Reconcile and finish the release without re-tagging or force-pushing: homeboy release {} --recover",
-                component_id
-            ),
-        },
-        homeboy_core::error::Hint {
-            message: format!(
-                "Or resolve manually: git fetch origin && git rebase origin/{branch} && git push origin HEAD:{branch}",
-            ),
-        },
-    ]
 }
 
 #[cfg(test)]
@@ -408,8 +263,15 @@ mod tests {
             ..Component::default()
         };
 
-        let result = run_git_push(&component, "fixture", Some("v1.0.0"), None)
-            .expect("push step should return result");
+        let result = run_git_push(
+            &component,
+            "fixture",
+            None,
+            Some("v1.0.0"),
+            false,
+            || Ok(()),
+        )
+        .expect("push step should return result");
 
         assert_eq!(result.status, ReleaseStepStatus::Success);
         git(remote.path(), &["show-ref", "--verify", "refs/heads/main"]);
@@ -450,8 +312,15 @@ mod tests {
             ..Component::default()
         };
 
-        let result = run_git_push(&component, "fixture", Some("v1.0.0"), Some("main"))
-            .expect("push step should return result");
+        let result = run_git_push(
+            &component,
+            "fixture",
+            Some("main"),
+            Some("v1.0.0"),
+            false,
+            || Ok(()),
+        )
+        .expect("push step should return result");
 
         assert_eq!(result.status, ReleaseStepStatus::Success);
         git(remote.path(), &["show-ref", "--verify", "refs/heads/main"]);
@@ -626,8 +495,15 @@ mod tests {
             ..Component::default()
         };
 
-        let result = run_git_push(&component, "fixture", Some("v1.0.0"), Some("main"))
-            .expect("push step should return result");
+        let result = run_git_push(
+            &component,
+            "fixture",
+            Some("main"),
+            Some("v1.0.0"),
+            false,
+            || Ok(()),
+        )
+        .expect("push step should return result");
 
         assert_eq!(
             result.status,
@@ -720,8 +596,15 @@ mod tests {
             ..Component::default()
         };
 
-        let result = run_git_push(&component, "fixture", Some("v1.0.0"), None)
-            .expect("push step returns a result");
+        let result = run_git_push(&component, "fixture", None, Some("v1.0.0"), false, || {
+            git(local.path(), &["tag", "-d", "v1.0.0"]);
+            git(
+                local.path(),
+                &["tag", "-a", "v1.0.0", "-m", "Release v1.0.0"],
+            );
+            Ok(())
+        })
+        .expect("push step returns a result");
 
         assert_eq!(
             result.status,
@@ -873,8 +756,15 @@ mod tests {
             changelog_target: Some("CHANGELOG.md".to_string()),
             ..Component::default()
         };
-        let result = run_git_push(&component, "fixture", Some("v1.0.0"), None)
-            .expect("push step returns a result");
+        let result = run_git_push(&component, "fixture", None, Some("v1.0.0"), false, || {
+            git(local.path(), &["tag", "-d", "v1.0.0"]);
+            git(
+                local.path(),
+                &["tag", "-a", "v1.0.0", "-m", "Release v1.0.0"],
+            );
+            Ok(())
+        })
+        .expect("push step returns a result");
         assert_eq!(
             result.status,
             ReleaseStepStatus::Success,
@@ -958,19 +848,28 @@ mod tests {
             &["tag", "-a", "v1.0.0", "-m", "Release v1.0.0"],
         );
 
-        // A receive hook advances main during the recovery re-push, after its
-        // fetch/rebase boundary. Git rejects that stale re-push deterministically.
-        let hook = remote.path().join("hooks/pre-receive");
-        homeboy_test_support::write_executable(&hook, "#!/bin/sh\nwhile read old new ref; do\n  if [ \"$ref\" = refs/heads/main ]; then\n    tree=$(git rev-parse \"$old^{tree}\")\n    raced=$(printf 'second advance\\n' | git commit-tree \"$tree\" -p \"$old\")\n    git update-ref \"$ref\" \"$raced\" \"$old\"\n  fi\ndone\n", 0o755)
-        .unwrap();
+        // Prepare the next remote commit, but do not publish it until replay.
+        git(
+            other.path(),
+            &["commit", "--allow-empty", "-m", "second advance"],
+        );
+        let second = rev(other.path(), "HEAD");
 
         let component = Component {
             id: "fixture".to_string(),
             local_path: local.path().to_string_lossy().to_string(),
             ..Component::default()
         };
-        let result = run_git_push(&component, "fixture", Some("v1.0.0"), None)
-            .expect("push step returns a result");
+        let result = run_git_push(&component, "fixture", None, Some("v1.0.0"), false, || {
+            git(other.path(), &["push", "origin", "main"]);
+            git(local.path(), &["tag", "-d", "v1.0.0"]);
+            git(
+                local.path(),
+                &["tag", "-a", "v1.0.0", "-m", "Release v1.0.0"],
+            );
+            Ok(())
+        })
+        .expect("push step returns a result");
 
         assert_eq!(result.status, ReleaseStepStatus::Failed);
         assert_eq!(
@@ -990,6 +889,8 @@ mod tests {
             Some("advanced-remote-rebased")
         );
         assert!(!result.error.unwrap_or_default().is_empty());
+        assert_eq!(rev(remote.path(), "main"), second);
+        assert!(homeboy_test_support::git::output(remote.path(), &["tag", "--list"]).is_empty());
     }
 
     fn rev(dir: &std::path::Path, refname: &str) -> String {

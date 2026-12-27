@@ -9,7 +9,7 @@ use semver::Version;
 
 use super::context::{load_component, resolve_extensions};
 use super::execution_dispatch::{
-    execute_release_plan_step, release_step_is_show_stopper, ReleaseExecutionContext,
+    execute_release_plan_step, failed_result, release_step_is_show_stopper, ReleaseExecutionContext,
 };
 use super::plan_steps::build_preflight_steps;
 use super::types::{ReleaseOptions, ReleasePlan, ReleaseState, ReleaseStepResult};
@@ -151,25 +151,155 @@ pub(super) fn execute_plan_steps_at_source(
         publish_failed: false,
     };
 
+    // Supplied bytes cannot be replayed after a concurrent branch advance.
+    let supplied_branch = if options.pipeline.from_artifacts.is_some()
+        && steps.iter().any(|step| step.kind == "artifacts.inventory")
+    {
+        let branch = super::planning_git::default_branch(&component);
+        let commit =
+            git::remote_branch_commit(&component.local_path, &branch)?.ok_or_else(|| {
+                Error::invalid_argument("from-artifacts", format!("Cannot resolve remote {branch}"))
+            })?;
+        Some((branch, commit))
+    } else {
+        None
+    };
+    let mut tag_result = None;
+    let mut replayed = Vec::new();
     let run = homeboy_core::execution::execute_plan_steps_filtered(
         steps,
         |step| skip_step_ids.contains(step.id.as_str()),
         |step| {
+            if let Some((branch, commit)) = supplied_branch.as_ref().filter(|_| {
+                matches!(
+                    step.kind.as_str(),
+                    "git.push" | "git.subtree.publish" | "github.release" | "deploy"
+                ) || step.kind.starts_with("publish.")
+            }) {
+                if git::remote_branch_commit(&component.local_path, branch)?.as_ref()
+                    != Some(commit)
+                {
+                    return Ok(Some(super::executor::step_failed(
+                        &step.id, "artifacts.inventory", None,
+                        Some(format!("Remote {branch} changed during release; supplied artifacts cannot be rebuilt")),
+                        Vec::new(),
+                    )));
+                }
+            }
             if step.id == "preflight.remote_sync" {
                 Ok(Some(super::execution_dispatch::run_remote_sync_preflight(
                     step,
                     &context,
                     staging_source_sha,
                 )))
+            } else if step.kind == "git.push"
+                && step.inputs.get("tags").and_then(|value| value.as_bool()) != Some(false)
+                && step
+                    .inputs
+                    .get("tag_only")
+                    .and_then(|value| value.as_bool())
+                    != Some(true)
+            {
+                let branch = step.inputs.get("branch").and_then(|value| value.as_str());
+                let prefix = &steps[..steps
+                    .iter()
+                    .position(|candidate| std::ptr::eq(candidate, step))
+                    .expect("dispatched plan step")];
+                super::executor::run_git_push(
+                    &component,
+                    component_id,
+                    branch,
+                    context.state.tag.clone().as_deref(),
+                    options.pipeline.from_artifacts.is_some(),
+                    || {
+                        replay_rebased_release(
+                            prefix,
+                            &mut context,
+                            tag_result.as_ref(),
+                            &mut replayed,
+                        )
+                    },
+                )
+                .map(Some)
             } else {
-                execute_release_plan_step(step, &mut context)
+                let result = execute_release_plan_step(step, &mut context)?;
+                if step.kind == "git.tag" {
+                    tag_result.clone_from(&result);
+                }
+                Ok(result)
             }
         },
         release_step_is_show_stopper,
     )?;
-    results.extend(run.results);
+    results.extend(run.results.into_iter().map(|result| {
+        replayed
+            .iter()
+            .find(|replacement| replacement.id == result.id)
+            .cloned()
+            .unwrap_or(result)
+    }));
 
     Ok(run.stopped)
+}
+
+/// Replay only the artifact boundary and tag from the original plan, in order.
+fn replay_rebased_release(
+    prefix: &[PlanStep],
+    context: &mut ReleaseExecutionContext,
+    tag_result: Option<&ReleaseStepResult>,
+    replayed: &mut Vec<ReleaseStepResult>,
+) -> Result<()> {
+    if let Some(tag_result) = tag_result {
+        let data = tag_result
+            .data
+            .as_ref()
+            .ok_or_else(|| Error::internal_unexpected("release tag result missing data"))?;
+        let tag = data["tag"]
+            .as_str()
+            .ok_or_else(|| Error::internal_unexpected("release tag result missing name"))?;
+        if data["skipped"].as_bool() == Some(true) {
+            return Err(Error::invalid_argument(
+                "tag",
+                format!("Refusing to replace existing release tag {tag}"),
+            ));
+        }
+        let deleted = git::delete_local_tag(&context.component.local_path, tag)?;
+        if !deleted.success {
+            return Err(Error::git_command_failed(deleted.stderr));
+        }
+    }
+    super::executor::run_cleanup(context.roots.data(), context.component, &context.state)?;
+    context.state.artifacts.clear();
+    context.state.artifact_commit = None;
+    context.state.package_owned_paths.clear();
+    context.state.notes = read_current_release_notes(context.component)?;
+
+    let run = homeboy_core::execution::execute_plan_steps_filtered(
+        prefix,
+        |step| {
+            !matches!(
+                step.kind.as_str(),
+                "package" | "artifacts.authority" | "release.gate" | "git.tag"
+            )
+        },
+        |step| {
+            Ok(execute_release_plan_step(step, context)
+                .unwrap_or_else(|error| Some(failed_result(&step.id, &step.kind, error))))
+        },
+        release_step_is_show_stopper,
+    )?;
+    let failed = run.results.last().filter(|_| run.stopped).map(|result| {
+        Error::invalid_argument(
+            "release",
+            format!(
+                "{} failed after rebase: {}",
+                result.id,
+                result.error.as_deref().unwrap_or("unknown error")
+            ),
+        )
+    });
+    *replayed = run.results;
+    failed.map_or(Ok(()), Err)
 }
 
 /// Preserve ordinary tagged-HEAD finalization. If the version-derived tag is
@@ -231,11 +361,7 @@ fn initial_release_state(
         version: Some(version),
         tag: Some(tag),
         notes,
-        exact_release_notes: None,
-        artifacts: Vec::new(),
-        package_owned_paths: Vec::new(),
-        changelog_validation: None,
-        draft_adoption: None,
+        ..ReleaseState::default()
     })
 }
 
