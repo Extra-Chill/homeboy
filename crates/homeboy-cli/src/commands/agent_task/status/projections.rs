@@ -420,6 +420,7 @@ pub(super) fn compact_control_plane_status(value: Value) -> Value {
         "candidate_sha",
         "gated_sha",
         "published_revision",
+        "worktree_warning",
         "tree",
         "candidate_repo_path",
         "candidate_repo_source",

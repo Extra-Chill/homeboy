@@ -43,7 +43,7 @@ pub(super) fn rebuilds_for_retry(
 impl PublishedWorkspace<'_> {
     pub fn check(&self, plan: &AgentTaskPlan, live: bool) -> Result<()> {
         let Some((intent, source)) = self.resolve(plan)? else {
-            return Ok(());
+            return self.check_worktree_warning();
         };
         if live {
             self.check_head(&intent, &source)
@@ -60,7 +60,7 @@ impl PublishedWorkspace<'_> {
 
     pub fn materialize(&self, plan: &mut AgentTaskPlan, owner: &str) -> Result<()> {
         let Some((intent, source)) = self.resolve(plan)? else {
-            return Ok(());
+            return self.check_worktree_warning();
         };
         let root = self
             .ensure(&intent, &source, owner)
@@ -93,6 +93,21 @@ impl PublishedWorkspace<'_> {
                 cook_loop.remove("artifact_provenance");
             }
             WorkspaceEvidence::Identity.set(&mut task.metadata, identity.clone());
+        }
+        Ok(())
+    }
+
+    fn check_worktree_warning(&self) -> Result<()> {
+        if let Some(warning) =
+            super::recorded_finalization_receipt(self.publication.cook_delivery())
+                .and_then(|receipt| super::publication_receipt(receipt).worktree_warning)
+        {
+            return Err(Error::validation_invalid_argument(
+                "published_worktree_not_advanced",
+                format!("Cannot start review feedback from this worktree: {warning}"),
+                Some(self.recipe.cook_id.clone()),
+                None,
+            ));
         }
         Ok(())
     }

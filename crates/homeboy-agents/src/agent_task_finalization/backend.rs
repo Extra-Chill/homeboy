@@ -681,7 +681,8 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
         super::ensure_published_on_remote(head, commit_sha, observed.as_deref())?;
         let verified_remote_sha = commit_sha.to_string();
 
-        super::publication_write::advance_publication_branch(Path::new(path), head, commit_sha)?;
+        let worktree_warning =
+            super::publication_write::advance_publication_branch(Path::new(path), head, commit_sha);
         let upstream_ref = format!("refs/remotes/{push_remote}/{head}");
         run_git_trimmed(
             Path::new(path),
@@ -702,6 +703,7 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
             remote: push_remote,
             upstream_ref,
             verified_remote_sha,
+            worktree_warning,
         })
     }
 
@@ -1733,6 +1735,8 @@ mod remote_base_tests {
             Some(published.as_str())
         );
         assert_eq!(read(&["rev-parse", &format!("{published}^1")]), tip);
+        assert_eq!(read(&["rev-parse", "HEAD"]), published);
+        assert_eq!(read(&["status", "--porcelain"]), "");
         assert_eq!(
             read(&["show", &format!("{published}:old.txt")]),
             "trunk restored dependency"
@@ -2627,17 +2631,13 @@ mod remote_base_tests {
         assert_eq!(tracking.verified_remote_sha, published);
     }
 
-    /// #20360: publishing a candidate re-verified onto a newer base into a
-    /// destination whose own checked-out branch is the head leaves no
-    /// phantom staged changes, also when the newer base changed a file the
-    /// candidate changed. A destination holding work the publication does not
-    /// carry stays exactly as it was.
+    /// A destination holding work the publication does not carry stays put.
     #[test]
-    fn publishing_onto_a_newer_base_leaves_the_destinations_own_branch_consistent() {
+    fn publishing_onto_a_newer_base_preserves_unpublished_operator_work() {
         let shared = |first: &str, last: &str| format!("{first}\n2\n3\n4\n5\n6\n7\n8\n{last}\n");
         // What the operator did on top of the staged candidate.
         for operator in [
-            "nothing",
+            "committed",
             "staged",
             "unstaged",
             "untracked",
@@ -2668,6 +2668,11 @@ mod remote_base_tests {
             write("shared.txt", &shared("base", "candidate"));
             git(root, &["add", "shared.txt"]);
             match operator {
+                "committed" => {
+                    write("notes.txt", "operator");
+                    git(root, &["add", "notes.txt"]);
+                    git(root, &["commit", "-qm", "operator work"]);
+                }
                 "staged" | "staged-then-undone" => {
                     write("notes.txt", "operator");
                     git(root, &["add", "notes.txt"]);
@@ -2694,12 +2699,8 @@ mod remote_base_tests {
                 .unwrap();
 
             assert_eq!(tracking.verified_remote_sha, published);
-            let expected = if operator == "nothing" {
-                (published, String::new(), String::new(), String::new())
-            } else {
-                before
-            };
-            assert_eq!(state(), expected, "{operator}");
+            assert!(tracking.worktree_warning.unwrap().contains("local changes"));
+            assert_eq!(state(), before, "{operator}");
             if operator == "untracked" {
                 assert_eq!(
                     std::fs::read_to_string(root.join("operator.txt")).unwrap(),

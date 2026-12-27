@@ -390,11 +390,16 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
             if let Some(next_action) = outcome.agent_blocked_next_action() {
                 value["agent_blocked_next_action"] = json!(next_action);
             }
-            if let Some(revision) =
+            if let Some(receipt) =
                 agent_task_service::recorded_finalization_receipt(outcome.cook_delivery())
-                    .and_then(|receipt| agent_task_service::publication_receipt(receipt).revision)
             {
-                value["published_revision"] = json!(revision);
+                let publication = agent_task_service::publication_receipt(receipt);
+                if let Some(revision) = publication.revision {
+                    value["published_revision"] = json!(revision);
+                }
+                if let Some(warning) = publication.worktree_warning {
+                    value["worktree_warning"] = json!(warning);
+                }
             }
         }
         value["recoverable"] = json!(recoverable);

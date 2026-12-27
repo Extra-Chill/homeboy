@@ -565,6 +565,8 @@ pub struct CookDeliveryPublication {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pushed_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<CookPublishedRevision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_number: Option<u64>,
@@ -1319,6 +1321,7 @@ fn read_publication(finalization: &Value) -> CookDeliveryPublication {
         .unwrap_or_default();
     let published = receipt && (pr_number.is_some() || pr_url.is_some());
     let proof = &finalization["publication_proof"];
+    let worktree_warning = string_at(proof, "/git_tracking/worktree_warning");
     let pushed_sha = string_at(proof, "/publication_sha")
         .or_else(|| string_at(proof, "/binding/remote_sha"))
         .or_else(|| string_at(proof, "/git_tracking/verified_remote_sha"));
@@ -1355,6 +1358,7 @@ fn read_publication(finalization: &Value) -> CookDeliveryPublication {
         commit: string_at(proof, "/binding/candidate_sha")
             .or_else(|| string_at(proof, "/git_identity/commit_sha")),
         pushed_sha,
+        worktree_warning,
         revision,
         pr_number,
         pr_url,
