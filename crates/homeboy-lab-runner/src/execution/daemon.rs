@@ -685,37 +685,30 @@ fn lab_telemetry_request(
     })
 }
 
-fn require_lab_telemetry(endpoint: &str, runner_id: &str) -> Result<()> {
-    let version = crate::connection::daemon_version_body(endpoint);
+pub(crate) fn require_lab_telemetry(endpoint: &str, runner_id: &str) -> Result<()> {
+    let version = crate::connection::daemon_version_body(endpoint).map_err(|error| {
+        crate::connection::transient_connect_refusal(Error::new(
+            ErrorCode::RunnerLabUnavailable,
+            format!("could not verify Lab host telemetry on runner `{runner_id}` at {endpoint}: {error}"),
+            json!({"runner_id": runner_id, "endpoint": endpoint}),
+        ))
+    })?;
     use homeboy_lab_contract::LAB_HOST_TELEMETRY_VERSION_KEY;
-    if version
-        .as_ref()
-        .is_ok_and(|body| body[LAB_HOST_TELEMETRY_VERSION_KEY] == 1)
-    {
+    if version[LAB_HOST_TELEMETRY_VERSION_KEY] == 1 {
         return Ok(());
     }
-    let daemon_build = version.as_ref().ok().and_then(|body| {
-        body.pointer("/build_identity/display")
-            .or_else(|| body.get("build_identity"))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    });
-    let daemon_pid = version
-        .as_ref()
-        .ok()
-        .and_then(|body| body.pointer("/lease/pid"))
-        .and_then(Value::as_u64);
-    let reason = match version {
-        Ok(body) if body[LAB_HOST_TELEMETRY_VERSION_KEY] == 0 => {
-            "Lab host telemetry requires a Linux runner with readable /proc".to_string()
-        }
-        Ok(_) => format!(
+    let daemon_build = version
+        .pointer("/build_identity/display")
+        .or_else(|| version.get("build_identity"))
+        .and_then(Value::as_str);
+    let daemon_pid = version.pointer("/lease/pid").and_then(Value::as_u64);
+    let reason = if version[LAB_HOST_TELEMETRY_VERSION_KEY] == 0 {
+        "Lab host telemetry requires a Linux runner with readable /proc".to_string()
+    } else {
+        format!(
             "the active daemon at {endpoint} ({}) does not advertise Lab host telemetry v1",
-            daemon_build.as_deref().unwrap_or("unknown build")
-        ),
-        Err(error) => format!(
-            "could not verify Lab host telemetry on the active daemon at {endpoint}: {error}"
-        ),
+            daemon_build.unwrap_or("unknown build")
+        )
     };
     Err(Error::new(
         ErrorCode::RunnerCapabilityMissing,

@@ -109,6 +109,12 @@ pub(super) fn promote_with_gate_setup_retries(
                 if report.status.gate_deferred()
                     && !report.finalization_blocking_gates().any(|gate| {
                         gate.non_retryable_lab_failure()
+                            // The gate already spent its bounded admission wait.
+                            // Preserve the candidate without starting that wait again.
+                            || gate.lab_receipt.as_ref().is_some_and(|receipt| {
+                                receipt["stage"] == "admission"
+                                    && receipt["diagnostic"]["details"]["substrate_wait_exhausted"] == true
+                            })
                             || crate::agent_task_cook_loop::gate_environment_block(gate).is_some()
                     })
                     && regate < GATE_UNAVAILABLE_REGATES

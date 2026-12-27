@@ -906,12 +906,22 @@ pub(crate) fn configured_runner_homeboy_handshake_evidence(
         .map_err(|error| admission_probe_unavailable("runner_command", error))
 }
 
+/// A configured runner that cannot be reached or observed is a substrate
+/// wait for admitted work, not evidence of a missing capability.
+pub(crate) fn transient_connect_refusal(mut error: Error) -> Error {
+    if !error.details.is_object() {
+        error.details = serde_json::json!({});
+    }
+    error.details["substrate_wait"] = serde_json::json!("runner_connect");
+    error.with_retryable(true)
+}
+
 /// Probe failures are transport/observation failures, not evidence of an
 /// incompatible capability contract. Cook retries these before provider work.
 pub(crate) fn admission_probe_unavailable(probe: &str, error: impl std::fmt::Display) -> Error {
     let probe_error = error.to_string();
-    Error::new(
-        homeboy_core::error::ErrorCode::RunnerCapabilityMissing,
+    transient_connect_refusal(Error::new(
+        homeboy_core::ErrorCode::RunnerLabUnavailable,
         format!("Lab admission {probe} probe unavailable: {probe_error}"),
         serde_json::json!({
             "admission_cause_class": "admission_probe_unavailable",
@@ -919,8 +929,7 @@ pub(crate) fn admission_probe_unavailable(probe: &str, error: impl std::fmt::Dis
             "probe": probe,
             "probe_error": probe_error,
         }),
-    )
-    .with_retryable(true)
+    ))
     .with_hint("Retry Lab admission when the runner transport is available.")
 }
 

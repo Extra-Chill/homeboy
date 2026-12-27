@@ -785,25 +785,16 @@ pub struct LabGateAdmission {
 }
 
 impl LabGateAdmission {
-    pub fn accepting() -> Self {
-        Self {
-            accepts_jobs: true,
-            reasons: Vec::new(),
-            freshness: LabGateFreshness::Fresh,
-            next_action: None,
-        }
-    }
-
-    /// Whether re-observing can admit the gate without anyone acting on the
-    /// runner. Disconnected, stale and drifted daemons never are.
+    /// Admitted gates wait through the same runner outages as queued steps,
+    /// unless we have evidence of a daemon fault that blocks admission.
     pub fn is_transient(&self) -> bool {
         !self.accepts_jobs
             && !self.reasons.is_empty()
             && !matches!(self.freshness, LabGateFreshness::Refused(_))
-            && homeboy_core::admission_verdict::AdmissionVerdict::for_reasons(
-                self.reasons.iter().map(String::as_str),
-            )
-            .is_wait()
+            && self
+                .reasons
+                .iter()
+                .all(|reason| homeboy_core::substrate_wait::admitted_work_waits_through(reason))
     }
 
     /// The typed admission refusal, naming the reasons and freshness state.
@@ -891,16 +882,14 @@ pub trait LabGateTransport: Send + Sync {
     fn declared_runner(&self, _command: &str) -> Result<Option<String>> {
         Ok(None)
     }
-    /// Observe the runner's Lab admission before the gate is handed off.
-    /// Transports without a runner admission owner admit at once.
-    fn admission(&self, _runner_id: &str) -> Result<LabGateAdmission> {
-        Ok(LabGateAdmission::accepting())
-    }
     /// Observe whether the runner runs another Homeboy version than this
     /// controller. Transports without a runner observation report none.
     fn gate_runner_capabilities(&self, _runner_id: &str) -> Result<GateRunnerCapabilities> {
         Ok(GateRunnerCapabilities::default())
     }
+
+    /// Give the runner transport a chance to reconnect before re-observation.
+    fn on_admission_wait(&self, _runner_id: &str, _error: &Error) {}
 
     fn build_skew(&self, _runner_id: &str) -> Result<Option<RunnerBuildSkew>> {
         Ok(None)
@@ -1314,7 +1303,11 @@ fn execute_through_substrate_waits_within(
             "Lab gate execution",
             deadline,
             || cancelled() || accepted_job_unsettled.get(),
-            |_, _| {},
+            |error, _| {
+                if error.details["stage"] == "admission" {
+                    active_transport().on_admission_wait(&request.runner_id, error);
+                }
+            },
             || {
                 // While skewed, re-observe the runner build before spending
                 // another gate run on a receipt it cannot bind.
@@ -3408,12 +3401,12 @@ mod tests {
     }
 
     /// #18121: a readiness preflight the transport never ran (a lost terminal
-    /// receipt, a promisor hydration failure, a disconnected runner) is a
+    /// receipt or a promisor hydration failure) is a
     /// typed transport failure, so Cook does not mistake it for a runner that
     /// is not ready or a broken gate declaration.
     #[test]
     fn preflight_transport_failures_are_typed_as_transport_not_readiness() {
-        let cases: [(&'static str, fn() -> Error); 3] = [
+        let cases: [(&'static str, fn() -> Error); 2] = [
             ("lost-receipt-runner", || {
                 Error::new(
                     homeboy_core::ErrorCode::RunnerLabTransportFailure,
@@ -3429,15 +3422,6 @@ mod tests {
                 error.details = serde_json::json!({"reason": "controller_git_object_closure_unavailable", "local_path": "/tmp/checkout"});
                 error
             }),
-            ("disconnected-runner", || {
-                LabGateAdmission {
-                    accepts_jobs: false,
-                    reasons: vec!["not_connected".to_string()],
-                    freshness: LabGateFreshness::Fresh,
-                    next_action: None,
-                }
-                .refusal("disconnected-runner", None)
-            }),
         ];
         for (runner_id, fail) in cases {
             let error = preflight_through_failing_runner(runner_id, fail);
@@ -3448,6 +3432,180 @@ mod tests {
             assert_eq!(error.details["gate_disposition"], "unavailable");
             assert_ne!(error.details["stage"], "readiness", "{runner_id}");
         }
+    }
+
+    struct OutageRunner {
+        previous: Arc<dyn LabGateTransport>,
+        returns_on_wait: bool,
+        online: std::sync::atomic::AtomicBool,
+        executions: std::sync::atomic::AtomicUsize,
+    }
+
+    impl LabGateTransport for OutageRunner {
+        fn on_admission_wait(&self, runner_id: &str, error: &Error) {
+            if runner_id == "outage-runner" {
+                assert_eq!(
+                    error.details["reasons"],
+                    serde_json::json!(["not_connected"])
+                );
+                self.online
+                    .store(self.returns_on_wait, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        fn execute(
+            &self,
+            cwd: &Path,
+            request: &LabGateRequest,
+            supervision: Option<&GateSupervision>,
+        ) -> Result<LabGateReceipt> {
+            use std::sync::atomic::Ordering::SeqCst;
+            if request.runner_id != "outage-runner" {
+                return self.previous.execute(cwd, request, supervision);
+            }
+            if !self.online.load(SeqCst) {
+                return Err(LabGateAdmission {
+                    accepts_jobs: false,
+                    reasons: vec!["not_connected".into()],
+                    freshness: LabGateFreshness::NotObserved,
+                    next_action: Some("homeboy runner connect outage-runner".into()),
+                }
+                .refusal(&request.runner_id, None));
+            }
+            self.executions.fetch_add(1, SeqCst);
+            execute_with_context(request.clone(), cwd, &runner_context(&request.runner_id))
+        }
+    }
+
+    fn outage_runner(root: &Path, returns_on_wait: bool) -> (Arc<OutageRunner>, LabGateRequest) {
+        let transport = Arc::new(OutageRunner {
+            previous: active_transport(),
+            returns_on_wait,
+            online: false.into(),
+            executions: 0.into(),
+        });
+        register_lab_gate_transport(transport.clone());
+        repository(root);
+        let mut request = request(root);
+        request.runner_id = "outage-runner".into();
+        request.argv = vec!["true".into()];
+        (transport, request)
+    }
+
+    #[test]
+    fn a_gate_waits_through_a_runner_outage_and_then_runs() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let root = tempfile::tempdir().unwrap();
+            let (transport, request) = outage_runner(root.path(), true);
+            let report = dispatch(root.path(), &request, None).unwrap();
+            assert_eq!(report.status, AgentTaskGateStatus::Succeeded, "{report:?}");
+            assert_eq!(
+                transport
+                    .executions
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                1
+            );
+        });
+    }
+
+    #[test]
+    fn runner_outage_wait_stops_on_cancellation_or_replacement() {
+        use homeboy_control_plane_contract::ControlPlaneGatePlacement;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        homeboy_core::test_support::with_isolated_home(|_| {
+            for replaced in [false, true] {
+                let root = tempfile::tempdir().unwrap();
+                let (transport, request) = outage_runner(root.path(), true);
+                let cancelled = transport.clone();
+                let replacement = transport.clone();
+                let supervision = GateSupervision {
+                    timeout: Duration::from_secs(30),
+                    no_progress_timeout: Duration::ZERO,
+                    heartbeat_interval: Duration::from_secs(1),
+                    on_spawn: Arc::new(|_, _| Ok(())),
+                    on_heartbeat: Arc::new(|_| Ok(())),
+                    placement_override: Arc::new(move || {
+                        (replaced && replacement.online.load(SeqCst))
+                            .then_some(ControlPlaneGatePlacement::Local)
+                    }),
+                    is_cancelled: Arc::new(move || !replaced && cancelled.online.load(SeqCst)),
+                };
+                let error =
+                    execute_through_substrate_waits(root.path(), &request, Some(&supervision))
+                        .expect_err("the wait stopped before retrying the gate");
+                assert!(transport.online.load(SeqCst), "the wait was entered");
+                assert_eq!(transport.executions.load(SeqCst), 0);
+                assert_ne!(error.details["substrate_wait_exhausted"], true);
+                assert_eq!(
+                    error.details[crate::agent_task_gate::GATE_REPLACED_DETAIL] == true,
+                    replaced
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn persistent_runner_outage_exhausts_admission_and_keeps_the_candidate_recoverable() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let root = tempfile::tempdir().unwrap();
+            let (transport, request) = outage_runner(root.path(), false);
+            let error = execute_through_substrate_waits_within(
+                root.path(),
+                &request,
+                None,
+                Duration::from_millis(100),
+            )
+            .expect_err("runner never returned");
+            assert_eq!(error.details["substrate_wait_exhausted"], true);
+            assert_eq!(
+                transport
+                    .executions
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                0
+            );
+            assert!(is_lab_gate_transport_failure(&error));
+            let report = non_execution_report(
+                &request,
+                &gate_execute_unavailable(error, "transport", None),
+            );
+            assert_eq!(report.status, AgentTaskGateStatus::Unavailable);
+            let receipt = report.lab_receipt.as_ref().unwrap();
+            assert_eq!(receipt["executed"], false);
+            assert_eq!(
+                receipt["diagnostic"]["details"]["runner_id"],
+                "outage-runner"
+            );
+
+            use crate::agent_task_service::{
+                gate_failure_projection, CookDelivery, CookDeliveryArtifacts,
+            };
+            let promotion = serde_json::json!({
+                "status": "gate_environment_unavailable",
+                "deterministic_gates": [report],
+            });
+            let failure = gate_failure_projection(&promotion, None).unwrap();
+            assert!(failure["message"]
+                .as_str()
+                .unwrap()
+                .contains("outage-runner"));
+            assert_eq!(
+                failure["next_action"],
+                "homeboy runner connect outage-runner"
+            );
+            let delivery = CookDelivery::project(
+                &CookDeliveryArtifacts {
+                    promotion: Some(promotion),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                delivery.lifecycle().run_state,
+                Some(homeboy_core::run_lifecycle_record::RunExecutionState::CandidateRecoverable)
+            );
+        });
     }
 
     /// A runner or gate configuration that needs repair is not a transport failure.

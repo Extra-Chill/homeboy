@@ -29,13 +29,7 @@ fn readiness_from_response(
 /// [`homeboy_core::substrate_wait::RUNNER_RECONNECT_INTERVAL`] per runner
 /// (#18744). A successful reconnect is re-probed at once.
 fn runner_accepts_jobs(runner_id: &str) -> std::result::Result<(), String> {
-    runner_accepts_jobs_with(
-        runner_id,
-        runner_readiness,
-        controller_tunnel_connected,
-        |runner| claim_reconnect(runner, std::time::SystemTime::now()),
-        reconnect_runner,
-    )
+    runner_accepts_jobs_with(runner_id, runner_readiness, attempt_reconnect)
 }
 
 fn runner_readiness(runner_id: &str) -> std::result::Result<RunnerReadiness, String> {
@@ -61,6 +55,17 @@ fn claim_reconnect(runner_id: &str, now: std::time::SystemTime) -> bool {
         .unwrap_or(false)
 }
 
+/// Attempt the controller-scoped, rate-limited reconnect for admitted work.
+/// Return true when the caller should immediately re-observe the runner.
+pub(crate) fn attempt_reconnect(runner_id: &str) -> bool {
+    attempt_reconnect_with(
+        runner_id,
+        controller_tunnel_connected,
+        |runner| claim_reconnect(runner, std::time::SystemTime::now()),
+        reconnect_runner,
+    )
+}
+
 fn reconnect_runner(runner_id: &str) -> std::result::Result<(), String> {
     homeboy_core::log_status!(
         "wait",
@@ -76,31 +81,38 @@ fn reconnect_runner(runner_id: &str) -> std::result::Result<(), String> {
 fn runner_accepts_jobs_with(
     runner_id: &str,
     readiness: impl Fn(&str) -> std::result::Result<RunnerReadiness, String>,
-    tunnel_connected: impl Fn(&str) -> bool,
-    claim: impl Fn(&str) -> bool,
-    reconnect: impl Fn(&str) -> std::result::Result<(), String>,
+    reconnect: impl Fn(&str) -> bool,
 ) -> std::result::Result<(), String> {
     let observed = readiness(runner_id)?;
-    if observed.accepting_jobs
-        || !homeboy_core::substrate_wait::runner_reconnect_warranted(
+    if !observed.accepting_jobs
+        && homeboy_core::substrate_wait::runner_reconnect_warranted(
             observed.connected,
             observed.reasons.iter().map(String::as_str),
         )
-        || tunnel_connected(runner_id)
-        || !claim(runner_id)
+        && reconnect(runner_id)
     {
-        return eligibility_from_readiness(observed);
+        return readiness(runner_id).and_then(eligibility_from_readiness);
     }
-    match reconnect(runner_id) {
-        Ok(()) => readiness(runner_id).and_then(eligibility_from_readiness),
-        Err(error) => {
-            homeboy_core::log_status!(
-                "wait",
-                "runner {runner_id} reconnect failed: {error}; next action: homeboy runner connect {runner_id}"
-            );
-            eligibility_from_readiness(observed)
-        }
+    eligibility_from_readiness(observed)
+}
+
+fn attempt_reconnect_with(
+    runner_id: &str,
+    tunnel_connected: impl Fn(&str) -> bool,
+    claim: impl Fn(&str) -> bool,
+    reconnect: impl Fn(&str) -> std::result::Result<(), String>,
+) -> bool {
+    if tunnel_connected(runner_id) || !claim(runner_id) {
+        return false;
     }
+    if let Err(error) = reconnect(runner_id) {
+        homeboy_core::log_status!(
+            "wait",
+            "runner {runner_id} reconnect failed: {error}; next action: homeboy runner connect {runner_id}"
+        );
+        return false;
+    }
+    true
 }
 
 /// A refused readiness reports a disconnected runner first, otherwise the
@@ -317,15 +329,20 @@ mod tests {
             let result = runner_accepts_jobs_with(
                 "homeboy-lab",
                 |_| Ok(probes.borrow_mut().pop().expect("probe")),
-                |_| case.tunnel_up,
-                |_| case.claim,
-                |_| {
-                    reconnects.set(reconnects.get() + 1);
-                    if case.reconnect_ok {
-                        Ok(())
-                    } else {
-                        Err("ssh failed".into())
-                    }
+                |runner| {
+                    attempt_reconnect_with(
+                        runner,
+                        |_| case.tunnel_up,
+                        |_| case.claim,
+                        |_| {
+                            reconnects.set(reconnects.get() + 1);
+                            if case.reconnect_ok {
+                                Ok(())
+                            } else {
+                                Err("ssh failed".into())
+                            }
+                        },
+                    )
                 },
             );
             assert_eq!(result, case.result, "{:?}", case.first.reasons);
