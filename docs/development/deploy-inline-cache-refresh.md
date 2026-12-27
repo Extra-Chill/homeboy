@@ -11,19 +11,46 @@ ways:
   lazily autoload a new class file.
 - **Release layout** (opt-in `release_layout`). Every deploy gets its own
   directory, and the target becomes a relative symlink that is flipped with a
-  single `rename(2)`. A request that resolved the old release keeps reading
-  the old release; new requests see the new one. Releases never mix.
+  single `rename(2)`. A request that pins the resolved release directory
+  keeps reading that release across subsequent flips.
 
 Both flows run the extension's `after_switch_command` inline right after the
 switch, before cleanup. The WordPress extension enables the release layout
 for plugins, gated by a PHP-FPM precondition.
 
-Themes keep the in-place flow: WordPress core and themes include theme files
-through the unresolved `get_template_directory()` path, and PHP caches realpaths
-per path with independent expiry, so different theme files could resolve to
-different releases for up to `realpath_cache_ttl` after a flip. Plugins are
-included once through `WP_PLUGIN_DIR` and then through their resolved `__DIR__`,
-so a request stays on one release.
+## WordPress theme opt-in
+
+Themes use the in-place flow by default. WordPress core and themes can include
+files through the unresolved `get_template_directory()` path, and PHP caches
+realpaths per path with independent expiry. A symlink flip alone can therefore
+mix releases in one request. Plugins that load their remaining files through
+their resolved `__DIR__` avoid this problem.
+
+A theme can declare `extensions.wordpress.settings.theme_pins_release_directory`
+as JSON `true` in its component `homeboy.json`. This is an assertion about the
+shipped theme, not a check Homeboy performs on its PHP. At the top of
+`functions.php`, before using theme paths, pin the directory filters to the
+resolved `__DIR__` and call `wp_set_template_globals()` so core's template
+loader also uses the pinned directories. For a standalone theme:
+
+```php
+add_filter( 'template_directory', static fn () => __DIR__ );
+add_filter( 'stylesheet_directory', static fn () => __DIR__ );
+wp_set_template_globals();
+```
+
+All subsequent PHP includes must use the pinned paths, not the live symlink.
+If parent and child directories differ, preserve that distinction and pin each
+applicable directory to its own resolved release; do not point both at one
+`__DIR__`.
+
+Opted-in themes use the same FPM precondition, inline refresh, retention, and
+ordered batch activation as plugins. The explicit opt-in bypasses the Studio
+direct-install probe: if the layout cannot be used, the deploy fails closed.
+The first layout deploy over a real theme directory exchanges it for a symlink
+and moves the old tree aside. Requests already in flight can still mix releases
+on that one-time migration because the old directory path did not name a
+versioned release. Consider draining traffic for the migration.
 
 ## Layout
 
@@ -152,8 +179,9 @@ every PHP-FPM pool that serves the site, then reload FPM:
 opcache.revalidate_path=1
 ```
 
-Until this is set, plugin deploys fail with the precondition output in the
-deploy error, and the live plugin stays on its current tree.
+If opcache is enabled and this is not set, release-layout deploys (including
+opted-in themes) fail with the precondition output in the deploy error, and the
+live target stays on its current tree.
 
 ## Residual limits
 

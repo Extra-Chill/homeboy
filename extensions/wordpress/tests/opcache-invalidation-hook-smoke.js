@@ -15,7 +15,6 @@ const assert = require('node:assert/strict');
 const { spawnSync, spawn } = require('node:child_process');
 const fs = require('node:fs');
 const net = require('node:net');
-const os = require('node:os');
 const path = require('node:path');
 
 const manifest = JSON.parse(
@@ -28,7 +27,7 @@ const generator = require('../scripts/deploy/archive-runtime-commands.js');
 assert.equal(generator.render(fs.readFileSync(generator.MANIFEST, 'utf8')), fs.readFileSync(generator.MANIFEST, 'utf8'), 'wordpress.json commands match scripts/deploy/fpm-fastcgi.php (run archive-runtime-commands.js --write)');
 const precondition = policies[0].release_layout && policies[0].release_layout.precondition_command;
 assert.ok(precondition, 'plugins opt in to the release layout with a runtime precondition');
-assert.equal(policies[1].release_layout, undefined, 'themes install in place (unresolved get_template_directory() includes)');
+assert.equal(policies[1].release_layout.precondition_command, precondition, 'opted-in themes use the same FPM check');
 assert.equal(policies[0].release_layout.release_root_dir, '.homeboy-releases', 'release root is dot-prefixed so WordPress skips it when scanning');
 assert.equal(policies[0].release_layout.keep_previous, 2);
 assert.equal(policies[0].release_layout.keep_recent_minutes, 15);
@@ -42,7 +41,8 @@ if (spawnSync('php', ['-v']).status !== 0) {
 	process.exit(0);
 }
 
-const work = fs.mkdtempSync(path.join(os.tmpdir(), 'homeboy-opcache-hook-'));
+// A runner's TMPDIR can make the FastCGI sockets exceed the Unix socket path limit.
+const work = fs.mkdtempSync('/tmp/homeboy-opcache-hook-');
 const component = path.join(work, 'plugins', 'sample-plugin');
 fs.mkdirSync(path.join(component, 'inc'), { recursive: true });
 fs.writeFileSync(path.join(component, 'sample-plugin.php'), '<?php\n');

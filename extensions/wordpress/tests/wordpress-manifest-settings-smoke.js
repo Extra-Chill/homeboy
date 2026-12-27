@@ -22,11 +22,12 @@ assert.ok(
 // runtime-agnostic.
 const archivePolicies = manifest.deploy.archive_install;
 assert.deepEqual(archivePolicies.map((policy) => policy.path_pattern), ['/wp-content/plugins/', '/wp-content/themes/']);
-// Themes stay in place: theme files are included through the unresolved
-// get_template_directory() path, so per-path realpath caching could mix
-// releases after a flip.
-assert.equal(archivePolicies[1].release_layout, undefined, 'themes install in place');
-for (const policy of archivePolicies.slice(0, 1)) {
+const [plugins, themes] = archivePolicies;
+assert.equal(plugins.release_layout.requires_component_setting, undefined, 'plugins do not require a component opt-in');
+const { requires_component_setting: themeOptIn, ...themeLayout } = themes.release_layout;
+assert.equal(themeOptIn, 'theme_pins_release_directory');
+assert.deepEqual(themeLayout, plugins.release_layout, 'themes share plugin layout settings once opted in');
+for (const policy of archivePolicies) {
 	const layout = policy.release_layout;
 	assert.ok(layout, `${policy.path_pattern} opts in to the release layout`);
 	assert.equal(layout.release_root_dir, '.homeboy-releases');
@@ -46,6 +47,9 @@ assert.ok(
 );
 
 const settingIds = new Set(manifest.settings.map((setting) => setting.id));
+const themeSetting = manifest.settings.find((setting) => setting.id === themeOptIn);
+assert.equal(themeSetting.type, 'boolean');
+assert.equal(themeSetting.default, false);
 
 assert.ok(
 	settingIds.has('wp_codebox_bin'),

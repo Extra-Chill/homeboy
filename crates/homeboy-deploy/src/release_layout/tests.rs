@@ -20,6 +20,7 @@ use crate::test_support::local_client;
 use crate::types::DeployResult;
 use crate::version_overrides::{
     archive_install_override, archive_install_verification, deploy_override_template_vars,
+    resolve_install_override,
 };
 
 const SLUG: &str = "component";
@@ -917,46 +918,88 @@ fn rendered_layout_script_is_valid_shell_without_an_in_place_branch() {
     );
 }
 
-/// The shipped WordPress policies opt in to the layout, and their FPM
-/// precondition fails closed: with no PHP-FPM socket the deploy fails and
-/// installs nothing.
 #[test]
-fn wordpress_policies_fail_closed_without_an_fpm_socket() {
-    if std::process::Command::new("php")
-        .arg("-v")
-        .output()
-        .map(|o| !o.status.success())
-        .unwrap_or(true)
-    {
-        eprintln!("SKIP: php CLI not available");
-        return;
-    }
-    let manifest: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../extensions/wordpress/wordpress.json"
-    ))
-    .expect("wordpress.json");
-    let mut policy: DeployArchiveInstallPolicy =
-        serde_json::from_value(manifest["deploy"]["archive_install"][0].clone()).expect("policy");
-    assert!(policy.release_layout.is_some(), "WordPress plugins opt in");
+fn wordpress_archive_layout_requires_theme_opt_in_and_fails_closed() {
+    use homeboy_core::test_support::with_isolated_home;
 
-    let fixture = Fixture::new();
-    policy.staging_path = fixture.staging().to_string_lossy().into_owned();
-    policy.required_header = None;
-    let client = SshClient {
-        env: HashMap::from([("HOMEBOY_PHP_FPM_SOCKET".to_string(), " , ".to_string())]),
-        ..local_client()
-    };
-    let before = fixture.snapshot();
-    let result = fixture.deploy_with(&client, "v1", &policy);
-    assert!(!result.success);
-    fixture.assert_failed_closed(&before, result.error.as_deref(), "precondition failed");
-    assert!(
-        result
-            .error
-            .as_deref()
-            .unwrap_or_default()
-            .contains("no writable PHP-FPM socket"),
-        "{:?}",
-        result.error
-    );
+    with_isolated_home(|home| {
+        let mut manifest: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../extensions/wordpress/wordpress.json"
+        ))
+        .expect("wordpress.json");
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.target()).expect("live tree");
+        fs::write(fixture.target().join("main.txt"), "old").expect("live contents");
+        let policies = manifest["deploy"]["archive_install"]
+            .as_array_mut()
+            .unwrap();
+        for policy in policies.iter_mut() {
+            policy["staging_path"] = serde_json::json!(fixture.staging());
+            policy["required_header"] = serde_json::Value::Null;
+        }
+        // Simulate a direct-install probe that succeeds only on a Studio site.
+        policies[1]["direct_install_probe_command"] =
+            serde_json::json!("case \"$target\" in /studio/*) exit 0;; *) exit 1;; esac");
+        let extension = home.path().join(".config/homeboy/extensions/wordpress");
+        fs::create_dir_all(&extension).expect("extension directory");
+        fs::write(extension.join("wordpress.json"), manifest.to_string()).expect("manifest");
+
+        let client = SshClient {
+            env: HashMap::from([("HOMEBOY_PHP_FPM_SOCKET".to_string(), " , ".to_string())]),
+            ..local_client()
+        };
+        let resolve = |site: &str, kind: &str, mut component: serde_json::Value| {
+            component["id"] = serde_json::json!(SLUG);
+            resolve_install_override(
+                &serde_json::from_value(component).expect("component"),
+                &Default::default(),
+                &format!("/{site}/wp-content/{kind}/{SLUG}"),
+                "/",
+                &client,
+            )
+            .expect("override")
+            .archive
+            .expect("archive policy")
+        };
+        let setting = |value: serde_json::Value| {
+            serde_json::json!({"extensions": {"wordpress": {"settings": {
+                "theme_pins_release_directory": value
+            }}}})
+        };
+        for component in [
+            serde_json::json!({}),
+            setting(false.into()),
+            setting("true".into()),
+        ] {
+            let theme = resolve("fpm", "themes", component);
+            assert!(theme.release_layout.is_none());
+            assert!(theme.after_switch_command.is_some());
+        }
+        let studio_theme = resolve("studio", "themes", serde_json::json!({}));
+        assert!(studio_theme.release_layout.is_none());
+        assert!(studio_theme.after_switch_command.is_none());
+
+        let plugin = resolve("fpm", "plugins", serde_json::json!({}));
+        let theme = resolve("studio", "themes", setting(true.into()));
+        assert!(
+            plugin.release_layout.is_some(),
+            "plugins still default to the layout"
+        );
+        assert!(
+            theme.release_layout.is_some(),
+            "explicit opt-in overrides the probe"
+        );
+        for policy in [plugin, theme] {
+            assert!(policy.after_switch_command.is_some());
+            let before = fixture.snapshot();
+            let result = fixture.deploy_with(&client, "v1", &policy);
+            assert!(!result.success);
+            fixture.assert_failed_closed(&before, result.error.as_deref(), "precondition failed");
+            let error = result.error.as_deref().unwrap();
+            assert!(
+                error.contains("no writable PHP-FPM socket") || error.contains("php CLI not found"),
+                "{error}"
+            );
+        }
+    });
 }
