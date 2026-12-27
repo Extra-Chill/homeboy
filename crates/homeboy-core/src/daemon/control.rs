@@ -925,9 +925,9 @@ fn daemon_environment_survives_reclaimed_workload_tmpdir() {
         let mut daemon = Command::new("/bin/sh");
         configure_daemon_environment(&mut daemon, launch_env(owner.child_env_vars()));
 
-        // End the workload and reclaim its temp owner.
+        // Ending the workload removes its temp tree.
         drop(owner);
-        std::fs::remove_dir_all(&owner_dir).expect("reclaim workload temp owner");
+        assert!(!owner_dir.exists());
 
         // A job run afterwards still allocates temp storage, and its TMPDIR exists.
         let output = daemon
