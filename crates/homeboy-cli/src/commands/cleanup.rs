@@ -2081,7 +2081,7 @@ fn automatic_retention() -> CmdResult<Value> {
     let retention = defaults::load_config().retention;
     let _residue = homeboy::core::worktree::retire_residue()?;
     let reconciliation = homeboy::agents::agent_task_service::reconcile_stale_active_runs(false)?;
-    let mut args = CleanupArgs {
+    let args = || CleanupArgs {
         apply: true,
         include: AUTOMATIC_RETENTION_CATEGORIES.to_vec(),
         exclude: Vec::new(),
@@ -2115,8 +2115,8 @@ fn automatic_retention() -> CmdResult<Value> {
     for phase in rotation_order {
         let started = match phase {
             AutomaticRetentionPhase::Category(category) => {
-                args.cursor = automatic_category_cursor(Some(&pass), category);
-                let sweep = CleanupSweep::new(&args)?;
+                let mut sweep = CleanupSweep::new(args())?;
+                sweep.args.cursor = automatic_category_cursor(Some(&pass), category, &sweep);
                 let first = categories.len();
                 let started = run_cleanup_category(&sweep, category, &mut budget, &mut categories);
                 save_automatic_category_cursor(&mut pass, category, &categories[first..]);
@@ -2186,7 +2186,7 @@ fn automatic_retention() -> CmdResult<Value> {
         }
     }
     rotation.next_phase = rotation.deferred.first().copied();
-    let cleanup = CleanupSweep::new(&args)?.finish(categories)?;
+    let cleanup = CleanupSweep::new(args())?.finish(categories)?;
     let cleanup_exit_code = cleanup.exit_code;
     // A category that ran out of budget, or a phase deferred to the next
     // pass, leaves the aggregate resumable, not broken. Reporting that as
@@ -2346,7 +2346,7 @@ fn cleanup_inventory_with_deadline(
 ) -> homeboy::core::Result<CleanupInventoryResult> {
     observe_cleanup(
         || {
-            let sweep = CleanupSweep::new(&args)?;
+            let sweep = CleanupSweep::new(args)?;
             let mut budget = CleanupPassBudget::until(deadline);
             let mut categories = Vec::new();
             for category in sweep.selected_categories() {
@@ -2478,16 +2478,16 @@ impl CleanupPassBudget {
 }
 
 /// Resolved inputs shared by every category of one aggregate sweep.
-struct CleanupSweep<'a> {
-    args: &'a CleanupArgs,
+struct CleanupSweep {
+    args: CleanupArgs,
     selected: CleanupCategorySelection,
     config: defaults::HomeboyConfig,
     policy: CleanupPolicy,
     store: cleanup::StoreAvailability,
 }
 
-impl<'a> CleanupSweep<'a> {
-    fn new(args: &'a CleanupArgs) -> homeboy::core::Result<Self> {
+impl CleanupSweep {
+    fn new(args: CleanupArgs) -> homeboy::core::Result<Self> {
         let config = defaults::load_config();
         // One resolver for every category and every specialist command. The
         // aggregate no longer derives its own windows.
@@ -2501,8 +2501,8 @@ impl<'a> CleanupSweep<'a> {
             },
         )?;
         Ok(Self {
-            args,
             selected: CleanupCategorySelection::new(args.include.clone(), args.exclude.clone()),
+            args,
             config,
             policy,
             // One probe for the whole sweep. Every database-backed category
@@ -2515,6 +2515,10 @@ impl<'a> CleanupSweep<'a> {
             // named degraded mode.
             store: cleanup::observation_store_availability(),
         })
+    }
+
+    fn terminal_run_age_policy(&self) -> TerminalRunAgePolicy {
+        TerminalRunAgePolicy::resolve(self.policy.terminal_run_days, self.args.older_than_days)
     }
 
     fn selected_categories(&self) -> Vec<CleanupCategoryArg> {
@@ -2627,14 +2631,14 @@ impl<'a> CleanupSweep<'a> {
 /// Run one category inside `budget`, or record it as deferred when the budget
 /// can no longer start it. Returns whether the category started.
 fn run_cleanup_category(
-    sweep: &CleanupSweep<'_>,
+    sweep: &CleanupSweep,
     category: CleanupCategoryArg,
     budget: &mut CleanupPassBudget,
     categories: &mut Vec<CleanupInventoryCategory>,
 ) -> bool {
     let started = Instant::now();
     let first_category = categories.len();
-    let args = sweep.args;
+    let args = &sweep.args;
     let apply = args.apply;
     let metadata = cleanup_category_metadata(category);
     let deadline = match budget.admit(cleanup_category_start_minimum(metadata)) {
@@ -2660,7 +2664,6 @@ fn run_cleanup_category(
     let config = &sweep.config;
     let policy = sweep.policy;
     let store = &sweep.store;
-    let terminal_run_days = policy.terminal_run_days;
     let limit = policy.limit;
     match category {
         CleanupCategoryArg::RepoArtifacts => {
@@ -2668,7 +2671,7 @@ fn run_cleanup_category(
                 categories,
                 REPO_ARTIFACTS_METADATA,
                 apply,
-                &args,
+                args,
                 deadline,
                 CleanupCategoryCommandOverrides::default(),
                 || {
@@ -2689,7 +2692,7 @@ fn run_cleanup_category(
                 categories,
                 TASK_WORKTREES_METADATA,
                 apply,
-                &args,
+                args,
                 deadline,
                 CleanupCategoryCommandOverrides::default(),
                 || {
@@ -2726,17 +2729,14 @@ fn run_cleanup_category(
                 categories,
                 TERMINAL_RUNS_METADATA,
                 apply,
-                &args,
+                args,
                 deadline,
                 &store,
                 || {
                     let output = runs_service::retain_terminal_runs(
                         runs_service::TerminalRunRetentionOptions {
                             apply,
-                            age_policy: TerminalRunAgePolicy::resolve(
-                                terminal_run_days,
-                                args.older_than_days,
-                            ),
+                            age_policy: sweep.terminal_run_age_policy(),
                             limit,
                             cursor: args.cursor.clone(),
                             deadline: cleanup_category_action_deadline(deadline),
@@ -2776,7 +2776,7 @@ fn run_cleanup_category(
                 categories,
                 PERSISTED_RUN_ARTIFACTS_METADATA,
                 apply,
-                &args,
+                args,
                 deadline,
                 &store,
                 || persisted_artifacts_category(apply, policy.scan_limit()).map(|row| vec![row]),
@@ -2788,7 +2788,7 @@ fn run_cleanup_category(
                 categories,
                 ORPHANED_ARTIFACT_BYTES_METADATA,
                 apply,
-                &args,
+                args,
                 deadline,
                 CleanupCategoryCommandOverrides::default(),
                 || {
@@ -2823,7 +2823,7 @@ fn run_cleanup_category(
                 categories,
                 RUNNER_DOWNLOADS_METADATA,
                 apply,
-                &args,
+                args,
                 deadline,
                 CleanupCategoryCommandOverrides::default(),
                 || {
@@ -2873,7 +2873,7 @@ fn run_cleanup_category(
                 categories,
                 REMOTE_LAB_WORKSPACES_METADATA,
                 apply,
-                &args,
+                args,
                 deadline,
                 CleanupCategoryCommandOverrides::default(),
                 || {
@@ -2892,7 +2892,7 @@ fn run_cleanup_category(
                 categories,
                 RUNNER_BINARY_CACHES_METADATA,
                 apply,
-                &args,
+                args,
                 deadline,
                 CleanupCategoryCommandOverrides::default(),
                 || runner_binary_cache_categories(policy, apply),
@@ -2910,7 +2910,7 @@ fn run_cleanup_category(
                 categories,
                 RUNTIME_TMP_METADATA,
                 apply,
-                &args,
+                args,
                 deadline,
                 CleanupCategoryCommandOverrides {
                     canonical: canonical_cleanup_command.as_deref(),
@@ -2986,7 +2986,7 @@ fn run_cleanup_category(
                 categories,
                 LEAKED_TEST_HOMES_METADATA,
                 apply,
-                &args,
+                args,
                 deadline,
                 CleanupCategoryCommandOverrides::default(),
                 || {
@@ -3026,7 +3026,7 @@ fn run_cleanup_category(
                 categories,
                 RELEASE_ARTIFACTS_METADATA,
                 apply,
-                &args,
+                args,
                 deadline,
                 CleanupCategoryCommandOverrides::default(),
                 || {
@@ -3066,7 +3066,7 @@ fn run_cleanup_category(
                 categories,
                 CONTROLLER_SCRATCH_METADATA,
                 apply,
-                &args,
+                args,
                 deadline,
                 CleanupCategoryCommandOverrides::default(),
                 || {
@@ -3132,7 +3132,7 @@ fn run_cleanup_category(
                 categories,
                 SHARED_CARGO_TARGETS_METADATA,
                 apply,
-                &args,
+                args,
                 deadline,
                 CleanupCategoryCommandOverrides::default(),
                 || {
@@ -3175,7 +3175,7 @@ fn run_cleanup_category(
                 categories,
                 COOK_BASELINES_METADATA,
                 apply,
-                &args,
+                args,
                 deadline,
                 CleanupCategoryCommandOverrides::default(),
                 || {
@@ -3195,7 +3195,7 @@ fn run_cleanup_category(
                 categories,
                 CALLER_CARGO_TARGETS_METADATA,
                 apply,
-                &args,
+                args,
                 deadline,
                 CleanupCategoryCommandOverrides::default(),
                 || {
@@ -3240,7 +3240,7 @@ fn run_cleanup_category(
                 categories,
                 EXTERNAL_STORAGE_METADATA,
                 apply,
-                &args,
+                args,
                 deadline,
                 CleanupCategoryCommandOverrides::default(),
                 || {
@@ -4995,6 +4995,7 @@ fn persisted_artifacts_category(
 fn automatic_category_cursor(
     pass: Option<&cleanup::AutomaticRetentionPass>,
     category: CleanupCategoryArg,
+    sweep: &CleanupSweep,
 ) -> Option<String> {
     let pass = pass?;
     match category {
@@ -5002,9 +5003,18 @@ fn automatic_category_cursor(
         CleanupCategoryArg::RemoteLabWorkspaces => {
             Some(serde_json::to_string(pass.remote_workspace_cursors()).expect("cursor map"))
         }
-        _ => pass
-            .category_cursor(cleanup_category_metadata(category).category)
-            .map(str::to_owned),
+        _ => {
+            let cursor = pass.category_cursor(cleanup_category_metadata(category).category)?;
+            if category == CleanupCategoryArg::TerminalRuns
+                && !runs_service::terminal_run_cursor_matches_policy(
+                    cursor,
+                    sweep.terminal_run_age_policy(),
+                )
+            {
+                return None;
+            }
+            Some(cursor.to_owned())
+        }
     }
 }
 
@@ -7611,6 +7621,79 @@ mod tests {
                     std::fs::remove_dir(expected).unwrap();
                 }
             }
+        });
+    }
+
+    #[test]
+    fn automatic_terminal_retention_uses_the_current_age_policy() {
+        use homeboy::core::observation::{NewRunRecordBuilder, ObservationStore, RunStatus};
+
+        with_isolated_home(|_| {
+            let mut config = defaults::load_config();
+            config.retention.limit = 1;
+            config.retention.terminal_run_days = 7;
+            defaults::save_config(&config).unwrap();
+
+            let store = ObservationStore::open_initialized().unwrap();
+            let db = rusqlite::Connection::open(store.status().unwrap().path).unwrap();
+            let finished_run = |days_ago| {
+                let run = store
+                    .start_run(NewRunRecordBuilder::new("fixture").build())
+                    .unwrap();
+                store.finish_run(&run.id, RunStatus::Fail, None).unwrap();
+                let finished_at =
+                    (chrono::Utc::now() - chrono::Duration::days(days_ago)).to_rfc3339();
+                db.execute(
+                    "UPDATE runs SET finished_at = ?1 WHERE id = ?2",
+                    rusqlite::params![finished_at, run.id],
+                )
+                .unwrap();
+                run.id
+            };
+            let expired = finished_run(60);
+            let protected = finished_run(14);
+            let run_pass = || {
+                let (output, code) = automatic_retention().unwrap();
+                assert_eq!(code, 0, "{output:#}");
+                output["cleanup"]["categories"]["categories"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["category"] == "terminal_runs")
+                    .unwrap()
+                    .clone()
+            };
+            let open_pass = || {
+                cleanup::begin_automatic_retention_pass(
+                    ObservationStore::open_initialized().unwrap(),
+                    cleanup::AutomaticRetentionKind::Controller,
+                    SystemTime::now(),
+                )
+                .unwrap()
+                .unwrap()
+            };
+
+            let first = run_pass();
+            assert!(store.get_run(&expired).unwrap().is_none());
+            let cursor = first["output"]["next_cursor"].as_str().unwrap();
+            assert_eq!(open_pass().category_cursor("terminal_runs"), Some(cursor));
+
+            config.retention.terminal_run_days = 30;
+            defaults::save_config(&config).unwrap();
+            let raised = run_pass();
+            assert_eq!(raised["output"]["older_than_days"], 30);
+            assert!(store.get_run(&protected).unwrap().is_some());
+            assert!(open_pass().category_cursor("terminal_runs").is_none());
+
+            let mut pass = open_pass();
+            pass.set_category_cursor("terminal_runs", Some("not a cursor"));
+            pass.finish("completed", None).unwrap();
+            let expired = finished_run(60);
+            let restarted = run_pass();
+            assert_eq!(restarted["output"]["removed_run_count"], 1);
+            assert!(store.get_run(&expired).unwrap().is_none());
+            assert!(store.get_run(&protected).unwrap().is_some());
+            assert!(open_pass().category_cursor("terminal_runs").is_none());
         });
     }
 

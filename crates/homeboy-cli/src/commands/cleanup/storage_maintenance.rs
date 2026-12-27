@@ -163,16 +163,17 @@ fn reclaim_per_attempt_storage(deadline: Instant) -> StorageMaintenanceOutcome {
             runtime_tmp_managed_older_than_days: None,
             limit: None,
             full: false,
-            cursor: automatic_category_cursor(retention.as_ref(), category),
+            cursor: None,
             command: None,
         };
-        let sweep = match CleanupSweep::new(&args) {
+        let mut sweep = match CleanupSweep::new(args) {
             Ok(sweep) => sweep,
             Err(error) => {
                 failures.push(format!("{name}: {}", error.message));
                 continue;
             }
         };
+        sweep.args.cursor = automatic_category_cursor(retention.as_ref(), category, &sweep);
         let categories_left = (DAEMON_MAINTENANCE_CATEGORIES.len() - index) as u32;
         let share = pass_deadline
             .duration_since(SystemTime::now())

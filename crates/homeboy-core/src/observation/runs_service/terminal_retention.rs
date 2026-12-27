@@ -111,9 +111,23 @@ fn checkpoint(
     )
 }
 
+fn invalid_cursor(message: String) -> Error {
+    Error::validation_invalid_argument("cursor", message, None, None)
+}
+
+fn parse_cursor(raw: &str) -> Result<RetentionCursor> {
+    serde_json::from_str(raw).map_err(|error| invalid_cursor(error.to_string()))
+}
+
+/// Automatic passes only reuse a valid inline cursor for their current policy.
+/// Manual continuations can still use the policy and scope of the original walk.
+#[must_use]
+pub fn terminal_run_cursor_matches_policy(raw: &str, age_policy: TerminalRunAgePolicy) -> bool {
+    parse_cursor(raw)
+        .is_ok_and(|cursor| cursor.age_policy == age_policy && validate_cursor(&cursor).is_ok())
+}
+
 fn load_cursor(options: &TerminalRunRetentionOptions, path: &Path) -> Result<RetentionCursor> {
-    let invalid_cursor =
-        |message: String| Error::validation_invalid_argument("cursor", message, None, None);
     let cursor = match options.cursor.as_deref() {
         None => RetentionCursor {
             as_of_micros: Utc::now().timestamp_micros(),
@@ -131,11 +145,14 @@ fn load_cursor(options: &TerminalRunRetentionOptions, path: &Path) -> Result<Ret
             serde_json::from_value(saved["cursor"].clone())
                 .map_err(|error| invalid_cursor(error.to_string()))?
         }
-        Some(raw) => {
-            serde_json::from_str(raw).map_err(|error| invalid_cursor(error.to_string()))?
-        }
+        Some(raw) => parse_cursor(raw)?,
     };
-    let as_of = cursor_time(&cursor)?;
+    validate_cursor(&cursor)?;
+    Ok(cursor)
+}
+
+fn validate_cursor(cursor: &RetentionCursor) -> Result<()> {
+    let as_of = cursor_time(cursor)?;
     let days = cursor.age_policy.default_days;
     if days < 0
         || Duration::try_days(days)
@@ -154,7 +171,7 @@ fn load_cursor(options: &TerminalRunRetentionOptions, path: &Path) -> Result<Ret
             "invalid terminal-run retention page scope".to_string(),
         ));
     }
-    Ok(cursor)
+    Ok(())
 }
 
 fn cursor_time(cursor: &RetentionCursor) -> Result<DateTime<Utc>> {
