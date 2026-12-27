@@ -430,18 +430,36 @@ component, project, and command output. These checks do not stage or publish an
 archive; the WordPress precondition creates and removes its temporary PHP worker
 when testing FPM.
 
-The bundled WordPress extension enables the layout for plugins. For plugins and
-themes on a WordPress Studio site, it selects a direct directory install without
-FPM cache refresh when the target's site has
+The bundled WordPress extension enables the layout for plugins and leaves
+themes in place by default. For plugins and non-opted-in themes on a WordPress
+Studio site, it selects a direct directory install without FPM cache refresh
+when the target's site has
 `wp-content/mu-plugins/99-studio-loader.php`, no PHP-FPM socket is detected (even
 an unwritable one keeps the default policy), and `HOMEBOY_PHP_FPM_SOCKET` is
 unset. This does not require a project `cli_path`.
-Themes keep the in-place flow: WordPress core and themes include theme files
-through the unresolved `get_template_directory()` path, and PHP caches realpaths
-per path with independent expiry, so different theme files could resolve to
-different releases for up to `realpath_cache_ttl` after a flip. Plugins are
-included once through `WP_PLUGIN_DIR` and then through their resolved `__DIR__`,
-so a request stays on one release.
+
+To opt a theme into the plugin release layout, set this in its component
+`homeboy.json`:
+
+```json
+{
+  "extensions": {
+    "wordpress": {
+      "settings": { "theme_pins_release_directory": true }
+    }
+  }
+}
+```
+
+Set this only when the shipped theme pins its PHP paths for the whole request:
+at the start of `functions.php`, filter `template_directory` and
+`stylesheet_directory` to their resolved directories (`__DIR__` for a standalone
+theme), then call `wp_set_template_globals()`. Subsequent PHP includes must use
+pinned paths. Homeboy trusts this declaration; it does not inspect the theme.
+Opted-in themes use the same precondition, inline refresh, retention, and batch
+activation as plugins, with no Studio bypass or in-place fallback. The first
+layout deploy over a real directory migrates it to a symlink; requests already
+in flight during that one-time exchange can still mix releases.
 
 Its precondition asks every PHP-FPM socket over FastCGI whether opcache is
 disabled or `opcache.revalidate_path` is on, and fails closed otherwise. To
