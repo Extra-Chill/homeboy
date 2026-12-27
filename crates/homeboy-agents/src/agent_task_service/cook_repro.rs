@@ -366,29 +366,33 @@ pub(super) fn with_detached_base_checkout<T>(
             )
         })?;
     let baseline_path = baseline_root.path().join("base");
-    let output = homeboy_core::git::run_git_output(
+    homeboy_core::git::run_git(
         &repository_root,
         &[
             "worktree",
             "add",
             "--detach",
-            &&baseline_path.to_string_lossy(),
+            &baseline_path.to_string_lossy(),
             base_sha,
         ],
-        "manage Cook baseline worktree",
+        "materialize immutable Cook repro base",
     )
     .map_err(|error| {
-        Error::internal_io(
-            error.to_string(),
-            Some("materialize Cook repro base".to_string()),
-        )
+        // Cook admission classifies checkout failures as infrastructure I/O.
+        // Keep that classification (including storage exhaustion) and Git's evidence.
+        let cause = error.details["io_error"]
+            .as_str()
+            .or_else(|| error.details["stderr"].as_str())
+            .unwrap_or_default();
+        let mut failure = Error::internal_io(cause, None);
+        failure.message = if failure.is_storage_exhausted() {
+            format!("{}: {}", failure.message, error.message)
+        } else {
+            error.message
+        };
+        failure.details = error.details;
+        failure
     })?;
-    if !output.status.success() {
-        return Err(Error::internal_io(
-            String::from_utf8_lossy(&output.stderr).trim().to_string(),
-            Some("materialize immutable Cook repro base".to_string()),
-        ));
-    }
     let _lease = homeboy_core::worktree::cook_baselines::hold_cook_baseline(&baseline_path)?;
     let result = run(&baseline_path);
     homeboy_core::worktree::remove_linked_checkout(&repository_root, &baseline_path, true, None)?;
@@ -398,6 +402,31 @@ pub(super) fn with_detached_base_checkout<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_repro_base_checkout_reports_its_exit() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let repo = tempfile::tempdir().expect("temporary repository");
+            homeboy_core::test_support::run_git_fixture_command(repo.path(), &["init", "-q"]);
+            let error = with_detached_base_checkout(
+                repo.path(),
+                "0000000000000000000000000000000000000000",
+                |_| -> Result<()> { panic!("failed checkout must not run the gate") },
+            )
+            .expect_err("Git cannot check out a missing base commit");
+
+            assert_eq!(error.code.as_str(), "internal.io_error");
+            assert!(error
+                .message
+                .contains("materialize immutable Cook repro base"));
+            let command = error.details["command"].as_str().expect("Git command");
+            assert!(
+                command.starts_with("git worktree add --detach "),
+                "{command}"
+            );
+            assert_eq!(error.details["exit_code"], 128);
+        });
+    }
 
     #[test]
     fn repro_verdict_matches_candidate_command_bound_to_cook_base() {
