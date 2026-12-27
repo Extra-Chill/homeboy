@@ -683,50 +683,18 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
 
         super::publication_write::advance_publication_branch(Path::new(path), head, commit_sha)?;
         let upstream_ref = format!("refs/remotes/{push_remote}/{head}");
-        let existing_upstream = run_git_trimmed(
-            Path::new(path),
-            &["rev-parse", "--symbolic-full-name", "@{upstream}"],
-        )
-        .ok();
         run_git_trimmed(
             Path::new(path),
             &["update-ref", &upstream_ref, &verified_remote_sha],
         )?;
-        if existing_upstream.as_deref() != Some(upstream_ref.as_str()) {
-            // A single-branch clone fetches only its default branch, and Git
-            // refuses an upstream outside the remote's fetch refspec. Track the
-            // published branch the way `git remote set-branches --add` does.
-            let wildcard = format!("refs/heads/*:refs/remotes/{push_remote}/*");
-            let exact = format!("refs/heads/{head}:{upstream_ref}");
-            let tracked = run_git_trimmed(
-                Path::new(path),
-                &[
-                    "config",
-                    "--get-all",
-                    &format!("remote.{push_remote}.fetch"),
-                ],
-            )
-            .unwrap_or_default()
-            .lines()
-            .any(|refspec| {
-                let refspec = refspec.trim().trim_start_matches('+');
-                refspec == wildcard || refspec == exact
-            });
-            if !tracked {
-                run_git_trimmed(
-                    Path::new(path),
-                    &["remote", "set-branches", "--add", &push_remote, head],
-                )?;
-            }
-            run_git_trimmed(
-                Path::new(path),
-                &[
-                    "branch",
-                    "--set-upstream-to",
-                    &format!("{push_remote}/{head}"),
-                    head,
-                ],
-            )?;
+        // PR publication uses the explicit remote and head, not Git's local
+        // upstream configuration. The shared config may be locked by another worktree.
+        if let Err(error) =
+            configure_publication_upstream(Path::new(path), &push_remote, head, &upstream_ref)
+        {
+            eprintln!(
+                "Cook publication warning: could not configure upstream for `{head}`: {error}"
+            );
         }
 
         Ok(AgentTaskPublicationGitTracking {
@@ -963,6 +931,53 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
             changed_files: super::normalize_changed_files(changed_files),
         })
     }
+}
+
+fn configure_publication_upstream(
+    path: &Path,
+    remote: &str,
+    head: &str,
+    upstream_ref: &str,
+) -> Result<()> {
+    let existing = run_git_trimmed(
+        path,
+        &[
+            "rev-parse",
+            "--symbolic-full-name",
+            &format!("{head}@{{upstream}}"),
+        ],
+    );
+    if existing.ok().as_deref() == Some(upstream_ref) {
+        return Ok(());
+    }
+
+    // Git refuses an upstream outside the remote's fetch refspec, which
+    // in a single-branch clone initially covers only its default branch.
+    let wildcard = format!("refs/heads/*:refs/remotes/{remote}/*");
+    let exact = format!("refs/heads/{head}:{upstream_ref}");
+    let tracked = run_git_trimmed(
+        path,
+        &["config", "--get-all", &format!("remote.{remote}.fetch")],
+    )
+    .unwrap_or_default()
+    .lines()
+    .any(|refspec| {
+        let refspec = refspec.trim().trim_start_matches('+');
+        refspec == wildcard || refspec == exact
+    });
+    if !tracked {
+        run_git_trimmed(path, &["remote", "set-branches", "--add", remote, head])?;
+    }
+    run_git_trimmed(
+        path,
+        &[
+            "branch",
+            "--set-upstream-to",
+            &format!("{remote}/{head}"),
+            head,
+        ],
+    )?;
+    Ok(())
 }
 
 /// Finalization consumes the persisted promotion's content, so it reads it
@@ -2746,6 +2761,88 @@ mod remote_base_tests {
                 commit_sha,
                 "{setup}"
             );
+        }
+    }
+
+    #[test]
+    fn a_failed_upstream_setting_does_not_stop_publication() {
+        const CHILD: &str = "HOMEBOY_TEST_PUBLICATION_CONFIG_LOCK";
+        if std::env::var_os(CHILD).is_none() {
+            // Run this test in isolation so we can assert on its stderr.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    &format!(
+                        "{}::a_failed_upstream_setting_does_not_stop_publication",
+                        module_path!().split_once("::").unwrap().1
+                    ),
+                ])
+                .arg("--nocapture")
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stderr}");
+            for command in ["branch --set-upstream-to", "remote set-branches --add"] {
+                assert!(
+                    stderr.lines().any(|line| line.contains("warning:")
+                        && line.contains(command)
+                        && line.contains("could not lock config file")),
+                    "{stderr}"
+                );
+            }
+            return;
+        }
+
+        for single_branch in [false, true] {
+            let (repo, origin) = publication_repo();
+            let path = repo.path().to_str().unwrap();
+            if single_branch {
+                git(
+                    repo.path(),
+                    &[
+                        "config",
+                        "remote.origin.fetch",
+                        "+refs/heads/main:refs/remotes/origin/main",
+                    ],
+                );
+            }
+            let lock = repo.path().join(".git/config.lock");
+            std::fs::File::create_new(&lock).unwrap();
+            let context = homeboy_core::test_support::HermeticTestContext::new();
+            let store =
+                crate::agent_task_lifecycle::AgentTaskLifecycleStore::new(context.path_roots());
+            let mut options = super::super::tests::options();
+            options.path = path.into();
+            options.manual_finalization = true;
+            options.head = Some("feature".into());
+            options.verified_base_sha = Some(homeboy_test_support::git::output(
+                path,
+                &["rev-parse", "HEAD^"],
+            ));
+            options.verified_candidate_tree = Some(homeboy_test_support::git::output(
+                path,
+                &["rev-parse", "HEAD^{tree}"],
+            ));
+            options.changed_files = vec!["feature.txt".into()];
+            let mut backend = super::super::tests::MockBackend::default();
+            backend.real_git = true;
+            backend.branch = "feature".into();
+
+            let report = super::super::finalize_pr_with_backend(options, &mut backend, &store)
+                .expect("the config lock must not stop publication");
+
+            assert_eq!(report.status.as_str(), "review_ready");
+            assert_eq!(backend.create_calls, 1);
+            let tracking = report.publication_proof.git_tracking.unwrap();
+            assert_eq!(
+                tracking.verified_remote_sha,
+                homeboy_test_support::git::output(
+                    origin.path(),
+                    &["rev-parse", "refs/heads/feature"]
+                )
+            );
+            assert!(upstream(repo.path()).is_err());
         }
     }
 
