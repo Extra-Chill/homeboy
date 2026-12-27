@@ -719,32 +719,41 @@ pub(super) fn run_gate_argv(
         queued: execution.queued + wait,
         ..execution
     };
-    let mut report = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
-        .time_with_outcome(
-            &gate_phase_name(None, command, index),
-            || {
-                run_gate_argv_local(
-                    cwd,
-                    index,
-                    command_vec,
-                    command,
-                    visibility,
-                    reveal_policy,
-                    execution,
-                    gate_environment,
-                    package_artifacts,
-                    declared_plan,
-                )
-            },
-            |report| {
-                matches!(
-                    report.status,
-                    AgentTaskGateStatus::Failed
-                        | AgentTaskGateStatus::Unavailable
-                        | AgentTaskGateStatus::Deferred
-                )
-            },
-        )?;
+    let mut timing = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+        .into_guard(gate_phase_name(None, command, index));
+    let result = run_gate_argv_local(
+        cwd,
+        index,
+        command_vec,
+        command,
+        visibility,
+        reveal_policy,
+        execution,
+        gate_environment,
+        package_artifacts,
+        declared_plan,
+    );
+    match &result {
+        // The enclosing roundtrip or repro stage measures the lookup. A
+        // reused verdict is evidence, not a command execution on this run.
+        Ok(report)
+            if report
+                .verdict
+                .as_ref()
+                .is_some_and(|verdict| verdict.reused) =>
+        {
+            timing.disarm();
+        }
+        _ => timing.complete(result.as_ref().map_or(true, |report| {
+            matches!(
+                report.status,
+                AgentTaskGateStatus::Failed
+                    | AgentTaskGateStatus::Unavailable
+                    | AgentTaskGateStatus::Deferred
+            )
+        })),
+    }
+    let mut report = result?;
     if !wait.is_zero() {
         report.environment.admission_wait_ms = Some(wait.as_millis());
     }
