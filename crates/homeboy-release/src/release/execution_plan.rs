@@ -151,41 +151,12 @@ pub(super) fn execute_plan_steps_at_source(
         publish_failed: false,
     };
 
-    // Supplied bytes cannot be replayed after a concurrent branch advance.
-    let supplied_branch = if options.pipeline.from_artifacts.is_some()
-        && steps.iter().any(|step| step.kind == "artifacts.inventory")
-    {
-        let branch = super::planning_git::default_branch(&component);
-        let commit =
-            git::remote_branch_commit(&component.local_path, &branch)?.ok_or_else(|| {
-                Error::invalid_argument("from-artifacts", format!("Cannot resolve remote {branch}"))
-            })?;
-        Some((branch, commit))
-    } else {
-        None
-    };
     let mut tag_result = None;
     let mut replayed = Vec::new();
     let run = homeboy_core::execution::execute_plan_steps_filtered(
         steps,
         |step| skip_step_ids.contains(step.id.as_str()),
         |step| {
-            if let Some((branch, commit)) = supplied_branch.as_ref().filter(|_| {
-                matches!(
-                    step.kind.as_str(),
-                    "git.push" | "git.subtree.publish" | "github.release" | "deploy"
-                ) || step.kind.starts_with("publish.")
-            }) {
-                if git::remote_branch_commit(&component.local_path, branch)?.as_ref()
-                    != Some(commit)
-                {
-                    return Ok(Some(super::executor::step_failed(
-                        &step.id, "artifacts.inventory", None,
-                        Some(format!("Remote {branch} changed during release; supplied artifacts cannot be rebuilt")),
-                        Vec::new(),
-                    )));
-                }
-            }
             if step.id == "preflight.remote_sync" {
                 Ok(Some(super::execution_dispatch::run_remote_sync_preflight(
                     step,
@@ -210,7 +181,6 @@ pub(super) fn execute_plan_steps_at_source(
                     component_id,
                     branch,
                     context.state.tag.clone().as_deref(),
-                    options.pipeline.from_artifacts.is_some(),
                     || {
                         replay_rebased_release(
                             prefix,

@@ -16,7 +16,7 @@ fn a_release_rebuilds_its_package_when_the_branch_advances() {
 }
 
 #[test]
-fn supplied_artifacts_are_refused_when_the_branch_advances() {
+fn supplied_artifacts_publish_at_their_tag_when_the_branch_advances() {
     release_during_advance(Race::Supplied);
 }
 
@@ -64,7 +64,7 @@ esac
         serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
     config["remote_url"] = "https://github.com/example/fixture.git".into();
     config["github"] = serde_json::json!({"hosts":{"github.com":{"env":{
-        "PATH": format!("{}:/usr/bin:/bin", root.display()),
+        "PATH": format!("{}:/usr/bin:/bin:/sbin", root.display()),
         "ASSET": published,
         "PUBLISHED": publication,
     }}}});
@@ -163,7 +163,17 @@ fi
     }
     let (_, run, _) = run_with_plan(&roots, "fixture", &options).unwrap();
     let branch = git(&remote, &["rev-parse", "main"]);
-    if matches!(race, Race::Rebuild) {
+    if supplied {
+        // The tag names the commit the supplied bytes were built from, so later
+        // commits on the branch do not concern this release.
+        assert_eq!(run.result.status, ReleaseStepStatus::Success, "{run:#?}");
+        assert!(publication.exists());
+        let archive = zip::ZipArchive::new(std::fs::File::open(published).unwrap()).unwrap();
+        assert!(!archive.file_names().any(|name| name == "advance.txt"));
+        assert_eq!(std::fs::read_to_string(gate_log).unwrap(), "original\n");
+        assert_eq!(git(&remote, &["rev-parse", "v1.2.4^{commit}"]), original);
+        assert_eq!(branch, first);
+    } else if matches!(race, Race::Rebuild) {
         assert_eq!(run.result.status, ReleaseStepStatus::Success, "{run:#?}");
         assert!(publication.exists());
         let mut archive = zip::ZipArchive::new(std::fs::File::open(published).unwrap()).unwrap();
@@ -196,19 +206,7 @@ fi
     } else {
         let failed = run.result.steps.last().unwrap();
         assert_eq!(failed.status, ReleaseStepStatus::Failed, "{run:#?}");
-        if supplied {
-            assert!(
-                failed
-                    .error
-                    .as_deref()
-                    .unwrap()
-                    .contains("supplied artifacts cannot be rebuilt"),
-                "{run:#?}"
-            );
-            assert_eq!(std::fs::read_to_string(gate_log).unwrap(), "original\n");
-        } else {
-            assert_eq!(failed.id, "git.push");
-        }
+        assert_eq!(failed.id, "git.push");
         assert_eq!(
             branch,
             if matches!(race, Race::SecondAdvance) {

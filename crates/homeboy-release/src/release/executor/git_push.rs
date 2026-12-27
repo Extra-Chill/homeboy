@@ -18,7 +18,6 @@ pub(crate) fn run_git_push(
     component_id: &str,
     target_branch: Option<&str>,
     tag: Option<&str>,
-    supplied_artifacts: bool,
     prepare_retry: impl FnOnce() -> Result<()>,
 ) -> Result<ReleaseStepResult> {
     let path = &component.local_path;
@@ -37,12 +36,6 @@ pub(crate) fn run_git_push(
             };
             let head = git::get_head_commit(path)?;
             if !git::is_ancestor(path, &remote, &head)? {
-                if supplied_artifacts {
-                    return Err(Error::invalid_argument(
-                        "from-artifacts",
-                        format!("Remote {branch} advanced; supplied artifacts cannot be rebuilt"),
-                    ));
-                }
                 homeboy_core::log_status!(
                     "release",
                     "Rebasing release commit onto advanced remote {} ({})...",
@@ -263,15 +256,8 @@ mod tests {
             ..Component::default()
         };
 
-        let result = run_git_push(
-            &component,
-            "fixture",
-            None,
-            Some("v1.0.0"),
-            false,
-            || Ok(()),
-        )
-        .expect("push step should return result");
+        let result = run_git_push(&component, "fixture", None, Some("v1.0.0"), || Ok(()))
+            .expect("push step should return result");
 
         assert_eq!(result.status, ReleaseStepStatus::Success);
         git(remote.path(), &["show-ref", "--verify", "refs/heads/main"]);
@@ -312,14 +298,9 @@ mod tests {
             ..Component::default()
         };
 
-        let result = run_git_push(
-            &component,
-            "fixture",
-            Some("main"),
-            Some("v1.0.0"),
-            false,
-            || Ok(()),
-        )
+        let result = run_git_push(&component, "fixture", Some("main"), Some("v1.0.0"), || {
+            Ok(())
+        })
         .expect("push step should return result");
 
         assert_eq!(result.status, ReleaseStepStatus::Success);
@@ -495,14 +476,9 @@ mod tests {
             ..Component::default()
         };
 
-        let result = run_git_push(
-            &component,
-            "fixture",
-            Some("main"),
-            Some("v1.0.0"),
-            false,
-            || Ok(()),
-        )
+        let result = run_git_push(&component, "fixture", Some("main"), Some("v1.0.0"), || {
+            Ok(())
+        })
         .expect("push step should return result");
 
         assert_eq!(
@@ -596,7 +572,7 @@ mod tests {
             ..Component::default()
         };
 
-        let result = run_git_push(&component, "fixture", None, Some("v1.0.0"), false, || {
+        let result = run_git_push(&component, "fixture", None, Some("v1.0.0"), || {
             git(local.path(), &["tag", "-d", "v1.0.0"]);
             git(
                 local.path(),
@@ -756,7 +732,7 @@ mod tests {
             changelog_target: Some("CHANGELOG.md".to_string()),
             ..Component::default()
         };
-        let result = run_git_push(&component, "fixture", None, Some("v1.0.0"), false, || {
+        let result = run_git_push(&component, "fixture", None, Some("v1.0.0"), || {
             git(local.path(), &["tag", "-d", "v1.0.0"]);
             git(
                 local.path(),
@@ -860,7 +836,7 @@ mod tests {
             local_path: local.path().to_string_lossy().to_string(),
             ..Component::default()
         };
-        let result = run_git_push(&component, "fixture", None, Some("v1.0.0"), false, || {
+        let result = run_git_push(&component, "fixture", None, Some("v1.0.0"), || {
             git(other.path(), &["push", "origin", "main"]);
             git(local.path(), &["tag", "-d", "v1.0.0"]);
             git(
