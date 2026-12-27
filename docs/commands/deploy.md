@@ -409,7 +409,10 @@ roll back earlier ones, and an in-flight request can still straddle two flips.
 An extension can declare a read-only `direct_install_probe_command`. Homeboy
 runs it on the target before choosing the install route or grouping release
 batches. Exit 0 selects a direct directory install, without the release layout
-or `after_switch_command`. Any other exit preserves the declared policy.
+or `after_switch_command`. Any other exit preserves the selected policy.
+An extension can restrict a layout with `release_layout.requires_component_setting`:
+only JSON `true` in the component's settings for that extension selects it.
+That explicit opt-in takes precedence over the direct-install probe.
 
 An extension `precondition_command` decides whether the selected layout is safe
 on the target. When the precondition fails, or the layout cannot be used, the
