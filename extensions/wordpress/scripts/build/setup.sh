@@ -233,14 +233,21 @@ NODE
             rm -f "${result_file}"
             return 1
         fi
-        identity_tmp="${identity_file}.tmp"
-        jq -n \
+        if ! identity_tmp="$(mktemp "${identity_file}.tmp.XXXXXX")"; then
+            rm -f "${result_file}"
+            return 1
+        fi
+        # Rename directly so a directory at the target is an error, not an mv destination.
+        if ! jq -n \
             --arg schema "homeboy-wordpress/wp-codebox-managed-release/v1" \
             --arg authority_sha256 "${authority_digest}" \
             --arg version "$(jq -r '.observed.version' "${result_file}")" \
             --arg dist_sha256 "$(jq -r '.observed.dist_sha256' "${result_file}")" \
-            '{schema:$schema,authority_sha256:$authority_sha256,version:$version,dist_sha256:$dist_sha256}' > "${identity_tmp}"
-        mv "${identity_tmp}" "${identity_file}"
+            '{schema:$schema,authority_sha256:$authority_sha256,version:$version,dist_sha256:$dist_sha256}' > "${identity_tmp}" \
+            || ! node -e 'require("node:fs").renameSync(process.argv[1], process.argv[2])' -- "${identity_tmp}" "${identity_file}"; then
+            rm -f "${identity_tmp}" "${result_file}"
+            return 1
+        fi
         rm -f "${result_file}"
     }
 

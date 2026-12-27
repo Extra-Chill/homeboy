@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -63,9 +64,19 @@ if (machineFile) {
 	}
 	if (Object.keys(machineOverrides).length > 0) {
 		fs.mkdirSync(path.dirname(machineFile), { recursive: true });
-		const tmpFile = `${machineFile}.tmp`;
-		fs.writeFileSync(tmpFile, `${JSON.stringify(machineOverrides, null, 2)}\n`);
-		fs.renameSync(tmpFile, machineFile);
+		const tmpFile = `${machineFile}.tmp.${randomUUID()}`;
+		const fd = fs.openSync(tmpFile, 'wx');
+		try {
+			try {
+				fs.writeFileSync(fd, `${JSON.stringify(machineOverrides, null, 2)}\n`);
+			} finally {
+				fs.closeSync(fd);
+			}
+			fs.renameSync(tmpFile, machineFile);
+		} catch (error) {
+			fs.rmSync(tmpFile, { force: true });
+			throw error;
+		}
 	}
 	process.exit(0);
 }
