@@ -5370,8 +5370,8 @@ fn cancellation_wins_the_retry_pre_execution_failure_race() {
             &AgentTaskLifecycleStore::from_environment().expect("lifecycle store"),
             run_id,
             &plan,
-            "local_retry_supervisor",
-            &Error::internal_unexpected("supervisor exited before execution"),
+            "retry_preparation",
+            &Error::internal_unexpected("retry preparation failed before execution"),
         )
         .expect("terminal arbitration preserves cancellation");
 
@@ -5510,11 +5510,9 @@ fn dead_retry_launcher_persists_terminal_failure_under_strict_config_locking() {
                 &store,
                 run_id,
                 &plan,
-                "local_retry_supervisor",
-                &Error::internal_unexpected(
-                    "local Cook retry launcher exited before provider execution",
-                )
-                .with_retryable(true),
+                "retry_preparation",
+                &Error::internal_unexpected("local Cook retry preparation failed")
+                    .with_retryable(true),
             )
             .expect("strict lock must not re-enter during terminal persistence");
 

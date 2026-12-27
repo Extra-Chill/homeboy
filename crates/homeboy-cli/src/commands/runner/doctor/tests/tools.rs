@@ -181,6 +181,7 @@ fn required_homeboy_tools_capture_versions() {
 
 #[test]
 fn local_doctor_honors_required_tool_errors() {
+    let _home = crate::test_support::HomeGuard::new();
     let (report, exit_code) = run_with_options(
         "local",
         RunnerDoctorOptions {

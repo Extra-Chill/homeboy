@@ -393,7 +393,6 @@ pub(crate) fn lab_offload_status(
     checks: &[RunnerCheck],
     eligible_provider_ids: &[String],
 ) -> (RunnerDoctorStatus, types::RunnerDoctorProviderReadiness) {
-    let mut live_auth_ready = BTreeSet::new();
     let mut blocked = BTreeSet::new();
     let mut has_runner_error = false;
     let mut has_warning = false;
@@ -403,15 +402,6 @@ pub(crate) fn lab_offload_status(
             has_warning = true;
         }
         if check.status != RunnerDoctorStatus::Error {
-            if check.status == RunnerDoctorStatus::Ok
-                && check.details.get("readiness_scope").map(String::as_str) == Some("live_auth")
-                && check
-                    .details
-                    .get("provider_id")
-                    .is_some_and(|provider_id| eligible_provider_ids.contains(provider_id))
-            {
-                live_auth_ready.insert(check.details["provider_id"].clone());
-            }
             continue;
         }
         let Some(provider_id) = check.details.get("provider_id") else {
@@ -427,13 +417,6 @@ pub(crate) fn lab_offload_status(
         blocked.extend(eligible_provider_ids.iter().cloned());
     }
 
-    // A failed substrate or auth observation always dominates a successful
-    // probe, including when independently bounded probes complete out of order.
-    let ready_for = eligible_provider_ids
-        .iter()
-        .filter(|id| live_auth_ready.contains(*id) && !blocked.contains(*id))
-        .cloned()
-        .collect::<Vec<_>>();
     let blocked_for = eligible_provider_ids
         .iter()
         .filter(|id| blocked.contains(*id))
@@ -441,14 +424,14 @@ pub(crate) fn lab_offload_status(
         .collect::<Vec<_>>();
     let unverified_for = eligible_provider_ids
         .iter()
-        .filter(|id| !live_auth_ready.contains(*id) && !blocked.contains(*id))
+        .filter(|id| !blocked.contains(*id))
         .cloned()
         .collect::<Vec<_>>();
     let unverified_remediation = (!unverified_for.is_empty()).then(|| {
         "Provider authentication is unverified because runner doctor cannot select a model. Run the selected task's normal preflight; doctor never changes credentials.".to_string()
     });
 
-    let status = if has_runner_error || (!blocked_for.is_empty() && ready_for.is_empty()) {
+    let status = if has_runner_error || !blocked_for.is_empty() {
         RunnerDoctorStatus::Error
     } else if has_warning || !unverified_for.is_empty() {
         RunnerDoctorStatus::Warning
@@ -458,7 +441,6 @@ pub(crate) fn lab_offload_status(
     (
         status,
         types::RunnerDoctorProviderReadiness {
-            ready_for,
             blocked_for,
             unverified_for,
             unverified_remediation,

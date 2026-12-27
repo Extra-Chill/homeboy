@@ -1234,7 +1234,7 @@ pub(super) fn cook_workspace_lookup_pending(plan: &AgentTaskPlan) -> bool {
         provision
             .and_then(|provision| provision.get("action"))
             .and_then(Value::as_str),
-        Some("lookup_pending" | "attestation_pending")
+        Some("lookup_pending")
     )
 }
 

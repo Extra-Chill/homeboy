@@ -1430,7 +1430,6 @@ fn provider_status(
 ) -> &'static str {
     if !dispatchability.ready {
         return match dispatchability.state {
-            "credentials_present" => "present",
             "credentials_unverified" => "unverified",
             "credentials_unusable" => "unusable",
             // Capacity exhaustion is not "unavailable" the way a missing

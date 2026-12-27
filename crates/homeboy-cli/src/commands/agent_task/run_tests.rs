@@ -548,8 +548,7 @@ fn preview_worktree_capacity_admits_at_reserve_and_leaves_other_placement_unbloc
 
     for workspace in [
         serde_json::json!({"action": "planned_reuse", "kind": "preview_local"}),
-        serde_json::json!({"action": "materialization_required", "kind": "runner"}),
-        serde_json::json!({"action": "planned_create", "kind": "runner"}),
+        serde_json::json!({"action": "planned_unshallow", "kind": "native"}),
     ] {
         let mut lab = serde_json::json!({ "placement": { "selected": "lab", "requested": "lab" }, "workspace": workspace });
         apply_preview_worktree_capacity(

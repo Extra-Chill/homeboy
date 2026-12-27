@@ -64,12 +64,7 @@ impl TimeoutArtifactDiscovery {
     }
 
     fn runtime_evidence_count(&self) -> usize {
-        self.artifacts
-            .iter()
-            .filter(|artifact| artifact.kind != "preflight_evidence")
-            .count()
-            + self.evidence_refs.len()
-            + usize::from(self.outcome.is_some())
+        self.artifacts.len() + self.evidence_refs.len() + usize::from(self.outcome.is_some())
     }
 
     fn record_directory_if_useful(&mut self, path: &Path, has_runtime_evidence: bool) {

@@ -316,12 +316,10 @@ pub(super) fn diagnostic_priority(item: &CollectedDiagnostic) -> (u8, u8, u8) {
         // The provider's own terminal error event, already normalized by the
         // provider adapter: the most specific execution-layer cause there is.
         1
-    } else if is_required_output_diagnostic(&class) {
+    } else if class == "pi.required_outputs_missing" {
         // Missing required outputs are retained as a consequence, but a typed
         // provider rejection explains why those outputs were never produced.
         2
-    } else if is_provider_contract_diagnostic(&class) {
-        3
     } else if text.contains("provider_malformed_json")
         || text.contains("malformed executor")
         || text.contains("outcome-normalization")
@@ -1069,17 +1067,8 @@ pub(super) fn is_policy_denial(class: &str, text: &str) -> bool {
         || text.contains("tool denied")
 }
 
-pub(super) fn is_required_output_diagnostic(class: &str) -> bool {
-    class.contains("required_output_missing") || class.contains("required_outputs_missing")
-}
-
 pub(super) fn is_provider_structured_error(class: &str) -> bool {
     class.contains("provider.structured_error")
-}
-
-pub(super) fn is_provider_contract_diagnostic(class: &str) -> bool {
-    class.contains("provider_outcome_contract_violation")
-        || class.contains("outcome_contract_violation")
 }
 
 /// Preserve only the stable, actionable denial fields. Provider diagnostic data

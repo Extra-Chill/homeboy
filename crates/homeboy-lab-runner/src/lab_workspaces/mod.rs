@@ -218,13 +218,7 @@ pub(crate) fn sync_lab_workspace_roots_controlled(
         requests.push((
             RunnerWorkspaceSyncOptions {
                 path: local_path.display().to_string(),
-                // A runtime root is shipped as exactly that directory, even
-                // when it lives inside a larger Git checkout.
-                mode: if extra.role == "agent_task_plan_runtime" {
-                    RunnerWorkspaceSyncMode::Snapshot
-                } else {
-                    extra_workspace_sync_mode(&local_path)
-                },
+                mode: extra_workspace_sync_mode(&local_path),
                 controller_routed_git: false,
                 changed_since_base: None,
                 git_fetch_refs: extra.git_fetch_refs.clone(),

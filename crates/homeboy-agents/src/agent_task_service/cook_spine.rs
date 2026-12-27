@@ -175,7 +175,7 @@ fn resolve_cook_admission(
         && requested_record
             .as_ref()
             .is_some_and(|record| transport_admission_reset_available(Some(record)));
-    let mut options = if existing_recipe {
+    let options = if existing_recipe {
         let adoption = adopted_model.is_some() || replay_keeps_recorded_transport;
         let mut reconstructed =
             if recipe.preacceptance_fallback.is_some() || (local_placement_override && !adoption) {
@@ -207,20 +207,6 @@ fn resolve_cook_admission(
                 )?;
                 rebind_baseline_continuation_workspace(&mut reconstructed, &continuation_plan)?;
                 reconstructed.identity.initial_plan = continuation_plan;
-                // Recipe-first correction can survive an interruption before
-                // the derived controller plan is rewritten.
-                if attempt.plan.metadata["cook_base_resolution"]["source"] == "remote_head"
-                    && reconstructed.identity.initial_plan.metadata["cook_base_resolution"]
-                        ["source"]
-                        == "compatibility_fallback"
-                {
-                    reconstructed.identity.initial_plan.metadata["cook_base_resolution"] =
-                        attempt.plan.metadata["cook_base_resolution"].clone();
-                    lifecycle_store.write_controller_plan(
-                        &attempt.run_id,
-                        &reconstructed.identity.initial_plan,
-                    )?;
-                }
             }
         }
         reconstructed
@@ -231,9 +217,6 @@ fn resolve_cook_admission(
         options.gates = super::cook_recipe::admitted_gate_policy(&options)?;
         options
     };
-    if existing_recipe {
-        recover_compatibility_cook_base(store, lifecycle_store, &mut options)?;
-    }
     // Recipe persistence and lifecycle materialization are a recoverable saga.
     // Complete it before any capacity, workspace, or provider-facing work so a
     // controller interruption leaves a status-addressable, resumable attempt.
