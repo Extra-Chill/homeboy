@@ -1005,7 +1005,8 @@ fn durable_run_id_for_cook(cook_id: &str, supervisor_job_id: Option<&str>) -> Op
             record
                 .execution_supervisor()
                 .is_some_and(|supervisor| supervisor.job_id() == job_id)
-                || handoff.is_some_and(|handoff| handoff.was_supervised_by(job_id))
+                || handoff
+                    .is_some_and(|handoff| handoff.supervisor_job_id.as_deref() == Some(job_id))
         })
         .then_some(run_id)
 }
@@ -1616,9 +1617,9 @@ mod tests {
     fn step_binding_survives_handoff_materialization() {
         use agent_task_lifecycle::{
             claim_detached_cook_handoff_parent_in_store,
-            fail_detached_cook_handoff_parent_in_store,
             record_claimed_detached_cook_handoff_supervision_in_store,
-            record_cook_attempt_in_store, submit_plan,
+            record_cook_attempt_in_store, submit_plan, AgentTaskTransition, DetachedAdmission,
+            DetachedFailureBoundary,
         };
 
         crate::test_support::with_isolated_home(|_| {
@@ -1648,18 +1649,52 @@ mod tests {
                     owner,
                 )
                 .expect("bind handoff");
-                match phase {
-                    "failed" => {
-                        fail_detached_cook_handoff_parent_in_store(&store, cook_id, "step failed")
-                            .expect("fail supervised handoff");
-                    }
-                    "materialized" => {
-                        let attempt_id = format!("{cook_id}-attempt-1");
-                        submit_plan(&plan, Some(&attempt_id)).expect("persist attempt");
-                        record_cook_attempt_in_store(&store, cook_id, 1, &attempt_id)
-                            .expect("materialize handoff");
-                    }
-                    _ => {}
+                let attempt_id = format!("{cook_id}-attempt-1");
+                if phase != "supervising" {
+                    // Use a different execution supervisor in the failed row so only
+                    // the handoff identifies the attempt as belonging to the launcher.
+                    let _supervisor = (phase == "failed").then(|| {
+                        homeboy::core::test_support::EnvVarGuard::set(
+                            LOCAL_COOK_SUPERVISOR_JOB_ID_ENV,
+                            "execution-step",
+                        )
+                    });
+                    submit_plan(&plan, Some(&attempt_id)).expect("persist attempt");
+                    record_cook_attempt_in_store(&store, cook_id, 1, &attempt_id)
+                        .expect("materialize handoff");
+                }
+                if phase == "failed" {
+                    // Model a missing Cook alias after publication, the step-exit
+                    // failure path that preserves the published attempt on the handoff.
+                    let observation = store.open_observation_initialized().unwrap();
+                    let mut projection = observation
+                        .control_plane_resource_projection_exact("agent_task_run", &attempt_id)
+                        .unwrap()
+                        .unwrap();
+                    projection.aliases.retain(|alias| alias != cook_id);
+                    observation
+                        .upsert_control_plane_resource_projection(&projection)
+                        .unwrap();
+                    let parent = store.read_record_bounded(cook_id).unwrap();
+                    let mut handoff = parent.detached_handoff().unwrap().clone();
+                    handoff.admission = DetachedAdmission::Failed {
+                        reason: "missing Cook index".into(),
+                        boundary: DetachedFailureBoundary::MissingCookIndex,
+                    };
+                    store
+                        .transition(
+                            cook_id,
+                            parent.revision,
+                            AgentTaskTransition::EndDetachedHandoff {
+                                handoff,
+                                failure: None,
+                            },
+                        )
+                        .expect("fail redirected handoff");
+                    assert_eq!(
+                        durable_run_id_for_cook(cook_id, Some(job)),
+                        Some(attempt_id)
+                    );
                 }
                 let parent = store.read_record_bounded(cook_id).expect("read handoff");
                 let handoff = parent.detached_handoff().expect("handoff metadata");
