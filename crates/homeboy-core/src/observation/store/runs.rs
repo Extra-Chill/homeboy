@@ -2864,7 +2864,14 @@ mod tests {
                 ]
                 .map(|(states, live)| {
                     assert!(statement
-                        .query(params![states, live, live, 1000])
+                        .query(params![
+                            states,
+                            live,
+                            live,
+                            1000,
+                            None::<&str>,
+                            None::<&str>
+                        ])
                         .unwrap()
                         .next()
                         .unwrap()

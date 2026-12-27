@@ -1144,12 +1144,7 @@ impl AgentTaskLifecycleStore {
         after: Option<ObservationRunCursor>,
         limit: usize,
     ) -> Result<RecordKeysetPage> {
-        record_keyset_page_from_observations(
-            &self.open_observation_readonly()?,
-            after,
-            limit,
-            false,
-        )
+        self.read_filtered_record_keyset_page(after, limit, false)
     }
 
     pub(crate) fn read_filtered_record_keyset_page(
@@ -1158,20 +1153,12 @@ impl AgentTaskLifecycleStore {
         limit: usize,
         active: bool,
     ) -> Result<RecordKeysetPage> {
-        let store = self.open_observation_readonly()?;
-        let page = agent_task_record_page(&store, after, limit, active)?;
-        let physical_count = page.runs.len();
-        let records = page
-            .runs
-            .iter()
-            .filter_map(|run| {
-                let cursor = ObservationRunCursor::from_run(run);
-                snapshot_from_run(run)
-                    .ok()
-                    .map(|record| AgentTaskRecordPageRecord { record, cursor })
-            })
-            .collect();
-        Ok((records, physical_count, page.truncated, page.next_cursor))
+        record_keyset_page_from_observations(
+            &self.open_observation_readonly()?,
+            after,
+            limit,
+            active,
+        )
     }
 
     pub(crate) fn read_mission_record_page(
@@ -1584,7 +1571,7 @@ impl AgentTaskLifecycleStore {
                     None,
                 )
             })?;
-        Ok((snapshot_from_run(&run)?, fence))
+        Ok((stored_snapshot(&store, run)?, fence))
     }
 
     /// Decode a row of this store that a caller already holds.
@@ -3329,27 +3316,20 @@ pub(crate) fn record_keyset_page_from_observations(
     limit: usize,
     active: bool,
 ) -> Result<RecordKeysetPage> {
-    let page = agent_task_record_page(store, after, limit, active)?;
+    let limit = limit.clamp(1, 101);
+    let page = if active {
+        store.list_active_agent_task_candidates_page(after.as_ref(), limit)?
+    } else {
+        store.list_runs_page(RunListFilter {
+            kind: Some("agent-task".to_string()),
+            limit: Some(i64::try_from(limit).expect("bounded page limit")),
+            after,
+            ..Default::default()
+        })?
+    };
     let physical_count = page.runs.len();
     let records = page_records(store, page.runs)?;
     Ok((records, physical_count, page.truncated, page.next_cursor))
-}
-
-fn agent_task_record_page(
-    store: &ObservationStore,
-    after: Option<ObservationRunCursor>,
-    limit: usize,
-    active: bool,
-) -> Result<homeboy_core::observation::RunPage> {
-    if active {
-        return store.list_active_agent_task_candidates_page(after.as_ref(), limit.clamp(1, 101));
-    }
-    store.list_runs_page(RunListFilter {
-        kind: Some("agent-task".to_string()),
-        limit: Some(i64::try_from(limit.clamp(1, 101)).expect("bounded page limit")),
-        after,
-        ..Default::default()
-    })
 }
 
 /// Preserve readable rows and their exact observation ordering keys.

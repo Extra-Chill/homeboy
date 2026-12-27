@@ -177,7 +177,11 @@ fn cook_row(
     {
         return None;
     }
-    let (current, fence) = store.read_cook_status_record(&cook_id).ok()?;
+    // A Cook whose current attempt cannot be read stays listed by the record
+    // this page holds.
+    let (current, fence) = store
+        .read_cook_status_record(&cook_id)
+        .unwrap_or_else(|_| (owner.clone(), None));
     let mut summary =
         crate::orchestration::project_run_summary(&current, None, fence.as_ref()).ok()?;
     if options.active && summary.state.is_terminal() {
