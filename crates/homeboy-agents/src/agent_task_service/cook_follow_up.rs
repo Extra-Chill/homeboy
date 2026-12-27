@@ -755,8 +755,8 @@ pub(super) fn dispatch_bound_cook_follow_up(
     let mut follow_up_plan = bound.plan;
     if attempt_needs_execution_with_store(lifecycle_store, &next_run_id) {
         // A gate-guided retry repairs the previous candidate, so its baseline
-        // is that candidate checked out on the Cook base, never the bare base
-        // (#18916). Fresh retries keep the #16292 reset.
+        // is that candidate checked out on its recorded base, not a clean
+        // checkout of the Cook's launch base (#18916).
         let gate_guided_workspace = promotion
             .provenance
             .get("worktree_path")

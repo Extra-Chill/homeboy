@@ -13,8 +13,8 @@
 //! Gate-guided retries are the exception (#18916). A gate-fix attempt is told
 //! to repair the previous candidate's deterministic gate failure, so its
 //! workspace starts from that candidate: [`checkout_candidate_on_base`] checks
-//! the candidate's tree out on top of the Cook base, keeping the attempt's
-//! candidate measured against the Cook base.
+//! the candidate's tree out on top of its recorded base, which can differ
+//! from the Cook's launch base when the attempt ran from a moved PR head.
 
 use homeboy_core::git::run_git_trimmed;
 use homeboy_core::git::run_git_trimmed_with_env;
@@ -199,9 +199,9 @@ pub(crate) fn resolve_candidate_tree(workspace: &Path, candidate_sha: &str) -> O
 /// against the Cook base. Commits on `own_remote_ref`, the branch the Cook
 /// continues, are its own change, not upstream (#20678). Upstream the candidate
 /// merged itself (#17346) is recorded as the workspace's pending merge, so its
-/// content is not taken for the candidate's change. A workspace whose tree
-/// already is the candidate's (the candidate committed on the base, or applied
-/// uncommitted) is left alone and `false` is returned. Anything else in the workspace is snapshotted to
+/// content is not taken for the candidate's change. A workspace already on
+/// the base with the intended tree keeps its index and returns `false`.
+/// Anything else in the workspace is snapshotted to
 /// `refs/homeboy/attempt-reset/<label>` first.
 pub(crate) fn checkout_candidate_on_base(
     workspace: &Path,
@@ -261,11 +261,11 @@ pub(crate) fn checkout_candidate_on_base(
         }
         homeboy_core::git::record_pending_merge(workspace, &merged)
     };
-    if workspace_tree(workspace)? == target_tree {
-        keep_merges("HEAD")?;
+    let head = run_git_trimmed(workspace, &["rev-parse", "HEAD"])?;
+    if head == base_sha && workspace_tree(workspace)? == target_tree {
+        keep_merges(&base_sha)?;
         return Ok(false);
     }
-    let (head, _) = head_and_dirty_paths(workspace)?;
     snapshot_workspace(workspace, &head, label, "gate-guided")?;
     run_git_trimmed(workspace, &["reset", "--hard", &base_sha])?;
     run_git_trimmed(workspace, &["clean", "-fd"])?;
@@ -392,16 +392,24 @@ pub(super) fn record_moved_destination(
 pub(super) fn pin_delivery_repair_base(
     plan: &mut super::AgentTaskPlan,
     recipe: &super::AgentTaskCookRecipe,
+    store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    run_id: &str,
     blocker: &super::CookDeliveryBlocker,
 ) -> Result<()> {
     let (base, branch) = if let Some(verdict) = &blocker.target_move {
         (Some(verdict.tip.clone()), verdict.branch.as_str())
     } else {
         blocker.require_target_tip(&recipe.cook_id)?;
-        (
-            recorded_cook_base(recipe),
-            recipe.finalization["base"].as_str().unwrap_or("HEAD"),
-        )
+        // A replay conflict retains the candidate on the conflicting upstream
+        // commit. Its diagnostic records the base the replay actually targeted.
+        let outcome = super::cook_promotion::selected_outcome_for_attempt_in_store(store, run_id)?;
+        let base = outcome
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.class == "agent_task.candidate_replay_conflict")
+            .and_then(|diagnostic| diagnostic.data["base"].as_str())
+            .map(str::to_owned);
+        (base, recipe.finalization["base"].as_str().unwrap_or("HEAD"))
     };
     let base = base.filter(|base| !base.is_empty()).ok_or_else(|| {
         Error::invalid_argument("attempt_workspace", "delivery repair has no recorded base")
@@ -536,8 +544,8 @@ pub(super) fn align_delivery_repair_destination(
     Ok(())
 }
 
-/// The recorded Cook base: the destination's starting HEAD the Cook diffs
-/// against, else the first attempt's pinned workspace base.
+/// The Cook's launch base, not necessarily the base used by a harvested
+/// candidate (for example, when the scheduler fetched a rewritten PR head).
 pub(crate) fn recorded_cook_base(recipe: &super::AgentTaskCookRecipe) -> Option<String> {
     recipe
         .finalization
@@ -554,20 +562,28 @@ pub(crate) fn recorded_cook_base(recipe: &super::AgentTaskCookRecipe) -> Option<
         .map(|base| base.trim().to_string())
 }
 
-/// The base a Cook's generated `__HOMEBOY_COOK_BASE_SHA__` gates diff
-/// against when re-run by hand: the recorded Cook base, else the base the Cook
-/// resolved at admission (#18388).
-pub fn gate_cook_base(recipe: &super::AgentTaskCookRecipe) -> Option<String> {
-    recorded_cook_base(recipe).or_else(|| {
-        recipe
-            .attempts
-            .first()
-            .and_then(|attempt| attempt.plan.metadata.pointer("/cook_base_resolution/sha"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|base| !base.is_empty())
-            .map(str::to_string)
-    })
+/// The base for a manually re-run gate: the latest substantive candidate's
+/// base, or the Cook's admission base before there is a candidate (#18388).
+pub fn gate_cook_base(
+    store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    recipe: &super::AgentTaskCookRecipe,
+) -> Option<String> {
+    store
+        .read_cook_index(&recipe.cook_id)
+        .ok()
+        .and_then(|index| index.latest_substantive_candidate)
+        .map(|entry| entry.candidate.base_sha)
+        .or_else(|| recorded_cook_base(recipe))
+        .or_else(|| {
+            recipe
+                .attempts
+                .first()
+                .and_then(|attempt| attempt.plan.metadata.pointer("/cook_base_resolution/sha"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|base| !base.is_empty())
+                .map(str::to_string)
+        })
 }
 
 /// The target branch a Cook's candidate is delivered onto (`--base`).
@@ -717,18 +733,23 @@ fn owned_attempt_workspace(recipe: &super::AgentTaskCookRecipe) -> Option<PathBu
 }
 
 /// Before a recovery step reserves a fresh provider attempt for `cook_id`,
-/// reset its owned destination to the Cook base (snapshotting first) and
-/// assert the attempt starts clean. Cooks without an owned local destination
-/// or a recorded base are left to the attempt's own workspace admission.
+/// reset its owned destination to the source attempt's base (snapshotting
+/// first). Before a candidate was harvested, use the Cook's launch base.
 pub(crate) fn prepare_fresh_attempt_workspace_for_cook(
     recipe: &super::AgentTaskCookRecipe,
-    run_id: &str,
+    source: &agent_task_lifecycle::AgentTaskRunRecord,
 ) -> Result<()> {
-    let (Some(workspace), Some(base)) =
-        (owned_attempt_workspace(recipe), recorded_cook_base(recipe))
+    let Some(workspace) = owned_attempt_workspace(recipe) else {
+        return Ok(());
+    };
+    let Some(base) = source
+        .candidate()
+        .map(|candidate| candidate.base_sha.clone())
+        .or_else(|| recorded_cook_base(recipe))
     else {
         return Ok(());
     };
+    let run_id = &source.run_id;
     crate::agent_task_promotion::destination::check(&workspace, Some(&recipe.cook_id))?;
     let label = run_id.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "-");
     reset_attempt_workspace_to_base(&workspace, &base, &label)?;
@@ -751,8 +772,8 @@ pub(crate) fn gate_guided_candidate(
 }
 
 /// Before a gate-guided attempt's baseline is materialized from `workspace`,
-/// make that workspace contain the previous candidate checked out on the Cook
-/// base (#18916). Requests that are not gate-guided, and workspaces that do
+/// make that workspace contain the previous candidate on its recorded base
+/// (#18916). Requests that are not gate-guided, and workspaces that do
 /// not hold the candidate commit, are left untouched.
 pub(crate) fn prepare_gate_guided_attempt_workspace(
     recipe: &super::AgentTaskCookRecipe,
@@ -767,11 +788,10 @@ pub(crate) fn prepare_gate_guided_attempt_workspace(
     {
         return Ok(false);
     }
-    let base = recorded_cook_base(recipe)
-        .or_else(|| Some(candidate.base_sha.trim().to_string()).filter(|b| !b.is_empty()));
-    let Some(base) = base else {
+    let base = candidate.base_sha.trim();
+    if base.is_empty() {
         return Ok(false);
-    };
+    }
     let label = format!(
         "{}-gate-guided",
         run_id.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "-")
@@ -782,7 +802,7 @@ pub(crate) fn prepare_gate_guided_attempt_workspace(
     )?;
     checkout_candidate_on_base(
         workspace,
-        &base,
+        base,
         &candidate.candidate_sha,
         own_remote_ref.as_deref(),
         &label,
@@ -1062,6 +1082,48 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn gate_guided_attempt_keeps_the_base_its_candidate_records() {
+        let (dir, git, launch_base) = pr_repo_with_release_on_main();
+        git(&["rebase", "main"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        assert_ne!(base, launch_base);
+        std::fs::write(dir.path().join("feature.rs"), "fn repaired() {}\n").unwrap();
+        git(&["commit", "-am", "candidate"]);
+        let candidate = git(&["rev-parse", "HEAD"]);
+        let tree = git(&["rev-parse", "HEAD^{tree}"]);
+        git(&["reset", "--hard", &base]);
+        let recipe = serde_json::from_value(serde_json::json!({
+            "schema": "homeboy/agent-task-cook-recipe/v1",
+            "cook_id": "cook-1",
+            "attempts": [],
+            "promotion_transport": null,
+            "gate_policy": null,
+            "retry_budget": null,
+            "finalization": { "task_base_sha": launch_base },
+            "source_refs": [],
+            "runtime_generation": "test",
+            "sensitive_mappings": [],
+            "harvest_context": {},
+        }))
+        .unwrap();
+        let request = serde_json::from_value(serde_json::json!({
+            "task_id": "cook-1",
+            "executor": { "backend": "test" },
+            "instructions": "fix the gates",
+            "inputs": { "cook_loop": { "gate_guided_candidate": {
+                "base_sha": base, "candidate_sha": candidate, "tree_sha": tree,
+            }}},
+        }))
+        .unwrap();
+
+        assert!(
+            prepare_gate_guided_attempt_workspace(&recipe, &request, dir.path(), "run-2").unwrap()
+        );
+        assert_eq!(git(&["rev-parse", "HEAD"]), base);
+        assert_eq!(workspace_tree(dir.path()).unwrap(), tree);
     }
 
     #[test]
