@@ -6,12 +6,13 @@ For directly declared `cargo test`, Vitest, and Jest suite commands, Cook
 measures the pinned base before dispatch when it has a controller checkout.
 It reuses measurements for the same repository, commit, command, and gate
 environment. A partially failing base is comparable only when the report
-names all its failures. A compile or setup failure, missing identities, or an
-all-red suite stops admission as `baseline_red` with the reason and the failing
-tests, or the stored gate output when no test can be named. If the filter
-matched no tests, the reason says so and names the command. If storage runs out
-during the measurement, Cook stops as `blocked_environment` instead and records
-nothing about the base.
+names all its failures. A compile failure, missing identities, or an all-red
+suite stops admission as `baseline_red` with the reason and the failing tests,
+or the stored gate output when no test can be named. If the filter matched no
+tests, the reason says so and names the command. Dependency setup failures,
+unavailable gates, and storage exhaustion stop Cook as `blocked_environment`
+with a recorded diagnostic instead. No base measurement is cached for that
+failure, so recovery measures the base again.
 
 On the candidate, shared failures are recorded as `pre_existing`. A new
 failure gets one bounded rerun; if it clears, Cook records it as `flaky`.

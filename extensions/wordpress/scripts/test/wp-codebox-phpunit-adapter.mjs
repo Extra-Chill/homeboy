@@ -719,6 +719,9 @@ function prepareSandboxRunner() {
   if (result.error) {
     throw result.error;
   }
+  if (result.status === 2) {
+    process.exit(2); // Preserve the sandbox preparer's typed setup failure.
+  }
   if (result.status !== 0) {
     throw new Error('WP Codebox PHPUnit sandbox setup failed; see the diagnostics above.');
   }

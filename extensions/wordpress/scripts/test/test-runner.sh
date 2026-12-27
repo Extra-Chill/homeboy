@@ -456,7 +456,8 @@ homeboy_wordpress_standalone_dependency_environment() {
         # shellcheck source=/dev/null
         source "$helper" || return $?
     fi
-    homeboy_export_validation_dependency_paths "$PLUGIN_PATH" || return $?
+    # No backend can produce a suite verdict with an unresolved dependency.
+    homeboy_export_validation_dependency_paths "$PLUGIN_PATH" || exit $?
     [ -n "${HOMEBOY_WORDPRESS_DEPENDENCY_PATHS:-}" ] || return 0
 
     local dependency_path dependency_slug legacy_name
@@ -1642,6 +1643,7 @@ homeboy_wordpress_run_php_smoke_files() {
             WORDPRESS_CHANGED_SCOPE_HOST_PHP_FILES=$((WORDPRESS_CHANGED_SCOPE_HOST_PHP_FILES + 1))
         done <<< "$wordpress_smoke_files"
         HOMEBOY_WORDPRESS_HOST_SMOKE_FILES="$wordpress_smoke_files" bash "$SMOKE_RUNNER" "${PASSTHROUGH_ARGS[@]}" || status=$?
+        [ "$status" -ne 2 ] || exit 2
     fi
     return "$status"
 }
@@ -2024,6 +2026,7 @@ if [ -n "$FULL_SUITE_WORDPRESS_SMOKE_FILES" ]; then
     full_suite_wordpress_smoke_passed="${full_suite_wordpress_smoke_passed:-0}"
     full_suite_wordpress_smoke_failed="${full_suite_wordpress_smoke_failed:-0}"
     rm -f "$full_suite_wordpress_smoke_log"
+    [ "$full_suite_wordpress_smoke_status" -ne 2 ] || exit 2
 fi
 if [ -z "${HOMEBOY_CHANGED_TEST_FILES:-}" ] && [ -z "$TARGET_FILE" ]; then
     echo "FULL_SUITE_WORDPRESS_SMOKE_SUMMARY:candidates=$((FULL_SUITE_WORDPRESS_SMOKE_SELECTED + FULL_SUITE_WORDPRESS_SMOKE_EXCLUDED)) selected=${FULL_SUITE_WORDPRESS_SMOKE_SELECTED} routed=${FULL_SUITE_WORDPRESS_SMOKE_SELECTED} excluded=${FULL_SUITE_WORDPRESS_SMOKE_EXCLUDED}"

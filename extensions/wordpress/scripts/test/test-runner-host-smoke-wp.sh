@@ -86,7 +86,7 @@ homeboy_wordpress_smoke_recipe_inputs() {
     mounts_json=$(jq -nc --argjson mounts "$mounts_json" --arg source "$plugin_source" --arg target "/wordpress/wp-content/plugins/${PLUGIN_SLUG}" '$mounts + [{source: $source, target: $target, mode: "readonly"}]')
 
     if type homeboy_export_validation_dependency_paths >/dev/null 2>&1; then
-        homeboy_export_validation_dependency_paths "$PLUGIN_PATH" >/dev/null || return 1
+        homeboy_export_validation_dependency_paths "$PLUGIN_PATH" >/dev/null || return $?
     fi
     if [ -n "${HOMEBOY_WORDPRESS_DEPENDENCY_PATHS:-}" ]; then
         local dep_path dep_slug dep_source dep_target
@@ -349,7 +349,7 @@ WP_CODEBOX_COMMAND=("${HOMEBOY_WP_CODEBOX_COMMAND[@]}")
 WP_VERSION="$(homeboy_wp_codebox_wordpress_version)"
 DEPENDENCY_ARTIFACTS_DIR="$(mktemp -d "${TMPDIR:-/tmp}/homeboy-wp-smoke-dependencies.XXXXXX")"
 trap 'rm -rf "$DEPENDENCY_ARTIFACTS_DIR"' EXIT
-RECIPE_INPUTS="$(homeboy_wordpress_smoke_recipe_inputs)" || exit 1
+RECIPE_INPUTS="$(homeboy_wordpress_smoke_recipe_inputs)" || exit $?
 RECIPE_MOUNTS="$(jq -c '.mounts' <<< "$RECIPE_INPUTS")"
 RECIPE_DEPENDENCY_ROOTS="$(jq -c '.dependency_roots' <<< "$RECIPE_INPUTS")"
 RECIPE_ENVIRONMENT="$(jq -c '

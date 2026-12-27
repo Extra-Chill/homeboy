@@ -902,11 +902,21 @@ pub(crate) fn homeboy_gate_setup_failure(
             Some("infrastructure" | "baseline_invalid")
         ) || data.get("harness_error") == Some(&serde_json::Value::Bool(true))
         {
-            return Some(
-                text(data.pointer("/failure/summary"))
-                    .or_else(|| text(data.pointer("/phase/summary")))
-                    .unwrap_or_else(|| "Homeboy runner infrastructure failure".to_string()),
-            );
+            let summary = text(data.pointer("/failure/summary"))
+                .or_else(|| text(data.pointer("/phase/summary")))
+                .unwrap_or_else(|| "Homeboy runner infrastructure failure".to_string());
+            // The typed verdict classifies the failure. The runner's retained
+            // stderr can name the cause when the summary only names the phase.
+            let cause = data.pointer("/raw_output/stderr_tail").and_then(|tail| {
+                tail.as_str()?
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| explicit_environment_diagnostic(line))
+            });
+            return Some(match cause {
+                Some(cause) if !summary.contains(cause) => format!("{summary}: {cause}"),
+                _ => summary,
+            });
         }
         if result.get("success") != Some(&serde_json::Value::Bool(false)) {
             return None;

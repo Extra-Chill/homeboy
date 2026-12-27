@@ -795,6 +795,7 @@ pub(crate) fn pre_execution_failure_report(
             &pre_execution_next_action(&error, &cook_id),
         )
     };
+    let base_status = super::cook_test_baseline::stop_status(&error.details);
     let repair = environment_repair(&error);
     let stop_reason = match repair {
         Some(repair) => cook_stop_reason(
@@ -805,7 +806,9 @@ pub(crate) fn pre_execution_failure_report(
         None => stop_reason,
     };
     let mut report = stores.report(CookReportInput {
-        status: if repair.is_some() {
+        status: if let Some(status) = base_status {
+            status
+        } else if repair.is_some() {
             homeboy_core::cook_status::CookStatus::BlockedEnvironment
         } else if post_provider {
             homeboy_core::cook_status::CookStatus::Failed
@@ -827,7 +830,9 @@ pub(crate) fn pre_execution_failure_report(
     } else {
         failure.phase
     };
-    report.value.terminal_failure_classification = if repair.is_some() {
+    report.value.terminal_failure_classification = if base_status.is_some() {
+        error.details["classification"].as_str().map(str::to_owned)
+    } else if repair.is_some() {
         Some("environment".to_string())
     } else if admission_exhausted {
         Some(error.code.as_str().to_string())

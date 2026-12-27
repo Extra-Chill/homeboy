@@ -83,9 +83,33 @@ export_output=$(homeboy_export_validation_dependency_paths "$COMPONENT_DIR" 2>&1
 export_exit=$?
 set -e
 
-[ "$export_exit" -ne 0 ] || fail "export must propagate resolver failure (exit ${export_exit})"
+[ "$export_exit" -eq 2 ] || fail "export must report a setup failure (exit ${export_exit}): ${export_output}"
 [ -z "${HOMEBOY_WORDPRESS_DEPENDENCY_PATHS:-}" ] \
     || fail "export must not publish a partial dependency list: ${HOMEBOY_WORDPRESS_DEPENDENCY_PATHS}"
+
+# Drive the full test runner. The missing explicit path keeps resolution offline.
+mkdir -p "${COMPONENT_DIR}/tests"
+printf '%s\n' '<?php echo "SMOKE_RAN\n";' > "${COMPONENT_DIR}/tests/dependency-smoke.php"
+printf '%s\n' '<?php // Fixture PHPUnit selection.' > "${COMPONENT_DIR}/tests/FixtureTest.php"
+printf '%s\n' '<phpunit><testsuites><testsuite name="fixture"><directory>tests</directory></testsuite></testsuites></phpunit>' > "${COMPONENT_DIR}/phpunit.xml"
+printf '%s\n' '#!/usr/bin/env bash' 'echo PHPUNIT_RAN' > "${TMPDIR}/phpunit-backend.sh"
+chmod +x "${TMPDIR}/phpunit-backend.sh"
+settings=$(jq -nc --arg dependency "${TMPDIR}/missing-dependency" '{validation_dependencies: [{path: $dependency, plugin_slug: "does-not-exist-anywhere"}], standalone_php_test_paths: ["tests/dependency-smoke.php"]}')
+runner_exit=0
+runtime_helpers="${SCRIPT_DIR}/../../../crates/homeboy-core/src/extension/runtime"
+runner_output=$(HOMEBOY_RUNTIME_RUNNER_PRELUDE="${runtime_helpers}/runner-prelude.sh" \
+    HOMEBOY_RUNTIME_SETTINGS_HELPER="${runtime_helpers}/settings.sh" \
+    HOMEBOY_EXTENSION_PATH="${SCRIPT_DIR}/.." \
+    HOMEBOY_COMPONENT_ID=component HOMEBOY_COMPONENT_PATH="$COMPONENT_DIR" \
+    HOMEBOY_COMPONENT_SHAPE=plugin HOMEBOY_SETTINGS_JSON="$settings" \
+    HOMEBOY_RUNTIME_TEST_RUNNER_WP_CODEBOX="${TMPDIR}/phpunit-backend.sh" \
+    bash "${SCRIPT_DIR}/../scripts/test/test-runner.sh" 2>&1) || runner_exit=$?
+[ "$runner_exit" -eq 2 ] || fail "test runner must report a setup failure (exit ${runner_exit}): ${runner_output}"
+grep -Fq "Could not resolve WordPress validation dependency '${TMPDIR}/missing-dependency'" <<< "$runner_output" \
+    || fail "test runner should retain the resolver error: ${runner_output}"
+if grep -Eq 'SMOKE_RAN|PHPUNIT_RAN' <<< "$runner_output"; then
+    fail "test runner must not run either backend after dependency setup fails: ${runner_output}"
+fi
 
 # 3. With every declared dependency resolvable, the resolver succeeds and the
 #    strict path is not triggered.
