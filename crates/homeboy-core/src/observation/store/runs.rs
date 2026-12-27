@@ -130,14 +130,22 @@ fn agent_task_orchestration_candidates_query(indexed: bool) -> String {
     SELECT id, kind, component_id, started_at, finished_at, status, command, cwd,
            homeboy_version, git_sha, rig_id, metadata_json
     FROM (
-        SELECT * FROM runs
-        WHERE ?3 AND status = 'running' AND kind = 'agent-task'
+        SELECT * FROM (
+            SELECT * FROM runs
+            WHERE ?3 AND status = 'running' AND kind = 'agent-task'
+              AND (started_at, id) < (COALESCE(?5, char(1114111)), COALESCE(?6, ''))
+            ORDER BY started_at DESC, id DESC LIMIT ?4
+        )
         UNION
-        SELECT * FROM runs {index}
-        WHERE {predicate}
-          AND ({COOK_CONTINUATION_STATE_SQL} IN (SELECT value FROM json_each(?1))
-               OR (?2 AND {ACTIVE_PROMOTION_SQL})
-               OR {EXTERNAL_ORCHESTRATION_PAYLOAD_SQL})
+        SELECT * FROM (
+            SELECT * FROM runs {index}
+            WHERE {predicate}
+              AND (started_at, id) < (COALESCE(?5, char(1114111)), COALESCE(?6, ''))
+              AND ({COOK_CONTINUATION_STATE_SQL} IN (SELECT value FROM json_each(?1))
+                   OR (?2 AND {ACTIVE_PROMOTION_SQL})
+                   OR {EXTERNAL_ORCHESTRATION_PAYLOAD_SQL})
+            ORDER BY started_at DESC, id DESC LIMIT ?4
+        )
     )
     ORDER BY started_at DESC, id DESC
     LIMIT ?4
@@ -193,7 +201,11 @@ const GET_RUN_QUERY: &str = r#"
 /// One run by its resource alias (when present) or primary key.
 const GET_RUN_BY_ALIAS_QUERY: &str = r#"
     SELECT id, kind, component_id, started_at, finished_at, status, command, cwd,
-           homeboy_version, git_sha, rig_id, metadata_json
+           homeboy_version, git_sha, rig_id, metadata_json,
+           (SELECT json_extract(provenance_json, '$.cook_index.cancellation_fence')
+            FROM control_plane_resources
+            WHERE resource_type = ?2 AND resource_id = runs.id
+              AND json_extract(provenance_json, '$.cook_index.cook_id') = ?1)
     FROM runs
     WHERE id = COALESCE((SELECT resource_id FROM control_plane_resource_aliases
                          WHERE resource_type = ?2 AND alias = ?1), ?1)
@@ -1581,17 +1593,29 @@ impl ObservationStore {
             .map_err(|error| self.read_error("read agent-task submitted task URL", error))
     }
 
-    /// Follow a durable resource alias and read its run in one query.
-    pub fn get_run_by_alias(&self, id: &str, resource_type: &str) -> Result<Option<RunRecord>> {
+    /// Follow a durable resource alias and read its run and Cook-index fence in one query.
+    pub fn get_run_by_alias(
+        &self,
+        id: &str,
+        resource_type: &str,
+    ) -> Result<Option<(RunRecord, Option<serde_json::Value>)>> {
         validate_required("run_id", id)?;
         self.connection
-            .query_row(
-                GET_RUN_BY_ALIAS_QUERY,
-                [id, resource_type],
-                row_to_run_record,
-            )
+            .query_row(GET_RUN_BY_ALIAS_QUERY, [id, resource_type], |row| {
+                let fence: Option<String> = row.get(12)?;
+                Ok((row_to_run_record(row)?, fence))
+            })
             .optional()
-            .map_err(|error| self.read_error("read run by resource alias", error))
+            .map_err(|error| self.read_error("read run by resource alias", error))?
+            .map(|(run, fence)| {
+                let fence = fence
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()
+                    .map_err(|error| crate::Error::internal_json(error.to_string(), None))?;
+                Ok((run, fence))
+            })
+            .transpose()
     }
 
     /// Ids of the runs whose id starts with `prefix`, at most `limit`: the
@@ -1957,6 +1981,31 @@ impl ObservationStore {
         select: &AgentTaskOrchestrationCandidates<'_>,
         limit: usize,
     ) -> Result<Vec<RunRecord>> {
+        self.agent_task_orchestration_candidates(select, None, limit)
+    }
+
+    /// Keyset page over the same indexed work candidates used by the daemon.
+    pub fn list_active_agent_task_candidates_page(
+        &self,
+        after: Option<&RunCursor>,
+        limit: usize,
+    ) -> Result<RunPage> {
+        let limit = limit.clamp(1, MAX_RUN_PAGE_LIMIT as usize - 1);
+        let select = AgentTaskOrchestrationCandidates {
+            continuation_states: INDEXED_CONTINUATION_STATES,
+            active_promotion: true,
+            running: true,
+        };
+        let runs = self.agent_task_orchestration_candidates(&select, after, limit + 1)?;
+        Ok(run_page_from_probe(runs, limit as i64, 0))
+    }
+
+    fn agent_task_orchestration_candidates(
+        &self,
+        select: &AgentTaskOrchestrationCandidates<'_>,
+        after: Option<&RunCursor>,
+        limit: usize,
+    ) -> Result<Vec<RunRecord>> {
         let limit = i64::try_from(limit.clamp(1, MAX_RUN_PAGE_LIMIT as usize))
             .expect("bounded run query limit");
         let states = serde_json::to_string(select.continuation_states)
@@ -1981,7 +2030,14 @@ impl ObservationStore {
             .map_err(sqlite_error("prepare agent-task orchestration candidates"))?;
         let rows = statement
             .query_map(
-                params![states, select.active_promotion, select.running, limit],
+                params![
+                    states,
+                    select.active_promotion,
+                    select.running,
+                    limit,
+                    after.map(|cursor| &cursor.started_at),
+                    after.map(|cursor| &cursor.id),
+                ],
                 row_to_run_record,
             )
             .map_err(sqlite_error("query agent-task orchestration candidates"))?;
@@ -2808,7 +2864,14 @@ mod tests {
                 ]
                 .map(|(states, live)| {
                     assert!(statement
-                        .query(params![states, live, live, 1000])
+                        .query(params![
+                            states,
+                            live,
+                            live,
+                            1000,
+                            None::<&str>,
+                            None::<&str>
+                        ])
                         .unwrap()
                         .next()
                         .unwrap()

@@ -4405,6 +4405,7 @@ fn project_record_with_recovery_plan(
     // interruption; the reconcile action remains the mutating path.
     let record = &project_dead_candidate_adoption(record);
     let mut resource = project_summary_fields(record, plan, fence)?;
+    attach_provider_liveness(&mut resource, record, plan);
     // A replaced attempt's own failure is history; the Cook continues through
     // the successor its recipe names (#20238).
     if record.state().is_terminal() {
@@ -4452,10 +4453,9 @@ fn project_snapshot_with_recovery_plan(
 ) -> Result<(ControlPlaneRun, ProjectedCookRecoveryPlan), ControlPlaneError> {
     let fence = snapshot.cancellation_fence.as_ref();
     let (mut resource, recovery_plan) = if summary {
-        (
-            project_run_summary(&snapshot.record, snapshot.plan.as_ref(), fence)?,
-            None,
-        )
+        let mut resource = project_run_summary(&snapshot.record, snapshot.plan.as_ref(), fence)?;
+        attach_provider_liveness(&mut resource, &snapshot.record, snapshot.plan.as_ref());
+        (resource, None)
     } else {
         project_record_with_recovery_plan(&snapshot.record, snapshot.plan.as_ref(), fence)?
     };
@@ -4545,7 +4545,7 @@ fn project_snapshot_with_recovery_plan(
 
 /// Project a run-list row. List rows are summaries: they never compute or
 /// carry `action_eligibility`; clients read the single run for its actions.
-fn project_run_summary(
+pub(crate) fn project_run_summary(
     record: &AgentTaskRunRecord,
     plan: Option<&AgentTaskPlan>,
     fence: Option<&Value>,
@@ -4595,41 +4595,28 @@ fn project_summary_fields(
     resource.progress = live_promotion_progress(record, Utc::now());
     resource.created_at = record.submitted_at.clone();
     resource.updated_at = record.updated_at.clone();
-    resource.liveness = live_provider_liveness(record, plan, Utc::now());
-    if let Some(observed_at) = resource
-        .liveness
-        .as_ref()
-        .and_then(|liveness| liveness.last_observed_progress_at.as_deref())
-    {
-        resource.updated_at = newest_timestamp(resource.updated_at.as_deref(), Some(observed_at));
-    }
     resource.candidate = candidate(record, delivery.as_ref());
     resource.gates = gates(record, delivery.as_ref());
     resource.publication = delivery.as_ref().and_then(publication);
     if resource.state != ControlPlaneState::Succeeded {
-        if let Some(failure) =
-            crate::agent_task_service::recorded_promotion_report(record.cook_delivery())
-                .ok()
-                .flatten()
-                .and_then(|report| {
-                    crate::agent_task_service::gate_failure_projection(&report, fence)
-                })
-                .filter(|failure| failure["error_code"] == "runner.lab_transport_failure")
+        if let Some(failure) = delivery
+            .as_ref()
+            .and_then(|delivery| delivery.blocker.as_ref())
+            .filter(|failure| {
+                fence.is_none() && failure.cause.as_deref() == Some("runner.lab_transport_failure")
+            })
         {
             resource.state = ControlPlaneState::Blocked;
             resource.blocker = Some(ControlPlaneBlocker {
                 code: Some("runner.lab_transport_failure".into()),
-                message: failure["message"]
-                    .as_str()
-                    .unwrap_or("runner transport unavailable")
-                    .into(),
-                reason: failure["next_action"].as_str().map(|connect| {
+                message: failure.message.clone(),
+                reason: failure.next_action.as_deref().map(|connect| {
                     format!(
                         "{connect} && homeboy agent-task recover {} --regate",
                         homeboy_core::error::posix_quote_arg(&record.run_id)
                     )
                 }),
-                details: Some(failure),
+                details: None,
                 state: Some("blocked".into()),
                 retry: None,
                 daemon: None,
@@ -5114,7 +5101,7 @@ fn location(record: &AgentTaskRunRecord) -> Option<ControlPlaneLocation> {
     })
 }
 
-pub(crate) fn placement(record: &AgentTaskRunRecord) -> Option<ControlPlaneRunPlacement> {
+fn placement(record: &AgentTaskRunRecord) -> Option<ControlPlaneRunPlacement> {
     use homeboy_lab_contract::{EffectiveExecutionPlacement, Placement};
 
     let decision = record.execution_placement_decision()?;
@@ -5226,10 +5213,25 @@ pub(crate) fn placement(record: &AgentTaskRunRecord) -> Option<ControlPlaneRunPl
     .ok()
 }
 
-pub(crate) fn phase(record: &AgentTaskRunRecord) -> Option<String> {
+fn phase(record: &AgentTaskRunRecord) -> Option<String> {
     CookRunState::of(record)
         .step_label(record)
         .map(|label| bounded(label, STATE_BOUND))
+}
+
+fn attach_provider_liveness(
+    resource: &mut ControlPlaneRun,
+    record: &AgentTaskRunRecord,
+    plan: Option<&AgentTaskPlan>,
+) {
+    resource.liveness = live_provider_liveness(record, plan, Utc::now());
+    if let Some(observed_at) = resource
+        .liveness
+        .as_ref()
+        .and_then(|liveness| liveness.last_observed_progress_at.as_deref())
+    {
+        resource.updated_at = newest_timestamp(resource.updated_at.as_deref(), Some(observed_at));
+    }
 }
 
 /// Read metadata for the finite stream references recorded at provider launch.

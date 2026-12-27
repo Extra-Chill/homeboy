@@ -191,6 +191,16 @@ fn runner_wait_queue_summary(wait: &Value, slot_bound: bool) -> String {
 /// one can be estimated, and a one-line `message`. A run waiting on nothing
 /// answers `None`.
 pub fn admission_queue_blocker(record: &agent_task_lifecycle::AgentTaskRunRecord) -> Option<Value> {
+    admission_queue_blocker_with(
+        record,
+        homeboy_core::daemon::step_job::step_runner_wait_context,
+    )
+}
+
+pub(super) fn admission_queue_blocker_with(
+    record: &agent_task_lifecycle::AgentTaskRunRecord,
+    runner_context: impl FnOnce(&str) -> Value,
+) -> Option<Value> {
     if let Some(mut wait) = execution_step_wait(record) {
         wait["queue"] = json!(match wait["reason"]
             .as_str()
@@ -220,9 +230,7 @@ pub fn admission_queue_blocker(record: &agent_task_lifecycle::AgentTaskRunRecord
     }
     if let Some(lab) = record.admission_wait().filter(|wait| wait.owner.is_some()) {
         let runner = record.runner_id();
-        let context = runner
-            .map(homeboy_core::daemon::step_job::step_runner_wait_context)
-            .unwrap_or(Value::Null);
+        let context = runner.map(runner_context).unwrap_or(Value::Null);
         let blocker = lab.blocker.as_deref().unwrap_or("no admission slot");
         let since = &json!(lab.started_at);
         let headline = runner_wait_headline(runner.unwrap_or("the Lab runner"), blocker, since);

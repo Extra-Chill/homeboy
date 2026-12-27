@@ -192,6 +192,15 @@ impl ObservationStore {
     /// Read locally persisted timing reports, including reports older than the
     /// progress retention cursor. This is a projection of the run's ledger.
     pub fn phase_spans(&self, run_id: &str) -> Result<PhaseTimingReport> {
+        let mut report = self.recorded_phase_spans(run_id)?;
+        if let Some(run) = self.get_run(run_id)? {
+            project_provider(&mut report, &run.metadata_json);
+        }
+        Ok(report)
+    }
+
+    /// Read the recorded timeline without loading a run or enriching provider timings.
+    pub fn recorded_phase_spans(&self, run_id: &str) -> Result<PhaseTimingReport> {
         let run =
             RunId::new(run_id).map_err(|error| Error::internal_unexpected(error.to_string()))?;
         let mut report = PhaseTimingReport::default();
@@ -215,9 +224,6 @@ impl ObservationStore {
                     report.spans.push(span);
                 }
             }
-        }
-        if let Some(run) = self.get_run(run_id)? {
-            project_provider(&mut report, &run.metadata_json);
         }
         Ok(report)
     }

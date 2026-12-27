@@ -862,14 +862,25 @@ impl CookDelivery {
             (state, None)
         };
 
-        Some(Self {
+        let mut delivery = Self {
             state,
             candidate,
             destination,
             gates,
             publication,
             blocker,
-        })
+        };
+        if let Some(diagnostic) = promotion
+            .and_then(super::gate_failure::first_rejecting_gate)
+            .and_then(|(_, gate)| super::gate_failure::gate_transport_diagnostic(gate))
+        {
+            if let Some(blocker) = delivery.blocker.as_mut() {
+                blocker.cause = Some("runner.lab_transport_failure".into());
+                blocker.next_action =
+                    super::gate_failure::transport_next_action(diagnostic).map(str::to_owned);
+            }
+        }
+        Some(delivery)
     }
 
     /// What this delivery contributes to its run state and Cook status.

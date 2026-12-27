@@ -1555,10 +1555,13 @@ impl AgentTaskLifecycleStore {
 
     /// Read the record named by a durable Cook alias or an exact attempt ID.
     /// The compact delivery projection is inline; do not hydrate report artifacts.
-    pub(crate) fn read_cook_status_record(&self, id: &str) -> Result<AgentTaskRunRecord> {
+    pub(crate) fn read_cook_status_record(
+        &self,
+        id: &str,
+    ) -> Result<(AgentTaskRunRecord, Option<Value>)> {
         let id = sanitize_run_id(id);
         let store = self.open_observation_readonly()?;
-        let run = store
+        let (run, fence) = store
             .get_run_by_alias(&id, "agent_task_run")?
             .ok_or_else(|| {
                 Error::validation_invalid_argument(
@@ -1568,7 +1571,7 @@ impl AgentTaskLifecycleStore {
                     None,
                 )
             })?;
-        stored_snapshot(&store, run)
+        Ok((stored_snapshot(&store, run)?, fence))
     }
 
     /// Decode a row of this store that a caller already holds.
@@ -3328,13 +3331,17 @@ pub(crate) fn record_keyset_page_from_observations(
     limit: usize,
     active: bool,
 ) -> Result<RecordKeysetPage> {
-    let page = store.list_runs_page(RunListFilter {
-        kind: Some("agent-task".to_string()),
-        status: active.then(|| "running".to_string()),
-        limit: Some(i64::try_from(limit.clamp(1, 101)).expect("bounded page limit")),
-        after,
-        ..Default::default()
-    })?;
+    let limit = limit.clamp(1, 101);
+    let page = if active {
+        store.list_active_agent_task_candidates_page(after.as_ref(), limit)?
+    } else {
+        store.list_runs_page(RunListFilter {
+            kind: Some("agent-task".to_string()),
+            limit: Some(i64::try_from(limit).expect("bounded page limit")),
+            after,
+            ..Default::default()
+        })?
+    };
     let physical_count = page.runs.len();
     let records = page_records(store, page.runs)?;
     Ok((records, physical_count, page.truncated, page.next_cursor))
