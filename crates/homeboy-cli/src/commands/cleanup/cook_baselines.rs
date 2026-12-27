@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use homeboy::agents::agent_task_lifecycle::{live_cook_baseline_paths, AgentTaskLifecycleStore};
 use homeboy::core::worktree::cook_baselines::{
-    inspect_cook_baseline, is_cook_baseline, COOK_BASELINE_DIR,
+    cook_baseline_checkout, inspect_cook_baseline, is_cook_baseline, COOK_BASELINE_DIR,
 };
 use homeboy::core::{Error, Result};
 use homeboy_engine_primitives::shell::shell_arg;
@@ -172,14 +172,9 @@ fn discover(root: &Path) -> Result<Vec<String>> {
         if !entry.file_type().map_err(io)?.is_dir() {
             continue;
         }
-        let mut path = root.join(entry.file_name());
-        if entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with("gate-baseline-")
-        {
-            path.push("base");
-        }
+        let Some(path) = cook_baseline_checkout(&root.join(entry.file_name())) else {
+            continue;
+        };
         if path.is_dir() && is_cook_baseline(&root, &path) {
             paths.extend(path.to_str().map(str::to_owned));
         }
