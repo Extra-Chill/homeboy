@@ -387,8 +387,8 @@ A policy can opt in to a `release_layout`. Each deploy then lands in its
 own versioned directory under `<parent>/.homeboy-releases/<slug>/`, and the
 target becomes a relative symlink flipped by a single `rename(2)`:
 
-- A request that already resolved the old release finishes on the old
-  release, so a request never mixes old and new files.
+- A request that pins the resolved release directory can finish on the old
+  release after a symlink flip.
 - The first layout deploy over a real directory migrates it with an atomic
   exchange and keeps the old tree as the previous release.
 - Garbage collection keeps the active release, the 2 most recent previous
@@ -409,7 +409,10 @@ roll back earlier ones, and an in-flight request can still straddle two flips.
 An extension can declare a read-only `direct_install_probe_command`. Homeboy
 runs it on the target before choosing the install route or grouping release
 batches. Exit 0 selects a direct directory install, without the release layout
-or `after_switch_command`. Any other exit preserves the declared policy.
+or `after_switch_command`. Any other exit preserves the selected policy.
+An extension can restrict a layout with `release_layout.requires_component_setting`:
+only JSON `true` in the component's settings for that extension selects it.
+That explicit opt-in takes precedence over the direct-install probe.
 
 An extension `precondition_command` decides whether the selected layout is safe
 on the target. When the precondition fails, or the layout cannot be used, the

@@ -39,6 +39,11 @@ pub struct DeployArchiveInstallPolicy {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct DeployReleaseLayoutPolicy {
+    /// When set, select this layout only if the component explicitly sets this
+    /// key to JSON true in the owning extension's settings. An explicit opt-in
+    /// takes precedence over the direct-install probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires_component_setting: Option<String>,
     /// Directory created under the target's parent that holds every release.
     /// Must be a single dot-prefixed path segment, so it shares the target's
     /// filesystem (renames stay O(1)) and directory scanners skip it.
@@ -80,6 +85,7 @@ impl DeployReleaseLayoutPolicy {
 impl Default for DeployReleaseLayoutPolicy {
     fn default() -> Self {
         Self {
+            requires_component_setting: None,
             release_root_dir: default_release_root_dir(),
             keep_previous: default_keep_previous(),
             keep_recent_minutes: default_keep_recent_minutes(),
