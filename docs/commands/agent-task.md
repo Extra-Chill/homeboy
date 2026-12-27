@@ -1081,10 +1081,12 @@ action. Shell builtins, keywords, dynamic expansions, and path-style commands
 scripts. This check does not execute gate commands or infer runtimes hidden
 behind extension commands.
 
-An admitted Lab gate waits through a runner outage and rechecks the runner's
-admission before submitting the gate. If the admission deadline expires, Cook
-preserves the candidate and reports the runner and the next command to run.
-This does not make a disconnected runner eligible for a fresh submission.
+An admitted Lab gate rechecks admission within its existing deadline during a
+runner outage, when the daemon cannot yet be verified, or when the lease has not
+been read. Stale runtime paths and exact-version drift still refuse admission,
+as does a connected daemon that reports a stale lease. If the admission deadline
+expires, Cook preserves the candidate and reports the runner and the next
+command to run. Placement still offers only runners that are ready now.
 
 ### Verification evidence
 

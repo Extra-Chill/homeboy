@@ -60,8 +60,9 @@ past 4 MiB; it is never rotated. When a launch fails, the startup error's
 
 Storage maintenance runs independently of the orchestration tick. It follows
 up after a short pause when a bounded category has work left after reclaiming
-storage or pausing inside an admitted dependency tree. A pass that only pages
-through retained inventory saves its cursors and waits the usual minute.
+storage or making more than token progress inside an admitted dependency tree.
+A pass that only pages through retained inventory or advances a tree by one
+entry saves its cursors and waits the usual minute.
 
 The daemon also logs its own cost there:
 

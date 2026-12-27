@@ -562,13 +562,8 @@ impl ManagedServices {
             Self::Local(supervisor) => supervisor.cleanup(reason),
             Self::Worker { run_id } => {
                 let initial_state = read_service_worker_state(&run_id).ok().flatten();
-                if let Some(mut state) = initial_state.clone() {
-                    state.state = "stop_requested".to_string();
-                    state.heartbeat_unix_ms = now_unix_ms();
-                    let _ = homeboy_engine_primitives::local_files::write_json_file(
-                        &service_worker_state_path(&run_id).unwrap_or_default(),
-                        &state,
-                    );
+                if initial_state.is_some() {
+                    let _ = request_service_worker_stop(&run_id);
                 }
                 let wait_budget = initial_state
                     .as_ref()
@@ -594,7 +589,6 @@ impl ManagedServices {
                 }
                 // A late worker owns the processes until an independently
                 // proven interruption triggers reconciliation elsewhere.
-                let _ = reason;
                 read_service_worker_state(&run_id)
                     .ok()
                     .flatten()
@@ -891,6 +885,17 @@ pub fn service_worker_state_path(run_id: &str) -> Result<PathBuf, String> {
     Ok(worker_root(run_id)?.join("state.json"))
 }
 
+// Stop requesters own this marker; only the resident worker publishes heartbeats.
+fn service_worker_stop_path(run_id: &str) -> Result<PathBuf, String> {
+    Ok(worker_root(run_id)?.join("stop-requested"))
+}
+
+fn request_service_worker_stop(run_id: &str) -> Result<(), String> {
+    File::create(service_worker_stop_path(run_id)?)
+        .map(|_| ())
+        .map_err(|error| format!("request managed service worker stop: {error}"))
+}
+
 use homeboy_engine_primitives::now_ms as now_unix_ms;
 
 fn parent_process_identity(pid: u32) -> Result<Option<ProcessStartIdentity>, String> {
@@ -920,6 +925,13 @@ pub fn read_service_worker_state(
 /// Run an internal service supervisor operation. A `start` invocation stays
 /// resident and owns payload creation, readiness, logs, and containment.
 pub fn run_service_worker(request_path: &Path) -> Result<(), String> {
+    run_service_worker_with_parent_check(request_path, worker_parent_lost)
+}
+
+fn run_service_worker_with_parent_check(
+    request_path: &Path,
+    mut parent_lost: impl FnMut(&AgentTaskServiceWorkerState, u64, u64) -> bool,
+) -> Result<(), String> {
     let request: AgentTaskServiceWorkerRequest =
         serde_json::from_slice(&std::fs::read(request_path).map_err(|error| error.to_string())?)
             .map_err(|error| error.to_string())?;
@@ -930,12 +942,9 @@ pub fn run_service_worker(request_path: &Path) -> Result<(), String> {
     match request.operation.as_str() {
         "status" => return read_service_worker_state(&request.run_id).map(|_| ()),
         "stop" => {
-            let mut state = read_service_worker_state(&request.run_id)?
+            read_service_worker_state(&request.run_id)?
                 .ok_or_else(|| "service worker state is absent".to_string())?;
-            state.state = "stop_requested".to_string();
-            state.heartbeat_unix_ms = now_unix_ms();
-            return homeboy_engine_primitives::local_files::write_json_file(&state_path, &state)
-                .map_err(|error| error.to_string());
+            return request_service_worker_stop(&request.run_id);
         }
         "reconcile" => {
             let records = reconcile_run_services(&request.run_id, "worker_reconcile")?;
@@ -962,6 +971,17 @@ pub fn run_service_worker(request_path: &Path) -> Result<(), String> {
             return Err(
                 "service worker operation must be start, status, stop, or reconcile".to_string(),
             )
+        }
+    }
+    let stop_path = service_worker_stop_path(&request.run_id)?;
+    // Reset before publishing starting state so requests for this worker survive startup.
+    match std::fs::remove_file(&stop_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "clear managed service worker stop request: {error}"
+            ))
         }
     }
     let mut state = AgentTaskServiceWorkerState {
@@ -998,23 +1018,8 @@ pub fn run_service_worker(request_path: &Path) -> Result<(), String> {
     let started_unix_ms = state.heartbeat_unix_ms;
     loop {
         thread::sleep(Duration::from_millis(50));
-        let requested_stop = read_service_worker_state(&request.run_id)?
-            .is_some_and(|latest| latest.state == "stop_requested");
-        // PID liveness is authoritative when a scheduler process exists. A
-        // process-less handoff (parent PID 0) is explicitly bounded by TTL.
-        let parent_lost = if request.parent_pid == 0 {
-            now_unix_ms().saturating_sub(started_unix_ms) >= request.parent_ttl_ms
-        } else {
-            !matches!(
-                process_identity_state_with_start_identity(
-                    request.parent_pid,
-                    None,
-                    state.parent_identity.as_ref(),
-                ),
-                ProcessIdentityState::Live
-            )
-        };
-        if requested_stop || parent_lost {
+        let requested_stop = stop_path.exists();
+        if requested_stop || parent_lost(&state, started_unix_ms, request.parent_ttl_ms) {
             state.services = supervisor.cleanup(if requested_stop {
                 "stop"
             } else {
@@ -1036,6 +1041,22 @@ pub fn run_service_worker(request_path: &Path) -> Result<(), String> {
         state.heartbeat_unix_ms = now_unix_ms();
         homeboy_engine_primitives::local_files::write_json_file(&state_path, &state)
             .map_err(|error| error.to_string())?;
+    }
+}
+
+fn worker_parent_lost(state: &AgentTaskServiceWorkerState, started_ms: u64, ttl_ms: u64) -> bool {
+    // PID liveness is authoritative unless the process-less handoff has a TTL.
+    if state.parent_pid == 0 {
+        now_unix_ms().saturating_sub(started_ms) >= ttl_ms
+    } else {
+        !matches!(
+            process_identity_state_with_start_identity(
+                state.parent_pid,
+                None,
+                state.parent_identity.as_ref(),
+            ),
+            ProcessIdentityState::Live
+        )
     }
 }
 
@@ -1900,20 +1921,39 @@ mod tests {
     #[test]
     fn worker_stop_operation_publishes_terminal_service_state() {
         with_isolated_home(|_| {
-            let request = worker_request(
-                "worker-stop",
-                "start",
-                vec![fixture(free_port())],
-                std::process::id(),
-            );
-            let worker = thread::spawn(move || run_service_worker(&request));
-            let state = wait_for_worker_state("worker-stop", "ready");
-            assert_eq!(state.services[0].state, "ready");
-            let stop = worker_request("worker-stop", "stop", Vec::new(), std::process::id());
-            run_service_worker(&stop).expect("stop operation");
-            worker.join().expect("worker joins").expect("worker stops");
-            let stopped = wait_for_worker_state("worker-stop", "stopped");
-            assert_eq!(stopped.services[0].state, "stopped");
+            let run_id = "worker-stop";
+            // On restart, allow a heartbeat before issuing a fresh stop. A stale
+            // marker would stop the worker before either parent check runs.
+            for stop_on_check in [1, 2] {
+                let request = worker_request(
+                    run_id,
+                    "start",
+                    vec![fixture(free_port())],
+                    std::process::id(),
+                );
+                let mut checks = 0;
+                run_service_worker_with_parent_check(&request, |_, _, _| {
+                    checks += 1;
+                    if checks == stop_on_check {
+                        // The worker already checked for stop and will write its
+                        // ready heartbeat before looking for the request again.
+                        let state = read_service_worker_state(run_id)
+                            .expect("read worker state")
+                            .expect("worker state exists");
+                        assert_eq!(state.state, "ready");
+                        assert_eq!(state.services[0].state, "ready");
+                        run_service_worker_operation(run_id, "stop").expect("stop operation");
+                    }
+                    // If the heartbeat loses the request, exit via parent loss
+                    // instead of hanging the test.
+                    checks > stop_on_check
+                })
+                .expect("worker exits");
+                let stopped = wait_for_worker_state(run_id, "stopped");
+                assert_eq!(stopped.detail.as_deref(), Some("stopped by request"));
+                assert_eq!(stopped.services[0].state, "stopped");
+                assert_eq!(checks, stop_on_check);
+            }
         });
     }
 

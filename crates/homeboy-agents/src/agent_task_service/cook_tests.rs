@@ -14033,13 +14033,12 @@ impl crate::agent_task_gate::placement::LabGateTransport for FakeLabRunner {
             return self.previous.execute(cwd, request, supervision);
         }
         if self.at_capacity.load(Ordering::SeqCst) {
-            return Err(crate::agent_task_gate::placement::LabGateAdmission {
-                accepts_jobs: false,
-                reasons: vec!["capacity_reached".to_string()],
-                freshness: crate::agent_task_gate::placement::LabGateFreshness::Fresh,
-                next_action: None,
-            }
-            .refusal(&request.runner_id, None));
+            return Err(crate::agent_task_gate::placement::lab_gate_admission_error(
+                &request.runner_id,
+                "capacity_reached",
+                "fresh",
+                None,
+            ));
         }
         if !request.preflight_only && self.lose_next_terminal_result.swap(false, Ordering::SeqCst) {
             return Err(Error::new(

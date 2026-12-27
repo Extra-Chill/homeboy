@@ -5,13 +5,17 @@ use std::path::Path;
 use std::sync::Arc;
 
 use homeboy_agents::agent_task_gate::placement::{
-    require_environment_features, seal_extension_resources_with_features, GateRunnerCapabilities,
-    LabGateAdmission, LabGateFreshness, LabGateJobState, LabGateReceipt, LabGateRequest,
-    LabGateSubmittedJob, LabGateTransport, ReadyLabGateRunner, RunnerBuildSkew,
-    DEPENDENCY_SETUP_TIMEOUT, LAB_GATE_SETUP_LIMIT, LAB_GATE_SETUP_NO_PROGRESS_LIMIT,
+    lab_gate_admission_error, require_environment_features, seal_extension_resources_with_features,
+    GateRunnerCapabilities, LabGateJobState, LabGateReceipt, LabGateRequest, LabGateSubmittedJob,
+    LabGateTransport, ReadyLabGateRunner, RunnerBuildSkew, DEPENDENCY_SETUP_TIMEOUT,
+    LAB_GATE_SETUP_LIMIT, LAB_GATE_SETUP_NO_PROGRESS_LIMIT,
 };
 use homeboy_agents::agent_task_gate::GateSupervision;
 use homeboy_core::{Error, Result};
+
+use crate::lab::offload::metadata::{
+    lab_runner_admission_refusal, require_exact_runner_version, LabRunnerAdmissionRefusal,
+};
 
 struct NativeLabGateTransport;
 
@@ -912,23 +916,69 @@ fn observe_ready_gate_runner(
         None,
         crate::RunnerAdmissionReadiness::Observation,
     )?;
-    let exact = crate::lab::offload::metadata::require_exact_runner_version(&runner.settings);
+    let exact = require_exact_runner_version(&runner.settings);
     Ok((snapshot.summary.accepting_jobs
         && snapshot.status.connected
-        && gate_freshness(&snapshot.status, exact) == LabGateFreshness::Fresh)
-        .then_some(snapshot))
+        && lab_runner_admission_refusal(&snapshot.status, exact).is_none())
+    .then_some(snapshot))
 }
 
-fn gate_freshness(status: &crate::RunnerStatusReport, exact: bool) -> LabGateFreshness {
-    use crate::lab::offload::metadata::{lab_runner_admission_refusal, LabRunnerAdmissionRefusal};
-    match lab_runner_admission_refusal(status, exact) {
-        None => LabGateFreshness::Fresh,
-        Some(LabRunnerAdmissionRefusal::LeaseNotFresh { transient, .. })
-            if transient || !status.connected =>
-        {
-            LabGateFreshness::NotObserved
+// Observe identity/freshness, not a prediction of host capacity. The
+// executing daemon owns the durable capacity queue.
+fn require_gate_admission(snapshot: &crate::RunnerAdmissionSnapshot, exact: bool) -> Result<()> {
+    let status = &snapshot.status;
+    let runner_id = &status.runner_id;
+    let refusal = lab_runner_admission_refusal(status, exact);
+    let next_action = snapshot.summary.next_action.as_deref();
+    match refusal {
+        // A disconnected tunnel cannot establish current lease freshness.
+        // Keep the existing reconnect wait, even if its last lease was stale.
+        None | Some(LabRunnerAdmissionRefusal::LeaseNotFresh { .. }) if !status.connected => {
+            let action =
+                homeboy_core::substrate_wait::runner_wait_next_action(runner_id, "not_connected");
+            Err(lab_gate_admission_error(
+                runner_id,
+                "not_connected",
+                if refusal.is_some() {
+                    "not_observed"
+                } else {
+                    "fresh"
+                },
+                Some(&action),
+            ))
         }
-        Some(refusal) => LabGateFreshness::Refused(refusal.code().to_string()),
+        Some(refusal) => {
+            let transient = refusal.transient_reason();
+            let freshness = match refusal {
+                LabRunnerAdmissionRefusal::LeaseNotFresh { .. } if transient.is_some() => {
+                    "not_observed"
+                }
+                _ => refusal.code(),
+            };
+            Err(lab_gate_admission_error(
+                runner_id,
+                transient.unwrap_or_else(|| refusal.code()),
+                freshness,
+                next_action,
+            ))
+        }
+        None => {
+            let disk_pressure = homeboy_core::lab_capacity::WORKSPACE_DISK_PRESSURE;
+            if snapshot
+                .summary
+                .reasons
+                .iter()
+                .any(|reason| reason == disk_pressure)
+            {
+                return Err(lab_gate_admission_error(
+                    runner_id,
+                    disk_pressure,
+                    "fresh",
+                    next_action,
+                ));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1130,55 +1180,13 @@ fn execute_owned(
         error.details["stage"] = serde_json::json!("admission");
         return Err(error);
     }
-    // Observe identity/freshness, not a prediction of host capacity. The
-    // executing daemon owns the durable capacity queue.
     let runner = crate::load(&request.runner_id)?;
     let snapshot = crate::runner_admission_snapshot(
         &request.runner_id,
         None,
         crate::RunnerAdmissionReadiness::Observation,
     )?;
-    let freshness = gate_freshness(
-        &snapshot.status,
-        crate::lab::offload::metadata::require_exact_runner_version(&runner.settings),
-    );
-    if !snapshot.status.connected || freshness != LabGateFreshness::Fresh {
-        let disconnected = !snapshot.status.connected;
-        let outage = disconnected && !matches!(freshness, LabGateFreshness::Refused(_));
-        let admission = LabGateAdmission {
-            accepts_jobs: false,
-            reasons: if disconnected {
-                vec!["not_connected".to_string()]
-            } else {
-                Vec::new()
-            },
-            freshness,
-            next_action: if outage {
-                Some(homeboy_core::substrate_wait::runner_wait_next_action(
-                    &request.runner_id,
-                    "not_connected",
-                ))
-            } else {
-                snapshot.summary.next_action.clone()
-            },
-        };
-        return Err(admission.refusal(&request.runner_id, None));
-    }
-    let disk_pressure = homeboy_core::lab_capacity::WORKSPACE_DISK_PRESSURE;
-    if snapshot
-        .summary
-        .reasons
-        .iter()
-        .any(|reason| reason == disk_pressure)
-    {
-        return Err(LabGateAdmission {
-            accepts_jobs: false,
-            reasons: vec![disk_pressure.into()],
-            freshness: LabGateFreshness::Fresh,
-            next_action: snapshot.summary.next_action,
-        }
-        .refusal(&request.runner_id, None));
-    }
+    require_gate_admission(&snapshot, require_exact_runner_version(&runner.settings))?;
     let status = &snapshot.status;
     let resolve_only = request.toolchains.iter().any(|tool| tool.resolve_only);
     let mut advertised = None;
@@ -2624,34 +2632,141 @@ mod public_error_tests {
 
     #[test]
     fn gate_admission_verdict_survives_the_public_error() {
-        for (reason, freshness, waits) in [
-            ("pressure", LabGateFreshness::Fresh, true),
-            ("not_connected", LabGateFreshness::NotObserved, true),
-            (
-                "not_connected",
-                LabGateFreshness::Refused("version_drift".into()),
-                false,
-            ),
-            (
-                "not_connected",
-                LabGateFreshness::Refused("stale_runtime_paths".into()),
-                false,
-            ),
-        ] {
-            let refusal = LabGateAdmission {
-                accepts_jobs: false,
-                reasons: vec![reason.into()],
-                freshness,
-                next_action: None,
-            }
-            .refusal("homeboy-lab", None);
-            let public = lab_gate_public_error(&refusal, "homeboy://run/x/artifact/y".into());
-            assert_eq!(
-                homeboy_core::admission_verdict::AdmissionVerdict::for_error(&public).is_wait(),
-                waits,
-                "{public:?}"
-            );
+        let refusal = lab_gate_admission_error("homeboy-lab", "pressure", "fresh", None);
+        assert_public_admission_refusal(&refusal, "pressure", true);
+    }
+
+    fn gate_runner_status() -> crate::RunnerStatusReport {
+        crate::RunnerStatusReport {
+            runner_id: "homeboy-lab".into(),
+            connected: true,
+            state: crate::RunnerSessionState::Connected,
+            session: None,
+            stale_daemon: None,
+            configured_job_binary_build_identity: None,
+            daemon_freshness: None,
+            active_jobs: Vec::new(),
+            active_runner_jobs: Vec::new(),
+            stale_runner_jobs: Vec::new(),
+            active_job_count: 0,
+            stale_runner_job_count: 0,
+            active_job_state: crate::RunnerActiveJobState::Available,
+            active_job_source: None,
+            active_job_error: None,
+            recent_observation_failure: None,
+            session_path: String::new(),
         }
+    }
+
+    fn gate_refusal(status: crate::RunnerStatusReport, exact: bool) -> Error {
+        let snapshot = crate::runner_admission_snapshot_for_status(
+            status,
+            crate::RunnerAdmissionReadiness::Observation,
+        );
+        require_gate_admission(&snapshot, exact).expect_err("runner must refuse the gate")
+    }
+
+    fn assert_public_admission_refusal(refusal: &Error, reason: &str, waits: bool) {
+        let public = lab_gate_public_error(refusal, "homeboy://run/x/artifact/y".into());
+        assert_eq!(public.details["reasons"], serde_json::json!([reason]));
+        assert_eq!(public.details["transient"], waits);
+        assert!(public.message.contains(&format!("reasons: {reason};")));
+        assert_eq!(
+            homeboy_core::admission_verdict::AdmissionVerdict::for_error(&public).is_wait(),
+            waits,
+            "{public:?}"
+        );
+    }
+
+    #[test]
+    fn gate_waits_while_the_daemon_is_unverified() {
+        let unread_lease = gate_refusal(gate_runner_status(), false);
+        assert_public_admission_refusal(&unread_lease, "daemon_freshness_unavailable", true);
+
+        let mut unverified = gate_runner_status();
+        unverified.stale_daemon = Some(crate::RunnerStaleDaemonWarning::probe_failed(
+            "homeboy-lab",
+            "1.2.3".into(),
+            None,
+            "/srv/homeboy/bin/homeboy",
+            "daemon identity probe did not answer".into(),
+        ));
+        assert_public_admission_refusal(
+            &gate_refusal(unverified, false),
+            "daemon_unverified",
+            true,
+        );
+    }
+
+    #[test]
+    fn gate_still_refuses_a_real_daemon_fault() {
+        let mut stale_paths = gate_runner_status();
+        let mut warning = crate::RunnerStaleDaemonWarning::new(
+            "homeboy-lab",
+            "1.2.3".into(),
+            "1.2.3".into(),
+            None,
+            None,
+        );
+        warning
+            .stale_runtime_paths
+            .push(crate::RunnerStaleRuntimePath {
+                env: "HOMEBOY_EXTENSION_PATH".into(),
+                path: "/srv/extensions".into(),
+                loaded_fingerprint: "old".into(),
+                current_fingerprint: "new".into(),
+            });
+        stale_paths.stale_daemon = Some(warning);
+        assert_public_admission_refusal(
+            &gate_refusal(stale_paths, false),
+            "stale_runtime_paths",
+            false,
+        );
+
+        let mut drifted = gate_runner_status();
+        drifted.session = Some(crate::test_support::direct_ssh_session("lease-stale"));
+        assert_public_admission_refusal(
+            &gate_refusal(drifted.clone(), true),
+            "version_drift",
+            false,
+        );
+        // A disconnected runner with known exact-version drift still refuses.
+        drifted.connected = false;
+        drifted.state = crate::RunnerSessionState::Disconnected;
+        assert_public_admission_refusal(&gate_refusal(drifted, true), "version_drift", false);
+
+        let mut stale_lease = gate_runner_status();
+        stale_lease.daemon_freshness = Some(homeboy_core::daemon::DaemonFreshnessReport {
+            fresh: false,
+            stale_reason_code: Some(
+                homeboy_core::daemon::DaemonStaleReasonCode::LabContractVersionMismatch,
+            ),
+            restartable: true,
+            lease_id: Some("lease-stale".into()),
+            pid: Some(4242),
+            recovery_evidence: None,
+            ownership_evidence: None,
+            daemon_version: Some("1.2.3".into()),
+            daemon_build_identity: None,
+            runtime_paths: None,
+            active_jobs: 0,
+            termination_evidence: None,
+            repair_plan: Vec::new(),
+        });
+        assert_public_admission_refusal(
+            &gate_refusal(stale_lease.clone(), false),
+            "lease_not_fresh",
+            false,
+        );
+        // With only a lease fault and no connection, preserve the outage wait.
+        stale_lease.connected = false;
+        stale_lease.state = crate::RunnerSessionState::Disconnected;
+        let refusal = gate_refusal(stale_lease, false);
+        assert_public_admission_refusal(&refusal, "not_connected", true);
+        assert_eq!(
+            refusal.details["next_action"],
+            "homeboy runner connect homeboy-lab"
+        );
     }
 
     #[test]

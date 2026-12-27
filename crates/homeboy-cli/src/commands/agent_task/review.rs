@@ -669,17 +669,12 @@ fn execute_manual_verification(
             None,
         ));
     }
-    let status = homeboy_core::git::run_git_output(
+    let status = homeboy_core::git::run_git(
         path.as_ref(),
         &["status", "--porcelain", "--untracked-files=all"],
-        "git",
+        "git status",
     )?;
-    if !status.status.success() {
-        return Err(homeboy::core::Error::git_command_failed(
-            String::from_utf8_lossy(&status.stderr).trim().to_string(),
-        ));
-    }
-    if !status.stdout.is_empty() {
+    if !status.is_empty() {
         return Err(homeboy::core::Error::validation_invalid_argument(
             "verify",
             "manual --verify requires a committed clean candidate so Homeboy can run it in an immutable checkout",
@@ -692,7 +687,7 @@ fn execute_manual_verification(
     let checkout = tempfile::tempdir()
         .map_err(|error| homeboy::core::Error::internal_io(error.to_string(), None))?;
     let checkout_path = checkout.path().to_string_lossy().to_string();
-    let add = homeboy_core::git::run_git_output(
+    homeboy_core::git::run_git(
         path.as_ref(),
         &[
             "worktree",
@@ -701,13 +696,8 @@ fn execute_manual_verification(
             &checkout_path,
             &candidate_sha,
         ],
-        "git",
+        "git worktree add",
     )?;
-    if !add.status.success() {
-        return Err(homeboy::core::Error::git_command_failed(
-            String::from_utf8_lossy(&add.stderr).trim().to_string(),
-        ));
-    }
     let verification = (|| {
         let setup =
             homeboy::agents::agent_task_finalization::hydrate_manual_verification_dependencies(
@@ -762,16 +752,11 @@ fn execute_manual_verification(
         }
         Ok::<_, homeboy::core::Error>((setup, evidence))
     })();
-    let remove = homeboy_core::git::run_git_output(
+    homeboy_core::git::run_git(
         path.as_ref(),
         &["worktree", "remove", "--force", &checkout_path],
-        "git",
+        "git worktree remove",
     )?;
-    if !remove.status.success() {
-        return Err(homeboy::core::Error::git_command_failed(
-            String::from_utf8_lossy(&remove.stderr).trim().to_string(),
-        ));
-    }
     let (setup, evidence) = verification?;
     if evidence.iter().any(|command| {
         command["exit_code"].as_i64() != Some(0)
@@ -816,17 +801,12 @@ fn bounded_manual_gate_output(bytes: &[u8]) -> String {
 }
 
 fn manual_checkout_has_tracked_changes(path: &str) -> homeboy::core::Result<bool> {
-    let output = homeboy_core::git::run_git_output(
+    let status = homeboy_core::git::run_git(
         path.as_ref(),
         &["status", "--porcelain", "--untracked-files=no"],
-        "git",
+        "git status",
     )?;
-    if !output.status.success() {
-        return Err(homeboy::core::Error::git_command_failed(
-            String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        ));
-    }
-    Ok(!output.stdout.is_empty())
+    Ok(!status.is_empty())
 }
 
 fn validate_finalization_base(

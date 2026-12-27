@@ -38,18 +38,36 @@ pub(super) fn ensure_git_success(
     }
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let detail = if stderr.is_empty() { stdout } else { stderr };
-    Err(Error::git_command_failed_with_details(
-        git_failure_message(context, &detail),
+    let detail = if stderr.is_empty() { &stdout } else { &stderr };
+    #[cfg(unix)]
+    let signal = {
+        use std::os::unix::process::ExitStatusExt;
+        output.status.signal()
+    };
+    #[cfg(not(unix))]
+    let signal: Option<i32> = None;
+    let message = match signal {
+        Some(signal) => git_failure_message(
+            &format!("{context} (terminated by signal {signal})"),
+            detail,
+        ),
+        None => git_failure_message(context, detail),
+    };
+    let mut error = Error::git_command_failed_with_details(
+        message,
         GitCommandFailedDetails {
             command: git_command_display(args),
             cwd: git_cwd_display(git_root),
             exit_code: output.status.code(),
-            stdout: String::from_utf8_lossy(&output.stdout).trim().to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            stdout,
+            stderr,
             io_error: None,
         },
-    ))
+    );
+    if let Some(signal) = signal {
+        error.details["signal"] = serde_json::json!(signal);
+    }
+    Err(error)
 }
 
 /// Resolve a remote ref to its commit without cloning. Unknown refs and remote
@@ -271,22 +289,7 @@ pub fn run_git_with_env_timeout(
     timeout: Duration,
 ) -> Result<String> {
     let output = run_git_output_with_env_timeout(git_root, args, context, env, timeout)?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let detail = if stderr.is_empty() { stdout } else { stderr };
-        return Err(Error::git_command_failed_with_details(
-            git_failure_message(context, &detail),
-            GitCommandFailedDetails {
-                command: git_command_display(args),
-                cwd: git_cwd_display(git_root),
-                exit_code: output.status.code(),
-                stdout: String::from_utf8_lossy(&output.stdout).trim().to_string(),
-                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-                io_error: None,
-            },
-        ));
-    }
+    ensure_git_success(git_root, args, context, &output)?;
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
@@ -968,6 +971,31 @@ mod tests {
         assert!(err.details["exit_code"].as_i64().is_some());
         assert!(err.details["stdout"].as_str().is_some());
         assert!(err.details["stderr"].as_str().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_git_command_ended_by_a_signal_names_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        git(dir.path(), &["init", "-q"]);
+        let args = [
+            "-c",
+            "alias.signal-test=!echo Preparing worktree >&2; kill -9 \"$PPID\"",
+            "signal-test",
+        ];
+        let context = "test interrupted Git command";
+        for result in [
+            run_git(dir.path(), &args, context),
+            run_git_with_env_timeout(dir.path(), &args, context, &[], Duration::from_secs(10)),
+        ] {
+            let error = result.expect_err("Git should be killed by its alias subprocess");
+            assert_eq!(error.code.as_str(), "git.command_failed");
+            assert!(error.message.contains("signal 9"), "{error}");
+            assert!(error.message.contains("Preparing worktree"), "{error}");
+            assert_eq!(error.details["signal"], 9);
+            assert_eq!(error.details["stderr"], "Preparing worktree");
+            assert!(error.details["exit_code"].is_null());
+        }
     }
 
     #[test]
