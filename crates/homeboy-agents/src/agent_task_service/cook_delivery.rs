@@ -381,15 +381,15 @@ impl CookDeliveryRecord {
     /// any provider work, beside the failure the same commit records.
     pub(crate) fn record_pre_execution_failure(&mut self, failure: &Value) {
         let status =
-            if failure["details"]["classification"] == super::cook_test_baseline::BASELINE_RED {
-                CookStatus::BaselineRed
-            } else if failure["error_code"]
-                == homeboy_core::ErrorCode::DependencyHydrationFailed.as_str()
-            {
-                CookStatus::DependencyHydrationFailed
-            } else {
-                CookStatus::PreExecutionFailure
-            };
+            super::cook_test_baseline::stop_status(&failure["details"]).unwrap_or_else(|| {
+                if failure["error_code"]
+                    == homeboy_core::ErrorCode::DependencyHydrationFailed.as_str()
+                {
+                    CookStatus::DependencyHydrationFailed
+                } else {
+                    CookStatus::PreExecutionFailure
+                }
+            });
         self.write_outcome(Some(CookOutcome {
             status: Some(status),
             exit_code: None,
@@ -408,6 +408,7 @@ impl CookDeliveryRecord {
                     CookStatus::PreExecutionFailure
                         | CookStatus::DependencyHydrationFailed
                         | CookStatus::BaselineRed
+                        | CookStatus::BlockedEnvironment
                 )
             )
         })

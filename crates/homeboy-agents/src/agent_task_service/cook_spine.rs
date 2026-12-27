@@ -896,7 +896,6 @@ fn admit_cook_spine(
     }
     use super::cook_test_baseline as test_base;
     if !verification_pending_continuation
-        && recipe.attempts.len() == 1
         && test_base::has_gates(&options.gates)
         && cook_attempt_needs_execution_with_store(
             lifecycle_store,
@@ -913,8 +912,6 @@ fn admit_cook_spine(
             || test_base::admit(&lifecycle_store.open_observation_initialized()?, &options),
         );
         if let Err(error) = admission {
-            let baseline_red = error.details["classification"] == test_base::BASELINE_RED;
-            let storage_unavailable = test_base::storage_unavailable(&error);
             let error = with_pre_execution_phase(error, test_base::PHASE);
             record_pre_execution_failure(
                 lifecycle_store,
@@ -923,23 +920,22 @@ fn admit_cook_spine(
                 &error,
                 test_base::PHASE,
             )?;
-            let mut report = pre_execution_failure_report(
+            return Ok(ControlFlow::Break(pre_execution_failure_report(
                 stores,
                 options.identity.cook_id.clone(),
                 Vec::new(),
-                pre_execution_failure_details(None, &error),
+                pre_execution_failure_details(
+                    agent_task_lifecycle::exact_record_in_store(
+                        lifecycle_store,
+                        &options.identity.initial_run_id,
+                    )
+                    .ok()
+                    .as_ref(),
+                    &error,
+                ),
                 error,
                 Some(&options.identity.initial_run_id),
-            );
-            if baseline_red {
-                report.value.status = CookStatus::BaselineRed;
-                report.value.terminal_failure_classification =
-                    Some(test_base::BASELINE_RED.to_string());
-            } else if storage_unavailable {
-                report.value.status = CookStatus::BlockedEnvironment;
-                report.value.terminal_failure_classification = Some("environment".to_string());
-            }
-            return Ok(ControlFlow::Break(report));
+            )));
         }
     }
     // A repro must fail on the pinned base before any provider work starts;

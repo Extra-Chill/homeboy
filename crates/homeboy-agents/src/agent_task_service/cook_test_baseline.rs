@@ -2,27 +2,82 @@
 
 use crate::agent_task_gate::{
     test_delta::{TestFailures, TestRunner, NO_TESTS_MATCHED},
-    AgentTaskGateReport, AgentTaskGateRevealPolicy, AgentTaskGateVisibility, VerifyGateOptions,
+    AgentTaskGateReport, AgentTaskGateRevealPolicy, AgentTaskGateStatus, AgentTaskGateTermination,
+    AgentTaskGateVisibility, VerifyGateOptions,
 };
 use homeboy_core::observation::{
     store::coordination::{ExpectedRevision, RecordWrite},
     ObservationStore,
 };
-use homeboy_core::{Error, Result};
+use homeboy_core::{cook_status::CookStatus, Error, Result};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
 const RECORDS: &str = "cook-test-base-v1";
 pub(crate) const PHASE: &str = "test_base_check";
-pub(crate) const BASELINE_RED: &str = "baseline_red";
+const BASELINE_RED: &str = "baseline_red";
+const ENVIRONMENT: &str = "environment";
 
-/// Whether the base could not be measured because storage is unavailable,
-/// which says nothing about the base itself.
-pub(super) fn storage_unavailable(error: &Error) -> bool {
-    error.details["classification"] != BASELINE_RED
-        && (error.is_storage_exhausted()
-            || error.code == homeboy_core::ErrorCode::ResourceCapacityReserve
-            || homeboy_core::error::message_reports_storage_exhaustion(&error.attributed_message()))
+pub(super) fn stop_status(details: &serde_json::Value) -> Option<CookStatus> {
+    match details["classification"].as_str()? {
+        BASELINE_RED => Some(CookStatus::BaselineRed),
+        ENVIRONMENT if details["pre_execution_phase"] == PHASE => {
+            Some(CookStatus::BlockedEnvironment)
+        }
+        _ => None,
+    }
+}
+
+fn unmeasured(index: usize, base: &str, cause: &str, mut error: Error) -> Error {
+    let message = error.attributed_message();
+    error.message = homeboy_core::redaction::redact_string(&format!(
+        "gate-{index} could not be measured on {base}: {cause}: {message}"
+    ));
+    if !error.details.is_object() {
+        error.details = serde_json::json!({});
+    }
+    error.details["classification"] = serde_json::json!(ENVIRONMENT);
+    error.details["pre_execution_phase"] = serde_json::json!(PHASE);
+    error.with_retryable(true)
+}
+
+fn unmeasured_report(report: &AgentTaskGateReport) -> Option<Error> {
+    if report.storage_unavailable() {
+        return Some(Error::storage_exhausted(
+            "the test command ran out of storage",
+            None,
+        ));
+    }
+    if !report.environment_unavailable()
+        && matches!(
+            report.status,
+            AgentTaskGateStatus::Succeeded | AgentTaskGateStatus::Failed
+        )
+        && report.termination == AgentTaskGateTermination::Completed
+        && report.signal.is_none()
+    {
+        return None;
+    }
+    let revealed = report.visibility != AgentTaskGateVisibility::Private
+        || report.reveal_policy == AgentTaskGateRevealPolicy::FullEvidence;
+    let diagnostic = report
+        .lab_receipt
+        .as_ref()
+        .and_then(|receipt| receipt.get("diagnostic"));
+    let summary = revealed
+        .then(|| {
+            diagnostic
+                .and_then(|diagnostic| diagnostic["message"].as_str())
+                .or_else(|| {
+                    report
+                        .failure_evidence
+                        .as_ref()
+                        .map(|evidence| evidence.summary.as_str())
+                })
+        })
+        .flatten()
+        .unwrap_or("the test gate did not reach a verdict");
+    Some(Error::internal_io(summary, None))
 }
 
 pub(crate) fn runner(gates: &VerifyGateOptions, command: &str) -> Option<TestRunner> {
@@ -141,13 +196,7 @@ pub(crate) fn measure(
             &[command.to_owned()],
             gates.gate_timeout(),
         )
-        .map_err(|error| {
-            if storage_unavailable(&error) {
-                error
-            } else {
-                red("dependency setup failed")
-            }
-        })?;
+        .map_err(|error| unmeasured(index, base, "dependency setup failed", error))?;
         let run_dir = homeboy_core::engine::run_dir::RunDir::create()?;
         let observed = (|| {
             let runtime = homeboy_core::engine::invocation::InvocationGuard::acquire(
@@ -165,13 +214,8 @@ pub(crate) fn measure(
                 &environment,
                 &gates.gate_package_artifacts,
             )?;
-            // Before parsing: failures caused by a full disk are not the
-            // base's own, and must not be cached as pre-existing.
-            if report.storage_unavailable() {
-                return Err(Error::storage_exhausted(
-                    "the test command ran out of storage",
-                    None,
-                ));
+            if let Some(error) = unmeasured_report(&report) {
+                return Err(unmeasured(index, base, "test gate unavailable", error));
             }
             let refuse =
                 |reason: &str| red(&format!("{reason}{}", refusal_evidence(runner, &report)));
@@ -192,20 +236,11 @@ pub(crate) fn measure(
         observed
     })
     .map_err(|error| {
-        if !storage_unavailable(&error)
-            || error.code == homeboy_core::ErrorCode::ResourceCapacityReserve
-        {
-            return error;
+        if stop_status(&error.details).is_some() {
+            error
+        } else {
+            unmeasured(index, base, "base execution failed", error)
         }
-        Error::storage_exhausted(
-            format!(
-                "gate-{index} could not be measured on {base}: {}",
-                error.attributed_message()
-            ),
-            Some("measure the Cook test base".into()),
-        )
-        // The measurement can run again once capacity is reclaimed.
-        .with_retryable(true)
     })?;
     let payload = serde_json::to_value(&failures)
         .map_err(|error| Error::internal_json(error.to_string(), None))?;

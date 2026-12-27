@@ -2212,9 +2212,8 @@ homeboy_export_validation_dependency_paths() {
     existing_paths=$(homeboy_translate_validation_dependency_paths "${HOMEBOY_WORDPRESS_DEPENDENCY_PATHS:-}")
     local resolved_paths
     if ! resolved_paths=$(HOMEBOY_SUPPRESS_DEPENDENCY_RESOLUTION_LOG=1 homeboy_resolve_validation_dependency_paths "$plugin_path"); then
-        # Keep a setup diagnostic even when another test phase runs and passes.
-        echo "Error: WordPress validation dependency hydration failed during dependency resolution." >&2
-        return 1
+        # A partial dependency graph is a setup failure, not a test verdict.
+        return 2
     fi
     resolved_paths=$(homeboy_translate_validation_dependency_paths "$resolved_paths")
 
