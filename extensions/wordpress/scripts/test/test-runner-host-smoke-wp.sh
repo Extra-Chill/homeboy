@@ -441,6 +441,8 @@ if [ "$failed" -ne 0 ]; then
     for entry in "${failed_smokes[@]}"; do
         echo "  - ${entry%%:exit=*} (exit ${entry##*:exit=})"
     done
+    # Exit 2 means setup failed; a smoke that chose it still failed as a test.
+    [ "$last_failure_exit" -ne 2 ] || last_failure_exit=1
     exit "$last_failure_exit"
 fi
 

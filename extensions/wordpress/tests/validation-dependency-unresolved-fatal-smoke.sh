@@ -111,6 +111,20 @@ if grep -Eq 'SMOKE_RAN|PHPUNIT_RAN' <<< "$runner_output"; then
     fail "test runner must not run either backend after dependency setup fails: ${runner_output}"
 fi
 
+# A smoke that fails with exit 2 is a test failure, and PHPUnit still runs.
+printf '%s\n' '<?php exit(2);' > "${COMPONENT_DIR}/tests/dependency-smoke.php"
+settings=$(jq -nc '{standalone_php_test_paths: ["tests/dependency-smoke.php"]}')
+runner_exit=0
+runner_output=$(HOMEBOY_RUNTIME_RUNNER_PRELUDE="${runtime_helpers}/runner-prelude.sh" \
+    HOMEBOY_RUNTIME_SETTINGS_HELPER="${runtime_helpers}/settings.sh" \
+    HOMEBOY_EXTENSION_PATH="${SCRIPT_DIR}/.." \
+    HOMEBOY_COMPONENT_ID=component HOMEBOY_COMPONENT_PATH="$COMPONENT_DIR" \
+    HOMEBOY_COMPONENT_SHAPE=plugin HOMEBOY_SETTINGS_JSON="$settings" \
+    HOMEBOY_RUNTIME_TEST_RUNNER_WP_CODEBOX="${TMPDIR}/phpunit-backend.sh" \
+    bash "${SCRIPT_DIR}/../scripts/test/test-runner.sh" 2>&1) || runner_exit=$?
+[ "$runner_exit" -eq 1 ] || fail "a smoke exiting 2 must stay a test failure (exit ${runner_exit}): ${runner_output}"
+grep -Fq PHPUNIT_RAN <<< "$runner_output" || fail "PHPUnit must run after a failed smoke: ${runner_output}"
+
 # 3. With every declared dependency resolvable, the resolver succeeds and the
 #    strict path is not triggered.
 homeboy_get_validation_dependencies_raw() {

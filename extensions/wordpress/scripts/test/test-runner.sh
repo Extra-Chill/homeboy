@@ -755,6 +755,8 @@ homeboy_wordpress_run_standalone_php_smoke_files() {
     fi
     WORDPRESS_STANDALONE_PHP_SMOKE_PASSED="$passed"
     WORDPRESS_STANDALONE_PHP_SMOKE_FAILED="$failed"
+    # Exit 2 means setup failed; a smoke that chose it still failed as a test.
+    [ "$last_failure_exit" -ne 2 ] || last_failure_exit=1
     [ "$failed" -eq 0 ] || return "$last_failure_exit"
 }
 
@@ -1358,6 +1360,8 @@ homeboy_wordpress_run_node_test_files() {
     done <<< "$test_files_raw"
 
     echo "NODE_TEST_SUMMARY:passed=${passed} failed=${failed}"
+    # Exit 2 means setup failed; a smoke that chose it still failed as a test.
+    [ "$last_failure_exit" -ne 2 ] || last_failure_exit=1
     [ "$failed" -eq 0 ] || return "$last_failure_exit"
 }
 
