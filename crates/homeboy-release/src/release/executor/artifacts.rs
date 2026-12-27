@@ -491,10 +491,12 @@ pub(crate) fn run_artifact_inventory(
 
     let artifact_count = artifacts.len();
     state.artifacts.extend(artifacts);
+    state.artifact_commit = Some(recovery_context.commit.to_string());
     let artifacts = state.artifacts.clone();
     let data = serde_json::json!({
         "dir": artifact_dir,
         "artifact_count": artifact_count,
+        "build_commit": state.artifact_commit,
         "artifacts": artifacts,
     });
 
@@ -504,6 +506,47 @@ pub(crate) fn run_artifact_inventory(
         Some(data),
         Vec::new(),
     ))
+}
+
+/// Refuse to publish bytes unless their source is the release tag's commit.
+pub(crate) fn require_tagged_artifacts(
+    component: &homeboy_core::component::Component,
+    state: &ReleaseState,
+) -> Result<()> {
+    if state.artifacts.is_empty() {
+        return Ok(());
+    }
+    let tag = state.tag.as_deref().ok_or_else(|| {
+        Error::invalid_argument("release assets", "Artifacts require a resolved release tag")
+    })?;
+    let tagged =
+        homeboy_core::git::remote_tag_commit(&component.local_path, tag)?.ok_or_else(|| {
+            Error::invalid_argument(
+                "release assets",
+                format!("Release tag {tag} is not on the remote"),
+            )
+        })?;
+    require_artifact_commit(state, &tagged, &format!("tag {tag}"))
+}
+
+pub(crate) fn require_artifact_commit(
+    state: &ReleaseState,
+    commit: &str,
+    target: &str,
+) -> Result<()> {
+    if !state.artifacts.is_empty() && state.artifact_commit.as_deref() != Some(commit) {
+        return Err(Error::invalid_argument(
+            "release assets",
+            format!(
+                "Refusing artifacts built from {}: {target} names {commit}",
+                state
+                    .artifact_commit
+                    .as_deref()
+                    .unwrap_or("an unknown commit")
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Select one generic publication authority for every remote target filename.

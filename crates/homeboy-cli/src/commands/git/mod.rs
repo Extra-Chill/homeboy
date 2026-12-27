@@ -453,8 +453,7 @@ pub fn run(args: GitArgs) -> CmdResult<GitCommandOutput> {
                     token,
                     refspec,
                     strip_extraheader,
-                    non_interactive: false,
-                    timeout: None,
+                    ..Default::default()
                 },
                 path.as_deref(),
             )?;

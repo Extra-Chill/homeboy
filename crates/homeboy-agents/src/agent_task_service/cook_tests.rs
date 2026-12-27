@@ -19957,43 +19957,116 @@ fn cook_test_delta_stops_before_dispatch_when_base_is_not_comparable() {
     }
 }
 
-/// #20914: a full disk says nothing about the base, so it is an environment
-/// failure and never cached as the base's own failures.
+/// An unmeasured base stops before dispatch and leaves no verdict to reuse on retry.
 #[test]
-fn cook_test_delta_reports_storage_failure_as_environment() {
-    homeboy_core::test_support::with_isolated_home(|_| {
-        let (_repo, mut options, dispatches) =
-            repro_cook_fixture("cook-test-delta-storage", "exit 1");
-        options.gates.repro.clear();
-        options.gates.hydrate_dependencies = false;
-        options.gates.verify = vec![r#"
-cargo() {
-    echo 'test fixture::writes ... FAILED'
-    echo 'test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'
-    echo 'write failed: No space left on device (os error 28)' >&2
-    return 101
-}
-cargo test"#
-            .into()];
-        let run_id = options.identity.initial_run_id.clone();
-        let report = run_cook(CookContext::new(options, Arc::new(UnusedExecutor))).unwrap();
-        assert_eq!(report.value.status, CookStatus::BlockedEnvironment);
-        assert_eq!(
-            report.value.terminal_failure_classification.as_deref(),
-            Some("environment")
-        );
-        assert_ne!(report.exit_code, 0);
-        let reason = report.value.stop_reason.unwrap();
-        assert!(reason.contains("ran out of storage"), "{reason}");
-        assert!(reason.contains("homeboy cleanup --apply"), "{reason}");
-        assert!(!reason.contains("baseline_red"), "{reason}");
-        assert_eq!(dispatches.load(Ordering::SeqCst), 0);
-        let recovery = crate::agent_task_service::plan_cook_recovery(&run_id).unwrap();
-        assert!(
-            matches!(recovery.step, CookRecoveryStep::Retry { .. }),
-            "{recovery:?}"
-        );
-    });
+fn a_base_that_could_not_be_measured_is_not_red() {
+    use serde_json::json;
+    const RESOLVER_ERROR: &str =
+        "Error: Could not resolve WordPress validation dependency 'data-machine'";
+    const PASS: &str = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s";
+    for (case, cause) in [
+        ("dependency", "fixture dependency setup refused"),
+        ("structured", RESOLVER_ERROR),
+        ("storage", "ran out of storage"),
+    ] {
+        homeboy_core::test_support::with_isolated_home(|home| {
+            let (repo, mut options, dispatches) =
+                repro_cook_fixture("cook-test-baseline-unmeasured", "exit 1");
+            options.gates.repro.clear();
+            options.retry_policy.max_attempts = 2;
+            options.gates.hydrate_dependencies = case == "dependency";
+            if case == "dependency" {
+                let manifest = json!({"id":"fixture-deps", "deps":{"provider":"fixture", "commands":{"install":{"argv":["sh", "-c", "test -f \"$READY\" || { echo 'fixture dependency setup refused' >&2; exit 1; }"]}}}});
+                let root = repo.path();
+                std::fs::write(root.join("homeboy.json"), manifest.to_string()).unwrap();
+                homeboy_test_support::git::run(root, &["add", "homeboy.json"]);
+                homeboy_test_support::git::run(root, &["commit", "-qm", "fixture dependencies"]);
+                homeboy_test_support::git::run(
+                    &root.join("source"),
+                    &["checkout", "--detach", "main"],
+                );
+            }
+            let ready = home.path().join("ready");
+            let runs = home.path().join("base-runs");
+            options.gates.gate_environment.variables.extend([
+                ("READY".into(), ready.display().to_string()),
+                ("BASE_RUNS".into(), runs.display().to_string()),
+            ]);
+            let failure = match case {
+                "structured" => {
+                    let output = json!({"data": {
+                        "failure": {"category": "infrastructure", "summary": "test harness infrastructure failure (exit 2)"},
+                        "raw_output": {"stderr_tail": format!("{RESOLVER_ERROR}\nError: Refusing to continue with a partial dependency graph")},
+                        "test_counts": {"total": 613, "passed": 613, "failed": 0}
+                    }});
+                    format!("printf '%s\\n' '{}' ; return 2", output.to_string().replace('\'', "'\\''"))
+                }
+                "storage" => "echo 'test fixture::writes ... FAILED'; echo 'test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out'; echo 'write failed: No space left on device (os error 28)' >&2; return 101".into(),
+                _ => "return 99".into(),
+            };
+            options.gates.verify = vec![format!("cargo() {{ echo run >> \"$BASE_RUNS\"; if [ ! -f \"$READY\" ]; then {failure}; fi; echo '{PASS}'; }}\ncargo test")];
+            let run_id = options.identity.initial_run_id.clone();
+            let report = run_cook(CookContext::new(options, Arc::new(UnusedExecutor))).unwrap();
+            assert_eq!(
+                report.value.status,
+                CookStatus::BlockedEnvironment,
+                "{case}: {report:#?}"
+            );
+            assert_eq!(
+                report.value.terminal_failure_classification.as_deref(),
+                Some("environment")
+            );
+            let reason = report.value.stop_reason.unwrap();
+            assert!(reason.contains(cause), "{case}: {reason}");
+            if case == "storage" {
+                assert!(reason.contains("homeboy cleanup --apply"), "{reason}");
+            }
+            assert_eq!(dispatches.load(Ordering::SeqCst), 0);
+            let store = test_lifecycle_store();
+            let record = store.read_record(&run_id).unwrap();
+            let failure = record.runner_phase().failure();
+            assert_eq!(failure["retryable"], true, "{case}: {failure}");
+            assert_eq!(failure["details"]["classification"], "environment");
+            let projected = crate::orchestration::run_from_current_environment(&run_id).unwrap();
+            assert!(
+                serde_json::to_string(&projected.blocker)
+                    .unwrap()
+                    .contains(cause),
+                "{case}: {projected:#?}"
+            );
+            let observations = store.open_observation_initialized().unwrap();
+            let measurements = || {
+                observations
+                    .coordination_records("cook-test-base-v1")
+                    .unwrap()
+            };
+            assert!(measurements().is_empty());
+            let recovery = crate::agent_task_service::plan_cook_recovery(&run_id).unwrap();
+            assert!(
+                matches!(recovery.step, CookRecoveryStep::Retry { .. }),
+                "{case}: {recovery:?}"
+            );
+
+            std::fs::write(ready, "ready").unwrap();
+            let retry = agent_task_lifecycle::retry(&run_id, None).unwrap();
+            let starts = Arc::new(AtomicUsize::new(0));
+            execute_reserved_retry_fixture(
+                &retry.run_id,
+                Arc::new(RecordingImmediateSuccessExecutor {
+                    starts: starts.clone(),
+                }),
+            );
+            assert_eq!(starts.load(Ordering::SeqCst), 1, "{case}");
+            assert_eq!(
+                std::fs::read_to_string(runs).unwrap().lines().count(),
+                if case == "dependency" { 1 } else { 2 },
+                "{case}"
+            );
+            let measured = measurements();
+            assert_eq!(measured.len(), 1, "{case}");
+            assert_eq!(measured[0].payload["passed"], 1);
+        });
+    }
 }
 
 #[test]

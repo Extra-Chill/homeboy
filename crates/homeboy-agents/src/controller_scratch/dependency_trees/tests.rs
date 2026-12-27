@@ -246,11 +246,56 @@ fn a_live_process_in_the_workspace_retains_it() {
     assert!(!workspace.join("deps").exists());
 }
 
-/// The attempt itself is finished; a queued Cook names its checkout.
+/// The attempt is finished, but a queued Cook still names its checkout.
 #[test]
-fn a_live_cook_that_names_the_workspace_retains_it() {
+fn a_fresh_declared_tree_is_reclaimed_only_after_the_cook_is_no_longer_live() {
     let fixture = fixture();
     let workspace = fixture.finished_attempt("continued");
+    write(&workspace, "scope.marker", "fixture\n");
+    write(&workspace, ".gitignore", "deps\ninstalled\n");
+    write(&workspace, "installed/library.js", "dependency\n");
+    let mut extension: homeboy_extension_contract::ExtensionManifest =
+        serde_json::from_value(serde_json::json!({
+            "name": "Fixture",
+            "version": "1.0.0",
+            "artifact_cleanup": { "declarations": [{
+                "id": "installed-dependencies",
+                "category": "dependencies",
+                "path": "installed",
+                "scopes": [{ "manifest_files": ["scope.marker"] }],
+                "min_age_days": 1
+            }] }
+        }))
+        .expect("extension manifest");
+    extension.id = "fixture".into();
+    homeboy_core::config::save(&extension).expect("save extension");
+    let declaration = homeboy_core::cleanup::artifact_declarations(&workspace)
+        .expect("artifact declarations")
+        .into_iter()
+        .find(|declaration| declaration.relative_path == "installed")
+        .expect("installed tree declaration");
+    assert_eq!(declaration.min_age_days, Some(1));
+
+    // Upgraded indexes may still carry a retry from the retired age rule.
+    let index_path = index_path().expect("index path");
+    with_index_lock(&index_path, || {
+        let mut index = read_index_at_unlocked(&index_path)?;
+        let resource = index
+            .resources
+            .iter_mut()
+            .find(|row| row.run_id == "continued")
+            .expect("attempt lease");
+        resource.dependency_trees = Some(DependencyTreeState {
+            retry: Some(Retry {
+                at: chrono::Utc::now().timestamp() + 86_400,
+                reason: LEGACY_AGE_RETRY_REASON.into(),
+            }),
+            ..Default::default()
+        });
+        write_index_at_unlocked(&index_path, &index)
+    })
+    .expect("persist old retry");
+
     let mut request: crate::agent_task::AgentTaskRequest =
         serde_json::from_value(serde_json::json!({
             "task_id": "provider",
@@ -269,8 +314,64 @@ fn a_live_cook_that_names_the_workspace_retains_it() {
         .expect("queued continuation");
 
     let output = run_cleanup(true);
-    assert!(workspace.join("deps/library/index.js").exists());
+    assert!(workspace.join("installed/library.js").exists());
     assert_retained(&output, "a live Cook or gate uses this workspace");
+
+    crate::agent_task_lifecycle::cancel_run("continuation", None)
+        .expect("cancel queued continuation");
+    let output = run_cleanup(true);
+    assert!(output
+        .dependency_trees
+        .trees
+        .iter()
+        .any(|tree| { tree.relative_path == "installed" && tree.removed }));
+    assert!(!workspace.join("installed").exists());
+    assert_work_is_kept(&workspace);
+}
+
+#[test]
+fn a_replacement_gate_claim_keeps_the_finished_attempts_trees() {
+    use crate::agent_task_lifecycle::{cancel_run, ClaimOutcome};
+
+    let fixture = fixture();
+    let run_id = "regated";
+    let request = serde_json::from_value(serde_json::json!({
+        "task_id": "provider",
+        "executor": { "backend": "fixture", "model": "fixture-model" },
+        "instructions": "edit"
+    }))
+    .expect("request");
+    let store = AgentTaskLifecycleStore::from_environment().expect("store");
+    store
+        .submit_plan_with_runtime_admission(
+            &crate::agent_task_scheduler::AgentTaskPlan::new(run_id, vec![request]),
+            run_id,
+            |_| Ok(serde_json::json!({})),
+        )
+        .expect("attempt record");
+    cancel_run(run_id, None).expect("terminal attempt");
+    let workspace = fixture.finished_attempt(run_id);
+    let ClaimOutcome::Acquired(claim) = store
+        .claim_cook_operation(
+            run_id,
+            &format!("verify-replacement:{run_id}"),
+            Duration::from_secs(60),
+        )
+        .expect("replacement gate claim")
+    else {
+        panic!("replacement gate claim was not acquired");
+    };
+
+    let output = run_cleanup(true);
+    assert_retained(&output, "a live Cook recovery uses this workspace");
+    assert!(workspace.join("deps/library/index.js").exists());
+
+    claim
+        .complete(serde_json::Value::Null)
+        .expect("finish claim");
+    run_cleanup(true);
+    assert!(!workspace.join("deps").exists());
+    assert_work_is_kept(&workspace);
 }
 
 #[cfg(unix)]

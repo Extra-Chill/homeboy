@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -29,8 +29,6 @@ pub struct CheckoutTree {
     pub kind: String,
     pub declared_by: String,
     pub rehydrate_command: Option<String>,
-    /// Age floor the declaration requires.
-    pub min_age_days: Option<u64>,
 }
 
 /// A declared tree that stays, and whether a later pass can decide otherwise.
@@ -76,7 +74,6 @@ pub fn checkout_trees(checkout: &Path) -> Result<CheckoutTrees> {
                 kind: declaration.kind,
                 declared_by: declaration.declared_by,
                 rehydrate_command: declaration.rehydrate_command,
-                min_age_days: declaration.min_age_days,
             }),
         }
     }
@@ -141,7 +138,7 @@ fn is_git(name: &std::ffi::OsStr) -> bool {
     name.eq_ignore_ascii_case(".git")
 }
 
-/// Resumable inspection of one tree: its size, its newest write, and whether
+/// Resumable inspection of one tree: its size and whether
 /// it contains a nested Git checkout. Complete once nothing is `pending`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckoutTreeInspection {
@@ -149,7 +146,6 @@ pub struct CheckoutTreeInspection {
     pending: Vec<PathBuf>,
     pub bytes: u64,
     pub inodes: u64,
-    newest_modified: Option<u64>,
     nested_checkout: bool,
 }
 
@@ -158,22 +154,9 @@ impl CheckoutTreeInspection {
         self.pending.is_empty()
     }
 
-    /// Why the inspected tree must stay regardless of its age.
+    /// Why the inspected tree must stay.
     pub fn block_reason(&self) -> Option<&'static str> {
         self.nested_checkout.then_some(NESTED_CHECKOUT)
-    }
-
-    /// Unix seconds at which the newest write is `days` old.
-    pub fn eligible_at(&self, days: u64) -> i64 {
-        if days == 0 {
-            return 0;
-        }
-        i64::try_from(
-            self.newest_modified
-                .unwrap_or(0)
-                .saturating_add(days.saturating_mul(super::SECONDS_PER_DAY)),
-        )
-        .unwrap_or(i64::MAX)
     }
 }
 
@@ -218,12 +201,6 @@ pub fn inspect_checkout_tree(
     inspection.bytes += walk.usage.logical_bytes;
     inspection.inodes += walk.inodes;
     inspection.nested_checkout |= nested.get();
-    inspection.newest_modified = inspection.newest_modified.max(
-        walk.usage
-            .newest_modified
-            .and_then(|time: SystemTime| time.duration_since(UNIX_EPOCH).ok())
-            .map(|age| age.as_secs()),
-    );
     Ok(inspection)
 }
 
