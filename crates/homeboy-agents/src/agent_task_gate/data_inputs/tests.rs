@@ -1,6 +1,58 @@
 use super::*;
 
 #[test]
+fn reuse_and_expiry_serialize_on_the_same_digest() {
+    use std::time::{Duration, SystemTime};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("store");
+    let source = temp.path().join("source");
+    fs::write(&source, "fixture").unwrap();
+    let (digest, size_bytes, directory) = inspect(&source).unwrap();
+    let input = GateInput {
+        id: "capture".into(),
+        source: String::new(),
+        env: "CAPTURE".into(),
+        digest,
+        size_bytes,
+        directory,
+    };
+    assert!(!input.materialize(&source, &root).unwrap());
+    let path = input.path_in(&root).unwrap();
+    let age = || {
+        fs::File::open(path.with_file_name("input.complete"))
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(2 * 86_400))
+            .unwrap();
+    };
+    // Force both orderings without a timing-dependent race.
+    age();
+    let (_, lease) = input.open(&root).unwrap();
+    age();
+    let expire = || sweep(std::slice::from_ref(&root), 1, true, 100, None, None).unwrap();
+    assert_eq!(expire().applied_count, 0);
+    assert!(input.materialize(&source, &root).unwrap());
+    drop(lease);
+    assert_eq!(expire().applied_count, 0);
+    age();
+    assert_eq!(expire().applied_count, 1);
+    let error = input.open(&root).unwrap_err();
+    for text in [
+        &input.id,
+        &input.digest,
+        "expired after being unused",
+        "supply it again",
+    ] {
+        assert!(error.details["problem"].as_str().unwrap().contains(text));
+    }
+    assert!(!input.materialize(&source, &root).unwrap());
+    assert_eq!(
+        fs::read_to_string(input.open(&root).unwrap().0).unwrap(),
+        "fixture"
+    );
+}
+
+#[test]
 fn admitted_gate_reads_snapshot_and_replays_after_source_mutation() {
     let _lock = homeboy_core::test_support::env_lock();
     let temp = tempfile::tempdir().unwrap();

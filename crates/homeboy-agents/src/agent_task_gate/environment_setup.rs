@@ -242,10 +242,11 @@ pub(super) fn select_gate_environment(
     } else {
         Some(data_inputs::store_root()?)
     };
+    let mut input_leases = Vec::new();
     for input in &policy.data_inputs {
-        let path = input.path_in(input_store.as_deref().expect("declared inputs"))?;
-        input.verify(&path)?;
+        let (path, lease) = input.open(input_store.as_deref().expect("declared inputs"))?;
         values.insert(input.env.clone(), path.display().to_string());
+        input_leases.push(lease);
     }
     #[cfg(unix)]
     let npm_cache = if executes_workload && !matches!(verdict::injected_data_root(), Some(None)) {
@@ -276,6 +277,7 @@ pub(super) fn select_gate_environment(
         cargo_source_lease: None,
         _scratch: scratch,
         _lookup_root: lookup_root,
+        _input_leases: input_leases,
     })
 }
 

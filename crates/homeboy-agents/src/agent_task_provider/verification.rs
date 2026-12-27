@@ -12,7 +12,8 @@ pub(super) fn prepare(
     request: &mut AgentTaskRequest,
     env: &[(String, String)],
     launch: &mut super::AgentTaskProviderLaunchContext,
-) {
+) -> Vec<std::fs::File> {
+    let mut leases = Vec::new();
     let sources = request.inputs.pointer("/homeboy/gates/fixture_sources");
     let mut unavailable = Vec::new();
     for (name, source) in sources.and_then(Value::as_object).into_iter().flatten() {
@@ -32,11 +33,10 @@ pub(super) fn prepare(
             } else {
                 Path::new(launch.execution_cwd.as_deref()?).join(path)
             };
-            snapshot_environment_path(name, &path)
-                .ok()?
-                .into_os_string()
-                .into_string()
-                .ok()
+            let (path, lease) = snapshot_environment_path(name, &path).ok()?;
+            let path = path.into_os_string().into_string().ok()?;
+            leases.push(lease);
+            Some(path)
         });
         if let Some(path) = bound {
             launch.public_env.insert(name.clone(), path);
@@ -45,6 +45,7 @@ pub(super) fn prepare(
         }
     }
     describe(request, &unavailable);
+    leases
 }
 
 fn reserved_fixture_name(name: &str) -> bool {

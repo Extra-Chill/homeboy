@@ -17,7 +17,6 @@
 //! index, the attempt records and the driver lock) says it has settled.
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -25,6 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use super::persisted_cleanup::symlink_metadata_if_exists;
 use super::remove_persisted_artifact_bytes;
+use crate::cleanup::entry_names_after;
 use crate::cleanup::path_usage::{measure_path, PathUsageOptions};
 use crate::observation::{ObservationStore, RunRecord};
 use crate::worktree_provider::WorktreeTerminalDisposition;
@@ -304,22 +304,4 @@ impl FileStateSweep<'_> {
         }
         Ok(true)
     }
-}
-
-/// Entry names under `root` after `after`, in name order. A missing root has
-/// no entries.
-fn entry_names_after(root: &Path, after: Option<&str>) -> Result<Vec<String>> {
-    if !fs::symlink_metadata(root).is_ok_and(|metadata| metadata.is_dir()) {
-        return Ok(Vec::new());
-    }
-    let entries = fs::read_dir(root).map_err(|error| {
-        crate::Error::internal_io(error.to_string(), Some(format!("read {}", root.display())))
-    })?;
-    let mut names: Vec<String> = entries
-        .flatten()
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| after.is_none_or(|after| name.as_str() > after))
-        .collect();
-    names.sort_unstable();
-    Ok(names)
 }

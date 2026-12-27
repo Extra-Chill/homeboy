@@ -664,19 +664,38 @@ impl SshClient {
         command: &str,
         timeout: Duration,
     ) -> CommandOutput {
-        let effective = self.prepend_env(command);
         if self.is_local {
-            return execute_local_command_with_piped_stdin_and_timeout(&effective, timeout);
+            return execute_local_command_with_piped_stdin_and_timeout(
+                &self.prepend_env(command),
+                timeout,
+            );
         }
         let stdin = match piped_stdin_file() {
             Ok(stdin) => stdin,
             Err(error) => return ssh_process_error(error),
         };
-        let remote_command = wrap_owned_remote_command(&effective);
-        let args = self.build_ssh_args(Some(&remote_command), false);
-        let mut cmd = Command::new("ssh");
-        cmd.args(&args)
-            .stdin(Stdio::piped())
+        self.execute_with_stream_and_timeout(command, stdin, timeout)
+    }
+
+    /// Execute an owned command with a caller-supplied input stream.
+    pub fn execute_with_stream_and_timeout(
+        &self,
+        command: &str,
+        stdin: std::fs::File,
+        timeout: Duration,
+    ) -> CommandOutput {
+        let effective = self.prepend_env(command);
+        let mut cmd = if self.is_local {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", &effective]);
+            cmd
+        } else {
+            let remote_command = wrap_owned_remote_command(&effective);
+            let mut cmd = Command::new("ssh");
+            cmd.args(self.build_ssh_args(Some(&remote_command), false));
+            cmd
+        };
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         crate::server::process_cleanup::configure_process_group_cleanup(&mut cmd);

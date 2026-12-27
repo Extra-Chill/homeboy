@@ -1108,7 +1108,8 @@ pub(super) fn run_materialized_provider_command_once(
             )
         }
     };
-    super::verification::prepare(&mut provider_request.request, &env, &mut launch_context);
+    let _fixture_leases =
+        super::verification::prepare(&mut provider_request.request, &env, &mut launch_context);
     if let (Some(store), Some(run_id)) = (execution.lifecycle_store(), run_id) {
         if let Err(error) = store.record_provider_launch_context(
             run_id,

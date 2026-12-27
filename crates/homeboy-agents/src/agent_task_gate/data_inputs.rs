@@ -5,6 +5,10 @@ use homeboy_engine_primitives::content_hash::{
     directory_evidence_entry_record, directory_evidence_tree_digest, sha256_file,
 };
 
+mod retention;
+use retention::{lock, stamp};
+pub use retention::{sweep, SweepPage};
+
 #[cfg(test)]
 mod tests;
 
@@ -115,8 +119,7 @@ pub fn inspect(path: &Path) -> Result<(String, u64, bool)> {
 }
 
 /// The identity of a directory snapshot from its regular-file records
-/// (relative path, `sha256:<hex>`, size). The one owner of the tree digest
-/// rule, whether the files were walked here or listed on a remote runner.
+/// (relative path, `sha256:<hex>`, size).
 fn tree_identity(
     mut records: Vec<(String, String, u64)>,
     limit: u64,
@@ -235,40 +238,53 @@ impl GateInput {
     pub fn verify(&self, path: &Path) -> Result<()> {
         self.verify_identity(inspect(path)?)
     }
-    /// Verify a snapshot observed where it lives (a remote runner) from its
-    /// regular-file records: relative path, `sha256:<hex>`, and size. A file
-    /// input is one record with an empty relative path.
-    pub fn verify_records(&self, records: Vec<(String, String, u64)>) -> Result<()> {
-        let limit = caller_data_limit_bytes();
-        let identity = match records.as_slice() {
-            [(relative, digest, size)] if relative.is_empty() => {
-                if *size > limit {
-                    return Err(input_size_error(limit));
-                }
-                (digest.clone(), *size, false)
-            }
-            _ => tree_identity(records, limit)?,
-        };
-        self.verify_identity(identity)
-    }
     fn verify_identity(&self, identity: (String, u64, bool)) -> Result<()> {
         if identity != (self.digest.clone(), self.size_bytes, self.directory) {
             return Err(invalid("input snapshot digest mismatch"));
         }
         Ok(())
     }
+    /// Keep the verified snapshot readable until the consumer finishes with it.
+    pub fn open(&self, root: &Path) -> Result<(PathBuf, fs::File)> {
+        let path = self.path_in(root)?;
+        let lease = lock(path.parent().unwrap(), false, false)
+            .map_err(io)?
+            .unwrap();
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(invalid(&format!(
+                    "gate input `{}` ({}) expired after being unused; supply it again with --gate-input",
+                    self.id, self.digest
+                )));
+            }
+            Err(error) => return Err(io(error)),
+            Ok(_) => self.verify(&path)?,
+        }
+        stamp(path.parent().unwrap()).map_err(io)?;
+        Ok((path, lease))
+    }
+
     /// Returns true when an existing verified content-addressed snapshot is reused.
     pub fn materialize(&self, source: &Path, root: &Path) -> Result<bool> {
         let destination = self.path_in(root)?;
+        let parent = destination.parent().unwrap();
+        let shared = lock(parent, false, false).map_err(io)?.unwrap();
         if destination.exists() {
             self.verify(&destination)?;
-            seal(&destination)?;
+            stamp(parent).map_err(io)?;
             return Ok(true);
         }
-        let parent = destination.parent().unwrap();
+        drop(shared);
+        let _exclusive = lock(parent, true, false).map_err(io)?.unwrap();
+        if destination.exists() {
+            self.verify(&destination)?;
+            stamp(parent).map_err(io)?;
+            return Ok(true);
+        }
         fs::create_dir_all(parent).map_err(io)?;
-        let temp = tempfile::tempdir_in(parent).map_err(io)?;
-        let staged = temp.path().join("input");
+        // A sibling can be sealed before rename, even on filesystems that
+        // require write permission to move a directory across parents.
+        let staged = parent.join(format!(".staging-{}", uuid::Uuid::new_v4()));
         copy(
             source,
             &staged,
@@ -278,32 +294,16 @@ impl GateInput {
             caller_data_limit_bytes(),
         )?;
         self.verify(&staged)?;
-        if let Err(error) = fs::rename(&staged, &destination) {
-            // Concurrent Cooks admitting the same input race to publish one
-            // content-addressed snapshot. Losing that race means the snapshot
-            // already exists; it is reused once its digest verifies.
-            if destination.exists() {
-                self.verify(&destination)?;
-                seal(&destination)?;
-                return Ok(true);
-            }
-            return Err(Error::internal_io(
-                error.to_string(),
-                Some(format!(
-                    "publish gate input snapshot {} at {}",
-                    self.id,
-                    destination.display()
-                )),
-            ));
-        }
-        seal(&destination)?;
+        seal(&staged)?;
+        stamp(parent).map_err(io)?;
+        fs::rename(&staged, &destination).map_err(io)?;
         Ok(false)
     }
 }
 
 /// Expose a gate environment path without giving the provider a writable
 /// handle to the original fixture.
-pub(crate) fn snapshot_environment_path(name: &str, source: &Path) -> Result<PathBuf> {
+pub(crate) fn snapshot_environment_path(name: &str, source: &Path) -> Result<(PathBuf, fs::File)> {
     let source = source.canonicalize().map_err(io)?;
     let (digest, size_bytes, directory) = inspect(&source)?;
     let input = GateInput {
@@ -316,7 +316,7 @@ pub(crate) fn snapshot_environment_path(name: &str, source: &Path) -> Result<Pat
     };
     let root = store_root()?.join("provider-fixtures");
     input.materialize(&source, &root)?;
-    input.path_in(&root)
+    input.open(&root)
 }
 
 pub fn admit(policy: &mut AgentTaskGateEnvironmentPolicy, root: &Path) -> Result<()> {
@@ -338,7 +338,7 @@ pub fn admit(policy: &mut AgentTaskGateEnvironmentPolicy, root: &Path) -> Result
             return Err(invalid("invalid, duplicate, or colliding input env"));
         }
         if input.source.is_empty() {
-            input.verify(&input.path_in(root)?)?;
+            input.open(root)?;
             continue;
         }
         let source = Path::new(&input.source);

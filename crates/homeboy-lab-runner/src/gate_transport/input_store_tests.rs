@@ -84,9 +84,19 @@ fn concurrent_uploads_of_one_input_each_see_only_a_verified_tree() {
             }
         });
         assert_eq!(strays(&destination), Vec::<String>::new());
-        assert!(
-            materialize_remote_gate_input(&co_located_transfer(), &input, &local, &root).unwrap()
-        );
+        // The probe must finish before the gate releases its shared lease.
+        let (_, lease) = input.open(&root).unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let remote = destination.to_str().unwrap();
+                let hit = co_located_transfer().gate_input_store_hit(remote, &input.digest, true);
+                let _ = send.send(hit);
+            });
+            let result = receive.recv_timeout(std::time::Duration::from_secs(15));
+            drop(lease);
+            assert!(result.unwrap());
+        });
         unseal(runner_root.path());
         unseal(&local);
     });

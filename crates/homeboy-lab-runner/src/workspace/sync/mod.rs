@@ -59,6 +59,8 @@ use sha2::Digest;
 #[cfg(test)]
 mod blob_tests;
 pub(super) mod blobs;
+#[cfg(unix)]
+pub(crate) use blobs::pipe;
 mod cook_cost;
 mod origin;
 pub use cook_cost::{estimate_cook_materialization, CookMaterializationEstimate};
