@@ -6746,10 +6746,14 @@ mod tests {
         );
     }
 
-    /// Public cleanup must publish a partial page rather than eagerly sizing
-    /// all recovery evidence before returning. Resumption includes both phases.
+    /// An exhausted deadline still permits progress, and resumption must
+    /// drain both the lease and recovery-evidence phases in bounded pages.
     #[test]
     fn public_cleanup_drains_large_store_with_bounded_evidence() {
+        // Keep several pages in each phase without paying for thousands of
+        // live-owner checks and index refreshes at the deletion boundary.
+        const LEASE_COUNT: usize = 96;
+        const PAGE_LIMIT: usize = 8;
         let context = homeboy_core::test_support::HermeticTestContext::new();
         let _home = homeboy_core::test_support::HomeGuard::new();
         let roots = context.path_roots();
@@ -6760,7 +6764,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         fs::create_dir_all(&recovery_root).unwrap();
         let mut resources = Vec::new();
-        for number in 0..2048 {
+        for number in 0..LEASE_COUNT {
             let path = root.join(format!("attempt-{number:04}"));
             fs::create_dir(&path).unwrap();
             let mut row = resource(&path, &root);
@@ -6778,58 +6782,49 @@ mod tests {
             resources,
         };
         write_index_at_unlocked(&index_path, &index).unwrap();
-        let observation = ObservationStore::open_initialized().unwrap();
-        let start = Instant::now();
-        assert_eq!(
-            recovery_inventory(
-                &recovery,
-                &index,
-                &observation,
-                std::time::SystemTime::now()
-            )
-            .unwrap()
-            .len(),
-            2048
-        );
-        let budget = start.elapsed() / 8;
         let options = ControllerScratchCleanupOptions {
             apply: true,
-            limit: 128,
+            limit: PAGE_LIMIT,
             full: false,
             retention_override_seconds: Some(0),
         };
-        let first = cleanup(options, None, Some(Instant::now() + budget)).unwrap();
-        assert!(first.candidate_count > 0);
-        assert!(first.applied_count > 0);
+        SIZE_WALK_CALLS.with(|calls| calls.set(0));
+        let first = cleanup(options, None, Some(Instant::now())).unwrap();
+        SIZE_WALK_CALLS.with(|calls| assert_eq!(calls.get(), 0));
+        assert_eq!(first.candidate_count, 1);
+        assert_eq!(first.applied_count, 1);
         assert!(first.has_more);
-        assert!(first.inspected_count < 2048);
+        assert_eq!(first.inspected_count, 1);
+        assert_eq!(first.recovery_retained_count, 0);
         assert!(first.candidates[0].path.ends_with("attempt-0000"));
         let mut removed = first.applied_count;
+        let mut retained = first.recovery_retained_count;
         let mut cursor = first.next_cursor;
-        for _ in 0..64 {
+        for _ in 0..2 * LEASE_COUNT.div_ceil(PAGE_LIMIT) + 2 {
             let Some(current) = cursor.as_deref() else {
                 break;
             };
             let page = cleanup(options, Some(current), None).unwrap();
-            assert!(page.candidate_count <= options.limit);
+            assert!(page.candidate_count + page.recovery_retained_count <= options.limit);
             removed += page.applied_count;
+            retained += page.recovery_retained_count;
             cursor = page.next_cursor;
         }
         assert!(cursor.is_none(), "both evidence phases must converge");
-        assert_eq!(removed, 2048);
+        assert_eq!(removed, LEASE_COUNT);
+        assert_eq!(retained, LEASE_COUNT);
         assert_eq!(fs::read_dir(root).unwrap().count(), 0);
         let evidence_page = cleanup(
             options,
             Some("controller-scratch-recovery:"),
-            Some(Instant::now() + budget),
+            Some(Instant::now()),
         )
         .unwrap();
         assert!(
             evidence_page.has_more,
             "recovery evidence must also be paged"
         );
-        assert!(evidence_page.recovery_retained_count > 0);
-        assert!(evidence_page.recovery_retained_count <= options.limit);
+        assert_eq!(evidence_page.recovery_retained_count, 1);
     }
 
     #[test]
