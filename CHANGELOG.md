@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.570.1] - 2026-12-27
+
+### Fixed
+- wait through brief runner outages during Cook admission
+
 ## [0.570.0] - 2026-12-27
 
 ### Added
