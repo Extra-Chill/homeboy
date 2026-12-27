@@ -714,10 +714,10 @@ pub(super) fn outcome(
             "execution_failed",
             "agent_task.pi_failed",
             truncate_chars(&format!("Pi execution failed: {reason}"), 500, ""),
-            format!(
+            Some(format!(
                 "Pi exited with status {}. {reason}",
                 exit_code.unwrap_or(-1)
-            ),
+            )),
         )
     } else if final_message.is_null() {
         (
@@ -725,12 +725,14 @@ pub(super) fn outcome(
             "provider",
             "agent_task.pi_no_result",
             "Pi exited without producing an assistant message.".into(),
-            if events == 0 {
-                "Pi produced no RPC events."
-            } else {
-                "Pi produced events but no completed assistant message."
-            }
-            .into(),
+            Some(
+                if events == 0 {
+                    "Pi produced no RPC events."
+                } else {
+                    "Pi produced events but no completed assistant message."
+                }
+                .into(),
+            ),
         )
     } else if stop == "error" || stop == "aborted" || !retry.is_empty() {
         let reason = final_message["errorMessage"]
@@ -753,7 +755,7 @@ pub(super) fn outcome(
                 "agent_task.pi_model_error"
             },
             truncate_chars(&format!("Pi model request failed: {reason}"), 500, ""),
-            reason,
+            Some(reason),
         )
     } else if stop == "length" {
         (
@@ -761,7 +763,7 @@ pub(super) fn outcome(
             "execution_failed",
             "agent_task.pi_output_limit",
             "Pi stopped at the model output limit before finishing.".into(),
-            "The final assistant message ended with stopReason \"length\".".into(),
+            Some("The final assistant message ended with stopReason \"length\".".into()),
         )
     } else {
         let declared = declarations(request);
@@ -835,7 +837,8 @@ pub(super) fn outcome(
                 "agent_task.pi_required_outputs_missing"
             },
             summary,
-            format!("Pi finished after {turns} turn(s) and {tools} tool call(s)."),
+            // A completed turn is no diagnostic: `metadata` keeps its counts.
+            None,
         )
     };
     result.status = status;
@@ -847,14 +850,16 @@ pub(super) fn outcome(
             AgentTaskFailureClassification::ExecutionFailed
         });
     }
-    result.diagnostics.insert(
-        0,
-        AgentTaskDiagnostic {
-            class: "provider".into(),
-            message: diagnostic,
-            data: json!({}),
-        },
-    );
+    if let Some(message) = diagnostic {
+        result.diagnostics.insert(
+            0,
+            AgentTaskDiagnostic {
+                class: "provider".into(),
+                message,
+                data: json!({}),
+            },
+        );
+    }
     result
 }
 

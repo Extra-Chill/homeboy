@@ -4,6 +4,19 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.569.3] - 2026-12-27
+
+### Fixed
+- make diagnose report the Cook's recorded stop reason
+
+## [0.569.2] - 2026-12-27
+
+### Changed
+- make a job store transaction cost only the jobs it changes
+
+### Fixed
+- allow persisted release notes of any component in the repository
+
 ## [0.569.1] - 2026-12-25
 
 ### Fixed
