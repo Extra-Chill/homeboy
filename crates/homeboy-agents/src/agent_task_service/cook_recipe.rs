@@ -899,7 +899,7 @@ impl CookRecipeStore {
     /// continuation stays pending.
     pub(crate) fn settle_continuations_driven_inline(&self, cook_id: &str) -> Result<()> {
         let lifecycle_store = self.lifecycle_store();
-        if crate::agent_task_feedback::has_pending(&lifecycle_store, cook_id) {
+        if crate::agent_task_feedback::has_new_feedback(&lifecycle_store, cook_id) {
             return Ok(());
         }
         for attempt in self.load_recipe(cook_id)?.attempts {

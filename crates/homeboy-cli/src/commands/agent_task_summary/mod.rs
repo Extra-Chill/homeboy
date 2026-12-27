@@ -1809,24 +1809,38 @@ fn recorded_gate_and_hydration_lines(payload: &Value) -> Vec<String> {
 }
 
 fn feedback_refusal_lines(payload: &Value) -> impl Iterator<Item = String> + '_ {
-    payload["cook_feedback"]["feedback"]
+    let undelivered = payload["cook_feedback"]["undelivered"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|finding| {
-            let state = match finding["state"].as_str()? {
-                "stale" => "Stale",
-                "pending" => "Pending",
-                _ => return None,
-            };
             let key = finding["idempotency_key"].as_str()?;
-            let refusal = &finding["continuation_refusal"];
-            let time = refusal["refused_at"].as_str()?;
-            let reason = refusal["reason"].as_str()?;
+            let run = finding["run_id"].as_str()?;
+            let diagnostic = finding["diagnostic"].as_str()?;
             Some(format!(
-                "{state} feedback {key} — continuation refused at {time}: {reason}"
+                "Undelivered feedback {key} — attempt {run}: {diagnostic}"
             ))
-        })
+        });
+    undelivered.chain(
+        payload["cook_feedback"]["feedback"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|finding| {
+                let state = match finding["state"].as_str()? {
+                    "stale" => "Stale",
+                    "pending" => "Pending",
+                    _ => return None,
+                };
+                let key = finding["idempotency_key"].as_str()?;
+                let refusal = &finding["continuation_refusal"];
+                let time = refusal["refused_at"].as_str()?;
+                let reason = refusal["reason"].as_str()?;
+                Some(format!(
+                    "{state} feedback {key} — continuation refused at {time}: {reason}"
+                ))
+            }),
+    )
 }
 
 fn continuation_deadline_line(payload: &Value) -> Option<String> {
