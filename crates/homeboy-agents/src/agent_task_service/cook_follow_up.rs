@@ -285,6 +285,38 @@ pub(super) fn validate_cook_follow_up_stores(
     Ok(())
 }
 
+/// The newest attempt that continues `source_run_id` and has not ended,
+/// whatever its lineage kind.
+pub(super) fn unsettled_successor(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    recipe: &super::AgentTaskCookRecipe,
+    source_run_id: &str,
+) -> Result<Option<String>> {
+    for attempt in recipe.attempts.iter().rev() {
+        // A replacement continues both the attempt it replaced and the source
+        // of that attempt's repair.
+        let continues_source = [
+            super::cook_lineage::recipe_attempt_lineage(attempt),
+            super::cook_lineage::execution_lineage(attempt, &recipe.attempts),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|edge| edge.source_run_id == source_run_id);
+        if !continues_source {
+            continue;
+        }
+        if !lifecycle_store.record_exists(&attempt.run_id)?
+            || !lifecycle_store
+                .read_record_bounded(&attempt.run_id)?
+                .state()
+                .is_terminal()
+        {
+            return Ok(Some(attempt.run_id.clone()));
+        }
+    }
+    Ok(None)
+}
+
 /// Append and dispatch one remediation attempt from an authenticated promoted
 /// candidate. Both ordinary Cook feedback and external candidate adoption use
 /// this boundary so their budget, provenance, and baseline authority match.
@@ -398,30 +430,11 @@ pub(crate) fn dispatch_cook_follow_up(
                 provider_rotations_used: Some(1),
             });
     }
-    if let Some((bound, edge)) = recipe.attempts.iter().rev().find_map(|bound| {
-        super::cook_lineage::execution_lineage(bound, &recipe.attempts)
-            .filter(|edge| edge.source_run_id == source_run_id)
-            .or_else(|| {
-                super::cook_lineage::recipe_attempt_lineage(bound)
-                    .filter(|edge| edge.source_run_id == source_run_id)
-            })
-            .map(|edge| (bound, edge))
+    if let Some(bound) = recipe.attempts.iter().rev().find(|bound| {
+        bound.attempt > attempt
+            && super::cook_lineage::execution_lineage(bound, &recipe.attempts).as_ref()
+                == Some(&requested_edge)
     }) {
-        if edge.kind != requested_edge.kind {
-            // Another repair already owns this source. Its admission path,
-            // not the gate-fix dispatcher, owns materialization and execution.
-            return Ok(CookFollowUpDispatch::Dispatched {
-                run_id: bound.run_id.clone(),
-            });
-        }
-        if edge != requested_edge {
-            return Err(Error::validation_invalid_argument(
-                "cook_recipe.attempts",
-                "persisted follow-up source patch differs from replay",
-                Some(bound.run_id.clone()),
-                None,
-            ));
-        }
         let authority = &bound.plan.tasks[0].inputs["cook_loop"]["execution_budget_authority"];
         let scope_matches = if budget_scope == CookFollowUpBudgetScope::Cook {
             authority.is_null()
@@ -477,6 +490,18 @@ pub(crate) fn dispatch_cook_follow_up(
             );
         }
     }
+    // Another automatic repair of this source is still unsettled: follow it
+    // instead of admitting a second one. An operator's adoption keeps its own
+    // scope and a settled successor does not block a later follow-up.
+    if budget_scope == CookFollowUpBudgetScope::Cook {
+        if let Some(run_id) = unsettled_successor(lifecycle_store, &recipe, source_run_id)? {
+            return Ok(CookFollowUpDispatch::Dispatched { run_id });
+        }
+    }
+    let related_attempts = recipe.attempts.iter().filter(|recipe_attempt| {
+        super::cook_lineage::execution_lineage(recipe_attempt, &recipe.attempts)
+            .is_some_and(|lineage| lineage.source_run_id == source_run_id)
+    });
     let persisted_budget_authority = plan
         .tasks
         .first()
@@ -509,14 +534,26 @@ pub(crate) fn dispatch_cook_follow_up(
                 .map(|edge| edge.source_run_id);
         }
     }
-    for recipe_attempt in recipe
-        .attempts
-        .iter()
-        .filter(|recipe_attempt| authority_run_ids.contains(recipe_attempt.run_id.as_str()))
-    {
+    for recipe_attempt in recipe.attempts.iter().filter(|recipe_attempt| {
+        authority_run_ids.contains(recipe_attempt.run_id.as_str())
+            || (persisted_budget_authority.is_none()
+                && super::cook_lineage::execution_lineage(recipe_attempt, &recipe.attempts)
+                    .is_some_and(|edge| edge.source_run_id == source_run_id))
+    }) {
         if let Ok(aggregate) = lifecycle_store.read_aggregate(&recipe_attempt.run_id) {
             durable_budget_used.add(execution_budget_usage(&aggregate));
         }
+    }
+    if known_same_executor {
+        durable_budget_used.same_provider_retries =
+            durable_budget_used.same_provider_retries.saturating_add(
+                related_attempts
+                    .map(|recipe_attempt| recipe_attempt.attempt)
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    .try_into()
+                    .unwrap_or(u32::MAX),
+            );
     }
     let Some(remaining_budget) = budget_remaining(&budget_limit, durable_budget_used) else {
         return Ok(CookFollowUpDispatch::BudgetExhausted {

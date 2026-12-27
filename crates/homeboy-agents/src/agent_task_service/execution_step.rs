@@ -1349,7 +1349,10 @@ pub(super) fn consume_execution_terminal_in_store(
         next.intent_id = intent_id(&next.subject_id, next.epoch, next.recovery_attempt);
         next.not_before = Some(
             (chrono::Utc::now()
-                + chrono::Duration::seconds(if deferred {
+                + chrono::Duration::seconds(if driver_contention {
+                    // A live driver can hold the Cook through a whole gate run.
+                    10
+                } else if deferred {
                     2
                 } else {
                     recovery_backoff_secs() * (1i64 << failures.min(5))

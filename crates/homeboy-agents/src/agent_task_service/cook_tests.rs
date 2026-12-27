@@ -8368,6 +8368,29 @@ fn execution_step_reservation_before_recipe_and_index_repairs_and_executes_provi
 }
 
 #[test]
+fn only_an_unsettled_successor_owns_its_source_attempt() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let options = retryable_pre_provider_cook("cook-one-successor", 2);
+        let source = &options.identity.initial_run_id;
+        let store = test_lifecycle_store();
+        let recipes = CookRecipeStore::for_lifecycle_store(&store);
+        let successor = || {
+            let recipe = recipes.load_recipe(&options.identity.cook_id).unwrap();
+            super::super::cook_follow_up::unsettled_successor(&store, &recipe, source).unwrap()
+        };
+        assert_eq!(successor(), None);
+        let retry =
+            super::super::retry(source, super::super::AgentTaskRetryOptions::default()).unwrap();
+        assert_eq!(successor().as_ref(), Some(&retry.record.run_id));
+        agent_task_lifecycle::rewrite_record_for_test(&retry.record.run_id, |record| {
+            record.set_state_for_test(RunExecutionState::Failed);
+        })
+        .unwrap();
+        assert_eq!(successor(), None);
+    });
+}
+
+#[test]
 fn driver_contention_does_not_spend_an_execution_attempt() {
     homeboy_core::test_support::with_isolated_home(|_| {
         let options = retryable_pre_provider_cook("cook-driver-wait", 2);
