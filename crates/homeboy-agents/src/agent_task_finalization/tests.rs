@@ -364,6 +364,7 @@ impl AgentTaskPrFinalizationBackend for MockBackend {
                 .remote_ref_unchanged
                 .clone()
                 .unwrap_or_else(|| "candidate-sha".to_string()),
+            worktree_warning: None,
         })
     }
 

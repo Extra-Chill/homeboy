@@ -212,6 +212,8 @@ pub struct AgentTaskPublicationGitTracking {
     pub remote: String,
     pub upstream_ref: String,
     pub verified_remote_sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

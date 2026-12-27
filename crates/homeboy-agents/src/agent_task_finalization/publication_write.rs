@@ -114,26 +114,24 @@ fn candidate_delta_base(
 /// moves HEAD, index and files together, and only when that loses nothing.
 /// Otherwise it is left as it was, behind its upstream. The commit is already
 /// published, so a checkout that cannot move is reported, not an error.
-pub(super) fn advance_publication_branch(root: &Path, head: &str, commit: &str) -> Result<()> {
-    let checkouts = homeboy_core::worktree::branch_checkouts(root, head)?;
-    let left_behind = match checkouts.as_slice() {
-        [] => {
-            run_git_trimmed(root, &["branch", "--force", head, commit])?;
-            None
+pub(super) fn advance_publication_branch(root: &Path, head: &str, commit: &str) -> Option<String> {
+    let advance = || -> Result<Option<String>> {
+        let checkouts = homeboy_core::worktree::branch_checkouts(root, head)?;
+        match checkouts.as_slice() {
+            [] => {
+                run_git_trimmed(root, &["branch", "--force", head, commit])?;
+                Ok(None)
+            }
+            [checkout] => Ok(advance_checkout(checkout, commit)
+                .unwrap_or_else(|error| Some(error.message))
+                .map(|reason| format!("{reason} (worktree: {})", checkout.display()))),
+            _ => Ok(Some("several worktrees have it checked out".into())),
         }
-        [checkout] => advance_checkout(checkout, commit)
-            .unwrap_or_else(|error| Some(error.message))
-            .map(|reason| (checkout, reason)),
-        [checkout, ..] => Some((checkout, "several worktrees have it checked out".into())),
     };
-    if let Some((checkout, reason)) = left_behind {
-        homeboy_core::log_status!(
-            "publish",
-            "left {head} in {} behind its published commit {commit}: {reason}",
-            checkout.display()
-        );
-    }
-    Ok(())
+    let reason = advance().unwrap_or_else(|error| Some(error.message))?;
+    let warning = format!("left {head} behind its published commit {commit}: {reason}");
+    homeboy_core::log_status!("publish", "{warning}");
+    Some(warning)
 }
 
 /// Move `checkout` to `commit`, or return why it was left untouched.
@@ -185,7 +183,15 @@ fn advance_checkout(checkout: &Path, commit: &str) -> Result<Option<String>> {
     if index_tree != files_tree {
         run_git_trimmed(checkout, &["add", "--all"])?;
     }
-    // Unlike `--hard`, refuses a file edited since it was checked above.
+    // Promotion can rebuild the index with read-tree, clearing cached file
+    // stats. Refresh matching entries so reset --merge doesn't mistake those
+    // files for edits. A nonzero refresh status for changed files is fine:
+    // unlike --hard, reset --merge still refuses to overwrite them.
+    run_git_output(
+        checkout,
+        &["update-index", "-q", "--refresh"],
+        "refresh publication worktree index",
+    )?;
     run_git_trimmed(checkout, &["reset", "--quiet", "--merge", commit])?;
     Ok(None)
 }
@@ -315,7 +321,7 @@ mod tests {
                 git(root, &["checkout", "-q", "--detach", &base]);
             }
 
-            advance_publication_branch(root, "feature", &published).unwrap();
+            assert!(advance_publication_branch(root, "feature", &published).is_none());
 
             assert_eq!(output(root, &["rev-parse", "feature"]), published);
             assert_eq!(output(root, &["rev-parse", "HEAD"]), base);
@@ -329,29 +335,22 @@ mod tests {
         }
     }
 
-    /// A file in the way of the published commit, untracked or ignored, keeps
-    /// its contents: the publication is not failed and the branch stays behind.
     #[test]
-    fn file_in_the_way_leaves_the_branch_behind() {
-        for ignored in [false, true] {
-            let repo = repo();
-            let root = repo.path();
-            let base = output(root, &["rev-parse", "HEAD"]);
-            git(root, &["checkout", "-q", "-b", "feature"]);
-            let published = commit(root, "published.txt", "published");
-            git(root, &["reset", "-q", "--hard", &base]);
-            std::fs::write(root.join("published.txt"), "operator file").unwrap();
-            if ignored {
-                std::fs::write(root.join(".git/info/exclude"), "published.txt\n").unwrap();
-            }
+    fn an_untracked_file_at_an_added_path_leaves_the_branch_behind() {
+        let repo = repo();
+        let root = repo.path();
+        let base = output(root, &["rev-parse", "HEAD"]);
+        git(root, &["checkout", "-q", "-b", "feature"]);
+        let published = commit(root, "published.txt", "published");
+        git(root, &["reset", "-q", "--hard", &base]);
+        std::fs::write(root.join("published.txt"), "operator file").unwrap();
 
-            advance_publication_branch(root, "feature", &published).unwrap();
-
-            assert_eq!(output(root, &["rev-parse", "feature"]), base);
-            assert_eq!(
-                std::fs::read_to_string(root.join("published.txt")).unwrap(),
-                "operator file"
-            );
-        }
+        let warning = advance_publication_branch(root, "feature", &published).unwrap();
+        assert!(warning.contains("local changes"), "{warning}");
+        assert_eq!(output(root, &["rev-parse", "feature"]), base);
+        assert_eq!(
+            std::fs::read_to_string(root.join("published.txt")).unwrap(),
+            "operator file"
+        );
     }
 }

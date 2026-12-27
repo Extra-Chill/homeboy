@@ -40,10 +40,34 @@ pub(super) fn rebuilds_for_retry(
     .missing(plan))
 }
 
+fn rebuilt_workspace_root(plan: &AgentTaskPlan) -> Option<&str> {
+    plan.metadata["cook_provision"]["published_workspace"]["root"]
+        .as_str()
+        .filter(|root| Path::new(root).is_dir())
+}
+
+/// Prefer an already rebuilt checkout, then the promoted checkout, over an
+/// attempt's original root when binding review feedback to a workspace.
+pub(super) fn review_workspace_root(
+    record: &AgentTaskRunRecord,
+    plan: &AgentTaskPlan,
+) -> Result<Option<String>> {
+    if let Some(root) = rebuilt_workspace_root(plan) {
+        return Ok(Some(root.to_owned()));
+    }
+    Ok(
+        super::persisted_promotion_from_record(&record.run_id, record)?.and_then(|report| {
+            report.provenance["worktree_path"]
+                .as_str()
+                .map(str::to_owned)
+        }),
+    )
+}
+
 impl PublishedWorkspace<'_> {
     pub fn check(&self, plan: &AgentTaskPlan, live: bool) -> Result<()> {
         let Some((intent, source)) = self.resolve(plan)? else {
-            return Ok(());
+            return self.check_worktree_head(plan);
         };
         if live {
             self.check_head(&intent, &source)
@@ -60,7 +84,7 @@ impl PublishedWorkspace<'_> {
 
     pub fn materialize(&self, plan: &mut AgentTaskPlan, owner: &str) -> Result<()> {
         let Some((intent, source)) = self.resolve(plan)? else {
-            return Ok(());
+            return self.check_worktree_head(plan);
         };
         let root = self
             .ensure(&intent, &source, owner)
@@ -97,6 +121,43 @@ impl PublishedWorkspace<'_> {
         Ok(())
     }
 
+    fn check_worktree_head(&self, plan: &AgentTaskPlan) -> Result<()> {
+        let Some(published) = super::cook_recovery::published_head_sha(self.publication) else {
+            return Ok(());
+        };
+        let bound_root = review_workspace_root(self.publication, plan)?;
+        let Some(root) = bound_root.as_deref().or_else(|| {
+            plan.tasks
+                .first()
+                .and_then(|task| task.workspace.root.as_deref())
+        }) else {
+            return Ok(());
+        };
+        if git::run_git_output_with_env_timeout(
+            Path::new(root),
+            &["merge-base", "--is-ancestor", "--", &published, "HEAD"],
+            "check published Cook worktree ancestry",
+            &[],
+            Duration::from_secs(5),
+        )
+        .is_ok_and(|output| output.status.success())
+        {
+            return Ok(());
+        }
+        let warning = super::recorded_finalization_receipt(self.publication.cook_delivery())
+            .and_then(|receipt| super::publication_receipt(receipt).worktree_warning);
+        let repair = match warning {
+            Some(warning) => format!("{warning}. Clear the reported obstruction, then"),
+            None => "Clear any local obstruction, then".into(),
+        };
+        Err(Error::validation_invalid_argument(
+            "published_worktree_not_advanced",
+            format!("Cannot start review feedback: the worktree at {root} does not contain the published commit {published}. {repair} fast-forward the worktree to the published commit."),
+            Some(self.recipe.cook_id.clone()),
+            None,
+        ))
+    }
+
     /// Rebuild only when the published Cook's recorded controller worktree is
     /// gone. Transient baselines and Lab runner paths are not that worktree.
     fn missing(&self, plan: &AgentTaskPlan) -> bool {
@@ -122,10 +183,7 @@ impl PublishedWorkspace<'_> {
                     .and_then(|target| target.path.as_deref()),
             )
             .any(|path| !Path::new(path).is_dir());
-        let already_rebuilt = plan.metadata["cook_provision"]["published_workspace"]["root"]
-            .as_str()
-            .is_some_and(|root| Path::new(root).is_dir());
-        missing && !already_rebuilt
+        missing && rebuilt_workspace_root(plan).is_none()
     }
 
     fn resolve(&self, plan: &AgentTaskPlan) -> Result<Option<(WorktreeProvisionIntent, PathBuf)>> {

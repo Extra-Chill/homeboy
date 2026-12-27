@@ -1649,6 +1649,12 @@ fn render_status_summary(payload: &Value) -> Option<String> {
             lines.push(format!("PR: {identity}"));
         }
     }
+    if let Some(warning) = string_value(payload, &["worktree_warning"]) {
+        lines.push(format!(
+            "Publication worktree warning: {}",
+            compact_status_text(warning, 240)
+        ));
+    }
     if let Some(blocker) = string_value(payload, &["blocker", "message"]) {
         let blocker = compact_status_text(blocker, 240);
         if let Some(code) = string_value(payload, &["blocker", "code"])
@@ -3962,6 +3968,7 @@ mod tests {
             "candidate": { "state": "apply_ready" },
             "gates": [{ "id": "acceptance", "state": "passed" }],
             "publication": { "state": "blocked" },
+            "worktree_warning": "its ignored file added.txt is in the way",
             "blocker": { "message": "finalization failed" },
             "artifacts": [{ "id": "patch", "kind": "patch", "uri": "homeboy://agent-task/run/agent-task-cook-attempt-1/artifacts#patch" }],
             "action_eligibility": {
@@ -3984,6 +3991,12 @@ mod tests {
         assert!(summary.contains("Candidate: apply_ready\n"), "{summary}");
         assert!(summary.contains("Gates: passed\n"), "{summary}");
         assert!(summary.contains("Publication: blocked\n"), "{summary}");
+        assert!(
+            summary.contains(
+                "Publication worktree warning: its ignored file added.txt is in the way\n"
+            ),
+            "{summary}"
+        );
         assert!(
             summary.contains("Blocker: finalization failed\n"),
             "{summary}"

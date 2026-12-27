@@ -11327,6 +11327,7 @@ impl AgentTaskPrFinalizationBackend for CaptureBackend {
             remote: "origin".to_string(),
             upstream_ref: format!("refs/remotes/origin/{head}"),
             verified_remote_sha: _commit_sha.to_string(),
+            worktree_warning: None,
         })
     }
     fn find_open_pr(
@@ -21711,6 +21712,219 @@ esac
         )
     }
 
+    #[test]
+    fn agent_task_finalization_advances_promoted_checkout_onto_moved_target() {
+        use homeboy_test_support::git::{output, run as git};
+
+        homeboy_core::test_support::with_isolated_home(|home| {
+            let _gh = open_pr_gh(home);
+            for obstructed in [false, true] {
+                let fixture = tempfile::tempdir_in(home.path()).unwrap();
+                let remote = fixture.path().join("origin.git");
+                let upstream = fixture.path().join("upstream");
+                let destination = fixture.path().join("destination");
+                git(
+                    home.path(),
+                    &["init", "--bare", "-b", "main", remote.to_str().unwrap()],
+                );
+                git(
+                    home.path(),
+                    &[
+                        "clone",
+                        remote.to_str().unwrap(),
+                        upstream.to_str().unwrap(),
+                    ],
+                );
+                git(&upstream, &["config", "user.name", "Test"]);
+                git(&upstream, &["config", "user.email", "test@example.test"]);
+                std::fs::write(upstream.join("trunk.txt"), "base\n").unwrap();
+                std::fs::write(upstream.join("feature.txt"), "base\n").unwrap();
+                git(&upstream, &["add", "."]);
+                git(&upstream, &["commit", "-m", "base"]);
+                git(&upstream, &["push", "origin", "main"]);
+                git(
+                    home.path(),
+                    &[
+                        "clone",
+                        remote.to_str().unwrap(),
+                        destination.to_str().unwrap(),
+                    ],
+                );
+                git(&destination, &["config", "user.name", "Test"]);
+                git(&destination, &["config", "user.email", "test@example.test"]);
+                git(&destination, &["checkout", "-b", "fix/8058"]);
+                let base = output(&destination, &["rev-parse", "HEAD"]);
+                std::fs::write(destination.join("feature.txt"), "candidate\n").unwrap();
+                git(&destination, &["commit", "-am", "candidate"]);
+                let candidate = crate::agent_task::AgentTaskCandidate {
+                    base_sha: base.clone(),
+                    candidate_sha: output(&destination, &["rev-parse", "HEAD"]),
+                    tree_sha: output(&destination, &["rev-parse", "HEAD^{tree}"]),
+                    excluded_dependency_paths: 0,
+                };
+                git(&destination, &["reset", "--hard", &base]);
+
+                let cook_id = if obstructed {
+                    "cook-21332-obstructed"
+                } else {
+                    "cook-21332"
+                };
+                let mut options =
+                    batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
+                options.finalization.no_finalize = false;
+                options.finalization.head = Some("fix/8058".into());
+                options.workspace.to_worktree = destination.display().to_string();
+                options.workspace.source_worktree_path = Some(destination.clone());
+                options.workspace.task_base_sha = Some(base.clone());
+                options.gates.verify = vec![
+                    "test \"$(cat feature.txt)\" = candidate && git reset -q HEAD -- feature.txt"
+                        .into(),
+                ];
+                let run_id = &options.identity.initial_run_id;
+                persist_initial_recipe(&options).unwrap();
+                super::super::super::materialize_initial_cook_attempt(&options).unwrap();
+                test_lifecycle_store()
+                    .record_run_aggregate(
+                        run_id,
+                        &options.identity.initial_plan,
+                        &crate::agent_task_scheduler::AgentTaskAggregate {
+                            outcomes: vec![crate::agent_task::AgentTaskOutcome {
+                                task_id: "provider".into(),
+                                status: crate::agent_task::AgentTaskOutcomeStatus::Succeeded,
+                                candidate: Some(candidate),
+                                outputs: test_review_form_outputs(),
+                                ..Default::default()
+                            }],
+                            totals: crate::agent_task_scheduler::AgentTaskAggregateTotals {
+                                succeeded: 1,
+                                ..Default::default()
+                            },
+                            schema: crate::agent_task::AGENT_TASK_AGGREGATE_SCHEMA.into(),
+                            plan_id: options.identity.initial_plan.plan_id.clone(),
+                            events: Vec::new(),
+                            artifact_lineage: Vec::new(),
+                            child_runs: Vec::new(),
+                            artifact_bindings: Vec::new(),
+                            queue: Default::default(),
+                        },
+                    )
+                    .unwrap();
+                succeed(run_id);
+                let store = test_lifecycle_store();
+                let promotion = promote_attempt_in_store(&store, &options, run_id).unwrap();
+                assert_eq!(
+                    promotion.status,
+                    AgentTaskPromotionStatus::Applied,
+                    "{promotion:#?}"
+                );
+                store
+                    .record_promotion(run_id, serde_json::to_value(&promotion).unwrap())
+                    .unwrap();
+
+                std::fs::write(upstream.join("trunk.txt"), "advanced\n").unwrap();
+                std::fs::write(upstream.join("added.txt"), "upstream\n").unwrap();
+                git(&upstream, &["add", "."]);
+                git(&upstream, &["commit", "-m", "advance main"]);
+                if obstructed {
+                    std::fs::write(destination.join(".git/info/exclude"), "added.txt\n").unwrap();
+                    std::fs::write(destination.join("added.txt"), "operator\n").unwrap();
+                }
+                git(&upstream, &["push", "origin", "main"]);
+                let moved = output(&upstream, &["rev-parse", "HEAD"]);
+                // No status/diff in the destination before publication: those can
+                // refresh the real index that promotion rebuilt with read-tree.
+                let mut backend = CaptureBackend {
+                    commit_real: true,
+                    push_real: true,
+                    hydrate_gate_proof_run_id: Some(run_id.clone()),
+                    ..Default::default()
+                };
+                publish_cook_candidate(
+                    run_id,
+                    CookPublication::Automatic(&options, &promotion),
+                    &mut backend,
+                    test_publication_stores(
+                        &CookRecipeStore::from_current_data_root().unwrap(),
+                        &store,
+                    ),
+                )
+                .unwrap();
+                let published = output(&remote, &["rev-parse", "refs/heads/fix/8058"]);
+                assert_eq!(
+                    output(&destination, &["rev-parse", &format!("{published}^1")]),
+                    moved
+                );
+                let feedback = || {
+                    super::super::super::submit_cook_feedback(submission(cook_id, "Fix the review"))
+                };
+                let recorded = store.read_record(run_id).unwrap();
+                let warning =
+                    super::super::super::recorded_finalization_receipt(recorded.cook_delivery())
+                        .and_then(|receipt| {
+                            super::super::super::publication_receipt(receipt).worktree_warning
+                        });
+                if obstructed {
+                    let warning = warning
+                        .as_deref()
+                        .expect("the published receipt records the refusal");
+                    assert!(warning.contains("ignored file added.txt"), "{warning}");
+                    assert_eq!(output(&destination, &["rev-parse", "HEAD"]), base);
+                    assert_eq!(
+                        output(&destination, &["write-tree"]),
+                        promotion.candidate.as_ref().unwrap().tree_sha
+                    );
+                    assert_eq!(
+                        std::fs::read_to_string(destination.join("added.txt")).unwrap(),
+                        "operator\n"
+                    );
+                    let error =
+                        feedback().expect_err("feedback must not reuse the refused checkout");
+                    assert!(error.message.contains(warning), "{error}");
+                    assert!(
+                        error.message.contains("fast-forward the worktree"),
+                        "{error}"
+                    );
+
+                    // Clear the obstruction, leaving the staged candidate intact.
+                    std::fs::remove_file(destination.join("added.txt")).unwrap();
+                    git(&destination, &["merge", "--ff-only", "origin/fix/8058"]);
+                } else {
+                    assert!(warning.is_none(), "{warning:?}");
+                }
+
+                assert_eq!(
+                    output(&destination, &["rev-parse", "HEAD"]),
+                    published,
+                    "{warning:?}"
+                );
+                assert_eq!(
+                    output(&destination, &["write-tree"]),
+                    output(&destination, &["rev-parse", "HEAD^{tree}"])
+                );
+                assert_eq!(output(&destination, &["status", "--porcelain"]), "");
+                let recovery = dispatch_feedback(&feedback().unwrap());
+                let successor = recovery["run_id"]
+                    .as_str()
+                    .expect("feedback admitted a successor");
+                let plan = store.read_controller_plan(successor).unwrap();
+                let root = plan.tasks[0]
+                    .workspace
+                    .root
+                    .as_deref()
+                    .expect("feedback source");
+                assert_eq!(Path::new(root), destination);
+                let snapshot = homeboy_core::source_snapshot::collect_local_checked(
+                    "local",
+                    Path::new(root),
+                    Some(root),
+                    "git",
+                )
+                .unwrap();
+                assert!(!snapshot.dirty, "{snapshot:?}");
+            }
+        });
+    }
+
     fn succeed(run_id: &str) {
         agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
             record.set_state_for_test(RunExecutionState::Succeeded);
@@ -22023,13 +22237,25 @@ esac
                 .unwrap();
             succeed(&first);
             let published = earlier_rework(cook_id, &first);
-            publish(&published, "54b806b");
+            let root = promotion_worktree_path();
+            let root = Path::new(&root);
+            use homeboy_test_support::git::{output, run as git};
+            git(root, &["init"]);
+            git(root, &["config", "user.name", "Test"]);
+            git(root, &["config", "user.email", "test@example.test"]);
+            git(root, &["commit", "--allow-empty", "-m", "published"]);
+            let head = output(root, &["rev-parse", "HEAD"]);
+            publish(&published, &head);
+            git(
+                root,
+                &["commit", "--allow-empty", "-m", "newer local commit"],
+            );
 
             let result =
                 super::super::super::submit_cook_feedback(submission(cook_id, "Rework the PR"))
                     .expect("feedback lands on the published Cook");
 
-            assert_eq!(result["feedback"]["candidate_sha"], "54b806b");
+            assert_eq!(result["feedback"]["candidate_sha"], head);
             assert_ne!(dispatch_feedback(&result)["run_id"], published.as_str());
         });
     }

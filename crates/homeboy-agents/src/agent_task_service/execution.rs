@@ -2313,7 +2313,7 @@ fn bind_operator_revision(
         ),
         None => (None, source),
     };
-    let promotion = super::persisted_promotion_from_record(&worktree_owner.run_id, worktree_owner)?;
+    let bound_root = super::cook_published_workspace::review_workspace_root(worktree_owner, plan)?;
     let repair = super::cook_recovery::recorded_delivery_blocker(source)
         .filter(|blocker| blocker.recovery_step() == Some(super::CookRecoveryStep::RepairTarget));
     if let Some(blocker) = &repair {
@@ -2330,15 +2330,11 @@ fn bind_operator_revision(
             // Keep the issue as source context, but enter via PR rework.
             task.workspace.task_url = Some(pr.to_string());
         }
-        if let Some(root) = promotion
-            .as_ref()
-            .and_then(|report| report.provenance["worktree_path"].as_str())
-            .or_else(|| {
-                repair
-                    .as_ref()
-                    .and_then(|_| recipe.finalization["source_worktree_path"].as_str())
-            })
-        {
+        if let Some(root) = bound_root.as_deref().or_else(|| {
+            repair
+                .as_ref()
+                .and_then(|_| recipe.finalization["source_worktree_path"].as_str())
+        }) {
             task.workspace.mode = crate::agent_task::AgentTaskWorkspaceMode::Existing;
             task.workspace.root = Some(root.to_string());
             task.executor.remap_workspace_root(root);
