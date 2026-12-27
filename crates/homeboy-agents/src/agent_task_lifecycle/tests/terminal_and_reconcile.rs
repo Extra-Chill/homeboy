@@ -4865,7 +4865,7 @@ fn interrupted_owner_without_provider_execution_reports_before_provider_start() 
         })
         .expect("unverifiable observer");
 
-        let failed = record_interrupted_local_owner_in_store(&store, run_id)
+        let failed = record_interrupted_local_owner_in_store(&store, run_id, None)
             .expect("record interrupted observer");
         assert_eq!(failed.state(), RunExecutionState::Failed);
         assert_eq!(failed.provider_executions_consumed(), json!(0));
@@ -5009,7 +5009,7 @@ fn observer_interruption_is_retryable_but_operator_cancellation_stays_terminal()
             .expect("unverifiable owner");
         }
 
-        let failed = record_interrupted_local_owner_in_store(&store, "observer-interrupted")
+        let failed = record_interrupted_local_owner_in_store(&store, "observer-interrupted", None)
             .expect("record interrupted observer");
         assert_eq!(failed.state(), RunExecutionState::Failed);
         assert_eq!(failed.tasks[0].state(), ControlPlaneState::Failed);
@@ -5026,14 +5026,14 @@ fn observer_interruption_is_retryable_but_operator_cancellation_stays_terminal()
             aggregate.outcomes[0].failure_classification,
             Some(AgentTaskFailureClassification::ExecutionFailed)
         );
-        let replay = record_interrupted_local_owner_in_store(&store, "observer-interrupted")
+        let replay = record_interrupted_local_owner_in_store(&store, "observer-interrupted", None)
             .expect("replay interruption");
         assert_eq!(replay.revision, failed.revision);
 
         let cancelled = cancel_run_in_store(&store, "operator-cancelled", Some("operator stop"))
             .expect("operator cancellation");
         assert_eq!(cancelled.state(), RunExecutionState::Cancelled);
-        let observed = record_interrupted_local_owner_in_store(&store, "operator-cancelled")
+        let observed = record_interrupted_local_owner_in_store(&store, "operator-cancelled", None)
             .expect("observe after cancellation");
         assert_eq!(observed.state(), RunExecutionState::Cancelled);
         assert_eq!(observed.revision, cancelled.revision);
@@ -5066,7 +5066,8 @@ fn interrupted_local_owner_leaves_remotely_owned_attempts_running() {
             })
             .expect("remote owner fixture");
             let before = store.read_record(run_id).expect("record");
-            let after = record_interrupted_local_owner_in_store(&store, run_id).expect("observed");
+            let after =
+                record_interrupted_local_owner_in_store(&store, run_id, None).expect("observed");
             assert_eq!(after.state(), RunExecutionState::Running, "{key}");
             assert_eq!(after.revision, before.revision, "{key}");
         }
