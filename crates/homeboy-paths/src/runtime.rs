@@ -22,7 +22,7 @@ pub const DAEMON_STATE_DIR_ENV: &str = "HOMEBOY_DAEMON_STATE_DIR";
 pub const DAEMON_STARTUP_TOKEN_ENV: &str = "HOMEBOY_DAEMON_STARTUP_TOKEN";
 
 /// The `DAEMON_STATE_DIR_ENV` override, if it names a non-blank directory.
-fn daemon_state_dir_override() -> Option<PathBuf> {
+pub fn daemon_state_dir_override() -> Option<PathBuf> {
     std::env::var(DAEMON_STATE_DIR_ENV)
         .ok()
         .filter(|path| !path.trim().is_empty())

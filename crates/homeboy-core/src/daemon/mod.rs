@@ -260,17 +260,17 @@ impl LocalControllerJobClient {
     /// Connect to the serving lease.
     pub fn connect_current_build() -> Result<Self> {
         let (daemon, admission_guard) = converge_then_guard_admission(
-            || ensure_running(DEFAULT_ADDR),
-            acquire_daemon_admission_lock,
-            || {
-                let status = read_status()?;
+            || control::ensure_running_for_client(DEFAULT_ADDR, store_peers::store_peers),
+            acquire_daemon_admission_lock_at,
+            |path| {
+                let status = read_status_for_state_path(path.to_path_buf())?;
                 Ok(status
                     .state
                     .filter(|_| status.running)
                     .map(|state| state.lease_id))
             },
         )?;
-        let mut client = Self::at(&daemon.address, crate::paths::daemon_state_file()?)?;
+        let mut client = Self::at(&daemon.address, daemon.state_path.into())?;
         client.admission_guard = Mutex::new(Some(admission_guard));
         Ok(client)
     }
@@ -280,6 +280,9 @@ impl LocalControllerJobClient {
     /// Observation and cancellation read the serving lease rather than calling
     /// `ensure_running`: looking at a job never starts or restarts a daemon.
     pub fn connect_existing_job(job_id: &str) -> Result<Self> {
+        if let Some(daemon) = control::resolve_client_peer(store_peers::store_peers)? {
+            return Self::at(&daemon.address, daemon.state_path.into());
+        }
         Self::connect_to_serving_lease(job_id, crate::paths::daemon_state_file()?)
     }
 
@@ -307,8 +310,14 @@ impl LocalControllerJobClient {
     }
 
     pub fn connect() -> Result<Self> {
-        let daemon = ensure_running(DEFAULT_ADDR)?;
-        Self::at(&daemon.address, crate::paths::daemon_state_file()?)
+        Self::connect_with_inventory(store_peers::store_peers)
+    }
+
+    fn connect_with_inventory(
+        inventory: impl FnOnce() -> Vec<store_peers::StorePeer>,
+    ) -> Result<Self> {
+        let daemon = control::ensure_running_for_client(DEFAULT_ADDR, inventory)?;
+        Self::at(&daemon.address, daemon.state_path.into())
     }
 
     fn at(address: &str, state_path: PathBuf) -> Result<Self> {
@@ -4835,8 +4844,8 @@ mod tests {
                         lease_id: lease_id.to_string(),
                     })
                 },
-                acquire_daemon_admission_lock,
-                || Ok(serving.pop().flatten().map(str::to_string)),
+                |_| acquire_daemon_admission_lock(),
+                |_| Ok(serving.pop().flatten().map(str::to_string)),
             )
             .expect("gate admission proceeds without operator action");
 
@@ -7950,7 +7959,9 @@ pub(super) fn try_acquire_daemon_job_admission_fence() -> Result<Option<DaemonAd
     state.exclusive_held = true;
     drop(state);
 
-    let (_, file) = match open_daemon_admission_lock() {
+    let (_, file) = match crate::paths::daemon_state_file()
+        .and_then(|path| open_daemon_admission_lock(&path))
+    {
         Ok(lock) => lock,
         Err(error) => {
             release_daemon_admission_exclusive();
@@ -8069,13 +8080,14 @@ fn pending_admission_report(reason: Option<String>) -> serde_json::Value {
 /// replacement.
 fn converge_then_guard_admission<Guard>(
     mut converge: impl FnMut() -> Result<DaemonStartResult>,
-    mut acquire_guard: impl FnMut() -> Result<Guard>,
-    mut serving_lease: impl FnMut() -> Result<Option<String>>,
+    mut acquire_guard: impl FnMut(&Path) -> Result<Guard>,
+    mut serving_lease: impl FnMut(&Path) -> Result<Option<String>>,
 ) -> Result<(DaemonStartResult, Guard)> {
     loop {
         let daemon = converge()?;
-        let guard = acquire_guard()?;
-        if serving_lease()?.as_deref() == Some(daemon.lease_id.as_str()) {
+        let path = Path::new(&daemon.state_path);
+        let guard = acquire_guard(path)?;
+        if serving_lease(path)?.as_deref() == Some(daemon.lease_id.as_str()) {
             return Ok((daemon, guard));
         }
     }
@@ -8087,6 +8099,10 @@ pub(super) fn with_daemon_job_admission<T>(operation: impl FnOnce() -> Result<T>
 }
 
 fn acquire_daemon_admission_lock() -> Result<DaemonAdmissionGuard> {
+    acquire_daemon_admission_lock_at(&crate::paths::daemon_state_file()?)
+}
+
+fn acquire_daemon_admission_lock_at(path: &Path) -> Result<DaemonAdmissionGuard> {
     let (state_lock, state_changed) = daemon_admission_process_state();
     let mut state = state_lock
         .lock()
@@ -8099,7 +8115,7 @@ fn acquire_daemon_admission_lock() -> Result<DaemonAdmissionGuard> {
     state.shared_holders += 1;
     drop(state);
 
-    let (_, file) = match open_daemon_admission_lock() {
+    let (_, file) = match open_daemon_admission_lock(path) {
         Ok(lock) => lock,
         Err(error) => {
             release_daemon_admission_shared();
@@ -8142,8 +8158,7 @@ fn acquire_daemon_admission_lock() -> Result<DaemonAdmissionGuard> {
     Ok(DaemonAdmissionGuard { file })
 }
 
-fn open_daemon_admission_lock() -> Result<(PathBuf, File)> {
-    let state = crate::paths::daemon_state_file()?;
+fn open_daemon_admission_lock(state: &Path) -> Result<(PathBuf, File)> {
     let parent = state
         .parent()
         .ok_or_else(|| Error::internal_unexpected("daemon state path has no parent directory"))?;
