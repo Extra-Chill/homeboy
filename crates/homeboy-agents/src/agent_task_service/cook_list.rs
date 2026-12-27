@@ -16,7 +16,7 @@ use super::discovery::{
 use crate::agent_task_lifecycle::cook_run_state::classify_liveness;
 use crate::agent_task_lifecycle::run_owner::SupervisorJobs;
 use crate::agent_task_lifecycle::{
-    AgentTaskLifecycleStore, AgentTaskRunRecord, UnmaterializedAdmissionState,
+    AgentTaskLifecycleStore, AgentTaskRunRecord, CookRunState, UnmaterializedAdmissionState,
 };
 
 pub const COOK_LIST_SCHEMA: &str = "homeboy/agent-task-cook-list/v1";
@@ -53,7 +53,7 @@ pub struct CookListRow {
     pub task_url: Option<String>,
     /// The Cook phase (`setup`, `gating`, `publishing`, …), not the
     /// lifecycle `state`.
-    pub phase: Option<String>,
+    pub phase: String,
     pub state: homeboy_control_plane_contract::ControlPlaneState,
     pub placement: serde_json::Value,
     pub elapsed_seconds: Option<u64>,
@@ -216,7 +216,9 @@ fn cook_row(
         agent_blocked_next_action: current.agent_blocked_next_action().map(str::to_owned),
         repo: identity.repo,
         task_url: identity.task_url,
-        phase: summary.phase,
+        phase: summary
+            .phase
+            .unwrap_or_else(|| CookRunState::of(&current).phase.as_str().to_string()),
         state: summary.state,
         placement: serde_json::to_value(summary.placement).unwrap_or_default(),
         elapsed_seconds: cook_elapsed_seconds(owner, now),
