@@ -3045,9 +3045,11 @@ fn tracks_files_under(worktree: &Path, relative_path: &str) -> Result<bool> {
     tracked_files(worktree, &paths).map(|listing| !listing.is_empty())
 }
 
+const LITERAL_PATHSPEC_PREFIX: &str = ":(literal)";
+
 fn tracked_pathspec(path: &str) -> String {
     let path: PathBuf = Path::new(path).components().collect();
-    format!(":(top,literal){}", path.display())
+    format!("{LITERAL_PATHSPEC_PREFIX}{}", path.display())
 }
 
 fn tracked_files(worktree: &Path, pathspecs: &[String]) -> Result<Vec<u8>> {

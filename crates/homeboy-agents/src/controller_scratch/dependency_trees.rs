@@ -111,7 +111,7 @@ pub struct DependencyTreeReport {
     /// The pass stopped inside an admitted tree's inspection or removal.
     /// Unlike `complete`, this does not describe pagination between leases.
     pub paused_tree: bool,
-    /// New entries inspected before pausing an unfinished inspection.
+    /// New entries inspected across all trees during this pass.
     pub inspected_inodes: u64,
     /// Present only while the scratch volume is below its configured reserve.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -499,8 +499,19 @@ impl Pass<'_> {
         let inspection_deadline = self
             .deadline
             .map(|end| end.max(Instant::now() + MIN_TREE_WORK));
+        let next_tree_deadline = inspection_deadline;
+        #[cfg(test)]
+        let next_tree_deadline = tests::EXPIRE_BETWEEN_TREES.with(|expire| {
+            if expire.get() {
+                self.deadline
+            } else {
+                next_tree_deadline
+            }
+        });
         for (index, tree) in trees.removable.iter().enumerate() {
-            if index > 0 && inspection_deadline.is_some_and(|end| Instant::now() >= end) {
+            if index > 0 && next_tree_deadline.is_some_and(|end| Instant::now() >= end) {
+                state.inspection =
+                    Some(CheckoutTreeInspection::new(&checkout, &tree.relative_path));
                 return Ok(Visit::Paused);
             }
             let before = resumed
@@ -513,8 +524,8 @@ impl Pass<'_> {
                 resumed.take(),
                 inspection_deadline,
             )?;
+            self.report.inspected_inodes += inspection.inodes.saturating_sub(before);
             if !inspection.is_complete() {
-                self.report.inspected_inodes = inspection.inodes.saturating_sub(before);
                 state.inspection = Some(inspection);
                 return Ok(Visit::Paused);
             }

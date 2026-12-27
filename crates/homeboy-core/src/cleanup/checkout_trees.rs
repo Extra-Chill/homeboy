@@ -17,7 +17,7 @@ use super::path_usage::{walk_paths, PathUsageOptions};
 use super::{
     artifact_declarations, cargo_build_lock_is_held, git_safety, has_tracked_changes_under,
     has_untracked_work_at, is_safe_artifact_path, tracked_files, tracked_pathspec,
-    tracks_files_under, GitSafety,
+    tracks_files_under, GitSafety, LITERAL_PATHSPEC_PREFIX,
 };
 use crate::{Error, Result};
 
@@ -87,7 +87,7 @@ pub fn checkout_trees(checkout: &Path) -> Result<CheckoutTrees> {
     let tracked: std::collections::BTreeSet<_> = listing.split(|byte| *byte == 0).collect();
     for (tree, pathspec) in eligible.into_iter().zip(pathspecs) {
         let path = pathspec
-            .strip_prefix(":(top,literal)")
+            .strip_prefix(LITERAL_PATHSPEC_PREFIX)
             .expect("literal pathspec");
         let prefix = format!("{path}/");
         if let Some((reason, transient)) = tracked_or_build_block_reason(
@@ -184,6 +184,15 @@ pub struct CheckoutTreeInspection {
 }
 
 impl CheckoutTreeInspection {
+    /// Checkpoint a tree whose inspection has not started yet.
+    pub fn new(checkout: &Path, relative_path: &str) -> Self {
+        Self {
+            relative_path: relative_path.to_string(),
+            pending: vec![checkout.join(relative_path)],
+            ..Default::default()
+        }
+    }
+
     pub fn is_complete(&self) -> bool {
         self.pending.is_empty()
     }
@@ -204,11 +213,7 @@ pub fn inspect_checkout_tree(
 ) -> Result<CheckoutTreeInspection> {
     let mut inspection = resume
         .filter(|resume| resume.relative_path == relative_path && !resume.is_complete())
-        .unwrap_or_else(|| CheckoutTreeInspection {
-            relative_path: relative_path.to_string(),
-            pending: vec![checkout.join(relative_path)],
-            ..Default::default()
-        });
+        .unwrap_or_else(|| CheckoutTreeInspection::new(checkout, relative_path));
     // A resumed entry can have vanished since the previous pass.
     inspection
         .pending

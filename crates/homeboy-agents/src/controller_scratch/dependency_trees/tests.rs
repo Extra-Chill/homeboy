@@ -468,6 +468,34 @@ fn setup_outlasts_pass_but_dependency_trees_are_inspected_and_removed() {
         .is_none());
 }
 
+thread_local! {
+    pub(super) static EXPIRE_BETWEEN_TREES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[test]
+fn expired_slice_resumes_after_a_retained_tree() {
+    let fixture = fixture();
+    let workspace = fixture.finished_attempt("nested-first");
+    run_git(workspace.join("deps/library"), &["init"]);
+    let mut inspected = 0;
+    for _ in 0..3 {
+        // Let the first inspection use its working slice, but exercise an
+        // expired deadline before the next tree without relying on timing.
+        EXPIRE_BETWEEN_TREES.set(true);
+        let output = run_cleanup_until(true, Some(Instant::now()));
+        EXPIRE_BETWEEN_TREES.set(false);
+        inspected += output.dependency_trees.inspected_inodes;
+        if !workspace.join("packages/app/deps").exists() {
+            break;
+        }
+    }
+    assert!(!workspace.join("packages/app/deps").exists());
+    assert!(workspace.join("deps/library/.git").exists());
+    assert!(workspace.join("deps/library/index.js").exists());
+    assert!(inspected > 2, "count completed inspections too");
+    assert_work_is_kept(&workspace);
+}
+
 #[test]
 fn whole_removal_skips_tree_inspection_and_compacts_missing_rows() {
     let fixture = fixture();
