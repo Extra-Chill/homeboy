@@ -308,41 +308,48 @@ fn backdate_retention_target(target: &Path, old: SystemTime) {
     }
 }
 
+fn cook_baseline_repo(home: &Path) -> PathBuf {
+    let repo = home.join("source");
+    let remote = home.join("remote.git");
+    std::fs::create_dir(&repo).unwrap();
+    std::fs::create_dir(&remote).unwrap();
+    git(&remote, &["init", "--bare", "-b", "main"]);
+    git(&repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("payload"), vec![7; 16 * 1024]).unwrap();
+    std::fs::write(repo.join("tracked"), "another tracked file").unwrap();
+    git(&repo, &["add", "payload", "tracked"]);
+    git(&repo, &["commit", "-m", "initial"]);
+    git(
+        &repo,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    git(&repo, &["push", "-u", "origin", "main"]);
+    repo
+}
+
+fn make_cook_baseline(repo: &Path, name: &str) -> PathBuf {
+    let path = homeboy::core::artifacts::root()
+        .unwrap()
+        .join(homeboy::core::worktree::cook_baselines::COOK_BASELINE_DIR)
+        .join(name);
+    git(
+        repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            path.to_str().unwrap(),
+            "main",
+        ],
+    );
+    path.canonicalize().unwrap()
+}
+
 #[test]
 fn bare_cleanup_reclaims_idle_cook_baselines() {
     with_isolated_home(|home| {
-        let repo = home.path().join("source");
-        let remote = home.path().join("remote.git");
-        std::fs::create_dir(&repo).unwrap();
-        std::fs::create_dir(&remote).unwrap();
-        git(&remote, &["init", "--bare", "-b", "main"]);
-        git(&repo, &["init", "-b", "main"]);
-        std::fs::write(repo.join("payload"), vec![7; 16 * 1024]).unwrap();
-        git(&repo, &["add", "payload"]);
-        git(&repo, &["commit", "-m", "initial"]);
-        git(
-            &repo,
-            &["remote", "add", "origin", remote.to_str().unwrap()],
-        );
-        git(&repo, &["push", "-u", "origin", "main"]);
-
-        let root = homeboy::core::artifacts::root()
-            .unwrap()
-            .join("cook-baseline");
-        let make_baseline = |name: &str| {
-            let path = root.join(name);
-            git(
-                &repo,
-                &[
-                    "worktree",
-                    "add",
-                    "--detach",
-                    path.to_str().unwrap(),
-                    "main",
-                ],
-            );
-            path.canonicalize().unwrap()
-        };
+        let repo = cook_baseline_repo(home.path());
+        let make_baseline = |name| make_cook_baseline(&repo, name);
         let idle = make_baseline("baseline-a-idle");
         git(
             &idle,
@@ -434,6 +441,87 @@ fn bare_cleanup_reclaims_idle_cook_baselines() {
         assert!(fresh.exists() && human.exists());
         assert_eq!(git(&repo, &["rev-parse", candidate_ref]), candidate);
         assert!(!git(&repo, &["worktree", "list", "--porcelain"]).contains(idle.to_str().unwrap()));
+    });
+}
+
+#[test]
+fn sweep_finishes_an_interrupted_baseline_removal() {
+    with_isolated_home(|home| {
+        let repo = cook_baseline_repo(home.path());
+        let interrupted = |name| {
+            let path = make_cook_baseline(&repo, name);
+            std::fs::remove_file(path.join("payload")).unwrap();
+            backdate_worktree_activity(&path);
+            path
+        };
+        let idle = interrupted("baseline-interrupted");
+        let modified = interrupted("baseline-modified");
+        std::fs::write(modified.join("tracked"), "local edit").unwrap();
+        let untracked = interrupted("baseline-untracked");
+        std::fs::write(untracked.join("new-file"), "untracked work").unwrap();
+        let staged = interrupted("baseline-staged");
+        git(&staged, &["rm", "tracked"]);
+        let intent = interrupted("baseline-intent-to-add");
+        std::fs::write(intent.join("new-file"), "not in HEAD").unwrap();
+        git(&intent, &["add", "-N", "new-file"]);
+        std::fs::remove_file(intent.join("new-file")).unwrap();
+
+        let args = args_for(true, vec![CleanupCategoryArg::CookBaselines]);
+        let (output, exit_code) = run(args, homeboy::cli_surface::Placement::Local).unwrap();
+        assert_eq!(exit_code, 0);
+        let page = category(&output, "cook_baselines");
+        assert_eq!(
+            page["output"]["applied"][0]["path"],
+            idle.to_str().unwrap(),
+            "{page:#}"
+        );
+        assert!(!idle.exists());
+        assert!(!git(&repo, &["worktree", "list", "--porcelain"]).contains(idle.to_str().unwrap()));
+        let skipped = page["output"]["skipped"].as_array().unwrap();
+        for path in [modified, untracked, staged, intent] {
+            assert!(path.is_dir());
+            assert!(
+                skipped
+                    .iter()
+                    .any(|row| row["path"] == path.to_str().unwrap()
+                        && row["reason"] == "dirty_worktree"),
+                "{page:#}"
+            );
+        }
+    });
+}
+
+#[test]
+fn sweep_reclaims_an_idle_repro_baseline() {
+    with_isolated_home(|home| {
+        let repo = cook_baseline_repo(home.path());
+        let idle = make_cook_baseline(&repo, "gate-repro-x/base");
+        let fresh = make_cook_baseline(&repo, "gate-repro-fresh/base");
+        let occupied = make_cook_baseline(&repo, "gate-baseline-occupied/base");
+        let other = occupied.parent().unwrap().join("keep");
+        std::fs::write(&other, "other holder contents").unwrap();
+        backdate_worktree_activity(&idle);
+        backdate_worktree_activity(&occupied);
+
+        let args = args_for(true, vec![CleanupCategoryArg::CookBaselines]);
+        let (output, exit_code) = run(args, homeboy::cli_surface::Placement::Local).unwrap();
+        assert_eq!(exit_code, 0);
+        let page = category(&output, "cook_baselines");
+        assert!(!idle.parent().unwrap().exists(), "{page:#}");
+        assert!(!occupied.exists(), "{page:#}");
+        assert_eq!(
+            std::fs::read_to_string(other).unwrap(),
+            "other holder contents"
+        );
+        assert!(fresh.is_dir(), "{page:#}");
+        let skipped = page["output"]["skipped"].as_array().unwrap();
+        assert!(
+            skipped
+                .iter()
+                .any(|row| row["path"] == fresh.to_str().unwrap()
+                    && row["reason"] == "within_idle_floor"),
+            "{page:#}"
+        );
     });
 }
 

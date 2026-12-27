@@ -6,25 +6,30 @@ use std::time::{Duration, Instant};
 
 pub const COOK_BASELINE_DIR: &str = "cook-baseline";
 
+/// Map a direct entry of the Cook baseline root to its checkout path.
+/// This describes the layout only; callers must validate the checkout on disk.
+pub fn cook_baseline_checkout(entry: &Path) -> Option<PathBuf> {
+    let name = entry.file_name()?.to_str()?;
+    if name.starts_with("baseline-") {
+        Some(entry.to_owned())
+    } else if name.starts_with("gate-baseline-") || name.starts_with("gate-repro-") {
+        Some(entry.join("base"))
+    } else {
+        None
+    }
+}
+
 /// Only the layouts created by Cook are eligible, and symlinks cannot route
 /// removal to another checkout.
 pub fn is_cook_baseline(root: &Path, path: &Path) -> bool {
-    if !path.is_absolute() || path.canonicalize().as_deref().ok() != Some(path) {
-        return false;
-    }
-    match path.strip_prefix(root).ok() {
-        Some(relative) => {
-            let mut parts = relative.iter();
-            match parts.next().and_then(|name| name.to_str()) {
-                Some(name) if name.starts_with("baseline-") => parts.next().is_none(),
-                Some(name) if name.starts_with("gate-baseline-") => {
-                    parts.next().is_some_and(|name| name == "base") && parts.next().is_none()
-                }
-                _ => false,
-            }
-        }
-        None => false,
-    }
+    path.strip_prefix(root)
+        .ok()
+        .and_then(|relative| relative.iter().next())
+        .and_then(|entry| cook_baseline_checkout(&root.join(entry)))
+        .as_deref()
+        == Some(path)
+        && path.is_absolute()
+        && path.canonicalize().as_deref().ok() == Some(path)
 }
 
 /// Fence an in-process baseline (including gate replays that have no run plan).
@@ -50,7 +55,16 @@ impl ReclaimableCookBaseline {
     }
 
     pub fn remove(self, deadline: Option<Instant>) -> Result<()> {
-        remove_linked_checkout(&self.source, &self.path, true, deadline)
+        remove_linked_checkout(&self.source, &self.path, true, deadline)?;
+        if let Some(holder) = self
+            .path
+            .parent()
+            .filter(|holder| cook_baseline_checkout(holder).as_deref() == Some(self.path.as_path()))
+        {
+            // Never remove other contents of a holder.
+            let _ = fs::remove_dir(holder);
+        }
+        Ok(())
     }
 }
 
@@ -90,13 +104,29 @@ pub fn inspect_cook_baseline(
     }
     let run =
         |args| store_ops::run_inventory_git_until(path, args, "inspect Cook baseline", deadline);
-    if !run(&[
+    let status = run(&[
         "status",
         "--porcelain=v1",
         "--untracked-files=all",
         "--ignore-submodules=none",
-    ])?
-    .is_empty()
+    ])?;
+    // An interrupted removal can leave only unstaged deletions. Require the
+    // full status before treating those as safe: bounded Git captures a tail.
+    if !status.is_empty()
+        && (min_idle.is_none()
+            || status.len() >= homeboy_engine_primitives::command::DEFAULT_CAPTURE_LIMIT_BYTES
+            || !status.lines().all(|row| row.starts_with(" D "))
+            // A missing intent-to-add file also shows as ` D `, but is not
+            // in HEAD. Require the index to agree with the commit.
+            || !run(&[
+                "diff-index",
+                "--cached",
+                "--name-only",
+                "--ignore-submodules=none",
+                "HEAD",
+                "--",
+            ])?
+            .is_empty())
     {
         return Ok(Err("dirty_worktree"));
     }
