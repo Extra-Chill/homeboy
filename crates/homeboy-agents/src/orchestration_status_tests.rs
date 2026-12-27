@@ -14,6 +14,7 @@ fn fixture(class: &str) -> RunSnapshot {
         ),
         plan: None,
         cancellation_fence: None,
+        target_repair_queued: false,
     }
 }
 

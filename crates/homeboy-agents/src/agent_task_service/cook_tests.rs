@@ -6606,39 +6606,42 @@ fn provider_route_override_preserves_recipe_inputs_and_is_idempotent() {
     });
 }
 
-fn execute_reserved_retry_fixture(
-    run_id: &str,
-    executor: crate::agent_task_scheduler::SharedAgentTaskExecutor,
-) -> i32 {
-    struct Dispatcher(crate::agent_task_scheduler::SharedAgentTaskExecutor);
-    impl std::fmt::Debug for Dispatcher {
-        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter
-                .debug_struct("ExactRetryFixtureDispatcher")
-                .finish_non_exhaustive()
-        }
+struct ExactRetryFixtureDispatcher(SharedAgentTaskExecutor);
+
+impl std::fmt::Debug for ExactRetryFixtureDispatcher {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ExactRetryFixtureDispatcher")
+            .finish_non_exhaustive()
     }
-    impl AgentTaskCookAttemptDispatcher for Dispatcher {
-        fn durable_recipe(&self) -> Result<Value> {
-            AcceptedDetachedAttemptDispatcher.durable_recipe()
-        }
-        fn dispatch_attempt(
-            &self,
-            plan: AgentTaskPlan,
-            run_id: &str,
-            baseline: Option<&DerivedCookBaselineCapability>,
-        ) -> Result<()> {
-            crate::agent_task_service::execution::run_claimed_loaded_plan_with_derived_cook_baseline_in_store(
-                &test_lifecycle_store(), plan, run_id, self.0.clone(), baseline, None,
-            )?;
-            Ok(())
-        }
+}
+impl AgentTaskCookAttemptDispatcher for ExactRetryFixtureDispatcher {
+    fn durable_recipe(&self) -> Result<Value> {
+        AcceptedDetachedAttemptDispatcher.durable_recipe()
     }
+    fn dispatch_attempt(
+        &self,
+        plan: AgentTaskPlan,
+        run_id: &str,
+        baseline: Option<&DerivedCookBaselineCapability>,
+    ) -> Result<()> {
+        crate::agent_task_service::execution::run_claimed_loaded_plan_with_derived_cook_baseline_in_store(
+            &test_lifecycle_store(), plan, run_id, self.0.clone(), baseline, None,
+        )?;
+        Ok(())
+    }
+}
+
+fn execute_reserved_retry_fixture(run_id: &str, executor: SharedAgentTaskExecutor) -> i32 {
     let intent = current_intent(&test_lifecycle_store(), run_id);
     crate::agent_task_service::execute_execution_step_reported(
         &intent.intent_id,
         executor.clone(),
-        |_| Ok(Some(Arc::new(Dispatcher(executor.clone())))),
+        |_| {
+            Ok(Some(Arc::new(ExactRetryFixtureDispatcher(
+                executor.clone(),
+            ))))
+        },
         &QueuedRunTransport,
     )
     .unwrap()
@@ -22038,8 +22041,19 @@ fn cook_recovery_refuses_a_target_move_without_a_recorded_tip() {
     recover_recorded_target_move_conflict(TargetMoveFixture::TipNotRecorded);
 }
 
+#[test]
+fn a_target_conflict_queues_its_repair_and_publishes() {
+    recover_recorded_target_move_conflict(TargetMoveFixture::Automatic { max_attempts: 2 });
+}
+
+#[test]
+fn a_target_conflict_with_no_budget_left_ends_with_its_blocker() {
+    recover_recorded_target_move_conflict(TargetMoveFixture::Automatic { max_attempts: 1 });
+}
+
 #[derive(Clone, Copy)]
 enum TargetMoveFixture {
+    Automatic { max_attempts: u32 },
     DestinationAdvanced,
     Retained,
     TipNotRecorded,
@@ -22051,6 +22065,17 @@ fn recover_pins_a_clean_advanced_destination() {
 }
 
 fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
+    // This fixture drives both the feedback worker and Cook advancement in
+    // process, where the debug build can exceed the test harness stack.
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || drive_target_move_fixture(fixture))
+        .unwrap()
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+fn drive_target_move_fixture(fixture: TargetMoveFixture) {
     use crate::agent_task_feedback::CookFeedbackStore;
     use crate::agent_task_finalization::{PublicationTarget, PublicationTargetKind, TargetMove};
     use crate::agent_task_service::CookRecoveryStep;
@@ -22115,7 +22140,14 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
 
         let cook_id = "cook-target-conflict";
         let mut options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
-        options.retry_policy.max_attempts = 2;
+        let automatic = matches!(fixture, TargetMoveFixture::Automatic { .. });
+        options.retry_policy.max_attempts = match fixture {
+            TargetMoveFixture::Automatic { max_attempts } => max_attempts,
+            _ => 2,
+        };
+        if automatic {
+            options.finalization.no_finalize = false;
+        }
         options.workspace.task_base_sha = Some(base.clone());
         options.workspace.source_worktree_path = Some(destination.clone());
         options.workspace.to_worktree = destination.display().to_string();
@@ -22162,95 +22194,175 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
             .unwrap();
         agent_task_lifecycle::record_promotion(run_id, serde_json::to_value(&promotion).unwrap())
             .unwrap();
-        if retained {
-            agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
-                record.set_state_for_test(RunExecutionState::CandidateRecoverable);
-            })
-            .unwrap();
-            let mut performer = CapturePublishRecoveryPerformer::new(promotion);
-            performer.live_base = Some(tip.clone());
-            let (report, exit) =
-                super::super::recover_cook(cook_id, partial(), &performer).unwrap();
-            assert_eq!(exit, 1, "{report:?}");
-            let failure = report.failure.unwrap();
-            assert_eq!(
-                failure["details"]["target_move"]["cause"], "target_move.conflict",
-                "{failure}"
-            );
-            assert_eq!(
-                failure["details"]["next_command"],
-                format!("homeboy agent-task recover {run_id}")
-            );
-            assert!(!performer.pushed.get());
-        } else if matches!(fixture, TargetMoveFixture::DestinationAdvanced) {
-            let git_destination =
-                |args: &[&str]| homeboy_test_support::git::output(&destination, args);
-            git_destination(&["reset", "--hard", &tip]);
-            let mut error =
-                Error::invalid_argument("promotion.candidate.base_sha", "base mismatch");
-            error.details["expected"] = serde_json::json!(options.workspace.task_base_sha);
-            error.details["actual"] = serde_json::json!(tip);
-            error.details["destination"] = serde_json::json!(destination);
-            std::fs::write(destination.join("dirty.txt"), "keep me").unwrap();
-            super::super::cook_attempt_workspace::record_moved_destination(
-                &store, &options, run_id, &error,
-            )
-            .unwrap();
-            assert!(super::super::cook_recovery::recorded_delivery_blocker(
-                &store.read_record(run_id).unwrap()
-            )
-            .is_none());
-            std::fs::remove_file(destination.join("dirty.txt")).unwrap();
-            super::super::cook_attempt_workspace::record_moved_destination(
-                &store, &options, run_id, &error,
-            )
-            .unwrap();
-            assert_eq!(git_destination(&["rev-parse", "HEAD"]), tip);
-        } else {
-            let error = TargetMove::Conflict {
-                tip: tip.clone(),
-                paths: vec!["conflict.txt".into()],
-            }
-            .refusal(
-                &PublicationTarget {
-                    kind: PublicationTargetKind::BaseBranch,
-                    branch: "main".into(),
-                    live_sha: Some(tip.clone()),
-                    behind_by: Some(1),
-                    ahead: Some(0),
-                },
-                &candidate,
+        let receipt = if automatic {
+            let recipes = CookRecipeStore::for_lifecycle_store(&store);
+            let mut backend = CaptureBackend {
+                live_base: Some(tip.clone()),
+                synthetic_gate_proof: Some(promotion.clone()),
+                committed_sha: Some(candidate.clone()),
+                ..Default::default()
+            };
+            let mut effects = CookSideEffects::new(|_, options, run_id, promotion| {
+                publish_cook_candidate(
+                    run_id,
+                    CookPublication::Automatic(options, promotion),
+                    &mut backend,
+                    test_publication_stores(&recipes, &store),
+                )
+            });
+            let mut attempts = Vec::new();
+            let mut delivery = super::super::cook_delivery::CookDeliveryContext {
+                store: &recipes,
+                lifecycle_store: &store,
+                options: &options,
+                side_effects: &mut effects,
+                observer: None,
+                cook_id,
                 run_id,
+                attempt: 1,
+                attempts: &mut attempts,
+            };
+            let result =
+                super::super::cook_delivery::ensure_published(&mut delivery, promotion.clone())
+                    .unwrap();
+            let observation = store.open_observation_initialized().unwrap();
+            let queued = || {
+                observation
+                    .next_pending_work_intent(i64::MAX as u64)
+                    .unwrap()
+            };
+            let record = store.read_record(run_id).unwrap();
+            let blocker = super::super::cook_recovery::recorded_delivery_blocker(&record).unwrap();
+            assert_eq!(blocker.code.as_str(), "base_conflict");
+            assert_eq!(blocker.target_move.unwrap().tip, tip);
+            assert!(blocker
+                .message
+                .contains(&format!("homeboy agent-task recover {run_id}")));
+            if options.retry_policy.max_attempts == 1 {
+                assert_eq!(result.exit_code, 1);
+                assert_eq!(result.value.status, CookStatus::Blocked);
+                assert!(result.value.disposition.is_terminal());
+                assert!(queued().is_none());
+                assert!(CookFeedbackStore::new(store.data_root())
+                    .list(cook_id)
+                    .unwrap()
+                    .is_empty());
+                return;
+            }
+            assert_eq!(result.exit_code, 0);
+            assert_eq!(result.value.status, CookStatus::InFlight);
+            assert!(!result.value.disposition.is_terminal());
+            let intent = queued().expect("repair must be durably queued");
+            // Reopen the stores and record the verdict again before the worker runs.
+            let recipes = CookRecipeStore::from_current_data_root().unwrap();
+            delivery.store = &recipes;
+            let replay =
+                super::super::cook_delivery::ensure_published(&mut delivery, promotion.clone())
+                    .unwrap();
+            assert_eq!(replay.value.status, CookStatus::InFlight);
+            assert_eq!(queued().unwrap().id, intent.id);
+            super::super::finish_cook_terminal(&store, cook_id).unwrap();
+            let status = crate::orchestration::run_from_current_environment(cook_id).unwrap();
+            assert!(!status.state.is_terminal(), "{status:?}");
+            assert!(status.blocker.is_none());
+            serde_json::json!({"recovery": {"intent_id": intent.id}})
+        } else {
+            if retained {
+                agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
+                    record.set_state_for_test(RunExecutionState::CandidateRecoverable);
+                })
+                .unwrap();
+                let mut performer = CapturePublishRecoveryPerformer::new(promotion);
+                performer.live_base = Some(tip.clone());
+                let (report, exit) =
+                    super::super::recover_cook(cook_id, partial(), &performer).unwrap();
+                assert_eq!(exit, 1, "{report:?}");
+                let failure = report.failure.unwrap();
+                assert_eq!(
+                    failure["details"]["target_move"]["cause"], "target_move.conflict",
+                    "{failure}"
+                );
+                assert_eq!(
+                    failure["details"]["next_command"],
+                    format!("homeboy agent-task recover {run_id}")
+                );
+                assert!(!performer.pushed.get());
+            } else if matches!(fixture, TargetMoveFixture::DestinationAdvanced) {
+                let git_destination =
+                    |args: &[&str]| homeboy_test_support::git::output(&destination, args);
+                git_destination(&["reset", "--hard", &tip]);
+                let mut error =
+                    Error::invalid_argument("promotion.candidate.base_sha", "base mismatch");
+                error.details["expected"] = serde_json::json!(options.workspace.task_base_sha);
+                error.details["actual"] = serde_json::json!(tip);
+                error.details["destination"] = serde_json::json!(destination);
+                std::fs::write(destination.join("dirty.txt"), "keep me").unwrap();
+                super::super::cook_attempt_workspace::record_moved_destination(
+                    &store, &options, run_id, &error,
+                )
+                .unwrap();
+                assert!(super::super::cook_recovery::recorded_delivery_blocker(
+                    &store.read_record(run_id).unwrap()
+                )
+                .is_none());
+                std::fs::remove_file(destination.join("dirty.txt")).unwrap();
+                super::super::cook_attempt_workspace::record_moved_destination(
+                    &store, &options, run_id, &error,
+                )
+                .unwrap();
+                assert_eq!(git_destination(&["rev-parse", "HEAD"]), tip);
+            } else {
+                let error = TargetMove::Conflict {
+                    tip: tip.clone(),
+                    paths: vec!["conflict.txt".into()],
+                }
+                .refusal(
+                    &PublicationTarget {
+                        kind: PublicationTargetKind::BaseBranch,
+                        branch: "main".into(),
+                        live_sha: Some(tip.clone()),
+                        behind_by: Some(1),
+                        ahead: Some(0),
+                    },
+                    &candidate,
+                    run_id,
+                )
+                .unwrap();
+                let mut blocker =
+                    super::super::CookDeliveryBlocker::from_target_move(&error).unwrap();
+                blocker.target_move = None;
+                store.record_cook_delivery_blocker(run_id, blocker).unwrap();
+            }
+            let (report, code) = super::super::recover_cook(
+                run_id,
+                Default::default(),
+                &crate::recovery_action::ControlPlaneRecoveryPerformer,
             )
             .unwrap();
-            let mut blocker = super::super::CookDeliveryBlocker::from_target_move(&error).unwrap();
-            blocker.target_move = None;
-            store.record_cook_delivery_blocker(run_id, blocker).unwrap();
-        }
-        let (report, code) = super::super::recover_cook(
-            run_id,
-            Default::default(),
-            &crate::recovery_action::ControlPlaneRecoveryPerformer,
-        )
-        .unwrap();
-        assert_eq!(report.step, CookRecoveryStep::RepairTarget);
+            assert_eq!(report.step, CookRecoveryStep::RepairTarget);
+            if matches!(fixture, TargetMoveFixture::TipNotRecorded) {
+                let failure = report.failure.unwrap().to_string();
+                assert_eq!(code, 1, "{failure}");
+                assert!(failure.contains("records no target tip"), "{failure}");
+                assert!(
+                    failure.contains(&format!("agent-task recover {cook_id} --replace")),
+                    "{failure}"
+                );
+                assert!(CookFeedbackStore::new(store.data_root())
+                    .list(cook_id)
+                    .unwrap()
+                    .is_empty());
+                let recipe = super::super::load_recipe(cook_id).unwrap();
+                assert_eq!(recipe.attempts.len(), 1);
+                return;
+            }
+            assert_eq!(code, 0, "{:?}", report.failure);
+            assert_eq!(report.status, "queued");
+            report.result.unwrap()
+        };
         let findings = CookFeedbackStore::new(store.data_root())
             .list(cook_id)
             .unwrap();
-        if matches!(fixture, TargetMoveFixture::TipNotRecorded) {
-            let failure = report.failure.unwrap().to_string();
-            assert_eq!(code, 1, "{failure}");
-            assert!(failure.contains("records no target tip"), "{failure}");
-            assert!(
-                failure.contains(&format!("agent-task recover {cook_id} --replace")),
-                "{failure}"
-            );
-            assert!(findings.is_empty());
-            let recipe = super::super::load_recipe(cook_id).unwrap();
-            assert_eq!(recipe.attempts.len(), 1);
-            return;
-        }
-        assert_eq!(code, 0, "{:?}", report.failure);
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].candidate_sha, candidate);
         assert!(
@@ -22266,6 +22378,11 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
             .text
             .contains(&format!("Target `{branch}` at {tip}")));
 
+        assert_eq!(
+            super::super::load_recipe(cook_id).unwrap().attempts.len(),
+            1
+        );
+        published_review_feedback::dispatch_feedback(&receipt);
         let recipe = super::super::load_recipe(cook_id).unwrap();
         let successor = &recipe.attempts[1];
         assert_eq!(
@@ -22293,14 +22410,75 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
             .delivery_repair_base()
             .is_none());
         let executed = Arc::new(AtomicUsize::new(0));
-        let exit = execute_reserved_retry_fixture(
-            &successor.run_id,
-            Arc::new(RepairExecutor(
-                tip.clone(),
-                Arc::clone(&executed),
-                !matches!(fixture, TargetMoveFixture::DestinationAdvanced),
-            )),
-        );
+        let executor: SharedAgentTaskExecutor = Arc::new(RepairExecutor(
+            tip.clone(),
+            Arc::clone(&executed),
+            !matches!(fixture, TargetMoveFixture::DestinationAdvanced),
+        ));
+        let exit = if automatic {
+            let recipes = CookRecipeStore::for_lifecycle_store(&store);
+            let mut backend = CaptureBackend {
+                live_base: Some(tip.clone()),
+                ..Default::default()
+            };
+            let runtime = CookRuntime::with_finalizer(
+                executor.clone(),
+                &recipes,
+                &store,
+                |store, options, run_id, promotion| {
+                    backend.synthetic_gate_proof = Some(promotion.clone());
+                    backend.committed_sha = promotion
+                        .candidate
+                        .as_ref()
+                        .map(|candidate| candidate.candidate_sha.clone());
+                    publish_cook_candidate(
+                        run_id,
+                        CookPublication::Automatic(options, promotion),
+                        &mut backend,
+                        test_publication_stores(&recipes, store),
+                    )
+                },
+                &noop_cook_progress_observer,
+            );
+            let intent = current_intent(&store, &successor.run_id);
+            if let super::super::ExecutionStepMode::QueuedRun {
+                retry_preparation: Some(preparation),
+            } = &intent.mode
+            {
+                super::super::execution::prepare_reserved_cook_retry(
+                    &store,
+                    &successor.run_id,
+                    preparation,
+                )
+                .unwrap();
+            }
+            agent_task_lifecycle::claim_exact_execution_intent_in_store(&store, &intent, |_, _| {
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+            let result = CookService::advance(
+                cook_id,
+                &successor.run_id,
+                &|_| {
+                    Ok(Some(Arc::new(ExactRetryFixtureDispatcher(
+                        executor.clone(),
+                    ))))
+                },
+                runtime,
+            )
+            .unwrap();
+            assert_eq!(
+                result.value.status,
+                CookStatus::DraftPublished,
+                "{:?}",
+                result.value.stop_reason
+            );
+            assert!(backend.pushed && backend.created);
+            result.exit_code
+        } else {
+            execute_reserved_retry_fixture(&successor.run_id, executor)
+        };
         assert_eq!(
             exit,
             i32::from(retained),
@@ -22321,7 +22499,7 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
         );
         assert_eq!(
             recipe.finalization["task_base_sha"],
-            options.workspace.task_base_sha.unwrap()
+            options.workspace.task_base_sha.as_deref().unwrap()
         );
         assert_eq!(
             super::super::cook_recipe::reconstruct_options_without_dispatcher(&recipe)
@@ -22336,7 +22514,7 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
         assert!(repaired.applied_with_passing_verdict());
         let candidate = repaired.candidate.as_ref().unwrap();
         assert_eq!(candidate.base_sha, tip);
-        if !retained {
+        if !retained && !automatic {
             // --no-finalize delivers the complete repair to the local branch.
             for reference in ["HEAD", "refs/heads/cook"] {
                 assert_eq!(
@@ -22354,6 +22532,9 @@ fn recover_recorded_target_move_conflict(fixture: TargetMoveFixture) {
             );
         })
         .unwrap();
+        if automatic {
+            return;
+        }
         let mut performer = CapturePublishRecoveryPerformer::new(repaired);
         performer.live_base = Some(tip);
         let request = if !retained {

@@ -686,7 +686,9 @@ pub(crate) fn settle_undriven_cook(
     if !state.terminal || state.live_gate.is_some() || recipes.cook_driver_held(cook_id)? {
         return Ok(None);
     }
-    if !cook_settlement(&record, cook_id)?.is_settled(&record, false) {
+    if !cook_settlement(&record, cook_id)?.is_settled(&record, false)
+        || super::cook_feedback_work::target_repair_queued(lifecycle, &record)?
+    {
         return Ok(None);
     }
     let status = state

@@ -101,6 +101,7 @@ pub struct RunSnapshot {
     pub aggregate: Option<crate::agent_task_schedule::AgentTaskAggregate>,
     /// The Cook mission fence read from the Cook index, never the record.
     pub cancellation_fence: Option<Value>,
+    pub(crate) target_repair_queued: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -223,6 +224,11 @@ impl LifecycleStoreLookup {
         let plan = self.plan(&record.run_id)?;
         Ok(RunSnapshot {
             cancellation_fence: cook_cancellation_fence(&self.store, &record),
+            target_repair_queued: crate::agent_task_service::target_repair_queued(
+                &self.store,
+                &record,
+            )
+            .map_err(map_lifecycle_error)?,
             record,
             plan,
             aggregate,
@@ -4159,6 +4165,7 @@ pub fn canonical_candidate_from_durable_record(
         plan: None,
         aggregate: aggregate.cloned(),
         cancellation_fence: None,
+        target_repair_queued: false,
     };
     let resource = project_snapshot(&snapshot, false)
         .map_err(|error| homeboy_core::Error::internal_unexpected(error.message))?;
@@ -4452,6 +4459,15 @@ fn project_snapshot_with_recovery_plan(
     } else {
         project_record_with_recovery_plan(&snapshot.record, snapshot.plan.as_ref(), fence)?
     };
+    if snapshot.target_repair_queued && fence.is_none() && resource.state.is_terminal() {
+        resource.state = ControlPlaneState::Running;
+        resource.phase = Some("in_flight".into());
+        resource.progress = Some("target repair queued".into());
+        resource.blocker = None;
+        resource.finished_at = None;
+        resource.recovery = None;
+        resource.action_eligibility = None;
+    }
     if resource.blocker.is_none()
         && resource.state.is_terminal()
         && !matches!(
@@ -7936,6 +7952,7 @@ mod tests {
             plan,
             aggregate: None,
             cancellation_fence: None,
+            target_repair_queued: false,
         }
     }
 
