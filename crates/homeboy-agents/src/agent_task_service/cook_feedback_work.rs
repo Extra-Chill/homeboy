@@ -33,7 +33,7 @@ pub(super) fn enqueue(
     queue_work(lifecycle, &feedback.cook_id, id, payload)
 }
 
-fn feedback_intent_id(feedback: &CookFeedback, gates: Option<&Value>) -> String {
+pub(super) fn feedback_intent_id(feedback: &CookFeedback, gates: Option<&Value>) -> String {
     format!(
         "{KIND}-{}",
         digest(

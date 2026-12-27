@@ -747,12 +747,15 @@ pub(super) fn resume_cook_behind_foreign_promotion_claim(
         )
     };
     let result = run_cook_spine(
-        &recipe_store,
-        &lifecycle_store,
+        CookStores {
+            recipe: &recipe_store,
+            lifecycle: &lifecycle_store,
+        },
         options,
         Arc::new(UnusedExecutor),
         &mut side_effects,
         None,
+        false,
         false,
     )
     .expect("Cook reports the held promotion claim");
