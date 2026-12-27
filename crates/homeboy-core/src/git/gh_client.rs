@@ -6,12 +6,13 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 
 use crate::component::{GithubConfig, GithubHostConfig};
 use crate::error::{Error, Result};
 use crate::git::release_download::GitHubRepo;
 use homeboy_engine_primitives::command::ExecutionOwner;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 const API_CAPTURE_LIMIT_BYTES: usize = 4 * 1024 * 1024;
 
@@ -58,6 +59,14 @@ pub struct GhClient {
     host: String,
     repo: Option<String>,
     env: Vec<(String, String)>,
+}
+
+/// Status-check policy reported by classic branch protection and active rulesets.
+pub struct BranchCheckPolicy {
+    /// Names from readable policy sources. Unavailable sources add no names.
+    pub required_checks: BTreeSet<String>,
+    /// Unreadable protection is treated as strict for behind-base landing.
+    pub requires_up_to_date: bool,
 }
 
 impl std::fmt::Debug for GhClient {
@@ -283,6 +292,51 @@ impl GhClient {
 
         serde_json::from_slice(&output.stdout)
             .map_err(|e| Error::internal_json(e.to_string(), Some(format!("parse gh api {path}"))))
+    }
+
+    /// Read both sources of required checks for a branch. Keep the names from
+    /// either source even when the other cannot be read.
+    pub fn branch_check_policy(&self, branch: &str) -> Result<BranchCheckPolicy> {
+        let repo = self.repo_path()?;
+        let branch = super::release_download::encode_ref_path_segment(branch);
+        let mut required_checks = BTreeSet::new();
+        let mut add_checks = |checks: &Value| {
+            required_checks.extend(checks.as_array().into_iter().flatten().filter_map(|check| {
+                check
+                    .as_str()
+                    .or_else(|| check["context"].as_str())
+                    .map(str::to_owned)
+            }));
+        };
+        let classic_strict = match self.api_json::<Value>(&format!(
+            "repos/{repo}/branches/{branch}/protection/required_status_checks"
+        )) {
+            Ok(protection) => {
+                add_checks(&protection["contexts"]);
+                add_checks(&protection["checks"]);
+                protection["strict"] == true
+            }
+            // Unprotected, or protected without required status checks.
+            Err(error) => !error.message.contains("HTTP 404"),
+        };
+        let rules_strict =
+            match self.api_json::<Vec<Value>>(&format!("repos/{repo}/rules/branches/{branch}")) {
+                Ok(rules) => {
+                    let mut strict = false;
+                    for rule in rules {
+                        let parameters = &rule["parameters"];
+                        add_checks(&parameters["required_status_checks"]);
+                        strict |= rule["type"] == "required_status_checks"
+                            && parameters["strict_required_status_checks_policy"] == true;
+                    }
+                    strict
+                }
+                Err(_) => true,
+            };
+        Ok(BranchCheckPolicy {
+            required_checks,
+            requires_up_to_date: classic_strict || rules_strict,
+        })
     }
 
     /// Read a GitHub API response without allowing a caller-wide deadline to be

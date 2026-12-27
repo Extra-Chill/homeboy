@@ -77,8 +77,11 @@ that exact head SHA. Each run that is not completed counts as a pending check
 named `workflow <name>`, so Ship waits without spending a budget. Only workflow
 runs count: a check suite from an app that never reports does not hold Ship.
 
-Named required checks must exist. Empty rollups never
-merge. Merges are pinned to the checked head SHA. Landing deletes only the remote
+Named required checks must exist, whether they come from `--required-check`,
+classic protection on the PR's base branch, or an active ruleset for that branch.
+An unreadable policy source adds no required names; explicit requirements still
+apply. Empty rollups never merge. Merges are pinned to the checked head SHA.
+Landing deletes only the remote
 head branch, so a local worktree holding the branch cannot fail a merge. Landing uses the selected
 Cook's verified remote publication SHA, not its pre-publication candidate.
 When the Cook has no publication proof because an operator published its

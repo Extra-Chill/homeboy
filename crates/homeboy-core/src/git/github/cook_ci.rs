@@ -359,38 +359,7 @@ impl CookCiSource for GithubCookCi {
         let base = pr["base"]["ref"]
             .as_str()
             .ok_or_else(|| Error::internal_unexpected("PR missing base"))?;
-        let base = base
-            .replace('%', "%25")
-            .replace('/', "%2F")
-            .replace('#', "%23");
-        let mut required = std::collections::BTreeSet::new();
-        if let Ok(protection) = client.api_json::<Value>(&format!(
-            "{repo}/branches/{base}/protection/required_status_checks"
-        )) {
-            if let Some(contexts) = protection["contexts"].as_array() {
-                required.extend(contexts.iter().filter_map(Value::as_str).map(str::to_owned));
-            }
-            if let Some(checks) = protection["checks"].as_array() {
-                required.extend(
-                    checks
-                        .iter()
-                        .filter_map(|v| v["context"].as_str())
-                        .map(str::to_owned),
-                );
-            }
-        }
-        if let Ok(rules) = client.api_json::<Vec<Value>>(&format!("{repo}/rules/branches/{base}")) {
-            for rule in rules {
-                if let Some(checks) = rule["parameters"]["required_status_checks"].as_array() {
-                    required.extend(
-                        checks
-                            .iter()
-                            .filter_map(|v| v["context"].as_str())
-                            .map(str::to_owned),
-                    );
-                }
-            }
-        }
+        let required = client.branch_check_policy(base)?.required_checks;
         let mut checks = Vec::new();
         for page in 1.. {
             let result: Value = client.api_json(&format!(

@@ -13,6 +13,7 @@ use clap::Args;
 use homeboy::agents::agent_task_lifecycle::{CookRunPhase, CookRunState};
 use homeboy::agents::agent_task_service::CookDeliveryRecord;
 use homeboy::core::{Error, Result};
+use homeboy_core::git::GhClient;
 use observations::{base_check_passed, observation_failures};
 use repair::{repair, Repair};
 use serde_json::{json, Value};
@@ -51,7 +52,7 @@ pub struct ShipArgs {
     /// Permit bypassing repository protection with an administrator merge.
     #[arg(long)]
     pub admin: bool,
-    /// Check names that must exist and succeed (repeatable).
+    /// Additional check names that must exist and succeed (repeatable).
     #[arg(long = "required-check")]
     pub required_checks: Vec<String>,
     /// Full operator commit SHA explicitly trusted in addition to base merges (repeatable).
@@ -632,21 +633,43 @@ fn step(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usize)
         .as_array()
         .map(|rollup| homeboy_core::git::latest_checks(rollup))
         .ok_or_else(|| Error::internal_unexpected("missing check rollup"))?;
+    let listed_pending = checks.iter().any(pending);
+    // Once the rollup settles, consult the base policy: a required job might
+    // not have been listed yet, even if there are no unfinished workflow runs.
+    let policy = if listed_pending || checks.is_empty() {
+        None
+    } else {
+        pr["baseRefName"].as_str().and_then(|branch| {
+            GhClient::for_url(&child.url)
+                .and_then(|client| client.branch_check_policy(branch))
+                .ok()
+        })
+    };
+    let mut required_checks = args.required_checks.clone();
+    if let Some(policy) = &policy {
+        required_checks.extend(
+            policy
+                .required_checks
+                .iter()
+                .filter(|name| !args.required_checks.contains(name))
+                .cloned(),
+        );
+    }
     // GitHub lists a job with `needs:` only once the jobs before it finish, so
     // finished checks can belong to a workflow that has more jobs to come. Ask
     // for its runs only when the listed checks alone would let ship act.
-    let listed_checks_decide = if checks.iter().any(pending) {
+    let listed_checks_decide = if listed_pending {
         false
     } else if checks.iter().all(green) {
-        may_merge && checks_green(&checks, &args.required_checks)
+        may_merge && checks_green(&checks, &required_checks)
     } else {
-        behind || missing_checks(&checks, &args.required_checks).is_empty()
+        behind || missing_checks(&checks, &required_checks).is_empty()
     };
     if listed_checks_decide {
         checks.extend(unfinished_runs(&child.repo, sha)?);
     }
     if let Some(why) = retry_same_head {
-        if !checks_green(&checks, &args.required_checks) {
+        if !checks_green(&checks, &required_checks) {
             return repair::retry_unpublished(child, args, sha, max_updates, why);
         }
     }
@@ -678,12 +701,13 @@ fn step(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usize)
         to_repair
             .is_empty()
             .then(|| BehindLanding::Update("a check failed and the head is behind its base".into()))
-    } else if may_merge && checks_green(&checks, &args.required_checks) {
-        let branch = pr["baseRefName"].as_str().unwrap_or_default();
-        Some(behind::decide(
-            behind::requires_up_to_date(&child.repo, branch, &pr["mergeStateStatus"]),
-            || behind::merge_evidence(&child.repo, base, sha),
-        ))
+    } else if may_merge && checks_green(&checks, &required_checks) {
+        // GitHub reports BEHIND only when policy requires an up-to-date head.
+        let strict = pr["mergeStateStatus"] == "BEHIND"
+            || policy.is_none_or(|policy| policy.requires_up_to_date);
+        Some(behind::decide(strict, || {
+            behind::merge_evidence(&child.repo, base, sha)
+        }))
     } else {
         None
     };
@@ -725,7 +749,7 @@ fn step(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usize)
             json!({"reason": reason, "checks": names, "sha": sha}),
         );
     }
-    let missing = missing_checks(&checks, &args.required_checks).join(", ");
+    let missing = missing_checks(&checks, &required_checks).join(", ");
     if !missing.is_empty() {
         return child.record(
             "waiting",
