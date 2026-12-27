@@ -15,7 +15,7 @@ use super::super::provenance::capture_build_provenance;
 use super::super::types::{
     BuildProvenance, BuildSource, ComponentDeployResult, DeployArtifactSource, DeployConfig,
 };
-use super::super::version_overrides::is_self_deploy;
+use super::super::version_overrides::{is_self_deploy, InstallOverride};
 use super::preflight::{resolve_preflight_artifact_path, validate_preflight_file_artifact};
 use super::release_plan::{
     rejects_unbound_artifact, release_artifact_plan, ReleaseArtifactPlan, UNBOUND_ARTIFACT,
@@ -426,6 +426,7 @@ pub(crate) fn artifact_selection_evidence(
 
 pub(crate) fn execute_preflighted_component_deploy(
     prepared: &PreparedComponentDeploy,
+    install_override: Option<&InstallOverride>,
     ctx: &RemoteProjectContext,
     base_path: &str,
     project: &Project,
@@ -467,7 +468,14 @@ pub(crate) fn execute_preflighted_component_deploy(
         });
     }
 
-    execute_artifact_deploy(prepared, ctx, base_path, project, observation)
+    execute_artifact_deploy(
+        prepared,
+        install_override,
+        ctx,
+        base_path,
+        project,
+        observation,
+    )
 }
 
 pub(super) fn failed_component_deploy_result(

@@ -112,6 +112,7 @@ impl Fixture {
             }),
             skip_permissions_fix: false,
             after_switch_command: None,
+            direct_install_probe_command: None,
             release_layout: layout,
         }
     }

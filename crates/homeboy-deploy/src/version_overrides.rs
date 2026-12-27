@@ -7,7 +7,7 @@ use std::time::Duration;
 use homeboy_core::component::{Component, VersionTarget};
 use homeboy_core::engine::hooks::{self, HookFailureMode};
 use homeboy_core::engine::shell;
-use homeboy_core::engine::template::TemplateVars;
+use homeboy_core::engine::template::{render_map, TemplateVars};
 use homeboy_core::paths as base_path;
 use homeboy_core::project::Project;
 use homeboy_core::server::SshClient;
@@ -435,28 +435,98 @@ pub(super) fn find_deploy_verification(target_path: &str) -> Option<DeployVerifi
     None
 }
 
-/// Find deploy override config from extensions.
-pub(super) fn find_deploy_override(
-    target_path: &str,
-) -> Option<(
-    DeployOverride,
-    ExtensionManifest,
-    Option<DeployArchiveInstallPolicy>,
-)> {
+pub(crate) struct InstallOverride {
+    pub(crate) config: DeployOverride,
+    pub(crate) extension: ExtensionManifest,
+    pub(crate) archive: Option<DeployArchiveInstallPolicy>,
+}
+
+/// Find deploy override config from extensions without contacting the target.
+pub(super) fn find_deploy_override(target_path: &str) -> Option<InstallOverride> {
     for extension in homeboy_core::extension::catalog::load_all_extensions().unwrap_or_default() {
         for override_config in extension.deploy_overrides() {
             if target_path.contains(&override_config.path_pattern) {
-                return Some((override_config.clone(), extension, None));
+                return Some(InstallOverride {
+                    config: override_config.clone(),
+                    extension,
+                    archive: None,
+                });
             }
         }
         for policy in extension.deploy_archive_installs() {
             if target_path.contains(&policy.path_pattern) {
                 let policy = policy.clone();
-                return Some((archive_install_override(&policy), extension, Some(policy)));
+                return Some(InstallOverride {
+                    config: archive_install_override(&policy),
+                    extension,
+                    archive: Some(policy),
+                });
             }
         }
     }
     None
+}
+
+/// Resolve the target's install override once, before choosing batch or single apply.
+pub(crate) fn resolve_install_override(
+    component: &Component,
+    project: &Project,
+    target: &str,
+    base_path: &str,
+    client: &SshClient,
+) -> Option<InstallOverride> {
+    if matches!(
+        component.deploy_strategy.as_deref(),
+        Some("git" | "file" | "command")
+    ) {
+        return None;
+    }
+    let mut install = find_deploy_override(target)?;
+    if let Some(policy) = install.archive.as_mut() {
+        if let Some(probe) = policy.direct_install_probe_command.as_deref() {
+            let vars =
+                install_runtime_vars(component, project, target, base_path, &install.extension);
+            let command = format!(
+                "target={}\n{}",
+                posix_quote_arg(target),
+                render_map(probe, &vars)
+            );
+            if client.execute(&command).success {
+                policy.release_layout = None;
+                policy.after_switch_command = None;
+                install.config = archive_install_override(policy);
+                homeboy_core::log_status!("deploy", "{}: direct directory install", component.id);
+            }
+        }
+    }
+    Some(install)
+}
+
+pub(crate) fn install_runtime_vars(
+    component: &Component,
+    project: &Project,
+    target: &str,
+    base_path: &str,
+    extension: &ExtensionManifest,
+) -> HashMap<String, String> {
+    let cli = component
+        .cli_path
+        .as_deref()
+        .or_else(|| {
+            extension
+                .cli
+                .as_ref()
+                .and_then(|cli| cli.default_cli_path.as_deref())
+        })
+        .unwrap_or("wp");
+    deploy_override_template_vars(
+        "",
+        "",
+        target,
+        Some(base_path),
+        cli,
+        project.domain.as_deref(),
+    )
 }
 
 /// `renameat2(AT_FDCWD, a, AT_FDCWD, b, RENAME_EXCHANGE)` via python3/ctypes.
@@ -883,6 +953,7 @@ mod tests {
                 file_glob: None,
             }),
             after_switch_command: None,
+            direct_install_probe_command: None,
             release_layout: None,
             skip_permissions_fix: true,
         }
@@ -899,6 +970,7 @@ mod tests {
                 contains: "Bundle Name:".to_string(),
             }),
             after_switch_command: None,
+            direct_install_probe_command: None,
             release_layout: None,
             skip_permissions_fix: true,
         }
@@ -1385,6 +1457,7 @@ mod tests {
             root_must_match_target_basename: false,
             required_header: None,
             after_switch_command: None,
+            direct_install_probe_command: None,
             release_layout: None,
             skip_permissions_fix: true,
         }

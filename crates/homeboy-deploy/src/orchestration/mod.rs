@@ -290,6 +290,7 @@ pub(super) fn prepare_components(
             &effective_config,
             &mut artifacts.release_artifacts,
             &command_targets,
+            &ctx.client,
         )?;
         let unresolved = extension_skipped_results(&loaded.extension_skipped, &project, base_path);
         result.summary.skipped += unresolved.len() as u32;
@@ -554,6 +555,14 @@ pub(super) fn prepare_components(
             config,
             &command_targets,
         )?;
+        for (row, component) in result.results.iter_mut().zip(&components) {
+            modes::check_dry_run_install(row, component, &project, base_path, &ctx.client);
+        }
+        result.summary.failed = result
+            .results
+            .iter()
+            .filter(|row| row.status == "failed")
+            .count() as u32;
         append_release_failures(&mut result, release_failures);
         attach_version_sources(&mut result, &components);
         return Ok(PreparedDeployment::Complete(result));
@@ -790,7 +799,7 @@ pub(super) fn prepare_components(
                     .spans
                     .extend(prepared.phase_timings.spans.iter().cloned());
                 report.spans.extend(selection_timer.into_report().spans);
-                let entry = modes::outdated_preview_result(
+                let mut entry = modes::outdated_preview_result(
                     &prepared,
                     &project,
                     base_path,
@@ -798,6 +807,13 @@ pub(super) fn prepare_components(
                     changed.then_some(reason),
                 )?
                 .with_phase_timings(report);
+                modes::check_dry_run_install(
+                    &mut entry,
+                    &prepared.component,
+                    &project,
+                    base_path,
+                    &ctx.client,
+                );
                 preview_results.push(entry);
             } else if changed {
                 selected.push(prepared);
@@ -809,7 +825,10 @@ pub(super) fn prepare_components(
                 summary: DeploySummary {
                     total: preview_results.len() as u32,
                     succeeded: 0,
-                    failed: 0,
+                    failed: preview_results
+                        .iter()
+                        .filter(|row| row.status == "failed")
+                        .count() as u32,
                     skipped: 0,
                 },
                 results: preview_results,
@@ -1098,18 +1117,33 @@ pub(super) fn apply_prepared_components(
     let mut failed: u32 = 0;
     let mut deferred: u32 = 0;
 
-    let mut pending = prepared_deployments.iter().peekable();
-    while let Some(prepared) = pending.next() {
+    let mut pending = prepared_deployments
+        .iter()
+        .map(|prepared| {
+            let install = crate::version_overrides::resolve_install_override(
+                &prepared.component,
+                &project,
+                &prepared.install_dir,
+                base_path,
+                &ctx.client,
+            );
+            (prepared, install)
+        })
+        .peekable();
+    while let Some((prepared, install)) = pending.next() {
         let component = &prepared.component;
         let mut batch_results = Vec::new();
         {
             // Preserve the sorted order across strategy boundaries; opaque
             // deploy commands cannot participate in the stage/activate protocol.
             let mut batch = Vec::new();
-            if let Some(policy) = batch_policy(prepared) {
+            if let Some(policy) = batch_policy(install.as_ref()) {
                 batch.push((prepared, policy));
-                while let Some(policy) = pending.peek().and_then(|p| batch_policy(p)) {
-                    batch.push((pending.next().expect("peeked component"), policy));
+                while let Some(policy) = pending
+                    .peek()
+                    .and_then(|(_, install)| batch_policy(install.as_ref()))
+                {
+                    batch.push((pending.next().expect("peeked component").0, policy));
                 }
             }
             if batch.len() > 1 {
@@ -1146,6 +1180,7 @@ pub(super) fn apply_prepared_components(
                 let row = match invalidate_deploy_receipt(data_root, &project, prepared) {
                     Ok(()) => execute_preflighted_component_deploy(
                         prepared,
+                        install.as_ref(),
                         ctx,
                         base_path,
                         &project,

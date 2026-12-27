@@ -22,23 +22,17 @@ use crate::safety_and_artifact::{
 };
 use crate::types::{ComponentDeployResult, DeployResult};
 use crate::version_overrides::{
-    archive_install, deploy_override_template_vars, find_deploy_override, find_deploy_verification,
+    archive_install, deploy_override_template_vars, find_deploy_verification, InstallOverride,
     RENAMEAT2_EXCHANGE_PY,
 };
 
 pub(crate) struct BatchPolicy(DeployArchiveInstallPolicy, ExtensionManifest);
 
-pub(crate) fn batch_policy(prepared: &PreparedComponentDeploy) -> Option<BatchPolicy> {
-    if matches!(
-        prepared.component.deploy_strategy.as_deref(),
-        Some("git" | "file" | "command")
-    ) {
-        return None;
-    }
-    let (_, extension, policy) = find_deploy_override(&prepared.install_dir)?;
-    let policy = policy?;
+pub(crate) fn batch_policy(install: Option<&InstallOverride>) -> Option<BatchPolicy> {
+    let install = install?;
+    let policy = install.archive.as_ref()?;
     policy.release_layout.as_ref()?;
-    Some(BatchPolicy(policy, extension))
+    Some(BatchPolicy(policy.clone(), install.extension.clone()))
 }
 
 struct Release {

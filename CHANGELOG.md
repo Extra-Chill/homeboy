@@ -4,6 +4,27 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.570.10] - 2026-12-27
+
+### Fixed
+- reclaim whole scratch leases before scanning dependency trees
+
+## [0.570.9] - 2026-12-27
+
+### Fixed
+- prepare gate fixes on the candidate's recorded base
+- support direct installs on WordPress Studio
+
+## [0.570.8] - 2026-12-27
+
+### Fixed
+- attribute attempt time to the phase that ran
+
+## [0.570.7] - 2026-12-27
+
+### Fixed
+- follow the queued target repair instead of starting a second one
+
 ## [0.570.6] - 2026-12-27
 
 ### Fixed

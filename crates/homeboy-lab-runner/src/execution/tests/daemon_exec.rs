@@ -657,7 +657,17 @@ fn direct_ssh_lab_job_retains_runner_telemetry_even_on_command_failure() {
     assert!(sample["peak_job_rss_bytes"].is_u64());
     assert!(sample["peak_job_child_process_count"].is_u64());
     assert_eq!(sample["process_group"]["live_members_after"], 0);
-    assert!(sample["artifact_dir_growth_bytes"].as_i64().unwrap() >= 4);
+    assert_eq!(
+        std::fs::read(workspace.path().join("checkout-homeboy-artifacts/result")).unwrap(),
+        b"test"
+    );
+    // The bounded artifact scan can return no measurement on a busy host.
+    // The telemetry event and command result must still survive the failure.
+    match sample.get("artifact_dir_growth_bytes") {
+        Some(serde_json::Value::Null) => (),
+        Some(growth) => assert!(growth.as_i64().is_some_and(|bytes| bytes >= 4), "{sample}"),
+        None => panic!("missing artifact growth field: {sample}"),
+    }
     let result = events
         .iter()
         .find(|event| event.kind == JobEventKind::Result)

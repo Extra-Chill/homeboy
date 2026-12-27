@@ -1631,12 +1631,15 @@ fn cook_spine_materializes_into_the_injected_stores_across_split_recipe_and_life
     options.identity.initial_plan.tasks.push(sibling);
 
     let error = run_cook_spine(
-        &recipe_store,
-        &lifecycle_store,
+        CookStores {
+            recipe: &recipe_store,
+            lifecycle: &lifecycle_store,
+        },
         options,
         Arc::new(UnusedExecutor),
         &mut CookSideEffects::new(|_, _, _, _| Ok(serde_json::json!({}))),
         None,
+        false,
         false,
     )
     .expect_err("the spine stops at its candidate-group preflight");
@@ -8361,6 +8364,102 @@ fn execution_step_reservation_before_recipe_and_index_repairs_and_executes_provi
                 .len(),
             2
         );
+    });
+}
+
+#[test]
+fn only_an_unsettled_successor_owns_its_source_attempt() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let options = retryable_pre_provider_cook("cook-one-successor", 2);
+        let source = &options.identity.initial_run_id;
+        let store = test_lifecycle_store();
+        let recipes = CookRecipeStore::for_lifecycle_store(&store);
+        let successor = || {
+            let recipe = recipes.load_recipe(&options.identity.cook_id).unwrap();
+            super::super::cook_follow_up::unsettled_successor(&store, &recipe, source).unwrap()
+        };
+        assert_eq!(successor(), None);
+        let retry =
+            super::super::retry(source, super::super::AgentTaskRetryOptions::default()).unwrap();
+        assert_eq!(successor().as_ref(), Some(&retry.record.run_id));
+        agent_task_lifecycle::rewrite_record_for_test(&retry.record.run_id, |record| {
+            record.set_state_for_test(RunExecutionState::Failed);
+        })
+        .unwrap();
+        assert_eq!(successor(), None);
+    });
+}
+
+#[test]
+fn driver_contention_does_not_spend_an_execution_attempt() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let options = retryable_pre_provider_cook("cook-driver-wait", 2);
+        let store = test_lifecycle_store();
+        let recipes = CookRecipeStore::for_lifecycle_store(&store);
+        let retry = super::super::retry(
+            &options.identity.initial_run_id,
+            super::super::AgentTaskRetryOptions::default(),
+        )
+        .unwrap();
+        let run_id = &retry.record.run_id;
+        // One failure short of exhausting ordinary execution-step recovery.
+        agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
+            record
+                .execution_step_for_test()
+                .scheduling
+                .as_mut()
+                .unwrap()
+                .recovery_failures = 19;
+        })
+        .unwrap();
+        let live = recipes
+            .try_acquire_cook_driver(&options.identity.cook_id)
+            .unwrap()
+            .unwrap();
+        let intent = current_intent(&store, run_id);
+        let error = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    super::super::execute_execution_step_reported(
+                        &intent.intent_id,
+                        Arc::new(UnusedExecutor),
+                        |_| Ok(None),
+                        &QueuedRunTransport,
+                    )
+                })
+                .join()
+                .unwrap()
+                .unwrap_err()
+        });
+        assert!(super::super::is_cook_driver_contention(&error.details));
+        assert_eq!(
+            store.read_record(run_id).unwrap().state(),
+            RunExecutionState::Queued
+        );
+        let mut delivery = terminal_delivery(&intent);
+        delivery.outcome = homeboy_core::daemon::step_job::StepTerminalOutcome::Failed;
+        delivery.error = Some(serde_json::json!({
+            "message": error.message, "details": error.details, "retryable": error.retryable,
+        }));
+        let receipt =
+            super::super::execution_step::consume_execution_terminal_in_store(&store, &delivery)
+                .unwrap();
+        assert_eq!(receipt["disposition"], "driver_wait");
+        let record = store.read_record(run_id).unwrap();
+        assert_eq!(record.state(), RunExecutionState::Queued);
+        assert_eq!(record.execution_scheduling().unwrap().recovery_failures, 19);
+        let next = current_intent(&store, run_id);
+        assert_ne!(next.intent_id, intent.intent_id);
+        assert_eq!(next.recovery_attempt, intent.recovery_attempt);
+        drop(live);
+        let starts = Arc::new(AtomicUsize::new(0));
+        execute_reserved_retry_fixture(
+            run_id,
+            Arc::new(RecordingImmediateSuccessExecutor {
+                starts: starts.clone(),
+            }),
+        );
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
     });
 }
 
@@ -22460,6 +22559,11 @@ fn a_target_conflict_queues_its_repair_and_publishes() {
 }
 
 #[test]
+fn workflow_driver_follows_the_queued_target_repair() {
+    recover_recorded_target_move_conflict(TargetMoveFixture::Workflow);
+}
+
+#[test]
 fn a_target_conflict_with_no_budget_left_ends_with_its_blocker() {
     recover_recorded_target_move_conflict(TargetMoveFixture::Automatic { max_attempts: 1 });
 }
@@ -22473,6 +22577,7 @@ fn recover_queues_a_target_repair_again_after_it_could_not_start() {
 enum TargetMoveFixture {
     Automatic { max_attempts: u32 },
     AutomaticRefused,
+    Workflow,
     DestinationAdvanced,
     Retained,
     TipNotRecorded,
@@ -22567,7 +22672,8 @@ fn drive_target_move_fixture(fixture: TargetMoveFixture) {
             TargetMoveFixture::Automatic { max_attempts } => max_attempts,
             _ => 2,
         };
-        if automatic {
+        let workflow = matches!(fixture, TargetMoveFixture::Workflow);
+        if automatic || workflow {
             options.finalization.no_finalize = false;
         }
         options.workspace.task_base_sha = Some(base.clone());
@@ -22616,6 +22722,126 @@ fn drive_target_move_fixture(fixture: TargetMoveFixture) {
             .unwrap();
         agent_task_lifecycle::record_promotion(run_id, serde_json::to_value(&promotion).unwrap())
             .unwrap();
+        if workflow {
+            let recipes = CookRecipeStore::for_lifecycle_store(&store);
+            let executed = Arc::new(AtomicUsize::new(0));
+            let executor: SharedAgentTaskExecutor =
+                Arc::new(RepairExecutor(tip.clone(), executed.clone(), true));
+            let finalize = |store: &AgentTaskLifecycleStore,
+                            options: &CookRequest,
+                            id: &str,
+                            promotion: &AgentTaskPromotionReport| {
+                let mut backend = CaptureBackend {
+                    live_base: Some(tip.clone()),
+                    synthetic_gate_proof: Some(promotion.clone()),
+                    committed_sha: promotion
+                        .candidate
+                        .as_ref()
+                        .map(|c| c.candidate_sha.clone()),
+                    ..Default::default()
+                };
+                publish_cook_candidate(
+                    id,
+                    CookPublication::Automatic(options, promotion),
+                    &mut backend,
+                    test_publication_stores(&recipes, store),
+                )
+            };
+            let runtime = || {
+                CookRuntime::with_finalizer(
+                    executor.clone(),
+                    &recipes,
+                    &store,
+                    finalize,
+                    &noop_cook_progress_observer,
+                )
+            };
+            let passes = std::cell::Cell::new(0);
+            let result = CookService::run_with_wait(
+                options.clone(),
+                runtime().as_workflow_step(Some("target-repair".into())),
+                || {
+                    passes.set(passes.get() + 1);
+                    match passes.get() {
+                        1 => {
+                            let record = store.read_record(run_id).unwrap();
+                            assert!(super::super::target_repair_queued(&store, &record).unwrap());
+                        }
+                        2 => {
+                            assert_eq!(recipes.load_recipe(cook_id).unwrap().attempts.len(), 1);
+                            let findings = CookFeedbackStore::new(store.data_root())
+                                .list(cook_id)
+                                .unwrap();
+                            assert_eq!(findings.len(), 1);
+                            let id = super::super::cook_feedback_work::feedback_intent_id(
+                                &findings[0],
+                                None,
+                            );
+                            let receipt =
+                                published_review_feedback::dispatch_feedback(&serde_json::json!({
+                                    "recovery": {"intent_id": id},
+                                }));
+                            assert_eq!(receipt["step"]["kind"], "retry", "{receipt}");
+                            assert_eq!(
+                                store.read_cook_index(cook_id).unwrap().latest_run_id,
+                                receipt["run_id"].as_str().unwrap()
+                            );
+                        }
+                        3 => {
+                            // The workflow must leave the queued attempt to its exact child.
+                            let successor = store.read_cook_index(cook_id).unwrap().latest_run_id;
+                            let intent = current_intent(&store, &successor);
+                            agent_task_lifecycle::claim_exact_execution_intent_in_store(
+                                &store,
+                                &intent,
+                                |_, _| Ok(()),
+                            )
+                            .unwrap()
+                            .expect("workflow left the successor queued");
+                            let result = CookService::advance(
+                                cook_id,
+                                &successor,
+                                &|_| {
+                                    Ok(Some(Arc::new(ExactRetryFixtureDispatcher(
+                                        executor.clone(),
+                                    ))))
+                                },
+                                runtime(),
+                            )
+                            .unwrap();
+                            assert_eq!(
+                                result.value.status,
+                                CookStatus::DraftPublished,
+                                "{result:?}"
+                            );
+                        }
+                        _ => panic!("workflow did not observe the repair outcome"),
+                    }
+                },
+            )
+            .unwrap();
+            let recipe = recipes.load_recipe(cook_id).unwrap();
+            assert_eq!(recipe.attempts.len(), 2);
+            let successor = &recipe.attempts[1];
+            assert_eq!(
+                successor.lineage,
+                Some(super::super::cook_lineage::CookAttemptLineage::retry(
+                    run_id
+                ))
+            );
+            assert_eq!(executed.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                result.value.latest_run_id.as_deref(),
+                Some(successor.run_id.as_str())
+            );
+            assert_eq!(
+                result.value.status,
+                CookStatus::DraftPublished,
+                "{result:?}"
+            );
+            assert_eq!(result.exit_code, 0);
+            return;
+        }
         let receipt = if automatic {
             let recipes = CookRecipeStore::for_lifecycle_store(&store);
             let mut backend = CaptureBackend {
@@ -22678,9 +22904,11 @@ fn drive_target_move_fixture(fixture: TargetMoveFixture) {
             // Reopen the stores and record the verdict again before the worker runs.
             let recipes = CookRecipeStore::from_current_data_root().unwrap();
             delivery.store = &recipes;
-            let replay =
-                super::super::cook_delivery::ensure_published(&mut delivery, promotion.clone())
-                    .unwrap();
+            let replay = CookService::run(
+                options.clone(),
+                CookRuntime::production(Arc::new(UnusedExecutor), &recipes, &store),
+            )
+            .unwrap();
             assert_eq!(replay.value.status, CookStatus::InFlight);
             assert_eq!(queued().unwrap().id, intent.id);
             super::super::finish_cook_terminal(&store, cook_id).unwrap();
