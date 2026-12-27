@@ -85,18 +85,20 @@ pub(super) fn manager_restarts(state_dir: &std::path::Path) -> bool {
 /// The service-managed daemon that already serves this store, described for
 /// an operator. While one exists, no other daemon is spawned on the store.
 pub(super) fn managed_store_peer() -> Option<String> {
-    store_peers().iter().find_map(describe_managed_peer)
+    describe_first_managed_peer(&store_peers())
 }
 
-fn describe_managed_peer(peer: &StorePeer) -> Option<String> {
-    let service = peer.service.as_deref()?;
-    Some(format!(
-        "{service} (pid {}) already serves this Homeboy store",
-        peer.pid
-    ))
+fn describe_first_managed_peer(peers: &[StorePeer]) -> Option<String> {
+    peers.iter().find_map(|peer| {
+        let service = peer.service.as_deref()?;
+        Some(format!(
+            "{service} (pid {}) already serves this Homeboy store",
+            peer.pid
+        ))
+    })
 }
 
-pub(super) fn managed_peer_refusal(peer: &str) -> Error {
+fn managed_peer_refusal(peer: &str) -> Error {
     Error::internal_unexpected(format!("{peer}; refusing to spawn another daemon")).with_hint(
         format!(
             "Set {} to the service daemon's state directory, or use its Lab runner connection.",
@@ -107,28 +109,24 @@ pub(super) fn managed_peer_refusal(peer: &str) -> Error {
 
 /// Clients can leave the default scope only for one unambiguous managed peer.
 /// The caller still verifies that this peer published a live lease there.
-pub(super) fn client_store_peer(
-    explicit_dir: bool,
-    peers: &[StorePeer],
-) -> Result<Option<(u32, &Path, String)>> {
-    let mut managed = peers
-        .iter()
-        .filter_map(|peer| Some((peer, describe_managed_peer(peer)?)));
-    let Some((peer, description)) = managed.next() else {
-        return Ok(None);
-    };
-    if !explicit_dir && managed.next().is_none() {
-        if let [dir] = peer.state_dirs.as_slice() {
-            return Ok(Some((peer.pid, dir, description)));
-        }
+pub(super) fn client_store_peer(peers: &[StorePeer]) -> Option<(u32, &Path)> {
+    let mut managed = peers.iter().filter(|peer| peer.service.is_some());
+    let peer = managed.next()?;
+    match (managed.next(), peer.state_dirs.as_slice()) {
+        (None, [dir]) => Some((peer.pid, dir)),
+        _ => None,
     }
-    Err(managed_peer_refusal(&description))
+}
+
+fn refuse_managed_peer_spawn(peers: &[StorePeer]) -> Result<()> {
+    match describe_first_managed_peer(peers) {
+        Some(peer) => Err(managed_peer_refusal(&peer)),
+        None => Ok(()),
+    }
 }
 
 pub(super) fn refuse_managed_spawn() -> Result<()> {
-    if let Some(peer) = managed_store_peer() {
-        return Err(managed_peer_refusal(&peer));
-    }
+    refuse_managed_peer_spawn(&store_peers())?;
     let path = crate::paths::daemon_state_file()?.with_file_name(OWNER_FILE);
     match std::fs::read_to_string(&path) {
         Ok(manager) => Err(crate::error::Error::internal_unexpected(format!(
@@ -189,32 +187,30 @@ mod tests {
         let unknown = [managed(&[])];
         let two_dirs = [managed(&["/service", "/other"])];
         let unmanaged = [peer(22, None, &["/other"])];
-        let cases: [(_, _, &[StorePeer], _); 6] = [
-            ("unique", false, &known, Ok(Some("/service"))),
-            ("explicit", true, &known, Err(())),
-            ("two peers", false, &two_peers, Err(())),
-            ("no directory", false, &unknown, Err(())),
-            ("two directories", false, &two_dirs, Err(())),
-            ("unmanaged", false, &unmanaged, Ok(None)),
+        let cases: &[(&str, &[StorePeer], Option<&str>, bool)] = &[
+            ("unique", &known, Some("/service"), true),
+            ("two peers", &two_peers, None, true),
+            ("no directory", &unknown, None, true),
+            ("two directories", &two_dirs, None, true),
+            ("unmanaged", &unmanaged, None, false),
         ];
-        for (case, explicit, peers, expected) in cases {
-            match client_store_peer(explicit, peers) {
-                Ok(candidate) => assert_eq!(
-                    candidate.map(|(_, dir, _)| dir),
-                    expected.unwrap().map(Path::new),
+        for (case, peers, expected, blocks_spawn) in cases {
+            assert_eq!(
+                client_store_peer(peers),
+                expected.map(|dir| (21, Path::new(dir))),
+                "{case}"
+            );
+            let refusal = refuse_managed_peer_spawn(peers).err();
+            assert_eq!(refusal.is_some(), *blocks_spawn, "{case}");
+            if let Some(error) = refusal {
+                assert!(error.to_string().contains("refusing to spawn"), "{case}");
+                assert!(
+                    error
+                        .hints
+                        .iter()
+                        .any(|hint| hint.message.contains(crate::paths::DAEMON_STATE_DIR_ENV)),
                     "{case}"
-                ),
-                Err(error) => {
-                    assert!(expected.is_err(), "{case}: {error}");
-                    assert!(error.to_string().contains("refusing to spawn"), "{case}");
-                    assert!(
-                        error
-                            .hints
-                            .iter()
-                            .any(|hint| hint.message.contains(crate::paths::DAEMON_STATE_DIR_ENV)),
-                        "{case}"
-                    );
-                }
+                );
             }
         }
     }

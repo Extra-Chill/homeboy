@@ -179,29 +179,35 @@ pub struct ArtifactFetchOutcome {
 pub(super) fn resolve_client_peer(
     inventory: impl FnOnce() -> Vec<super::store_peers::StorePeer>,
 ) -> Result<Option<DaemonStartResult>> {
-    let local_path = crate::paths::daemon_state_file()?;
-    if super::probe_daemon_owner_lock_at(&local_path)?.is_held() {
+    if crate::paths::daemon_state_dir_override().is_some() {
         return Ok(None);
     }
-    let explicit_dir = crate::paths::daemon_state_dir_override().is_some();
+    let local_path = crate::paths::daemon_state_file()?;
+    if !matches!(
+        super::probe_daemon_owner_lock_at(&local_path),
+        Ok(super::DaemonOwnerLockProbe::Free)
+    ) {
+        return Ok(None);
+    }
     let peers = inventory();
-    let Some((pid, dir, description)) =
-        super::service_manager::client_store_peer(explicit_dir, &peers)?
-    else {
+    let Some((pid, dir)) = super::service_manager::client_store_peer(&peers) else {
         return Ok(None);
     };
-    let path = dir.join("state.json");
-    let status = super::read_status_for_state_path(path)?;
+    // Discovery is best effort. An unusable peer leaves the client in its
+    // configured scope; only the spawn path applies the managed-spawn guard.
+    let Ok(status) = super::read_status_for_state_path(dir.join("state.json")) else {
+        return Ok(None);
+    };
     let serving = status.admits_work();
-    if let Some(state) = status.state.filter(|state| serving && state.pid == pid) {
-        return Ok(Some(DaemonStartResult {
+    Ok(status
+        .state
+        .filter(|state| serving && state.pid == pid)
+        .map(|state| DaemonStartResult {
             pid: state.pid,
             address: state.address,
             state_path: status.state_path,
             lease_id: state.lease_id,
-        }));
-    }
-    Err(super::service_manager::managed_peer_refusal(&description))
+        }))
 }
 
 pub(super) fn ensure_running_for_client(

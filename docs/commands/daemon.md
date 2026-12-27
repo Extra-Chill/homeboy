@@ -161,9 +161,12 @@ On Linux, local clients such as `homeboy runs list --kind workflow` and
 `homeboy workflow cancel` don't need to export `HOMEBOY_DAEMON_STATE_DIR` when
 there is no daemon in the default directory and exactly one service-managed
 peer on the same store has a known state directory and a live, usable lease.
-The client connects to that daemon without starting another one. If the service
-or its directory is ambiguous, set `HOMEBOY_DAEMON_STATE_DIR` to the intended
-service's absolute state directory. An explicit directory is never redirected.
+The client connects to that daemon without starting another one. If it cannot
+select a usable peer, a read-only lookup checks the default lease, and a
+command that would start another daemon is still refused while a managed peer
+serves the store. Set `HOMEBOY_DAEMON_STATE_DIR` to the intended service's
+absolute state directory to select it explicitly. An explicit directory is
+never redirected.
 
 Daemon lifecycle commands such as `daemon ensure-running`, `daemon stop`, and
 `daemon recover` still act only on their configured state directory.
