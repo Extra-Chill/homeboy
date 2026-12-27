@@ -13,7 +13,7 @@ pub struct StorePeer {
     /// State directories whose owner lock file this daemon has open. Empty
     /// means the inventory cannot tell which scope it serves.
     #[serde(skip)]
-    state_dirs: Vec<std::path::PathBuf>,
+    pub(super) state_dirs: Vec<std::path::PathBuf>,
 }
 
 pub fn store_peers() -> Vec<StorePeer> {
@@ -83,10 +83,12 @@ fn peers_in(path: &std::path::Path, procfs: &std::path::Path) -> Option<Vec<Stor
             }) {
                 return None;
             }
-            let state_dirs = descriptors
+            let mut state_dirs: Vec<_> = descriptors
                 .iter()
                 .filter_map(|fd| owner_lock_dir(&std::fs::read_link(fd).ok()?))
                 .collect();
+            state_dirs.sort();
+            state_dirs.dedup();
             let service = std::fs::read_to_string(process.join("cgroup"))
                 .ok()
                 .and_then(|text| service_unit(&text).map(str::to_owned));
