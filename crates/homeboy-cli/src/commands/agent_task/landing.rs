@@ -565,14 +565,17 @@ fn step(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usize)
         child.rebind(selected.run_id)?;
     }
     let record = homeboy::agents::agent_task_lifecycle::exact_record(&child.run)?;
-    if let Some(queued) = record
+    let queued = record
         .landing_events()
         .iter()
         .rev()
         .map(|entry| &entry.event)
         .find(|event| event["pr"] == child.url && event["action"] == "repair")
-    {
-        return repair::observe(child, &queued["detail"], sha);
+        .map(|event| &event["detail"]);
+    if let Some(queued) = queued {
+        if repair::wait_if_outstanding(child, queued, sha)? {
+            return Ok(());
+        }
     }
     let unpublished = match repair::retry_publication(child)? {
         repair::RetryPublication::Awaiting => {
@@ -651,9 +654,18 @@ fn step(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usize)
     // update per failing check. A check that fails again after it is repaired
     // like one on an up-to-date head: the repair attempt starts from the live
     // PR head, so it keeps the base merge however far the base moved since.
+    // If the same failure still needs a repair that was not delivered, report
+    // that blocker rather than requesting an update for it.
     let to_repair = checks
         .iter()
-        .filter(|c| !green(c) && (!behind || child.failed_before_update(check_name(c), sha)))
+        .filter(|c| {
+            !green(c)
+                && (!behind
+                    || child.failed_before_update(check_name(c), sha)
+                    || queued.is_some_and(|queued| {
+                        repair::matches_request(queued, &Repair::check_key(c), sha)
+                    }))
+        })
         .collect::<Vec<_>>();
     // Replacing a head restarts its CI, so a behind head is left alone (`None`)
     // until its checks finish, and while a green one waits for its turn; the

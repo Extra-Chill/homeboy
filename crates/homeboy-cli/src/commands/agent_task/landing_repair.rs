@@ -44,6 +44,10 @@ impl Repair {
         }
     }
 
+    pub(super) fn check_key(check: &Value) -> String {
+        format!("check:{}", super::check_name(check))
+    }
+
     /// A failed check, with the evidence the Cook needs to start from: the
     /// check name, its run URL and a bounded excerpt of its failing log. Fails
     /// only when GitHub is unreachable, so an outage never costs the evidence.
@@ -82,7 +86,7 @@ impl Repair {
         }
         feedback.push_str("\nRepair this same PR.");
         Ok(Self {
-            key: format!("check:{name}"),
+            key: Self::check_key(check),
             feedback,
         })
     }
@@ -166,6 +170,13 @@ pub(super) fn queue_feedback(request: &FeedbackRequest<'_>) -> Result<()> {
     .map(|_| ())
 }
 
+pub(super) fn matches_request(queued: &Value, failure: &str, sha: &str) -> bool {
+    queued["failure"] == failure
+        && queued["sha"]
+            .as_str()
+            .is_none_or(|requested| requested == sha)
+}
+
 pub(super) fn repair(child: &mut Child, args: &ShipArgs, sha: &str, repair: Repair) -> Result<()> {
     // Feedback is bound to the gated Cook candidate, even when publication
     // recreated that commit or an approved operator updated the PR head.
@@ -178,11 +189,8 @@ pub(super) fn repair(child: &mut Child, args: &ShipArgs, sha: &str, repair: Repa
         .rev()
         .find(|event| {
             event["action"] == "repair"
-                && event["detail"]["failure"] == repair.key.as_str()
                 && event["detail"]["candidate"] == candidate.as_str()
-                && event["detail"]["sha"]
-                    .as_str()
-                    .is_none_or(|requested| requested == sha)
+                && matches_request(&event["detail"], &repair.key, sha)
         })
         .map(|event| event["detail"].clone())
     {
@@ -300,16 +308,40 @@ pub(super) fn retry_unpublished(
     })
 }
 
-/// Keep waiting while the queued repair can still reach a provider; block
-/// once the Cook has stopped without delivering it.
-pub(super) fn observe(child: &mut Child, queued: &Value, sha: &str) -> Result<()> {
+fn delivery(child: &Child, queued: &Value) -> Result<FeedbackDelivery> {
+    feedback_delivery(
+        &child.cook,
+        queued["feedback_key"].as_str().unwrap_or_default(),
+        queued["queued_after_run"].as_str().unwrap_or_default(),
+    )
+}
+
+fn record_wait(child: &mut Child, queued: &Value, sha: &str) -> Result<()> {
     let key = queued["feedback_key"].as_str().unwrap_or_default();
-    let queued_after_run = queued["queued_after_run"].as_str().unwrap_or_default();
-    match feedback_delivery(&child.cook, key, queued_after_run)? {
-        FeedbackDelivery::Awaiting | FeedbackDelivery::Consumed => child.record(
-            "waiting",
-            json!({"reason": "Cook repair already queued", "sha": sha, "feedback_key": key}),
-        ),
+    child.record(
+        "waiting",
+        json!({"reason": "Cook repair already queued", "sha": sha, "feedback_key": key}),
+    )
+}
+
+/// Only an outstanding repair prevents ship from acting on the live head.
+pub(super) fn wait_if_outstanding(child: &mut Child, queued: &Value, sha: &str) -> Result<bool> {
+    match delivery(child, queued)? {
+        FeedbackDelivery::Awaiting | FeedbackDelivery::Consumed => {
+            record_wait(child, queued, sha)?;
+            Ok(true)
+        }
+        FeedbackDelivery::Retired(_)
+        | FeedbackDelivery::Refused(_)
+        | FeedbackDelivery::Undelivered { .. } => Ok(false),
+    }
+}
+
+/// Once ship needs this same repair again, explain why it cannot proceed.
+fn observe(child: &mut Child, queued: &Value, sha: &str) -> Result<()> {
+    let key = queued["feedback_key"].as_str().unwrap_or_default();
+    match delivery(child, queued)? {
+        FeedbackDelivery::Awaiting | FeedbackDelivery::Consumed => record_wait(child, queued, sha),
         FeedbackDelivery::Retired(reason) => Err(Error::internal_unexpected(format!(
             "Cook repair feedback {key} was retired before a continuation received it: {reason}"
         ))),
@@ -754,6 +786,15 @@ esac
                 blocker.contains("homeboy agent-task diagnose run-2"),
                 "{blocker}"
             );
+            assert_eq!(child.count("repair"), 1);
+
+            // (c) The same head is now green and up to date. The permanent
+            // repair record must not stop a later ship invocation from merging.
+            std::fs::write(root.join("behind"), "0\n").unwrap();
+            std::fs::write(root.join("green"), "").unwrap();
+            advance(&mut child, &args, true, 1).unwrap();
+            advance(&mut child, &args, true, 1).unwrap();
+            assert_eq!(child.state(), ("merged", None));
             assert_eq!(child.count("repair"), 1);
         });
     }
