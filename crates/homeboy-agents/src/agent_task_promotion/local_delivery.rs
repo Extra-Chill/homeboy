@@ -54,7 +54,7 @@ fn advance_branch(
     {
         return Ok(Refused(Refusal::DestinationChanged));
     }
-    super::destination::check_run(path, Some(cook))?;
+    super::destination::check_cook_owner(path, cook)?;
     let head = git(&["rev-parse", "HEAD"])?;
     let sha = &candidate.candidate_sha;
     let repo = path.to_string_lossy();

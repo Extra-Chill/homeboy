@@ -81,11 +81,10 @@ fn cook_recovery_two_cooks_refuses_foreign_destination_and_preserves_staged_tree
     });
 }
 
-/// A destination follows its Cook's lineage and outlives a terminal owner: a
-/// retry publishes through it, a successor Cook takes it over (keeping the
-/// owner's staged candidate), and a live owner or foreign run is still refused.
+/// A destination outlives a terminal owner: a successor Cook takes it over
+/// (keeping the owner's staged candidate), while a live owner refuses takeover.
 #[test]
-fn destination_passes_to_retries_and_to_successors_of_a_terminal_cook() {
+fn destination_passes_to_successors_of_a_terminal_cook() {
     use crate::agent_task_lifecycle as lifecycle;
     for title in [Some("fix: preserve candidate"), Some(""), Some("   "), None] {
         homeboy_core::test_support::with_isolated_home(|home| {
@@ -109,49 +108,29 @@ fn destination_passes_to_retries_and_to_successors_of_a_terminal_cook() {
             std::fs::write(repo.join("file"), "base\n").unwrap();
             git(&repo, &["add", "."]);
             git(&repo, &["commit", "-qm", "base"]);
-            let durable = |id: &str, state, retry_of: Option<&str>| {
+            for (id, state) in [
+                (
+                    "cook-a",
+                    homeboy_lifecycle_contract::RunExecutionState::Running,
+                ),
+                (
+                    "cook-b",
+                    homeboy_lifecycle_contract::RunExecutionState::Queued,
+                ),
+            ] {
                 lifecycle::record_detached_cook_handoff_parent_in_store(&store, id).unwrap();
                 lifecycle::rewrite_record_for_test(id, |record| {
                     lifecycle::set_run_state(record, state);
-                    if let Some(parent) = retry_of {
-                        record.set_retry_lineage_for_test(Some(lifecycle::RetryLineage {
-                            retry_of: Some(parent.into()),
-                            ..Default::default()
-                        }));
-                    }
+                    record.set_cook_id_for_test(id);
                 })
                 .unwrap();
-            };
-            durable(
-                "cook-a",
-                homeboy_lifecycle_contract::RunExecutionState::Running,
-                None,
-            );
-            durable(
-                "retry-a",
-                homeboy_lifecycle_contract::RunExecutionState::Running,
-                Some("cook-a"),
-            );
-            durable(
-                "cook-b",
-                homeboy_lifecycle_contract::RunExecutionState::Queued,
-                None,
-            );
+            }
             destination::record(&repo, "cook-a").unwrap();
 
             assert!(
                 destination::check(&repo, Some("cook-b")).is_err(),
                 "live owner"
             );
-            assert!(
-                destination::check_run(&repo, Some("retry-a")).is_ok(),
-                "retry lineage"
-            );
-            assert!(
-                destination::check_run(&repo, Some("cook-b")).is_err(),
-                "foreign run"
-            );
-
             lifecycle::rewrite_record_for_test("cook-a", |record| {
                 lifecycle::set_run_state(
                     record,
@@ -205,6 +184,47 @@ fn destination_passes_to_retries_and_to_successors_of_a_terminal_cook() {
             assert!(destination::check(&repo, Some("cook-b")).is_ok());
         });
     }
+}
+
+#[test]
+fn a_retry_of_a_transport_replacement_owns_its_cooks_destination() {
+    use crate::agent_task_lifecycle as lifecycle;
+
+    homeboy_core::test_support::with_isolated_home(|home| {
+        let repo = home.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "fix/issue-1"]);
+        destination::record(&repo, "cook-a").unwrap();
+
+        let store = lifecycle::AgentTaskLifecycleStore::from_environment().unwrap();
+        for (id, cook, parent) in [
+            ("cook-a", "cook-a", None),
+            ("retry-a", "cook-a", Some("cook-a")),
+            ("retry-a-transport-retry", "cook-a", None),
+            ("retry-a-next", "cook-a", Some("retry-a-transport-retry")),
+            ("cook-b", "cook-b", None),
+            ("retry-b", "cook-b", Some("cook-b")),
+        ] {
+            let mut record = lifecycle::AgentTaskRunRecord::new_queued(
+                id,
+                "plan",
+                store.controller_plan_path(id).display().to_string(),
+                "2026-11-30T00:00:00Z",
+            );
+            record.set_cook_id_for_test(cook);
+            record.set_retry_lineage_for_test(parent.map(|parent| lifecycle::RetryLineage {
+                retry_of: Some(parent.into()),
+                ..Default::default()
+            }));
+            store.write_record(&record).unwrap();
+        }
+
+        destination::check_run(&repo, Some("retry-a-next")).unwrap();
+        for refused in ["retry-b", "cook-a-attempt-9-missing"] {
+            let error = destination::check_run(&repo, Some(refused)).unwrap_err();
+            assert!(error.message.contains("destination belongs to Cook cook-a"));
+        }
+    });
 }
 
 fn seed_recipe(cook: &str) {

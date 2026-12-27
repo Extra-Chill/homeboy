@@ -2169,8 +2169,8 @@ where
     )
 }
 
-/// Submit a Cook attempt whose record inherits `mission_placement`, the
-/// mission's recorded Lab dispatch decision, in its first commit.
+/// Submit a Cook attempt with its mission placement and any inherited retry
+/// lineage sealed in the first commit. A replacement is not a new reservation.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn submit_cook_attempt_in_store<F>(
     lifecycle_store: &AgentTaskLifecycleStore,
@@ -2179,6 +2179,7 @@ pub(crate) fn submit_cook_attempt_in_store<F>(
     handoff_cook_id: Option<&str>,
     execution_runner_id: Option<String>,
     mission_placement: Option<&homeboy_lab_contract::ExecutionPlacementDecision>,
+    retry_lineage: Option<super::RetryLineage>,
     admit_runtime: F,
 ) -> Result<AgentTaskRunRecord>
 where
@@ -2200,7 +2201,11 @@ where
         mission_placement,
         Some(admit_runtime),
         None,
-        None,
+        retry_lineage.map(|lineage| RetrySubmission {
+            lineage,
+            preparation: None,
+            notification_route: None,
+        }),
     )
 }
 
@@ -2463,6 +2468,7 @@ where
         .as_ref()
         .and_then(|retry| retry.notification_route.clone())
         .or_else(homeboy_core::notification_route::current);
+    let cook_attempt_submission = cook_progress.is_some();
     let recorded_progress = existing
         .as_ref()
         .and_then(|existing| existing.cook_progress().cloned());
@@ -2630,9 +2636,11 @@ where
         if let Some(preparation) = retry.as_ref().and_then(|retry| retry.preparation.clone()) {
             record.execution_step_mut(write).retry_preparation = Some(preparation);
         }
-        // Retry intents derive their runner from the adopted placement.
+        // Only retry admission creates a retry intent. Resubmission keeps
+        // existing scheduling, and the Cook drives its transport replacement.
         if record.execution_scheduling().is_none()
-            && (is_unmaterialized_cook_admission(record) || record.retry_of().is_some())
+            && (is_unmaterialized_cook_admission(record)
+                || (retry.is_some() && !cook_attempt_submission && record.retry_of().is_some()))
         {
             crate::agent_task_service::prepare_execution_intent(
                 lifecycle_store,

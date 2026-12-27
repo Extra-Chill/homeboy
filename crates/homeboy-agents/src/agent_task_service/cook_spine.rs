@@ -3839,6 +3839,79 @@ mod provider_lookup_wait_tests {
     }
 
     #[test]
+    fn a_transport_replacement_keeps_its_retry_lineage() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let cook_id = "cook-retry-lineage";
+            let options = super::super::cook::tests::compile_options(cook_id);
+            let lifecycle = AgentTaskLifecycleStore::from_environment().unwrap();
+            let recipe = CookRecipeStore::for_lifecycle_store(&lifecycle);
+            recipe.persist_initial_recipe(&options).unwrap();
+            let plan = options.identity.initial_plan.clone();
+            let root = &options.identity.initial_run_id;
+            materialize_cook_attempt_with_stores(&recipe, &lifecycle, cook_id, root, &plan)
+                .unwrap();
+            let run_id = "retry-lineage";
+            recipe
+                .record_recipe_retry_attempt(cook_id, 2, run_id, &plan, root)
+                .unwrap();
+            materialize_cook_attempt_with_stores(&recipe, &lifecycle, cook_id, run_id, &plan)
+                .unwrap();
+            agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
+                record.set_retry_lineage_for_test(Some(agent_task_lifecycle::RetryLineage {
+                    retry_of: Some(root.clone()),
+                    ..Default::default()
+                }));
+            })
+            .unwrap();
+            let original = lifecycle.read_record(run_id).unwrap();
+            let executor: SharedAgentTaskExecutor =
+                std::sync::Arc::new(super::super::cook::tests::UnusedExecutor);
+            let scope = CookAttemptScope {
+                stores: CookStores {
+                    recipe: &recipe,
+                    lifecycle: &lifecycle,
+                },
+                options: &options,
+                executor: &executor,
+                durable_observer: None,
+                cook_id,
+                verification_pending_continuation: false,
+                attempt_limit: 2,
+            };
+            let cursor = CookAttemptCursor {
+                run_id: run_id.into(),
+                attempt: 2,
+                attempts: Vec::new(),
+                next_plan: None,
+                budget_limit: None,
+                observed_budget_used: Default::default(),
+                remediation_category_usage: Default::default(),
+                transient_failures: None,
+            };
+            let lost = Error::new(
+                homeboy_core::ErrorCode::RunnerJobLost,
+                "runner lost the job before execution",
+                Value::Null,
+            )
+            .with_retryable(true);
+            let ControlFlow::Continue(next) =
+                settle_failed_dispatch(&scope, cursor, plan, None, lost).unwrap()
+            else {
+                panic!("pre-execution loss should replace the retry");
+            };
+            let replacement = lifecycle.read_record(&next.run_id).unwrap();
+            assert_ne!(replacement.run_id, original.run_id);
+            assert_eq!(replacement.cook_attempt(), original.cook_attempt());
+            assert_eq!(replacement.retry_of(), original.retry_of());
+            assert_eq!(
+                agent_task_lifecycle::retry_root_run_id_in_store(&lifecycle, &replacement).unwrap(),
+                agent_task_lifecycle::retry_root_run_id_in_store(&lifecycle, &original).unwrap(),
+            );
+            assert!(replacement.execution_scheduling().is_none());
+        });
+    }
+
+    #[test]
     fn cancellation_stops_the_wait() {
         let attempts = Cell::new(0);
         let error = lookup_through_substrate_waits::<()>(

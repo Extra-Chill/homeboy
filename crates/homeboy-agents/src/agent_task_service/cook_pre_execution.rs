@@ -330,8 +330,33 @@ fn materialize_cook_attempt_with_stores_and_runtime(
         }
         #[cfg(feature = "test-support")]
         homeboy_core::test_support::wait_at_file_gate("HOMEBOY_TEST_COOK_ATTEMPT_COMMIT_GATE")?;
-        let mission_placement =
-            recipe_attempt_dispatch_placement(&recipe_store.load_recipe(cook_id)?);
+        let recipe = recipe_store.load_recipe(cook_id)?;
+        let mission_placement = recipe_attempt_dispatch_placement(&recipe);
+        // A transport replacement changes execution, not the semantic attempt
+        // or the run it retries. Use the recipe's existing replacement edge.
+        let replaced = recipe
+            .attempts
+            .iter()
+            .find(|attempt| attempt.run_id == run_id)
+            .and_then(|attempt| {
+                let edge = attempt.lineage.as_ref()?;
+                (edge.kind == super::CookLineageKind::Replacement)
+                    .then(|| {
+                        recipe.attempts.iter().find(|source| {
+                            source.run_id == edge.source_run_id && source.attempt == attempt.attempt
+                        })
+                    })
+                    .flatten()
+            });
+        let retry_lineage = replaced
+            .map(|source| lifecycle_store.read_record(&source.run_id))
+            .transpose()?
+            .and_then(|record| {
+                let mut lineage = record.retry_lineage()?.clone();
+                lineage.retry_of.as_ref()?;
+                lineage.retries.clear();
+                Some(lineage)
+            });
         let observation = lifecycle_store.open_observation_initialized()?;
         let submission = observation
             .phase_timer(run_id)
@@ -343,6 +368,7 @@ fn materialize_cook_attempt_with_stores_and_runtime(
                     handoff_cook_id,
                     execution_runner_id,
                     mission_placement.as_ref(),
+                    retry_lineage,
                     admit_runtime,
                 )
             });
