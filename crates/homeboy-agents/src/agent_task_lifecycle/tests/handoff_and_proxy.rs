@@ -59,7 +59,11 @@ impl RunnerContinuationProvider for ReconciliationProvider {
     }
 
     fn reconcile_runner_job(&self, _runner_id: &str, _job_id: &str) -> RunnerJobReconciliation {
-        match self.result.lock().expect("reconciliation result").take() {
+        let mut result = self.result.lock().expect("reconciliation result");
+        if matches!(result.as_ref(), Some(TestRunnerReconciliation::Retained(_))) {
+            return RunnerJobReconciliation::UnconfirmedAbsence;
+        }
+        match result.take() {
             Some(TestRunnerReconciliation::Snapshot(snapshot)) => {
                 RunnerJobReconciliation::Snapshot(snapshot)
             }
@@ -166,7 +170,7 @@ fn disconnected_runner_recovery_preserves_failure_when_unreachable() {
     });
 }
 
-fn accepted_detached_handoff(run_id: &str) -> AgentTaskRunRecord {
+pub(super) fn accepted_detached_handoff(run_id: &str) -> AgentTaskRunRecord {
     let plan = test_plan();
     record_lab_offload_phase(
         run_id,
@@ -187,7 +191,9 @@ fn accepted_detached_handoff(run_id: &str) -> AgentTaskRunRecord {
     .expect("accept handoff")
 }
 
-fn retained_terminal_run(record: &AgentTaskRunRecord) -> homeboy_core::observation::RunRecord {
+pub(super) fn retained_terminal_run(
+    record: &AgentTaskRunRecord,
+) -> homeboy_core::observation::RunRecord {
     let mut remote = record.clone();
     remote.set_state_for_test(RunExecutionState::Failed);
     remote.set_lab_handoff(&crate::agent_task_lifecycle::SealedWrite::for_test(), None);
@@ -1320,50 +1326,6 @@ fn accepted_handoff_adopts_a_job_found_on_another_known_generation() {
         );
         assert_eq!(reconciled.provider_executions_consumed(), 0);
         assert!(reconciled.provider_handles().is_empty());
-    });
-}
-
-#[test]
-fn reconcile_accepted_handoff_fails_after_typed_ledger_absence() {
-    with_isolated_home(|_| {
-        let run_id = "generation-confirmed-absence";
-        accepted_detached_handoff(run_id);
-        rewrite_record_for_test(run_id, |record| {
-            record.set_runner_pid_for_test(999_999u32);
-        })
-        .unwrap();
-        let _provider = RunnerContinuationTestGuard::install(Box::new(ReconciliationProvider {
-            result: Mutex::new(Some(TestRunnerReconciliation::ReadError(
-                json!({"runner_job_absence": "ledger_absent"}),
-            ))),
-            recovered_runner_job_id: Mutex::new(None),
-        }));
-
-        crate::agent_task_service::reconcile_run(run_id, false).expect("apply reconcile");
-        let terminal = test_lifecycle_store().read_record(run_id).unwrap();
-
-        assert_eq!(terminal.state(), RunExecutionState::Failed);
-        assert_eq!(
-            terminal.runner_phase().phase.as_deref(),
-            Some("accepted_lab_runner_job_lost")
-        );
-        assert_eq!(
-            terminal.runner_phase().failure()["error_code"],
-            "runner.job_lost"
-        );
-        assert!(disconnected_runner_recovery_available(&terminal));
-        assert_eq!(status(run_id).expect("pure status"), terminal);
-        assert_eq!(
-            terminal.runner_phase().reconciliation.as_ref().unwrap()["reason"],
-            "runner_job_absent"
-        );
-        assert_eq!(terminal.provider_executions_consumed(), 0);
-        assert!(terminal.provider_handles().is_empty());
-        let aggregate = read_aggregate(run_id).expect("failure aggregate");
-        assert!(aggregate.outcomes[0]
-            .summary
-            .as_deref()
-            .is_some_and(|summary| { summary.contains("accepted Lab runner job") }));
     });
 }
 

@@ -162,19 +162,18 @@ fn converge(
                 evidence.observation == agent_task_lifecycle::RunnerJobObservation::RunnerRemoved
             },
         ) {
-            agent_task_lifecycle::terminalize_lost_accepted_lab_job_in_store(
+            let evidence = serde_json::json!({"runner_id": record.runner_id()});
+            agent_task_lifecycle::settle_lost_lab_attempt_in_store(
                 store,
                 &mut record,
-                0,
+                "runner_removed",
+                &evidence,
             )?;
             return Ok(record);
         }
         agent_task_lifecycle::reconcile_runner_job_state_in_store(store, &mut record, false)?;
-        if record.state().is_terminal() {
-            return Ok(record);
-        }
-        // Persisted runner evidence (retained job events) is still projected
-        // by the rooted status read; it never cancels runner-owned work.
+        // Finish artifact projection and signal any Cook continuation through
+        // the same status path used for a terminal runner job.
         return converge_local();
     }
     // Status convergence can itself record an interrupted-owner failure.

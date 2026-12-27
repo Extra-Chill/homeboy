@@ -165,7 +165,14 @@ impl RunnerContinuationProvider for RunnerContinuation {
         let path = format!("/runs/{run_id}");
         let data = match super::execution::daemon_api_get(runner_id, &path) {
             Ok(data) => data,
-            Err(error) if error.details["http_status"] == 404 => return Ok(None),
+            Err(error)
+                if error.code == homeboy_core::error::ErrorCode::ValidationInvalidArgument
+                    && error.details["field"] == "run_id"
+                    && error.details["id"] == run_id
+                    && error.details["problem"] == format!("run record not found: {run_id}") =>
+            {
+                return Ok(None);
+            }
             Err(error) => return Err(error),
         };
         let body = super::execution::canonical_daemon_body(&data, "runner run resource")?;

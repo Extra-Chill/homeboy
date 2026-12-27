@@ -22,6 +22,129 @@ fn test_lifecycle_store() -> AgentTaskLifecycleStore {
 }
 
 #[test]
+fn reconcile_pruned_lab_job() {
+    use super::handoff_and_proxy::{accepted_detached_handoff, retained_terminal_run};
+
+    struct PrunedJob {
+        job_read: std::sync::atomic::AtomicBool,
+        run: Result<Option<homeboy_core::observation::RunRecord>>,
+    }
+
+    impl RunnerContinuationProvider for PrunedJob {
+        fn runner_job_log_snapshot(
+            &self,
+            runner_id: &str,
+            job_id: &str,
+        ) -> Result<homeboy_core::api_jobs::RunnerJobLogSnapshot> {
+            assert_eq!(runner_id, "homeboy-lab");
+            self.job_read
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            let mut error = Error::invalid_argument_for("job_id", "job not found", job_id);
+            error.details["runner_job_absence"] = json!("ledger_absent");
+            Err(error)
+        }
+
+        fn runner_run_record(
+            &self,
+            runner_id: &str,
+            run_id: &str,
+        ) -> Result<Option<homeboy_core::observation::RunRecord>> {
+            assert_eq!(runner_id, "homeboy-lab");
+            assert_eq!(run_id, "pruned-lab-attempt");
+            // The job probe has reattached the runner after the controller
+            // was offline. A run read on the old transport cannot see it.
+            if !self.job_read.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(Error::internal_unexpected("runner not yet reattached"));
+            }
+            self.run.clone()
+        }
+
+        fn is_runner_connected(&self, _: &str) -> bool {
+            true
+        }
+
+        fn run_continuation_exec(&self, _: &str, _: &str, _: &[String], _: &str) -> Result<i32> {
+            panic!("reconciliation must not dispatch provider work")
+        }
+    }
+
+    for (case, expected) in [
+        ("passed", RunExecutionState::Succeeded),
+        ("failed", RunExecutionState::Failed),
+        ("missing", RunExecutionState::Failed),
+        ("unreachable", RunExecutionState::Running),
+    ] {
+        with_isolated_home(|_| {
+            let run_id = "pruned-lab-attempt";
+            let accepted = accepted_detached_handoff(run_id);
+            rewrite_record_for_test(run_id, |record| {
+                record.set_runner_pid_for_test(999_999u32);
+                record.updated_at = Some("2000-01-01T00:00:00Z".into());
+            })
+            .unwrap();
+            let store = test_lifecycle_store();
+            let mut retained = retained_terminal_run(&accepted);
+            let candidate = json!({
+                "base_sha": "a".repeat(40),
+                "candidate_sha": "b".repeat(40),
+                "tree_sha": "c".repeat(40),
+            });
+            if case == "passed" {
+                retained.status = "pass".into();
+                retained.metadata_json["agent_task_run"]["lifecycle"]["execution"]["state"] =
+                    json!("succeeded");
+                let plan = store.read_controller_plan(run_id).unwrap();
+                let mut aggregate = serde_json::to_value(succeeded_aggregate(&plan)).unwrap();
+                aggregate["outcomes"][0]["candidate"] = candidate.clone();
+                retained.metadata_json["agent_task_aggregate"] = aggregate;
+            }
+            let run = match case {
+                "passed" | "failed" => Ok(Some(retained)),
+                "missing" => Ok(None),
+                _ => Err(Error::internal_unexpected("runner run lookup unreachable")),
+            };
+            let _provider = RunnerContinuationTestGuard::install(Box::new(PrunedJob {
+                job_read: false.into(),
+                run,
+            }));
+            // Keep the candidate local for this test of reconcile, not of
+            // remote bundle transfer.
+            let _runner = homeboy_core::test_support::EnvVarGuard::set(
+                homeboy_core::lab_contract::LAB_EXECUTION_RUNNER_ID_ENV,
+                "homeboy-lab",
+            );
+            let report = reconcile_run(run_id, false).expect("apply scoped reconcile");
+            assert_eq!(report.runs[0].authoritative_state, expected, "{case}");
+            let record = store.read_record(run_id).unwrap();
+            assert_eq!(record.state(), expected, "{case}");
+            assert!(
+                record.runner_phase().pre_execution_failure.is_none(),
+                "{case}"
+            );
+            match case {
+                "passed" => assert_eq!(
+                    serde_json::to_value(store.read_aggregate(run_id).unwrap()).unwrap()
+                        ["outcomes"][0]["candidate"],
+                    candidate,
+                ),
+                "failed" => assert_eq!(
+                    store.read_aggregate(run_id).unwrap().outcomes[0]
+                        .summary
+                        .as_deref(),
+                    Some("Retained real provider failure"),
+                ),
+                "missing" => assert_eq!(
+                    record.runner_phase().reconciliation.as_ref().unwrap()["evidence"]
+                        ["error_code"],
+                    "runner.job_lost",
+                ),
+                _ => assert_eq!(report.runs[0].action, "no-op"),
+            }
+        });
+    }
+}
+
+#[test]
 fn reconcile_releases_recorded_cook_reservations_without_reading_payloads() {
     use crate::agent_task_service::{admit_task_cook, TaskCookAdmission};
     use homeboy_core::observation::store::metadata_payloads::payload_file_reads_for_test;

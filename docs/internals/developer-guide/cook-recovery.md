@@ -64,6 +64,14 @@ abandoned admission before removing its reservation.
 | `Blocked` | The previous `recover` performed this same step from this same state with no change. | Nothing; names the blocker so recovery cannot loop. |
 | `None` | Nothing is legal (in flight, live driver, settled, incomplete review form, ...). | Nothing; `reason` says what is required. |
 
+## Pruned Lab jobs
+
+A Lab daemon can prune its transport job before the controller sees the result.
+Reconciliation then reads the exact attempt from that runner's run history. A
+verified terminal result follows the normal candidate and continuation path. If
+both lookups confirm absence, the controller records lost runner evidence, not
+a pre-execution failure. An unavailable lookup leaves the attempt unsettled.
+
 ## Orphaned controller jobs
 
 A Cook attempt in a controller-owned phase (such as `source_materialization`)

@@ -203,7 +203,7 @@ pub use runner_continuation::{
 pub use runner_exec::*;
 pub(crate) use runner_job_terminal::RunnerJobTerminal;
 pub(crate) use runner_phase::{
-    LabExecutionIdentity, LabPreExecutionCircuit, LostAcceptedRunnerJob, RemoteDispatchCommand,
+    LabExecutionIdentity, LabPreExecutionCircuit, RemoteDispatchCommand,
 };
 pub use runner_phase::{LabRecordKind, ManagedRecovery, RunnerPhase};
 pub use terminal_evidence::{

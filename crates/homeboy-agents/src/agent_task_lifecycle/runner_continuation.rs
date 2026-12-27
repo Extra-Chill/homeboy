@@ -16,9 +16,8 @@ use homeboy_core::api_jobs::RunnerJobLogSnapshot;
 use homeboy_core::error::{Error, Result};
 use homeboy_runner_contract::{WorkspaceClaim, WorkspaceIdentity};
 
-/// Read-only runner reconciliation evidence. Only the daemon's typed shared
-/// ledger classification can settle a missing accepted job. Transport failures
-/// and unclassified HTTP misses remain deliberately unconfirmed.
+/// Read-only reconciliation evidence about the transport job, not the run.
+/// Transport failures and unclassified HTTP misses remain unconfirmed.
 pub enum RunnerJobReconciliation {
     Snapshot(Box<RunnerJobLogSnapshot>),
     LedgerAbsent(Error),
@@ -39,6 +38,12 @@ impl RunnerJobReconciliation {
                     Ok(status) if status.is_terminal() => Self::LedgerTerminal(status, error),
                     _ => Self::UnconfirmedAbsence,
                 }
+            }
+            _ if error.code == homeboy_core::error::ErrorCode::ValidationInvalidArgument
+                && error.details["field"] == "job_id"
+                && error.details["problem"] == "job not found" =>
+            {
+                Self::LedgerAbsent(error)
             }
             _ => Self::UnconfirmedAbsence,
         }
@@ -162,11 +167,10 @@ pub trait RunnerContinuationProvider: Send + Sync {
         _runner_id: &str,
         _run_id: &str,
     ) -> Result<Option<homeboy_core::observation::RunRecord>> {
-        Ok(None)
+        Err(Error::internal_unexpected("runner run lookup unavailable"))
     }
 
-    /// Read job state or typed ledger absence without cancelling runner work.
-    /// Older daemons without classification retain conservative behavior.
+    /// Read job state or authoritative job absence without cancelling work.
     fn reconcile_runner_job(&self, runner_id: &str, job_id: &str) -> RunnerJobReconciliation {
         match self.runner_job_log_snapshot(runner_id, job_id) {
             Ok(snapshot) => RunnerJobReconciliation::Snapshot(Box::new(snapshot)),
