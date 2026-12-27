@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.570.2] - 2026-12-27
+
+### Fixed
+- reclaim dependency trees from idle finished attempts
+- continue publication when upstream configuration fails
+
 ## [0.570.1] - 2026-12-27
 
 ### Fixed
