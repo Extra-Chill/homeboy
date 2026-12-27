@@ -947,20 +947,6 @@ fn run_service_worker_with_parent_check(
             return request_service_worker_stop(&request.run_id);
         }
         "reconcile" => {
-            if let Some(state) = read_service_worker_state(&request.run_id)? {
-                if !matches!(state.state.as_str(), "stopped" | "failed")
-                    && !matches!(
-                        process_identity_state_with_start_identity(
-                            state.worker_pid,
-                            None,
-                            state.worker_identity.as_ref(),
-                        ),
-                        ProcessIdentityState::Dead | ProcessIdentityState::IdentityMismatch
-                    )
-                {
-                    return Err("managed service worker still owns cleanup".to_string());
-                }
-            }
             let records = reconcile_run_services(&request.run_id, "worker_reconcile")?;
             return homeboy_engine_primitives::local_files::write_json_file(
                 &state_path,
@@ -1957,12 +1943,6 @@ mod tests {
                         assert_eq!(state.state, "ready");
                         assert_eq!(state.services[0].state, "ready");
                         run_service_worker_operation(run_id, "stop").expect("stop operation");
-                        if stop_on_check == 2 {
-                            assert_eq!(
-                                run_service_worker_operation(run_id, "reconcile").unwrap_err(),
-                                "managed service worker still owns cleanup"
-                            );
-                        }
                     }
                     // If the heartbeat loses the request, exit via parent loss
                     // instead of hanging the test.
