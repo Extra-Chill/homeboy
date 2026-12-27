@@ -31,13 +31,20 @@ use super::{
     cleanup_lifecycle_block_reason, git_safety_path, read_index_at_unlocked, update_resource,
     ControllerScratchCleanupOptions, ControllerScratchResource, LeasePosition, RecoveryRetention,
 };
-use crate::agent_task_lifecycle::{live_cook_use, AgentTaskLifecycleStore, LiveCookUse};
+use crate::agent_task_lifecycle::{
+    live_cook_use, AgentTaskLifecycleStore, LiveCookPlans, LiveCookUse,
+};
 use crate::agent_task_process_sweep::ProcessTable;
 
 /// Recovery window of a released workspace while its volume is below reserve.
 const PRESSURE_RECOVERY_WINDOW: Duration = Duration::from_secs(86_400);
 /// How long a workspace that failed or was busy waits before another scan.
 const RETRY_AFTER_SECONDS: i64 = 3_600;
+/// A bounded pass finishing setup late can spend one of these slices on each
+/// of inspection and removal, but cannot admit another workspace after expiry.
+const MIN_TREE_WORK: Duration = Duration::from_millis(250);
+/// Time reserved by daemon maintenance for the last admitted tree.
+pub const TREE_WORK_HEADROOM: Duration = MIN_TREE_WORK.saturating_mul(2);
 /// Older leases may still have a retry for the retired age gate.
 const LEGACY_AGE_RETRY_REASON: &str = "tree is younger than its declared minimum age";
 
@@ -104,6 +111,8 @@ pub struct DependencyTreeReport {
     /// The pass stopped inside an admitted tree's inspection or removal.
     /// Unlike `complete`, this does not describe pagination between leases.
     pub paused_tree: bool,
+    /// New entries inspected before pausing an unfinished inspection.
+    pub inspected_inodes: u64,
     /// Present only while the scratch volume is below its configured reserve.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recovery_window: Option<ShortenedRecoveryWindow>,
@@ -205,17 +214,36 @@ impl RecoveryRetention {
 pub(super) struct WorkspaceUses {
     processes: ProcessTable,
     cooks: Result<(AgentTaskLifecycleStore, LiveCookUse)>,
+    plans: LiveCookPlans,
 }
 
 impl WorkspaceUses {
     pub(super) fn read() -> Self {
+        let mut plans = LiveCookPlans::default();
+        let cooks = AgentTaskLifecycleStore::from_environment().and_then(|store| {
+            let uses = live_cook_use(&store, &mut plans)?;
+            Ok((store, uses))
+        });
         Self {
             processes: ProcessTable::read(),
-            cooks: AgentTaskLifecycleStore::from_environment().and_then(|store| {
-                let uses = live_cook_use(&store)?;
-                Ok((store, uses))
-            }),
+            cooks,
+            plans,
         }
+    }
+
+    fn recheck(&mut self, resource: &ControllerScratchResource) -> Option<&'static str> {
+        let Ok(lease) = Path::new(&resource.path).canonicalize() else {
+            return Some("workspace path could not be resolved");
+        };
+        let Ok((store, _)) = &self.cooks else {
+            return Some("live Cook ownership could not be read");
+        };
+        match self.plans.block_reason(store, &resource.run_id, &lease) {
+            Ok(Some(reason)) => return Some(reason),
+            Err(_) => return Some("live Cook ownership could not be read"),
+            Ok(None) => {}
+        }
+        recovery_or_process_reason(store, resource, || ProcessTable::read().using(&lease))
     }
 
     pub(super) fn block_reason(
@@ -234,16 +262,24 @@ impl WorkspaceUses {
         if cooks.paths.iter().any(|path| path.starts_with(&lease)) {
             return Some("a live Cook or gate uses this workspace");
         }
-        match crate::agent_task_service::recovery_uses_attempt(store, &resource.run_id) {
-            Ok(true) => return Some("a live Cook recovery uses this workspace"),
-            Err(_) => return Some("live Cook ownership could not be read"),
-            Ok(false) => {}
-        }
-        match self.processes.using(&lease) {
-            Err(reason) => Some(reason),
-            Ok(Some(_)) => Some("a live process uses this workspace"),
-            Ok(None) => None,
-        }
+        recovery_or_process_reason(store, resource, || self.processes.using(&lease))
+    }
+}
+
+fn recovery_or_process_reason<T>(
+    store: &AgentTaskLifecycleStore,
+    resource: &ControllerScratchResource,
+    process_use: impl FnOnce() -> std::result::Result<Option<T>, &'static str>,
+) -> Option<&'static str> {
+    match crate::agent_task_service::recovery_uses_attempt(store, &resource.run_id) {
+        Ok(true) => return Some("a live Cook recovery uses this workspace"),
+        Err(_) => return Some("live Cook ownership could not be read"),
+        Ok(false) => {}
+    }
+    match process_use() {
+        Err(reason) => Some(reason),
+        Ok(Some(_)) => Some("a live process uses this workspace"),
+        Ok(None) => None,
     }
 }
 
@@ -332,17 +368,15 @@ pub(super) fn reclaim(
             pass.retain(resource, None, &retry.reason);
             continue;
         }
-        if let Some(reason) = uses
-            .get_or_insert_with(WorkspaceUses::read)
-            .block_reason(resource)
-        {
+        let uses = uses.get_or_insert_with(WorkspaceUses::read);
+        if let Some(reason) = uses.block_reason(resource) {
             pass.retain(resource, None, reason);
             continue;
         }
         visited += 1;
         state.retry = None;
         let reclaimed_before = pass.report.reclaimed_inodes;
-        let visit = pass.visit(resource, &mut state);
+        let visit = pass.visit(resource, &mut state, uses);
         let paused = match visit {
             Ok(Visit::Done) => false,
             Ok(Visit::Paused) => true,
@@ -439,6 +473,7 @@ impl Pass<'_> {
         &mut self,
         resource: &ControllerScratchResource,
         state: &mut DependencyTreeState,
+        uses: &mut WorkspaceUses,
     ) -> Result<Visit> {
         let Some(checkout) = owned_checkout(resource) else {
             let reason = "workspace is not a checkout this lease owns";
@@ -461,14 +496,25 @@ impl Pass<'_> {
             .removable
             .sort_by_key(|tree| Some(&tree.relative_path) != resumed_path.as_ref());
         let mut resumed = resumed;
-        for tree in &trees.removable {
+        let inspection_deadline = self
+            .deadline
+            .map(|end| end.max(Instant::now() + MIN_TREE_WORK));
+        for (index, tree) in trees.removable.iter().enumerate() {
+            if index > 0 && inspection_deadline.is_some_and(|end| Instant::now() >= end) {
+                return Ok(Visit::Paused);
+            }
+            let before = resumed
+                .as_ref()
+                .filter(|row| row.relative_path == tree.relative_path)
+                .map_or(0, |row| row.inodes);
             let inspection = inspect_checkout_tree(
                 &checkout,
                 &tree.relative_path,
                 resumed.take(),
-                self.deadline,
+                inspection_deadline,
             )?;
             if !inspection.is_complete() {
+                self.report.inspected_inodes = inspection.inodes.saturating_sub(before);
                 state.inspection = Some(inspection);
                 return Ok(Visit::Paused);
             }
@@ -499,11 +545,12 @@ impl Pass<'_> {
                 self.present(row);
                 return Ok(Visit::Blocked(reason));
             }
-            if let Some(reason) = WorkspaceUses::read().block_reason(resource) {
+            if let Some(reason) = uses.recheck(resource) {
                 self.present(row);
                 return Ok(Visit::Blocked(reason.to_string()));
             }
-            let removal = remove_checkout_tree(&checkout, tree, self.deadline)?;
+            let removal =
+                remove_checkout_tree(&checkout, tree, inspection_deadline, MIN_TREE_WORK)?;
             self.report.removed_count += usize::from(removal.complete);
             self.report.reclaimed_bytes += removal.bytes;
             self.report.reclaimed_inodes += removal.inodes;

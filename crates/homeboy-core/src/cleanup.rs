@@ -2906,17 +2906,25 @@ pub fn artifact_declarations(worktree: &Path) -> Result<Vec<ArtifactDeclaration>
 }
 
 fn git_safety(worktree: &Path) -> Result<GitSafety> {
-    let status = git::run_git(worktree, &["status", "--porcelain=v1"], "git status")?;
+    let status = git::run_git_bytes_with_env(
+        worktree,
+        &["status", "--porcelain=v1", "-z"],
+        "git status",
+        &[],
+    )?;
     let mut dirty_paths = Vec::new();
     let mut source_dirty = false;
-    for line in status.lines() {
-        if line.len() < 4 || line.starts_with("?? ") || line.starts_with("!! ") {
+    let mut entries = status.split(|byte| *byte == 0);
+    while let Some(entry) = entries.next() {
+        if entry.len() < 4 || entry.starts_with(b"?? ") || entry.starts_with(b"!! ") {
             continue;
         }
-        let path = status_path(line);
-        if !path.is_empty() {
-            source_dirty = true;
-            dirty_paths.push(path);
+        source_dirty = true;
+        dirty_paths.push(String::from_utf8_lossy(&entry[3..]).into_owned());
+        if entry[..2].iter().any(|state| matches!(state, b'R' | b'C')) {
+            if let Some(source) = entries.next() {
+                dirty_paths.push(String::from_utf8_lossy(source).into_owned());
+            }
         }
     }
 
@@ -2944,26 +2952,27 @@ fn git_safety(worktree: &Path) -> Result<GitSafety> {
 /// case. When it is not, the path holds files nothing else is tracking — that is
 /// work, not reconstructable output, and cleanup leaves it alone.
 fn untracked_paths(worktree: &Path) -> Result<Vec<String>> {
-    let output = git::run_git(
+    let output = git::run_git_bytes_with_env(
         worktree,
         &[
             "ls-files",
+            "-z",
             "--others",
             "--exclude-standard",
             "--directory",
             "--no-empty-directory",
         ],
         "git ls-files untracked",
+        &[],
     )?;
     Ok(output
-        .lines()
-        .map(|line| {
-            line.trim()
-                .trim_matches('"')
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| {
+            String::from_utf8_lossy(path)
                 .trim_end_matches('/')
                 .to_string()
         })
-        .filter(|line| !line.is_empty())
         .collect())
 }
 
@@ -3017,20 +3026,10 @@ fn branch_is_merged(worktree: &Path) -> bool {
     }
 }
 
-fn status_path(line: &str) -> String {
-    let raw = line.get(3..).unwrap_or_default();
-    raw.rsplit(" -> ")
-        .next()
-        .unwrap_or(raw)
-        .trim_matches('"')
-        .to_string()
-}
-
 fn has_tracked_changes_under(dirty_paths: &[String], relative_path: &str) -> bool {
-    let prefix = format!("{}/", relative_path.trim_end_matches('/'));
     dirty_paths
         .iter()
-        .any(|path| path == relative_path || path.starts_with(&prefix))
+        .any(|path| Path::new(path).starts_with(relative_path))
 }
 
 /// Whether Git tracks anything inside the artifact path.
@@ -3041,15 +3040,23 @@ fn has_tracked_changes_under(dirty_paths: &[String], relative_path: &str) -> boo
 /// path some repository commits (generated output checked in on purpose) are
 /// left alone instead of quietly rewriting that repository's working tree.
 ///
-/// Scoped to one pathspec and evaluated only for paths that already passed the
-/// cheaper gates, so this stays a small number of calls per checkout.
 fn tracks_files_under(worktree: &Path, relative_path: &str) -> Result<bool> {
-    git::run_git(
-        worktree,
-        &["ls-files", "--", relative_path],
-        "git ls-files tracked",
-    )
-    .map(|listing| !listing.trim().is_empty())
+    let paths = [tracked_pathspec(relative_path)];
+    tracked_files(worktree, &paths).map(|listing| !listing.is_empty())
+}
+
+fn tracked_pathspec(path: &str) -> String {
+    let path: PathBuf = Path::new(path).components().collect();
+    format!(":(top,literal){}", path.display())
+}
+
+fn tracked_files(worktree: &Path, pathspecs: &[String]) -> Result<Vec<u8>> {
+    if pathspecs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut args = vec!["ls-files", "-z", "--"];
+    args.extend(pathspecs.iter().map(String::as_str));
+    git::run_git_bytes_with_env(worktree, &args, "git ls-files tracked", &[])
 }
 
 /// Whether untracked, non-ignored work sits at, inside, or above the artifact
@@ -3059,12 +3066,10 @@ fn tracks_files_under(worktree: &Path, relative_path: &str) -> Result<bool> {
 /// inside an untracked directory is part of a tree Git is not accounting for,
 /// and removing it would delete work nothing else records.
 fn has_untracked_work_at(untracked_paths: &[String], relative_path: &str) -> bool {
-    let artifact = relative_path.trim_end_matches('/');
+    let artifact = Path::new(relative_path);
     untracked_paths.iter().any(|path| {
-        let path = path.trim_end_matches('/');
-        path == artifact
-            || path.starts_with(&format!("{artifact}/"))
-            || artifact.starts_with(&format!("{path}/"))
+        let path = Path::new(path);
+        path.starts_with(artifact) || artifact.starts_with(path)
     })
 }
 
