@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [4.4.6] - 2026-12-27
+
+### Fixed
+- let concurrent setups write their overrides safely
+
 ## [4.4.5] - 2026-12-27
 
 ### Fixed
