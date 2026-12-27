@@ -4,6 +4,13 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.570.13] - 2026-12-27
+
+### Fixed
+- report when a Git command is terminated by a signal
+- preserve managed service stop requests across heartbeats
+- use the newest upstream root when retrying a continued PR
+
 ## [0.570.12] - 2026-12-27
 
 ### Fixed
