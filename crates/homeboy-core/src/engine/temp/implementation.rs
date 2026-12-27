@@ -1330,8 +1330,14 @@ fn cleanup_runtime_tmp_bounded_with_remover(
     options: RuntimeTempCleanupOptions<'_>,
     remover: RuntimeTempEntryRemover,
 ) -> Result<RuntimeTempCleanupOutput> {
-    let mut output =
-        cleanup_runtime_tmp_root(runtime_root()?, options, remover, RootSweepScope::All)?;
+    let mut output = cleanup_runtime_tmp_root(
+        runtime_root()?,
+        options,
+        remover,
+        RootSweepScope::All,
+        #[cfg(test)]
+        || {},
+    )?;
 
     // Drain socket-safe fallback owners. `socket_safe_run_temp_dir` places an
     // owner here when the data-volume path cannot satisfy the `sockaddr_un`
@@ -1359,6 +1365,8 @@ fn cleanup_runtime_tmp_bounded_with_remover(
                 // Treating them as unmanaged strays would delete the working
                 // directories of running workloads.
                 RootSweepScope::ManagedOnly,
+                #[cfg(test)]
+                || {},
             )?;
             merge_runtime_temp_cleanup(&mut output, drained);
         } else {
@@ -1471,6 +1479,7 @@ fn cleanup_runtime_tmp_root(
     options: RuntimeTempCleanupOptions<'_>,
     remover: RuntimeTempEntryRemover,
     scope: RootSweepScope,
+    #[cfg(test)] after_listing: impl FnOnce(),
 ) -> Result<RuntimeTempCleanupOutput> {
     let lock = acquire_cleanup_lock(&root, "runtime-temp.cleanup")?;
     let mut output = RuntimeTempCleanupOutput {
@@ -1500,10 +1509,6 @@ fn cleanup_runtime_tmp_root(
         rows: Vec::new(),
     };
 
-    if !root.exists() {
-        return Ok(output);
-    }
-
     let now = SystemTime::now();
     let cutoff = now
         .checked_sub(Duration::from_secs(
@@ -1511,10 +1516,16 @@ fn cleanup_runtime_tmp_root(
         ))
         .unwrap_or(SystemTime::UNIX_EPOCH);
 
-    let mut entries = fs::read_dir(&root)
-        .map_err(|e| Error::internal_io(e.to_string(), Some("read runtime tmp directory".into())))?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|e| Error::internal_io(e.to_string(), Some("read runtime tmp entry".into())))?;
+    let Some(listing) = read_existing(fs::read_dir(&root), || format!("read {}", root.display()))?
+    else {
+        return Ok(output);
+    };
+    let mut entries = Vec::new();
+    for entry in listing {
+        if let Some(entry) = read_existing(entry, || format!("read entry in {}", root.display()))? {
+            entries.push(entry);
+        }
+    }
     entries.sort_by_key(|entry| entry.file_name());
 
     let mut managed = Vec::new();
@@ -1544,6 +1555,9 @@ fn cleanup_runtime_tmp_root(
             unmanaged.push(entry);
         }
     }
+
+    #[cfg(test)]
+    after_listing();
 
     managed.sort_by(|left, right| {
         unique_name_timestamp(&right.file_name().to_string_lossy())
@@ -1611,6 +1625,9 @@ fn cleanup_runtime_tmp_root(
             // candidates and bounded by the budget for the rest (#14221, #15724).
             lock.heartbeat()?;
             let path = entry.path();
+            let Some(metadata) = runtime_entry_metadata(&path)? else {
+                continue;
+            };
             let name = entry.file_name().to_string_lossy().to_string();
             if options
                 .prefix
@@ -1622,12 +1639,6 @@ fn cleanup_runtime_tmp_root(
                     .push(skip_row(path, name, "entry does not match prefix"));
                 continue;
             }
-            let metadata = fs::symlink_metadata(&path).map_err(|error| {
-                Error::internal_io(
-                    error.to_string(),
-                    Some(format!("read runtime tmp {}", path.display())),
-                )
-            })?;
             if metadata.file_type().is_symlink()
                 || !metadata.is_dir()
                 || !path_is_within_root(&path, &root)
@@ -1643,6 +1654,10 @@ fn cleanup_runtime_tmp_root(
             let (owner, metadata_warning) = match read_run_owner(&path) {
                 Ok(owner) => (owner, None),
                 Err(error) => {
+                    // Keep quarantining bad owner records on surviving directories.
+                    if runtime_entry_metadata(&path)?.is_none() {
+                        continue;
+                    }
                     let modified = metadata.modified().unwrap_or(SystemTime::now());
                     let age = SystemTime::now()
                         .duration_since(modified)
@@ -1666,13 +1681,16 @@ fn cleanup_runtime_tmp_root(
                     };
                     let warning = format!("owner metadata is corrupt: {}", error.message);
                     if age < CORRUPT_OWNER_GRACE {
+                        let Some(storage) = path_storage_measure(&path)? else {
+                            continue;
+                        };
                         managed_inspections.push(ManagedRunInspection {
                             path: path.clone(),
                             name,
                             owner,
                             age_seconds: age.as_secs(),
-                            size_bytes: path_storage_measure(&path)?.logical_bytes,
-                            allocated_bytes: path_storage_measure(&path)?.allocated_bytes,
+                            size_bytes: storage.logical_bytes,
+                            allocated_bytes: storage.allocated_bytes,
                             protection_reason: Some(format!(
                                 "{warning}; protected during {}s quarantine grace",
                                 CORRUPT_OWNER_GRACE.as_secs()
@@ -1745,7 +1763,10 @@ fn cleanup_runtime_tmp_root(
             let storage = if (protection_reason.is_some() || !size_independent_candidate)
                 && !options.budget_spent()
             {
-                path_storage_measure(&path)?
+                let Some(storage) = path_storage_measure(&path)? else {
+                    continue;
+                };
+                storage
             } else {
                 if protection_reason.is_none()
                     && !size_independent_candidate
@@ -1895,7 +1916,7 @@ fn cleanup_runtime_tmp_root(
             let mut measured_allocated = inspection.allocated_bytes;
             if options.apply {
                 if measured_size == 0 && inspection.path.exists() {
-                    if let Ok(storage) = path_storage_measure(&inspection.path) {
+                    if let Ok(Some(storage)) = path_storage_measure(&inspection.path) {
                         measured_size = storage.logical_bytes;
                         measured_allocated = storage.allocated_bytes;
                         row.size_bytes = measured_size;
@@ -1905,8 +1926,14 @@ fn cleanup_runtime_tmp_root(
                 output.totals.planned_size_bytes += measured_size;
                 output.planned_allocated_bytes += measured_allocated;
                 let available_before = filesystem_available_bytes(&inspection.path);
-                let metadata = match fs::symlink_metadata(&inspection.path) {
-                    Ok(metadata) => metadata,
+                let metadata = match ignore_missing(fs::symlink_metadata(&inspection.path)) {
+                    Ok(Some(metadata)) => metadata,
+                    Ok(None) => {
+                        output.planned_count -= 1;
+                        output.totals.planned_size_bytes -= measured_size;
+                        output.planned_allocated_bytes -= measured_allocated;
+                        continue;
+                    }
                     Err(error) => {
                         record_removal_failure(&mut row, &inspection.path, &error);
                         output.rows.push(row);
@@ -1970,11 +1997,14 @@ fn cleanup_runtime_tmp_root(
             break;
         }
         lock.heartbeat()?;
-        output.totals.inspected_count += 1;
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
         unmanaged_next += 1;
         unmanaged_resume = Some(name.clone());
+        let Some(metadata) = runtime_entry_metadata(&path)? else {
+            continue;
+        };
+        output.totals.inspected_count += 1;
         let mut row = RuntimeTempCleanupRow {
             path: path.display().to_string(),
             name: name.clone(),
@@ -1991,13 +2021,6 @@ fn cleanup_runtime_tmp_root(
             age_seconds: None,
             protection_reason: None,
         };
-
-        let metadata = fs::symlink_metadata(&path).map_err(|e| {
-            Error::internal_io(
-                e.to_string(),
-                Some(format!("read runtime tmp {}", path.display())),
-            )
-        })?;
 
         if options
             .prefix
@@ -2022,7 +2045,7 @@ fn cleanup_runtime_tmp_root(
                     output.skipped_count += 1;
                 }
                 RuntimeTempPinState::Dead | RuntimeTempPinState::Absent => {
-                    cleanup_runtime_tmp_entry(
+                    if !cleanup_runtime_tmp_entry(
                         &path,
                         &metadata,
                         cutoff,
@@ -2031,23 +2054,25 @@ fn cleanup_runtime_tmp_root(
                         &mut output,
                         &lock,
                         remover,
-                    )?;
+                    )? {
+                        continue;
+                    }
                 }
             }
         } else if metadata.modified().is_ok_and(|modified| modified > cutoff) {
             row.reason = "entry is newer than retention cutoff".to_string();
             output.skipped_count += 1;
-        } else {
-            cleanup_runtime_tmp_entry(
-                &path,
-                &metadata,
-                cutoff,
-                options.apply,
-                &mut row,
-                &mut output,
-                &lock,
-                remover,
-            )?;
+        } else if !cleanup_runtime_tmp_entry(
+            &path,
+            &metadata,
+            cutoff,
+            options.apply,
+            &mut row,
+            &mut output,
+            &lock,
+            remover,
+        )? {
+            continue;
         }
 
         output.rows.push(row);
@@ -2074,6 +2099,27 @@ fn cleanup_runtime_tmp_root(
 
 mod cleanup_support {
     use super::*;
+
+    pub(super) fn ignore_missing<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(super) fn read_existing<T>(
+        result: std::io::Result<T>,
+        context: impl FnOnce() -> String,
+    ) -> Result<Option<T>> {
+        ignore_missing(result).map_err(|error| Error::from_io_error(&error, Some(context())))
+    }
+
+    pub(super) fn runtime_entry_metadata(path: &Path) -> Result<Option<fs::Metadata>> {
+        read_existing(fs::symlink_metadata(path), || {
+            format!("read runtime tmp {}", path.display())
+        })
+    }
 
     pub(super) fn unique_name_timestamp(name: &str) -> u128 {
         name.rsplit('-')
@@ -2438,16 +2484,18 @@ mod cleanup_support {
         output: &mut RuntimeTempCleanupOutput,
         lock: &RuntimeTempCleanupLock,
         remover: RuntimeTempEntryRemover,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if metadata.modified().is_ok_and(|modified| modified > cutoff) {
             row.reason = "entry is newer than retention cutoff".to_string();
             output.skipped_count += 1;
-            return Ok(());
+            return Ok(true);
         }
 
+        let Some(storage) = path_storage_measure(path)? else {
+            return Ok(false);
+        };
         row.action = if apply { "removed" } else { "remove" }.to_string();
         row.reason = "runtime tmp entry is eligible".to_string();
-        let storage = path_storage_measure(path)?;
         row.size_bytes = storage.logical_bytes;
         row.allocated_bytes = storage.allocated_bytes;
         output.planned_count += 1;
@@ -2469,7 +2517,7 @@ mod cleanup_support {
                             .planned_allocated_bytes
                             .saturating_sub(row.allocated_bytes);
                         output.skipped_count += 1;
-                        return Ok(());
+                        return Ok(true);
                     }
                     RuntimeTempPinState::Malformed(reason) => {
                         row.action = "skip".to_string();
@@ -2484,7 +2532,7 @@ mod cleanup_support {
                             .planned_allocated_bytes
                             .saturating_sub(row.allocated_bytes);
                         output.skipped_count += 1;
-                        return Ok(());
+                        return Ok(true);
                     }
                     RuntimeTempPinState::Dead | RuntimeTempPinState::Absent => {}
                 }
@@ -2492,7 +2540,7 @@ mod cleanup_support {
             let available_before = filesystem_available_bytes(path);
             if let Err(error) = lock.remove_entry(path, metadata, remover) {
                 record_removal_failure(row, path, &error);
-                return Ok(());
+                return Ok(true);
             }
             if !path.exists() {
                 row.verified_reclaimed_bytes = verified_reclaimed_bytes(
@@ -2506,7 +2554,7 @@ mod cleanup_support {
                 output.verified_reclaimed_bytes += row.verified_reclaimed_bytes;
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     pub(super) fn path_is_within_root(path: &Path, root: &Path) -> bool {
