@@ -472,6 +472,7 @@ Machine-readable `cook`, `recover`, and `recover --candidate-ref` responses defa
 | `review <run-id>` | Build a durable aggregate review envelope from run state, logs, artifacts, and promotion hints. |
 | `recover <run-or-cook-id> --candidate-ref <sha>` | Adopt an immutable commit candidate through the recorded cook gates and finalization policy. |
 | `finalize-pr` | Finalize a green manual-finalization candidate. A stopped Cook publishes through `recover`. |
+| [`ship`](ship.md) | Land published Cook PRs. Ship waits without updating the branch while its repair is queued or running. If the repair ends unpublished and the head has moved, Ship follows the live head’s checks instead of repeating the old repair. |
 | `accept <run-id> --verdict accepted\|rejected --token <token> --evidence-ref <ref>` | Record an independently verified acceptance decision for an applied candidate. |
 | `steer <cook-id> --message <text\|@file\|->` | Amend a waiting Cook, steer live Pi, or queue a continuation. |
 | `cook-feedback <cook-id>` | Record review feedback for an existing Cook, or read its feedback ledger with `--status`. |
