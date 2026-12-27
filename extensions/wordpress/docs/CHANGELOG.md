@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [4.4.4] - 2026-12-27
+
+### Fixed
+- a base that could not be measured is not reported as red
+
 ## [4.4.3] - 2026-12-25
 
 ### Fixed
