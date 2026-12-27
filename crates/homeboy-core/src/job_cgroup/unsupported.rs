@@ -1,6 +1,10 @@
 //! Without Linux cgroup v2 a job never has its own cgroup, so runner jobs keep
 //! the sampled process-tree guard and step jobs keep their process-tree stop.
 
+#[path = "counters.rs"]
+mod counters;
+pub use counters::JobCgroupCounters;
+
 use std::io;
 
 /// Names the delegated sibling unit that holds the job tree.
@@ -88,11 +92,15 @@ impl JobCgroup {
         Vec::new()
     }
 
-    pub fn usage(
+    pub fn counters(&self) -> JobCgroupCounters {
+        JobCgroupCounters::default()
+    }
+
+    pub fn cpu_grant_from(
         &self,
-        _wall_ms: u64,
-    ) -> Option<homeboy_engine_primitives::resource_usage::ResourceUsage> {
-        None
+        _counters: &JobCgroupCounters,
+    ) -> homeboy_engine_primitives::resource_usage::CpuGrant {
+        Default::default()
     }
 
     pub fn stop(&self) -> io::Result<()> {

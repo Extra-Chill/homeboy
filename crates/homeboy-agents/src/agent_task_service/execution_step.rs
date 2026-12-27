@@ -1445,9 +1445,11 @@ pub(super) fn consume_execution_terminal_in_store(
         }
     }
     if let Some(run_id) = reconcile {
-        if let Err(error) =
-            crate::agent_task_lifecycle::record_interrupted_local_owner_in_store(store, &run_id)
-        {
+        if let Err(error) = crate::agent_task_lifecycle::record_interrupted_local_owner_in_store(
+            store,
+            &run_id,
+            Some(delivery),
+        ) {
             if !deterministic_store_error(&error) {
                 return Err(error);
             }
