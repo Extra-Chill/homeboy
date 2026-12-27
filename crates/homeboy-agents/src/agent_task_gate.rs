@@ -1417,6 +1417,7 @@ impl AgentTaskGateEnvironment {
             && self.rust_cache.is_none()
             && self.cargo_target.is_none()
             && self.resources.is_none()
+            && self.phase_name.is_none()
             && self.admission_wait_ms.is_none()
             && self.placement_reason.is_none()
             && self.host_pressure_start.is_none()

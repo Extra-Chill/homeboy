@@ -8,6 +8,7 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
+use homeboy_engine_primitives::phase_timing::{PhaseSpan, PhaseStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -21,7 +22,7 @@ use homeboy_core::Result;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CookAttemptTiming {
     pub attempt: u32,
-    /// Admission waits (`admit*`, `schedule`, Lab queue admission/acceptance).
+    /// Admission waits (`admit*`, pre-provider scheduler time, Lab admission/acceptance).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admission_ms: Option<u64>,
     /// Pre-dispatch gate work: readiness probes, and repro checks.
@@ -186,21 +187,23 @@ pub fn cook_attempt_timeline_in_store(
     attempts
         .iter()
         .map(|attempt| {
-            let spans = observation.phase_spans(&attempt.run_id)?.spans;
+            let mut spans = observation.phase_spans(&attempt.run_id)?.spans;
             let record = store.read_record_bounded(&attempt.run_id).ok();
             let promotion = record.as_ref().and_then(|record| {
                 super::recorded_promotion_report(record.cook_delivery())
                     .ok()
                     .flatten()
             });
+            let repro = record
+                .as_ref()
+                .and_then(|record| record.cook_baseline()?.repro_base.as_ref());
+            remove_reused_gate_spans(&mut spans, repro, promotion.as_ref());
+            project_provider_boundary(&mut spans, record.as_ref(), now);
             let mut timing = attempt_timing(
                 attempt.attempt,
                 &spans,
                 promotion.as_ref(),
                 record.as_ref().map(record_state),
-                record
-                    .as_ref()
-                    .map_or(0, |record| running_provider_ms(record, now)),
             );
             timing.phase_totals_ms = cook_phase_totals(spans, record.as_ref(), now);
             Ok(timing)
@@ -229,37 +232,152 @@ fn record_state(record: &crate::agent_task_lifecycle::AgentTaskRunRecord) -> Str
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-/// Wall time of the attempt's provider executions still running. Their
-/// `agent` span is recorded only when they finish, so without this a Cook
-/// whose provider has worked for half an hour reports `agent 0.0m`.
-///
-/// A finished attempt runs no provider: an execution it still lists as
-/// `running` was interrupted, and counting it up to now would bill the wait
-/// between recoveries (or in a queue) as agent time (#19788).
-fn running_provider_ms(
-    record: &crate::agent_task_lifecycle::AgentTaskRunRecord,
-    now: chrono::DateTime<chrono::Utc>,
-) -> u64 {
-    if record.state().is_terminal() {
-        return 0;
-    }
-    record
-        .provider_executions()
-        .iter()
-        .filter(|entry| entry.is_running())
-        .filter_map(|entry| {
-            let started = chrono::DateTime::parse_from_rfc3339(&entry.started_at).ok()?;
-            u64::try_from((now - started.with_timezone(&chrono::Utc)).num_milliseconds()).ok()
+/// A cached verdict retains the original command's measurement as evidence.
+/// Exclude that measurement if carried on the timeline, not the repro or
+/// roundtrip span that measured the work of obtaining it on this attempt.
+fn remove_reused_gate_spans(
+    spans: &mut Vec<PhaseSpan>,
+    repro: Option<&super::CookReproBaseEvidence>,
+    promotion: Option<&Value>,
+) {
+    let base = repro
+        .into_iter()
+        .flat_map(|repro| &repro.results)
+        .filter_map(|result| {
+            let gate = &result.gate;
+            let verdict = gate.verdict.as_ref().filter(|verdict| verdict.reused)?;
+            Some((
+                gate.environment.phase_name.as_deref()?,
+                verdict.elapsed_ms as f64,
+            ))
+        });
+    let candidate = promotion_gates(promotion).filter_map(|gate| {
+        let verdict = gate.get("verdict")?;
+        if verdict["reused"] != true {
+            return None;
+        }
+        Some((
+            gate.pointer("/environment/phase_name")?.as_str()?,
+            verdict["elapsed_ms"].as_f64()?,
+        ))
+    });
+    let copied: Vec<_> = base.chain(candidate).collect();
+    spans.retain(|span| {
+        !copied.iter().any(|&(id, ms)| {
+            span.id == id
+                && span.duration_ms.map_or_else(
+                    || {
+                        span.usage
+                            .as_ref()
+                            .is_some_and(|usage| usage.wall_ms as f64 == ms)
+                    },
+                    |wall| wall.trunc() == ms,
+                )
         })
-        .sum()
+    });
+}
+
+fn is_provider_run(id: &str) -> bool {
+    matches!(id, "provider.command" | "stage.lab.observe.runner.execute")
+}
+
+fn project_provider_boundary(
+    spans: &mut Vec<PhaseSpan>,
+    record: Option<&crate::agent_task_lifecycle::AgentTaskRunRecord>,
+    now: chrono::DateTime<chrono::Utc>,
+) {
+    let parse = |time: &str| chrono::DateTime::parse_from_rfc3339(time).ok();
+    // A terminal attempt may still list an interrupted execution as running.
+    // Never age it across the wait between recoveries (#19788).
+    for entry in record
+        .filter(|record| !record.state().is_terminal())
+        .into_iter()
+        .flat_map(|record| record.provider_executions())
+        .filter(|entry| entry.is_running())
+    {
+        let Some(started) = parse(&entry.started_at) else {
+            continue;
+        };
+        spans.push(wall_span(
+            "provider.command",
+            entry.started_at.clone(),
+            (now.fixed_offset() - started).num_milliseconds().max(0) as f64,
+        ));
+    }
+    let provider_start = spans
+        .iter()
+        .filter(|span| is_provider_run(&span.id) && span.status != PhaseStatus::Skipped)
+        .filter_map(|span| parse(&span.started_at))
+        .min();
+    let Some(provider_start) = provider_start else {
+        return;
+    };
+    spans.retain_mut(|span| {
+        // Once we have the execution clock, its scheduler/transport envelopes
+        // are not additional agent work. They can include setup and gates.
+        if matches!(
+            span.id.as_str(),
+            "provider"
+                | "cook.dispatch_provider"
+                | "stage.lab.observe"
+                | "stage.lab.remote_run"
+                | "stage.lab.wait_for_runner_job"
+                | "cook"
+                | "cook.execution"
+                | "runner.execution"
+        ) {
+            return false;
+        }
+        if setup_stage(&span.id) == Some(SetupStage::Admission) || cook_phase(&span.id) == Some(0) {
+            if let Some(start) = parse(&span.started_at) {
+                // `schedule` times the entire scheduler pass. Its prefix up
+                // to provider start is admission; its tail owns no phase.
+                let before_provider =
+                    (provider_start - start).num_microseconds().unwrap_or(0) as f64 / 1_000.0;
+                if before_provider <= 0.0 {
+                    return false;
+                }
+                if let Some(ms) = &mut span.duration_ms {
+                    *ms = ms.min(before_provider);
+                } else if let Some(usage) = &span.usage {
+                    span.duration_ms = Some((usage.wall_ms as f64).min(before_provider));
+                } else if span.status == PhaseStatus::Running {
+                    return false; // An open admission wait is stale once the provider starts.
+                }
+            }
+        }
+        true
+    });
+}
+
+fn wall_span(id: &str, started_at: String, ms: f64) -> PhaseSpan {
+    PhaseSpan {
+        id: id.into(),
+        attempt_id: None,
+        status: PhaseStatus::Running,
+        duration_ms: Some(ms),
+        started_at,
+        homeboy_version: String::new(),
+        usage: None,
+        blocking_reason: None,
+        child_run_id: None,
+        attributes: BTreeMap::new(),
+    }
+}
+
+fn promotion_gates(promotion: Option<&Value>) -> impl Iterator<Item = &Value> {
+    promotion
+        .and_then(|report| report.get("deterministic_gates"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
 }
 
 fn attempt_timing(
     attempt: u32,
-    spans: &[homeboy_engine_primitives::phase_timing::PhaseSpan],
+    spans: &[PhaseSpan],
     promotion: Option<&Value>,
     state: Option<String>,
-    running_provider_ms: u64,
 ) -> CookAttemptTiming {
     use homeboy_core::performance_hotspots::{exclusive_wall_ms, span_class, USAGE_BUCKETS};
     // Elapsed time each bucket owned, with the `setup` bucket split by the
@@ -272,6 +390,9 @@ fn attempt_timing(
         // Keep the existing phase precedence, then prefer more specific
         // steps to enclosing spans within that phase.
         (
+            !is_provider_run(&span.id)
+                && !span.id.starts_with("provider.model")
+                && !span.id.starts_with("provider.tool."),
             span_class(&span.id),
             stage.is_none(),
             stage,
@@ -286,7 +407,7 @@ fn attempt_timing(
         let ms = ms.round();
         (ms > 0.0).then_some(ms as u64)
     };
-    for ((class, _, stage, _, id), ms) in owned {
+    for ((_, class, _, stage, _, id), ms) in owned {
         let bucket = USAGE_BUCKETS[class.bucket];
         if let Some(stage) = stage {
             *stages.entry(stage).or_default() += ms;
@@ -315,12 +436,8 @@ fn attempt_timing(
     }
     let stage_ms = |stage: SetupStage| stages.get(&stage).copied().and_then(positive);
     let bucket_ms = |name: &str| buckets.get(name).copied().and_then(positive);
-    let gates: Vec<&Value> = promotion
-        .and_then(|report| report.get("deterministic_gates"))
-        .and_then(Value::as_array)
-        .map(|gates| gates.iter().collect())
-        .unwrap_or_default();
-    // A reused verdict ran in an earlier attempt; this attempt spent nothing.
+    let gates: Vec<_> = promotion_gates(promotion).collect();
+    // A reused verdict's command did not run here; wall spans track the lookup.
     let executed_gate_ms = gates
         .iter()
         .filter_map(|gate| gate.get("verdict"))
@@ -340,9 +457,7 @@ fn attempt_timing(
         pre_dispatch_gates_ms: stage_ms(SetupStage::PreDispatchGates),
         materialize_ms: stage_ms(SetupStage::Materialize),
         setup_ms: bucket_ms("setup"),
-        agent_ms: positive(
-            buckets.get("agent").copied().unwrap_or_default() + running_provider_ms as f64,
-        ),
+        agent_ms: bucket_ms("agent"),
         gate_ms: executed_gate_ms.or_else(|| bucket_ms("verify")),
         slowest_gate_phase: slowest_gate_phase(&phases).cloned(),
         finalize_ms: bucket_ms("finalize"),
@@ -368,11 +483,10 @@ const COOK_PHASES: [&str; 7] = [
 ];
 
 fn cook_phase_totals(
-    mut spans: Vec<homeboy_engine_primitives::phase_timing::PhaseSpan>,
+    mut spans: Vec<PhaseSpan>,
     record: Option<&crate::agent_task_lifecycle::AgentTaskRunRecord>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> BTreeMap<String, u64> {
-    use homeboy_engine_primitives::phase_timing::{PhaseSpan, PhaseStatus};
     let live =
         record.and_then(|record| crate::agent_task_lifecycle::cook_live_phase_at(record, now));
     let live_wait = live
@@ -381,18 +495,7 @@ fn cook_phase_totals(
     if let Some((since, ms)) =
         live_wait.and_then(|wait| wait.waiting_since.zip(wait.queued_ms(now)))
     {
-        spans.push(PhaseSpan {
-            id: "gate.queue".into(),
-            attempt_id: None,
-            status: PhaseStatus::Running,
-            duration_ms: Some(ms as f64),
-            started_at: since.to_rfc3339(),
-            homeboy_version: String::new(),
-            usage: None,
-            blocking_reason: None,
-            child_run_id: None,
-            attributes: BTreeMap::new(),
-        });
+        spans.push(wall_span("gate.queue", since.to_rfc3339(), ms as f64));
     }
     // A running observation is superseded by its completed span at the same
     // start time. Never age stale running observations on terminal attempts.
@@ -419,26 +522,26 @@ fn cook_phase_totals(
         true
     });
     let mut totals = BTreeMap::new();
-    for ((_, phase), ms) in homeboy_core::performance_hotspots::exclusive_wall_ms(&spans, |span| {
-        let phase = cook_phase(&span.id);
-        // Nested queue and materialization spans take precedence over their gate.
-        (
-            phase.map_or(usize::MAX, |phase| [1, 0, 2, 3, 4, 5, 6][phase]),
-            phase,
-        )
-    }) {
+    for ((_, _, phase), ms) in
+        homeboy_core::performance_hotspots::exclusive_wall_ms(&spans, |span| {
+            let phase = cook_phase(&span.id);
+            // A measured provider run wins over enclosing observations. Outside it,
+            // nested queue and materialization win over gates, then admission.
+            (
+                !is_provider_run(&span.id),
+                phase.map_or(usize::MAX, |phase| [5, 0, 1, 2, 4, 3, 6][phase]),
+                phase,
+            )
+        })
+    {
         if let Some(phase) = phase {
-            totals.insert(COOK_PHASES[phase].to_owned(), ms.round() as u64);
+            *totals.entry(COOK_PHASES[phase].to_owned()).or_insert(0.0) += ms;
         }
     }
-    if let Some(ms) = record
-        .map(|record| running_provider_ms(record, now))
-        .filter(|ms| *ms > 0)
-    {
-        let agent = totals.entry("agent".into()).or_default();
-        *agent = (*agent).max(ms);
-    }
     totals
+        .into_iter()
+        .filter_map(|(phase, ms)| (ms.round() > 0.0).then_some((phase, ms.round() as u64)))
+        .collect()
 }
 
 fn cook_phase(id: &str) -> Option<usize> {
@@ -491,7 +594,8 @@ enum SetupStage {
 fn setup_stage(id: &str) -> Option<SetupStage> {
     let is = |name: &str| id == name || id.starts_with(&format!("{name}."));
     // Bare `admit` is a durable record commit, not an admission wait.
-    if id.starts_with("admit.")
+    if id == "provider.readiness_probe"
+        || id.starts_with("admit.")
         || id == "controller.queue.wait"
         || id == "schedule"
         || is("stage.lab.queue_admission")
@@ -596,6 +700,89 @@ mod tests {
                 wall_ms,
             }],
         )
+    }
+
+    #[test]
+    fn cook_attempt_timeline_attributes_only_this_attempts_work() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let store = AgentTaskLifecycleStore::from_environment().expect("store");
+            for (cook, spans, expected) in [
+                (
+                    "reused-base",
+                    &[
+                        ("admit.runner.wait", 0, 1_000),
+                        ("stage.repro_base_check", 1_000, 19_000),
+                        ("gate.bash-repro", 2_000, 997_456),
+                        ("provider.command", 20_000, 380_000),
+                    ][..],
+                    &[
+                        ("admission", 1_000),
+                        ("base gate", 19_000),
+                        ("agent", 380_000),
+                    ][..],
+                ),
+                (
+                    "scheduler-envelope",
+                    &[
+                        ("admit.runner.wait", 0, 2_000),
+                        ("schedule", 0, 75_000),
+                        ("provider.command", 2_000, 53_000),
+                        ("stage.lab.observe", 2_000, 73_000),
+                        ("gate.test", 55_000, 20_000),
+                    ][..],
+                    &[
+                        ("admission", 2_000),
+                        ("agent", 53_000),
+                        ("candidate gate", 20_000),
+                    ][..],
+                ),
+            ] {
+                record_attempt(&store, cook, 1, spans, json!([]));
+                if cook == "reused-base" {
+                    let baseline = serde_json::from_value(json!({
+                        "repro_base": {
+                            "schema": "homeboy/agent-task-cook-repro-base/v1",
+                            "base_sha": "base",
+                            "results": [{
+                                "command": "bash repro", "exit_code": 0,
+                                "status": "succeeded", "failed_on_base": false,
+                                "gate": {
+                                    "id": "gate-1", "command": ["bash", "repro"],
+                                    "status": "succeeded", "exit_code": 0,
+                                    "environment": {"phase_name": "gate.bash-repro"},
+                                    "verdict": {"key": "repro", "original_run": "original",
+                                        "reused": true, "elapsed_ms": 997_456, "saved_ms": 997_456}
+                                }
+                            }]
+                        }
+                    }))
+                    .expect("cached repro evidence");
+                    store
+                        .rewrite_record_for_test(&format!("{cook}-attempt-1"), |record| {
+                            record.set_cook_baseline_for_test(Some(baseline));
+                        })
+                        .expect("record reused baseline verdict");
+                }
+                let timing = &cook_attempt_timeline_in_store(&store, cook, chrono::Utc::now())
+                    .expect("timeline")[0];
+                let expected: BTreeMap<_, _> = expected
+                    .iter()
+                    .map(|&(phase, ms)| (phase.to_owned(), ms))
+                    .collect();
+                assert_eq!(timing.phase_totals_ms, expected, "{cook}");
+                assert_eq!(timing.agent_ms, expected.get("agent").copied(), "{cook}");
+                assert_eq!(
+                    timing.admission_ms,
+                    expected.get("admission").copied(),
+                    "{cook}"
+                );
+                assert_eq!(
+                    timing.gate_ms,
+                    expected.get("candidate gate").copied(),
+                    "{cook}"
+                );
+            }
+        });
     }
 
     #[test]
@@ -950,7 +1137,7 @@ mod tests {
             assert_eq!(timing.admission_ms, Some(MIN));
             assert_eq!(timing.materialize_ms, Some(15 * MIN));
             assert_eq!(timing.setup_ms, Some(4 * MIN));
-            assert_eq!(timing.agent_ms, Some(60 * MIN));
+            assert_eq!(timing.agent_ms, Some(55 * MIN));
             assert_eq!(timing.finalize_ms, Some(10 * MIN));
             let total: u64 = [
                 timing.admission_ms,
@@ -964,7 +1151,7 @@ mod tests {
             .into_iter()
             .flatten()
             .sum();
-            assert_eq!(total, 90 * MIN);
+            assert_eq!(total, 85 * MIN);
         });
     }
 }
