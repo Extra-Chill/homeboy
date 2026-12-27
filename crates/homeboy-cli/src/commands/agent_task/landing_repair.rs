@@ -1,10 +1,9 @@
 //! Routing a landing failure back to its Cook, and observing what the Cook
 //! did with it.
 //!
-//! A repair is spent once per distinct failure on one gated Cook candidate.
-//! Ship's own base updates change the PR head SHA but never the candidate, so
-//! they cannot spend a second repair on the same failure. A repair the Cook
-//! could not deliver to a provider becomes a blocker naming that attempt.
+//! A repair is spent once per distinct failure on a PR head and gated Cook
+//! candidate. A repair the Cook could not deliver to a provider becomes a
+//! blocker naming that attempt.
 use super::super::args::CookFeedbackArgs;
 use super::{gh, Child, ShipArgs};
 use homeboy::agents::agent_task_feedback::{feedback_delivery, FeedbackDelivery};
@@ -181,6 +180,9 @@ pub(super) fn repair(child: &mut Child, args: &ShipArgs, sha: &str, repair: Repa
             event["action"] == "repair"
                 && event["detail"]["failure"] == repair.key.as_str()
                 && event["detail"]["candidate"] == candidate.as_str()
+                && event["detail"]["sha"]
+                    .as_str()
+                    .is_none_or(|requested| requested == sha)
         })
         .map(|event| event["detail"].clone())
     {
@@ -194,7 +196,7 @@ pub(super) fn repair(child: &mut Child, args: &ShipArgs, sha: &str, repair: Repa
             .read_cook_index(&child.cook)?
             .latest_run_id;
     let digest = homeboy_engine_primitives::content_hash::sha256_hex(
-        json!([candidate, repair.key]).to_string().as_bytes(),
+        json!([candidate, repair.key, sha]).to_string().as_bytes(),
     );
     let idempotency_key = format!("landing-{}-{}", child.cook, &digest[..16]);
     child.record(
@@ -210,6 +212,37 @@ pub(super) fn repair(child: &mut Child, args: &ShipArgs, sha: &str, repair: Repa
         text: &repair.feedback,
     })
     .map_err(|error| Error::internal_unexpected(format!("Cook repair blocked: {}", error.message)))
+}
+
+pub(super) fn requested_head(child: &Child) -> Option<&str> {
+    child
+        .events
+        .iter()
+        .rfind(|event| event["action"] == "repair")?["detail"]["sha"]
+        .as_str()
+}
+
+/// A rebound Cook with no publication is either still running or settled
+/// with a reason. Its local candidate must never be treated as a PR head.
+pub(super) enum RetryPublication {
+    NotPending,
+    Awaiting,
+    Unpublished(String),
+}
+
+pub(super) fn retry_publication(child: &Child) -> Result<RetryPublication> {
+    if !child.events.iter().any(|event| {
+        event["action"] == "rebound" && event["detail"]["new_run"] == child.run.as_str()
+    }) {
+        return Ok(RetryPublication::NotPending);
+    }
+    let summary = homeboy::agents::agent_task_service::cook_summary_for_run(&child.run)
+        .ok_or_else(|| Error::internal_unexpected("repair retry record is unreadable"))?;
+    Ok(match (summary.pr_url, summary.why_no_pr) {
+        (Some(_), _) => RetryPublication::NotPending,
+        (None, Some(why)) => RetryPublication::Unpublished(why),
+        (None, None) => RetryPublication::Awaiting,
+    })
 }
 
 /// A repair retry ended without publishing to the PR, so its SHA exists on no
@@ -269,7 +302,7 @@ pub(super) fn retry_unpublished(
 
 /// Keep waiting while the queued repair can still reach a provider; block
 /// once the Cook has stopped without delivering it.
-fn observe(child: &mut Child, queued: &Value, sha: &str) -> Result<()> {
+pub(super) fn observe(child: &mut Child, queued: &Value, sha: &str) -> Result<()> {
     let key = queued["feedback_key"].as_str().unwrap_or_default();
     let queued_after_run = queued["queued_after_run"].as_str().unwrap_or_default();
     match feedback_delivery(&child.cook, key, queued_after_run)? {
@@ -629,7 +662,7 @@ esac
     }
 
     #[test]
-    fn landing_repair_carries_evidence_survives_base_updates_and_blocks_on_a_dead_continuation() {
+    fn landing_repair_carries_evidence_prevents_base_updates_and_blocks_on_a_dead_continuation() {
         use clap::{Args, FromArgMatches};
         crate::test_support::with_isolated_home(|home| {
             let root = home.path();
@@ -690,19 +723,15 @@ esac
             );
             assert!(text.contains("heap by 14.24 x the source bytes"), "{text}");
 
-            // (c) Ship's own base merge gives the PR a new head with the same
-            // failure; it does not spend a second repair.
+            // While the repair is queued, a moved base cannot cause a branch update.
             std::fs::write(root.join("behind"), "1\n").unwrap();
             advance(&mut child, &args, true, 1).unwrap();
-            assert_eq!(
-                std::fs::read_to_string(root.join("actions")).unwrap(),
-                "update\n"
-            );
-            advance(&mut child, &args, true, 1).unwrap();
+            assert_eq!(std::fs::read_to_string(root.join("actions")).unwrap(), "");
             assert_eq!(child.count("repair"), 1);
-            let waiting = child.events.last().unwrap();
-            assert_eq!(waiting["detail"]["reason"], "Cook repair already queued");
-            assert_eq!(waiting["detail"]["sha"], "merged");
+            assert_eq!(
+                child.state(),
+                ("repair_requested", Some("Cook repair already queued"))
+            );
 
             // (b) The continuation fails before dispatch and leaves the
             // feedback pending: ship blocks and names that attempt.

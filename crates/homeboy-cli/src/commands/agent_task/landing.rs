@@ -184,11 +184,30 @@ impl Child {
                         .is_some_and(|checks| checks.iter().any(|check| check == name))
             })
     }
-    /// Whether the bound run is a repair retry this child rebound onto.
-    fn bound_to_retry(&self) -> bool {
-        self.events
-            .iter()
-            .any(|e| e["action"] == "rebound" && e["detail"]["new_run"] == self.run.as_str())
+    /// The last published run before the current chain of unpublished retries.
+    fn prior_publication(&self) -> Result<String> {
+        let mut run = self.run.as_str();
+        for event in self.events.iter().rev() {
+            if event["action"] != "rebound" || event["detail"]["new_run"] != run {
+                continue;
+            }
+            let Some(previous) = event["detail"]["old_run"].as_str() else {
+                break;
+            };
+            let record = homeboy::agents::agent_task_lifecycle::exact_record(previous)?;
+            let summary = homeboy::agents::agent_task_service::cook_summary_for_run(previous);
+            if summary.is_some_and(|summary| summary.pr_url.is_some())
+                || !self.events.iter().any(|entry| {
+                    entry["action"] == "rebound" && entry["detail"]["new_run"] == previous
+                })
+            {
+                return publication_sha(record.cook_delivery());
+            }
+            run = previous;
+        }
+        Err(Error::internal_unexpected(
+            "repair retry has no prior Cook publication",
+        ))
     }
     /// Append a durable event. A wait identical to the last event is the same
     /// wait seen by another poll, so it is not recorded again.
@@ -305,18 +324,17 @@ fn land_with(args: ShipArgs, mut wait: impl FnMut(Duration)) -> CmdResult<Value>
         {
             return Err(invalid_child("child has no unique Cook candidate"));
         }
-        let record = homeboy::agents::agent_task_lifecycle::exact_record(&selection.run_id)?;
-        let events: Vec<Value> = record
-            .landing_events()
-            .iter()
-            .map(|e| &e.event)
-            .filter(|e| e["pr"] == url)
-            .cloned()
-            .collect();
+        let events = landing_history(&selection.run_id, url)?;
         let observed = events
             .last()
             .map(observed_state)
             .unwrap_or_else(|| ("waiting", "not observed during this invocation".to_string()));
+        let bound_at = events
+            .iter()
+            .rposition(|event| {
+                event["action"] == "rebound" && event["detail"]["new_run"] == selection.run_id
+            })
+            .map_or(0, |index| index + 1);
         children.push(Child {
             observed,
             timed_out: false,
@@ -325,7 +343,7 @@ fn land_with(args: ShipArgs, mut wait: impl FnMut(Duration)) -> CmdResult<Value>
             url: url.into(),
             repo,
             run: selection.run_id,
-            bound_at: events.len(),
+            bound_at,
             events,
             reason: None,
             merged: false,
@@ -358,9 +376,17 @@ fn land_with(args: ShipArgs, mut wait: impl FnMut(Duration)) -> CmdResult<Value>
                 }
             }
             let (state, reason) = child.state();
-            let waiting = (state == "waiting").then(|| reason.unwrap_or_default().to_string());
+            let waiting = match state {
+                "waiting" => Some(("waiting", reason.unwrap_or_default().to_string())),
+                // Announce a repair once, not again when its Cook starts running.
+                "repair_requested" => Some(("repair_requested", child.count("repair").to_string())),
+                _ => None,
+            };
             if waiting != announced[index] {
-                if let Some(reason) = &waiting {
+                if waiting.is_some() {
+                    let reason = reason
+                        .and_then(|reason| reason.lines().next())
+                        .unwrap_or_default();
                     eprintln!("ship: {} waiting: {reason}", child.url);
                 }
                 announced[index] = waiting;
@@ -409,6 +435,35 @@ fn land_with(args: ShipArgs, mut wait: impl FnMut(Duration)) -> CmdResult<Value>
         .collect::<Vec<_>>();
     let merged = children.iter().all(|c| c.merged);
     Ok((batch_result(&children, flakes), if merged { 0 } else { 1 }))
+}
+
+/// Rebinding writes the new events to the retry's record. Follow that chain
+/// when resuming so the original request (and its head) is still in scope.
+fn landing_history(run: &str, url: &str) -> Result<Vec<Value>> {
+    let mut runs = BTreeSet::new();
+    let mut history = Vec::new();
+    let mut run = run.to_string();
+    while runs.insert(run.clone()) {
+        let record = homeboy::agents::agent_task_lifecycle::exact_record(&run)?;
+        let events = record
+            .landing_events()
+            .iter()
+            .map(|entry| &entry.event)
+            .filter(|event| event["pr"] == url);
+        let previous = events
+            .clone()
+            .rfind(|event| {
+                event["action"] == "rebound" && event["detail"]["new_run"] == run.as_str()
+            })
+            .and_then(|event| event["detail"]["old_run"].as_str());
+        history.extend(events.rev().cloned());
+        match previous {
+            Some(previous) => run = previous.into(),
+            None => break,
+        }
+    }
+    history.reverse();
+    Ok(history)
 }
 
 fn parse_children(inputs: &[String]) -> Result<Vec<(Option<&str>, &str, String)>> {
@@ -510,23 +565,31 @@ fn step(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usize)
         child.rebind(selected.run_id)?;
     }
     let record = homeboy::agents::agent_task_lifecycle::exact_record(&child.run)?;
-    // A repair retry's own SHA exists only in its workspace until it
-    // publishes; never ask GitHub about it.
-    if child.bound_to_retry() {
-        let summary = homeboy::agents::agent_task_service::cook_summary_for_run(&child.run)
-            .ok_or_else(|| Error::internal_unexpected("repair retry record is unreadable"))?;
-        if summary.pr_url.is_none() {
-            return match summary.why_no_pr {
-                None => child.record(
-                    "waiting",
-                    json!({"reason": AWAITING_COOK_PUBLICATION, "sha": sha}),
-                ),
-                Some(why) => repair::retry_unpublished(child, args, sha, max_updates, &why),
-            };
-        }
+    if let Some(queued) = record
+        .landing_events()
+        .iter()
+        .rev()
+        .map(|entry| &entry.event)
+        .find(|event| event["pr"] == child.url && event["action"] == "repair")
+    {
+        return repair::observe(child, &queued["detail"], sha);
     }
+    let unpublished = match repair::retry_publication(child)? {
+        repair::RetryPublication::Awaiting => {
+            return child.record(
+                "waiting",
+                json!({"reason": AWAITING_COOK_PUBLICATION, "sha": sha}),
+            );
+        }
+        repair::RetryPublication::Unpublished(why) => Some(why),
+        repair::RetryPublication::NotPending => None,
+    };
+    let retry_same_head = unpublished
+        .as_deref()
+        .filter(|_| repair::requested_head(child).is_none_or(|requested| requested == sha));
+    // A repair retry's own SHA exists only in its workspace until it publishes.
     let pushed = pushed_publication_sha(record.cook_delivery());
-    if pushed != Some(sha) {
+    if unpublished.is_none() && pushed != Some(sha) {
         let state = CookRunState::of(&record);
         // Provider execution can finish before its live controller publishes.
         if state.is_provisional() || (state.phase == CookRunPhase::Succeeded && state.live_owner) {
@@ -536,14 +599,11 @@ fn step(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usize)
             );
         }
     }
-    let publication = pushed
-        .map(str::to_string)
-        .or_else(|| gated_candidate_sha(record.cook_delivery()))
-        .ok_or_else(|| {
-            Error::internal_unexpected(
-                "Cook has no verified pushed publication SHA or gated candidate",
-            )
-        })?;
+    let publication = if unpublished.is_some() {
+        child.prior_publication()?
+    } else {
+        publication_sha(record.cook_delivery())?
+    };
     if pr["mergeStateStatus"] == "UNKNOWN" {
         return child.record(
             "waiting",
@@ -560,6 +620,9 @@ fn step(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usize)
         &args.allowed_operator_commits,
     )?;
     if pr["mergeStateStatus"] == "DIRTY" {
+        if let Some(why) = retry_same_head {
+            return repair::retry_unpublished(child, args, sha, max_updates, why);
+        }
         return repair(child, args, sha, Repair::conflicts("Landing found merge conflicts. Rebase onto the PR base, repair conflicts, rerun gates and update this same PR."));
     }
     let mut checks = pr["statusCheckRollup"]
@@ -578,6 +641,11 @@ fn step(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usize)
     };
     if listed_checks_decide {
         checks.extend(unfinished_runs(&child.repo, sha)?);
+    }
+    if let Some(why) = retry_same_head {
+        if !checks_green(&checks, &args.required_checks) {
+            return repair::retry_unpublished(child, args, sha, max_updates, why);
+        }
     }
     // The base may hold the fix for a failed check, so a behind head gets one
     // update per failing check. A check that fails again after it is repaired
@@ -847,6 +915,17 @@ fn gated_candidate_sha(delivery: &CookDeliveryRecord) -> Option<String> {
         .delivery()?
         .gated_candidate_sha()
         .map(str::to_string)
+}
+
+fn publication_sha(delivery: &CookDeliveryRecord) -> Result<String> {
+    pushed_publication_sha(delivery)
+        .map(str::to_string)
+        .or_else(|| gated_candidate_sha(delivery))
+        .ok_or_else(|| {
+            Error::internal_unexpected(
+                "Cook has no verified pushed publication SHA or gated candidate",
+            )
+        })
 }
 
 fn parents(commit: &Value) -> Vec<&str> {

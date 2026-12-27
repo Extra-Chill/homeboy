@@ -592,22 +592,32 @@ fn ship_waits_out_a_github_outage_and_still_blocks_on_a_closed_pr() {
 /// repair again, past it the child blocks naming the retry's `why_no_pr`.
 #[cfg(unix)]
 #[test]
-fn unpublished_repair_retry_spends_the_update_budget_and_never_polls_its_sha() {
+fn unpublished_repair_retry_follows_the_live_head_and_never_polls_its_workspace_sha() {
     use super::{advance, tests::gated_cook, Child, ShipArgs};
     use clap::{Args, FromArgMatches};
     use homeboy::core::test_support::EnvVarGuard;
     use homeboy_lifecycle_contract::RunExecutionState;
 
-    // Every forge call is logged; only the published head `pub` is known.
+    // Every forge call is logged. The live head is either the publication or a base merge of it.
     const FORGE: &str = r#"#!/bin/sh
 set -eu
 cd "${SHIP_FORGE_DIR:?}"
 echo "$*" >> calls
 case "$1 $2" in
-  'pr view') printf '{"state":"OPEN","isDraft":false,"headRefName":"cook","headRefOid":"pub","baseRefName":"main","mergeStateStatus":"UNSTABLE","statusCheckRollup":[{"name":"php","detailsUrl":"https://github.com/o/r/actions/runs/55/job/77","status":"COMPLETED","conclusion":"FAILURE"}]}' ;;
+  'pr view')
+    if [ -f merged ]; then printf '{"state":"MERGED"}'; exit 0; fi
+    head=pub status=COMPLETED conclusion=FAILURE
+    if [ -f moved ]; then head=base-merge status=IN_PROGRESS conclusion=; fi
+    if [ -f green ]; then status=COMPLETED conclusion=SUCCESS; fi
+    printf '{"state":"OPEN","isDraft":false,"headRefName":"cook","headRefOid":"%s","baseRefName":"main","mergeStateStatus":"CLEAN","statusCheckRollup":[{"name":"php","detailsUrl":"https://github.com/o/r/actions/runs/55/job/77","status":"%s","conclusion":"%s"}]}' "$head" "$status" "$conclusion" ;;
+  'pr merge') [ "$5" = --match-head-commit ] && [ "$6" = "$(if [ -f moved ]; then echo base-merge; else echo pub; fi)" ] && touch merged ;;
+  'api -X') [ "$3" = DELETE ] ;;
   'pr diff') echo src/lib.php ;;
   'run view') printf 'php\ttest\tfailed\n' ;;
-  'api repos/o/r/compare/main...pub?per_page=1') printf '{"base_commit":{"sha":"base"},"behind_by":0}' ;;
+  'api repos/o/r/compare/main...pub?per_page=1'|'api repos/o/r/compare/main...base-merge?per_page=1') printf '{"base_commit":{"sha":"base"},"behind_by":0}' ;;
+  'api repos/o/r/commits/pub') printf '{"commit":{"tree":{"sha":"pub-tree"}},"parents":[{"sha":"p0"}]}' ;;
+  'api repos/o/r/commits/base-merge') printf '{"commit":{"tree":{"sha":"merged-tree"}},"parents":[{"sha":"pub"},{"sha":"base"}]}' ;;
+  'api repos/o/r/compare/base...base') printf '{"status":"identical"}' ;;
   'api repos/o/r/actions/runs?head_sha='*) printf '{"total_count":0,"workflow_runs":[]}' ;;
   'api repos/o/r/commits/main/check-runs?per_page=100') printf '{"total_count":0,"check_runs":[]}' ;;
   'api repos/o/r/commits/pub/check-runs?per_page=100') printf '{"total_count":1,"check_runs":[{"id":77,"name":"php","details_url":"https://github.com/o/r/actions/runs/55/job/77"}]}' ;;
@@ -615,35 +625,36 @@ case "$1 $2" in
 esac
 "#;
 
-    crate::test_support::with_isolated_home(|home| {
-        let root = home.path();
-        homeboy_test_support::write_executable(root.join("gh"), FORGE, 0o755).unwrap();
-        let _forge = EnvVarGuard::set("SHIP_FORGE_DIR", root.display().to_string());
-        let _path = EnvVarGuard::set("PATH", format!("{}:/usr/bin:/bin", root.display()));
-        let store = lifecycle::AgentTaskLifecycleStore::from_environment().unwrap();
-        let url = pr(1);
-        let plan = test_plan();
-        lifecycle::submit_plan(&plan, Some("run-1")).unwrap();
-        lifecycle::record_cook_attempt_in_store(&store, "cook", 1, "run-1").unwrap();
-        lifecycle::rewrite_record_for_test("run-1", |record| {
-            let mut delivery = gated_cook(json!({"publication_sha": "pub"}));
-            delivery["delivery"]["publication"] = json!({
-                "status": "published", "published": true, "draft": false, "pr_url": url,
-            });
-            record.set_cook_delivery_for_test(delivery);
-        })
-        .unwrap();
-        // A gateless retry that finished in its workspace and never published.
-        let retry = |attempt: u32, run: &str, previous: &str| {
-            lifecycle::submit_plan(&plan, Some(run)).unwrap();
-            lifecycle::record_cook_attempt_in_store(&store, "cook", attempt, run).unwrap();
-            lifecycle::rewrite_record_for_test(previous, |record| {
-                record
-                    .cook_workspace_binding_for_test()
-                    .superseded_by_run_id = Some(run.into());
+    for moved in [true, false] {
+        crate::test_support::with_isolated_home(|home| {
+            let root = home.path();
+            homeboy_test_support::write_executable(root.join("gh"), FORGE, 0o755).unwrap();
+            let _forge = EnvVarGuard::set("SHIP_FORGE_DIR", root.display().to_string());
+            let _path = EnvVarGuard::set("PATH", format!("{}:/usr/bin:/bin", root.display()));
+            let store = lifecycle::AgentTaskLifecycleStore::from_environment().unwrap();
+            let url = pr(1);
+            let plan = test_plan();
+            lifecycle::submit_plan(&plan, Some("run-1")).unwrap();
+            lifecycle::record_cook_attempt_in_store(&store, "cook", 1, "run-1").unwrap();
+            lifecycle::rewrite_record_for_test("run-1", |record| {
+                let mut delivery = gated_cook(json!({"publication_sha": "pub"}));
+                delivery["delivery"]["publication"] = json!({
+                    "status": "published", "published": true, "draft": false, "pr_url": url,
+                });
+                record.set_cook_delivery_for_test(delivery);
             })
             .unwrap();
-            lifecycle::rewrite_record_for_test(run, |record| {
+            // A gateless retry that finished in its workspace and never published.
+            let retry = |attempt: u32, run: &str, previous: &str| {
+                lifecycle::submit_plan(&plan, Some(run)).unwrap();
+                lifecycle::record_cook_attempt_in_store(&store, "cook", attempt, run).unwrap();
+                lifecycle::rewrite_record_for_test(previous, |record| {
+                    record
+                        .cook_workspace_binding_for_test()
+                        .superseded_by_run_id = Some(run.into());
+                })
+                .unwrap();
+                lifecycle::rewrite_record_for_test(run, |record| {
                 record.set_state_for_test(RunExecutionState::Succeeded);
                 let local = format!("local-{run}");
                 record.set_cook_delivery_for_test(json!({
@@ -655,72 +666,91 @@ esac
                 }));
             })
             .unwrap();
-        };
-        let args = ShipArgs::from_arg_matches(
-            &ShipArgs::augment_args(clap::Command::new("ship"))
-                .try_get_matches_from(["ship", "--child", &url, "--max-updates", "1"])
-                .unwrap(),
-        )
-        .unwrap();
-        let max_updates = args.max_updates.unwrap();
-        let mut child = Child {
-            cook: "cook".into(),
-            ship_intent: None,
-            url: url.clone(),
-            repo: "o/r".into(),
-            run: "run-1".into(),
-            events: Vec::new(),
-            bound_at: 0,
-            reason: None,
-            merged: false,
-            observed: ("waiting", String::new()),
-            timed_out: false,
-            queue_feedback: |_| Ok(()),
-        };
-
-        advance(&mut child, &args, true, max_updates).unwrap();
-        assert_eq!(child.count("repair"), 1);
-
-        // Within budget: the failed retry spends the update and the repair is
-        // requested again from the retry's candidate.
-        retry(2, "run-2", "run-1");
-        advance(&mut child, &args, true, max_updates).unwrap();
-        assert_eq!(child.run, "run-2");
-        assert_eq!(child.count("retry_failed"), 1);
-        assert_eq!(child.count("repair"), 2);
-        let failed = child
-            .events
-            .iter()
-            .find(|event| event["action"] == "retry_failed")
+            };
+            let args = ShipArgs::from_arg_matches(
+                &ShipArgs::augment_args(clap::Command::new("ship"))
+                    .try_get_matches_from(["ship", "--child", &url, "--max-updates", "1"])
+                    .unwrap(),
+            )
             .unwrap();
-        assert_eq!(failed["detail"]["run"], "run-2");
-        let why = failed["detail"]["why_no_pr"].as_str().unwrap();
-        assert!(why.contains("no publication recorded"), "{why}");
-        assert_eq!(
-            child.events.last().unwrap()["detail"]["candidate"],
-            "local-run-2"
-        );
+            let max_updates = args.max_updates.unwrap();
+            let mut child = Child {
+                cook: "cook".into(),
+                ship_intent: None,
+                url: url.clone(),
+                repo: "o/r".into(),
+                run: "run-1".into(),
+                events: Vec::new(),
+                bound_at: 0,
+                reason: None,
+                merged: false,
+                observed: ("waiting", String::new()),
+                timed_out: false,
+                queue_feedback: |_| Ok(()),
+            };
 
-        // Past the budget: the next unpublished retry blocks, typed.
-        retry(3, "run-3", "run-2");
-        let blocker = advance(&mut child, &args, true, max_updates)
-            .unwrap_err()
-            .message;
-        assert!(
-            blocker.starts_with("retry_failed: repair retry run-3 ended without publishing"),
-            "{blocker}"
-        );
-        assert!(blocker.contains("no publication recorded"), "{blocker}");
-        assert!(
-            blocker.contains("update budget (1) is exhausted"),
-            "{blocker}"
-        );
-        assert_eq!(child.count("retry_failed"), 2);
-        assert_eq!(child.count("repair"), 2);
+            advance(&mut child, &args, true, max_updates).unwrap();
+            assert_eq!(child.count("repair"), 1);
 
-        let calls = std::fs::read_to_string(root.join("calls")).unwrap();
-        assert!(!calls.contains("local-"), "{calls}");
-    });
+            if moved {
+                // The head moves before the repair fails to publish. Its own CI is still running.
+                std::fs::write(root.join("moved"), "").unwrap();
+                retry(2, "run-2", "run-1");
+                advance(&mut child, &args, true, max_updates).unwrap();
+                assert_eq!(child.count("repair"), 1);
+                assert_eq!(child.updates_spent(), 0);
+                assert_eq!(child.state(), ("waiting", Some("checks pending: php")));
+                std::fs::write(root.join("green"), "").unwrap();
+                advance(&mut child, &args, true, max_updates).unwrap();
+                advance(&mut child, &args, true, max_updates).unwrap();
+                assert_eq!(child.state(), ("merged", None));
+                assert_eq!(child.count("repair"), 1);
+                let calls = std::fs::read_to_string(root.join("calls")).unwrap();
+                assert!(!calls.contains("local-"), "{calls}");
+                return;
+            }
+
+            // For an unchanged head, the failed retry spends the update and the
+            // repair is requested again from the retry's candidate.
+            retry(2, "run-2", "run-1");
+            advance(&mut child, &args, true, max_updates).unwrap();
+            assert_eq!(child.run, "run-2");
+            assert_eq!(child.count("retry_failed"), 1);
+            assert_eq!(child.count("repair"), 2);
+            let failed = child
+                .events
+                .iter()
+                .find(|event| event["action"] == "retry_failed")
+                .unwrap();
+            assert_eq!(failed["detail"]["run"], "run-2");
+            let why = failed["detail"]["why_no_pr"].as_str().unwrap();
+            assert!(why.contains("no publication recorded"), "{why}");
+            assert_eq!(
+                child.events.last().unwrap()["detail"]["candidate"],
+                "local-run-2"
+            );
+
+            // Past the budget: the next unpublished retry blocks, typed.
+            retry(3, "run-3", "run-2");
+            let blocker = advance(&mut child, &args, true, max_updates)
+                .unwrap_err()
+                .message;
+            assert!(
+                blocker.starts_with("retry_failed: repair retry run-3 ended without publishing"),
+                "{blocker}"
+            );
+            assert!(blocker.contains("no publication recorded"), "{blocker}");
+            assert!(
+                blocker.contains("update budget (1) is exhausted"),
+                "{blocker}"
+            );
+            assert_eq!(child.count("retry_failed"), 2);
+            assert_eq!(child.count("repair"), 2);
+
+            let calls = std::fs::read_to_string(root.join("calls")).unwrap();
+            assert!(!calls.contains("local-"), "{calls}");
+        });
+    }
 }
 
 /// Each check is judged by its latest run, whatever the rollup still lists: a
