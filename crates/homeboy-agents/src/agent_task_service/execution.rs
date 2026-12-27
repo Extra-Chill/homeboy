@@ -3807,6 +3807,14 @@ mod tests {
             recipe_store.persist_recipe(&recipe).unwrap();
             prepare_reserved_cook_retry(&store, &reserved.run_id, &preparation).unwrap();
             assert!(prepare_reserved_cook_retry(&store, &reserved.run_id, &conflicting).is_err());
+            // Intact lineage alone cannot authorize another Cook's preparation.
+            let mut foreign = preparation.clone();
+            foreign.cook_id = "foreign-cook".into();
+            let error =
+                prepare_reserved_cook_retry(&store, &reserved.run_id, &foreign).unwrap_err();
+            assert!(error
+                .message
+                .contains("retry preparation does not match its reservation"));
             // A record written before retry lineage was typed is refused.
             let mut untyped = store.read_record(&reserved.run_id).unwrap();
             untyped.set_retry_lineage_for_test(None);

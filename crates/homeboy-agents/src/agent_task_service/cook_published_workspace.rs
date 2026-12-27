@@ -305,7 +305,7 @@ impl PublishedWorkspace<'_> {
         // Do not overwrite local work. The native provider can adopt a branch
         // that still exists locally; advance it only when the PR contains it.
         let root = worktree_provider::require_linked_worktree_mutation_path(&root, &intent.handle)?;
-        crate::agent_task_promotion::destination::check_run(&root, Some(&self.recipe.cook_id))?;
+        crate::agent_task_promotion::destination::check_cook_owner(&root, &self.recipe.cook_id)?;
         homeboy_core::worktree::enforce_write_ownership(&root, Some(owner), false)?;
         let current = git::run_git_trimmed(&root, &["rev-parse", "HEAD"])?;
         super::cook_attempt_workspace::assert_attempt_workspace_at_base(&root, &current)?;

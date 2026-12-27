@@ -83,44 +83,36 @@ pub(crate) fn live_owner(
     let Some(owner) = read_owner(repo)? else {
         return Ok(None);
     };
-    Ok((!acts_for(&owner.cook, cook)
+    Ok((owner.cook != cook
         && crate::agent_task_service::cook_live_run_in_store(store, &owner.cook).is_some())
     .then_some(owner.cook))
 }
 
-/// Unmanaged Git checkouts remain caller-owned. A recorded destination admits
-/// its owner, a retry of the owner's lineage, and a Cook succeeding a terminal
-/// owner (which first preserves the owner's staged candidate).
+/// Unmanaged Git checkouts remain caller-owned. A Cook may succeed a terminal
+/// owner after preserving that owner's staged candidate.
 pub(crate) fn check(repo: &Path, cook: Option<&str>) -> Result<()> {
-    admit(repo, cook, true)
+    admit(repo, cook, Claim::Cook { succeed: true })
 }
 
-/// A run claims through its Cook: an attempt by its id prefix, a retry by its
-/// `retry_of` lineage. A run never takes over another Cook's destination.
+/// Check an explicit Cook identity without allowing takeover.
+pub(crate) fn check_cook_owner(repo: &Path, cook: &str) -> Result<()> {
+    admit(repo, Some(cook), Claim::Cook { succeed: false })
+}
+
+/// A run claims through the Cook ID on its durable record. Unreadable records
+/// admit nothing, and a run never takes over another Cook's destination.
 pub(crate) fn check_run(repo: &Path, run: Option<&str>) -> Result<()> {
-    admit(repo, run, false)
+    admit(repo, run, Claim::Run)
 }
 
-/// Attempt ids are `<cook>-attempt-<n>-<suffix>` (`cook_attempt_run_id`), so
-/// an attempt maps to its Cook without reading lifecycle state.
-fn acts_for(owner: &str, run: &str) -> bool {
-    run == owner
-        || run
-            .strip_prefix(owner)
-            .is_some_and(|rest| rest.starts_with("-attempt-"))
+enum Claim {
+    Cook { succeed: bool },
+    Run,
 }
 
-/// What the durable lifecycle says about `claimant` against `owner`. An
-/// unreadable record proves nothing, so it admits nothing.
-fn lifecycle_admits(owner: &str, claimant: &str, succeed: bool) -> Option<bool> {
+fn recorded_cook(run: &str) -> Option<String> {
     let store = crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment().ok()?;
-    if let Ok(record) = store.read_record(claimant) {
-        let root = crate::agent_task_lifecycle::retry_root_run_id_in_store(&store, &record).ok()?;
-        if acts_for(owner, &root) {
-            return Some(false);
-        }
-    }
-    (succeed && cook_can_be_succeeded(owner)).then_some(true)
+    store.read_record(run).ok()?.cook_id().map(str::to_owned)
 }
 
 /// A new Cook may take over `owner`'s destination and publication once the
@@ -138,7 +130,7 @@ pub fn cook_can_be_succeeded(owner: &str) -> bool {
     succeedable().unwrap_or(false)
 }
 
-fn admit(repo: &Path, claimant: Option<&str>, succeed: bool) -> Result<()> {
+fn admit(repo: &Path, claimant: Option<&str>, claim: Claim) -> Result<()> {
     let path = marker(repo)?;
     let Some(owner) = read_owner(repo)? else {
         return Ok(());
@@ -146,8 +138,12 @@ fn admit(repo: &Path, claimant: Option<&str>, succeed: bool) -> Result<()> {
     let branch = run_git_trimmed(repo, &["symbolic-ref", "--short", "HEAD"])?;
     let admitted = match claimant {
         _ if branch != owner.branch => None,
-        Some(run) if acts_for(&owner.cook, run) => Some(false),
-        Some(run) => lifecycle_admits(&owner.cook, run, succeed),
+        Some(id) => match claim {
+            Claim::Cook { .. } if id == owner.cook => Some(false),
+            Claim::Cook { succeed: true } if cook_can_be_succeeded(&owner.cook) => Some(true),
+            Claim::Run if recorded_cook(id).as_deref() == Some(owner.cook.as_str()) => Some(false),
+            _ => None,
+        },
         None => None,
     };
     match (admitted, claimant) {
