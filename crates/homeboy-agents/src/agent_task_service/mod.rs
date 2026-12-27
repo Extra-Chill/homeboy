@@ -87,6 +87,7 @@ pub use cook_feedback::{
     COOK_FEEDBACK_RESULT_SCHEMA,
 };
 pub use cook_feedback_work::register_cook_feedback_work;
+pub(crate) use cook_feedback_work::target_repair_queued;
 
 mod cook_ship;
 pub use cook_ship::{cook_ship_intent, cook_ship_status, COOK_SHIP_INTENT_KIND};

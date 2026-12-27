@@ -27,7 +27,14 @@ pub(super) fn enqueue(
     feedback: &CookFeedback,
     gates: Option<Value>,
 ) -> Result<String> {
-    let id = format!(
+    let id = feedback_intent_id(feedback, gates.as_ref());
+    let mut payload = gates.unwrap_or_else(|| json!({}));
+    payload["feedback_key"] = json!(feedback.idempotency_key);
+    queue_work(lifecycle, &feedback.cook_id, id, payload)
+}
+
+fn feedback_intent_id(feedback: &CookFeedback, gates: Option<&Value>) -> String {
+    format!(
         "{KIND}-{}",
         digest(
             &json!([
@@ -38,10 +45,37 @@ pub(super) fn enqueue(
             ])
             .to_string()
         )
-    );
-    let mut payload = gates.unwrap_or_else(|| json!({}));
-    payload["feedback_key"] = json!(feedback.idempotency_key);
-    queue_work(lifecycle, &feedback.cook_id, id, payload)
+    )
+}
+
+/// Observe an enqueued repair, not just a finding written before enqueue.
+pub(crate) fn target_repair_queued(
+    lifecycle: &AgentTaskLifecycleStore,
+    record: &crate::agent_task_lifecycle::AgentTaskRunRecord,
+) -> Result<bool> {
+    let Some(key) = super::cook_recovery::recorded_delivery_blocker(record)
+        .as_ref()
+        .and_then(super::cook_feedback::delivery_repair_key)
+    else {
+        return Ok(false);
+    };
+    let Some(cook_id) = record.cook_id() else {
+        return Ok(false);
+    };
+    let index = lifecycle.read_cook_index(cook_id)?;
+    if index.cancellation_fence.is_some() || index.latest_run_id != record.run_id {
+        return Ok(false);
+    }
+    let feedback = CookFeedbackStore::new(lifecycle.data_root()).list(cook_id)?;
+    let Some(finding) = feedback.iter().find(|item| {
+        item.idempotency_key.starts_with(&key) && item.state == FeedbackState::Pending
+    }) else {
+        return Ok(false);
+    };
+    Ok(lifecycle
+        .open_observation_readonly()?
+        .work_intent_by_id(&feedback_intent_id(finding, None))?
+        .is_some())
 }
 
 pub(super) fn queue_work(
@@ -215,6 +249,7 @@ pub(super) fn advance_feedback(mut checkpoint: Value) -> Result<WorkJobStep> {
         }
         result => result,
     };
+    drop(driver);
     if let Err(error) = &result {
         record_failure(&lifecycle, &checkpoint, &error.message)?;
     }
@@ -241,7 +276,14 @@ fn record_failure(
     lifecycle
         .open_observation_initialized()?
         .record_work_intent_error(intent_id, reason)?;
-    ledger_result
+    ledger_result?;
+    if checkpoint["feedback_key"]
+        .as_str()
+        .is_some_and(|key| key.starts_with("delivery-repair-"))
+    {
+        super::finish_cook_terminal(lifecycle, cook_id)?;
+    }
+    Ok(())
 }
 
 fn wait_for_attempt(checkpoint: Value) -> WorkJobStep {
@@ -373,7 +415,7 @@ fn drive_feedback(
     }
 }
 
-pub(super) fn admit_continuation(cook_id: &str) -> Result<Value> {
+fn admit_continuation(cook_id: &str) -> Result<Value> {
     let recipes = CookRecipeStore::from_current_data_root()?;
     let lifecycle = recipes.lifecycle_store();
     let recipe = recipes.load_recipe(cook_id)?;

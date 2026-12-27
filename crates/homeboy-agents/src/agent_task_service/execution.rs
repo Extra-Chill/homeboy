@@ -2272,16 +2272,7 @@ fn retryable_cook_attempt(
                 None,
             )
         })?;
-    if next_attempt
-        > super::cook_recovery::cook_attempt_limit(lifecycle_store, &recipe, next_attempt)?
-    {
-        return Err(Error::validation_invalid_argument(
-            "cook_recipe.retry_budget.max_attempts",
-            "manual retry would exceed the durable Cook attempt budget",
-            Some(cook_id.to_string()),
-            None,
-        ));
-    }
+    super::cook_recovery::require_cook_attempt_budget(lifecycle_store, &recipe, next_attempt)?;
     let mut plan = source_recipe_attempt.plan.clone();
     if operator_revision {
         bind_operator_revision(lifecycle_store, &recipe, source, &mut plan)?;

@@ -30,7 +30,11 @@ pub struct CookFeedbackSubmission {
 /// Record the finding and publish its work intent without planning recovery,
 /// probing a runner, or waiting for the daemon to start or accept the job.
 pub fn submit_cook_feedback(submission: CookFeedbackSubmission) -> Result<Value> {
-    record_feedback(submission, true, None)
+    record_feedback(
+        &super::CookRecipeStore::from_current_data_root()?,
+        submission,
+        None,
+    )
 }
 
 /// Snapshot and validate a replacement before handing it to the feedback worker.
@@ -75,7 +79,7 @@ pub fn submit_cook_gate_feedback(
         .unwrap_or_else(|| "cook-feedback --verify".into());
     let mut payload = json!({"gates": gates, "reason": reason});
     if let Some(submission) = submission {
-        return record_feedback(submission, true, Some(payload));
+        return record_feedback(&recipes, submission, Some(payload));
     }
     let id = format!("cook-gate-policy-{}", uuid::Uuid::new_v4());
     let id = super::cook_feedback_work::queue_work(&lifecycle, cook_id, id, payload.take())?;
@@ -145,13 +149,12 @@ fn feedback_recipe(
 }
 
 fn record_feedback(
+    recipes: &super::CookRecipeStore,
     submission: CookFeedbackSubmission,
-    queue: bool,
     gates: Option<Value>,
 ) -> Result<Value> {
-    let recipes = super::CookRecipeStore::from_current_data_root()?;
     let lifecycle = recipes.lifecycle_store();
-    let recipe = feedback_recipe(&recipes, &submission.cook_id)?;
+    let recipe = feedback_recipe(recipes, &submission.cook_id)?;
     let cook_id = &recipe.cook_id;
     let index = lifecycle.read_cook_index(cook_id)?;
     let store = CookFeedbackStore::new(lifecycle.data_root());
@@ -194,10 +197,9 @@ fn record_feedback(
         }
         // A live attempt may consume the finding itself or publish a new
         // head with a fresh rework budget. Its current budget is not final.
-        if !queue
-            || lifecycle
-                .read_run_state(&index.latest_run_id)?
-                .is_terminal()
+        if lifecycle
+            .read_run_state(&index.latest_run_id)?
+            .is_terminal()
         {
             super::cook_recovery::published_feedback_decision(&lifecycle, &recipe, false)?;
         }
@@ -210,38 +212,24 @@ fn record_feedback(
         &text,
         &key,
     )?;
-    if created && queue {
+    if created {
         // Operator feedback is the new input a no-progress `continue` asked
         // for; the next recovery consumes it instead of staying blocked.
         super::cook_recovery::clear_no_progress_marker(&lifecycle, cook_id);
     }
     let mut result = receipt(&feedback, created);
     if feedback.state == FeedbackState::Pending {
-        if queue {
-            match super::cook_feedback_work::enqueue(&lifecycle, &feedback, gates) {
-                Ok(id) => result["recovery"] = json!({"intent_id": id, "status": "queued"}),
-                Err(error) => {
-                    if created {
-                        store.record_continuation_refusal(
-                            cook_id,
-                            &key,
-                            &index.latest_run_id,
-                            &error.message,
-                        )?;
-                    }
-                    return Err(error);
-                }
+        match super::cook_feedback_work::enqueue(&lifecycle, &feedback, gates) {
+            Ok(id) => result["recovery"] = json!({"intent_id": id, "status": "queued"}),
+            Err(error) => {
+                store.record_continuation_refusal(
+                    cook_id,
+                    &key,
+                    &index.latest_run_id,
+                    &error.message,
+                )?;
+                return Err(error);
             }
-        } else {
-            // Explicit `recover` repair retains its existing synchronous
-            // reservation and successor receipt contract.
-            let recovery = super::cook_feedback_work::admit_continuation(cook_id);
-            if recovery.is_err() && created {
-                store.withdraw(cook_id, &key)?;
-            }
-            let recovery = recovery?;
-            result["run_id"] = recovery["run_id"].clone();
-            result["recovery"] = recovery;
         }
     }
     Ok(result)
@@ -288,13 +276,19 @@ pub(super) fn repairable_gates(
     })
 }
 
+/// Queue the repair a delivery verdict calls for. A verdict queues one repair;
+/// `retry_refused` lets an operator queue another after that one could not start.
 pub(super) fn submit_delivery_feedback(
+    recipes: &super::CookRecipeStore,
     cook_id: &str,
     record: &agent_task_lifecycle::AgentTaskRunRecord,
     blocker: Option<&super::CookDeliveryBlocker>,
+    retry_refused: bool,
 ) -> Result<Value> {
     let run_id = &record.run_id;
-    let (candidate, source, text) = if let Some(blocker) = blocker {
+    let lifecycle = recipes.lifecycle_store();
+    let (candidate, source, text, key) = if let Some(blocker) = blocker {
+        blocker.require_target_tip(cook_id)?;
         let verdict = blocker.target_move.as_ref();
         let candidate = verdict
             .map(|verdict| verdict.candidate_sha.clone())
@@ -316,7 +310,12 @@ pub(super) fn submit_delivery_feedback(
         if let Some(output) = &blocker.output {
             text.push_str(&format!("\nRe-verification output:\n{output}"));
         }
-        (candidate, "delivery_blocker", text)
+        (
+            candidate,
+            "delivery_blocker",
+            text,
+            delivery_repair_key(blocker),
+        )
     } else {
         let missing = || refusal(cook_id, "no retained candidate gate verdict");
         let promotion =
@@ -336,20 +335,72 @@ pub(super) fn submit_delivery_feedback(
             format!(
                 "Repair the candidate using the retained deterministic gate failure:\n{evidence}"
             ),
+            None,
         )
     };
+    let mut text = homeboy_core::redaction::redact_string(&text);
+    let base = key.unwrap_or_else(|| {
+        format!(
+            "gate-repair-{}",
+            digest(&json!([candidate, text]).to_string())
+        )
+    });
+    let mut key = base.clone();
+    let findings = CookFeedbackStore::new(lifecycle.data_root()).list(cook_id)?;
+    let earlier: Vec<_> = findings
+        .iter()
+        .filter(|finding| finding.idempotency_key.starts_with(&base))
+        .collect();
+    if let Some(last) = earlier.last() {
+        // The same verdict may be rendered with different diagnostics. Keep
+        // the first finding rather than binding the key to the new wording.
+        text = last.text.clone();
+        key = if retry_refused && last.continuation_refusal.is_some() {
+            format!("{base}-{}", earlier.len() + 1)
+        } else {
+            last.idempotency_key.clone()
+        };
+    }
+    let recipe = recipes.load_recipe(cook_id)?;
+    let next = recipe
+        .attempts
+        .last()
+        .expect("validated Cook recipe")
+        .attempt
+        .saturating_add(1);
+    super::cook_recovery::require_cook_attempt_budget(&lifecycle, &recipe, next)?;
     record_feedback(
+        recipes,
         CookFeedbackSubmission {
             cook_id: cook_id.to_string(),
             candidate: Some(candidate),
             author: "homeboy".into(),
             source: source.into(),
-            text: homeboy_core::redaction::redact_string(&text),
-            ..Default::default()
+            text,
+            idempotency_key: Some(key),
         },
-        false,
         None,
     )
+}
+
+pub(super) fn delivery_repair_key(blocker: &super::CookDeliveryBlocker) -> Option<String> {
+    if blocker.recovery_step() != Some(super::CookRecoveryStep::RepairTarget) {
+        return None;
+    }
+    let verdict = blocker.target_move.as_ref()?;
+    Some(format!(
+        "delivery-repair-{}",
+        digest(
+            &json!([
+                blocker.code.as_str(),
+                verdict.cause,
+                verdict.branch,
+                verdict.tip,
+                verdict.candidate_sha,
+            ])
+            .to_string()
+        )
+    ))
 }
 
 pub(super) fn delivery_candidate(

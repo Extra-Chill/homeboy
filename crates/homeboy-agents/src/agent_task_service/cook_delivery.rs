@@ -1494,8 +1494,20 @@ impl<'a> CookDeliveryContext<'a, '_> {
         }
     }
 
-    /// Record why delivery stopped in the delivery record and end the Cook
-    /// with it. Nothing is queued: the blocker names what must change first.
+    fn target_repair_pending(&mut self) -> AgentTaskRunResult<AgentTaskCookReport> {
+        self.stores().report(CookReportInput {
+            cook_id: self.cook_id.to_string(),
+            status: CookStatus::InFlight,
+            disposition: CookDisposition::InFlight,
+            attempts: std::mem::take(self.attempts),
+            finalization: None,
+            stop_reason: Some("target repair queued".into()),
+            exit_code: 0,
+            invocation_latest_run_id: Some(self.run_id),
+        })
+    }
+
+    /// Keep the delivery verdict and hand repairable blockers to the feedback queue.
     fn blocked<T>(
         &mut self,
         code: CookDeliveryBlockerCode,
@@ -1529,7 +1541,28 @@ impl<'a> CookDeliveryContext<'a, '_> {
                 self.cook_id
             ));
         }
-        (self.lifecycle_store).record_cook_delivery_blocker(self.run_id, blocker)?;
+        let record = self
+            .lifecycle_store
+            .record_cook_delivery_blocker(self.run_id, blocker.clone())?;
+        if blocker.recovery_step() == Some(super::CookRecoveryStep::RepairTarget) {
+            match super::cook_feedback::submit_delivery_feedback(
+                self.store,
+                self.cook_id,
+                &record,
+                Some(&blocker),
+                false,
+            ) {
+                Ok(receipt) if receipt["state"] == "queued" => {
+                    return Ok(ControlFlow::Break(self.target_repair_pending()));
+                }
+                Ok(_) => {}
+                Err(error) => homeboy_core::log_status!(
+                    "agent-task",
+                    "Could not queue target repair: {}",
+                    error
+                ),
+            }
+        }
         Ok(ControlFlow::Break(self.report(
             code.cook_status(),
             None,
@@ -1779,6 +1812,10 @@ pub(super) fn ensure_published(
 ) -> Result<AgentTaskRunResult<AgentTaskCookReport>> {
     let (lifecycle_store, options) = (ctx.lifecycle_store, ctx.options);
     let run_id = ctx.run_id;
+    let record = lifecycle_store.read_record_bounded(run_id)?;
+    if super::cook_feedback_work::target_repair_queued(lifecycle_store, &record)? {
+        return Ok(ctx.target_repair_pending());
+    }
     if let Some(report) = refuse_unconsumed_feedback(ctx)? {
         return Ok(report);
     }
@@ -1880,6 +1917,8 @@ mod step_tests {
             );
             let mut attempts = Vec::new();
             let run_id = options.identity.initial_run_id.clone();
+            agent_task_lifecycle::submit_plan(&options.identity.initial_plan, Some(&run_id))
+                .expect("delivery attempt");
 
             let report = ensure_published(
                 &mut CookDeliveryContext {

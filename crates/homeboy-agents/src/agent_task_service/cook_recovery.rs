@@ -2122,6 +2122,14 @@ fn plan_cook_recovery_for_cook(
     let status = agent_task_lifecycle::CookRunState::of(&record)
         .status
         .to_string();
+    if super::cook_feedback_work::target_repair_queued(store, &record)? {
+        return Ok(CookRecoveryPlan {
+            cook_id: recipe.cook_id,
+            run_id,
+            status: homeboy_core::cook_status::CookStatus::InFlight.to_string(),
+            step: CookRecoveryStep::none("Target repair is queued; watch the Cook for progress."),
+        });
+    }
     let pending_feedback = crate::agent_task_feedback::has_pending(store, &recipe.cook_id);
     let publication = published_pull_request(&record);
     let recipe_plan = recipe
@@ -2689,6 +2697,22 @@ pub(super) fn published_feedback_decision(
     Ok(Some(pr))
 }
 
+pub(super) fn require_cook_attempt_budget(
+    store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    recipe: &super::cook_recipe::AgentTaskCookRecipe,
+    attempt: u32,
+) -> Result<()> {
+    if attempt > cook_attempt_limit(store, recipe, attempt)? {
+        return Err(Error::validation_invalid_argument(
+            "cook_recipe.retry_budget.max_attempts",
+            "manual retry would exceed the durable Cook attempt budget",
+            Some(recipe.cook_id.clone()),
+            None,
+        ));
+    }
+    Ok(())
+}
+
 /// The highest attempt number `attempt` may have.
 ///
 /// A review rework is new work: every attempt after the Cook's latest
@@ -3231,14 +3255,13 @@ fn recover_cook_once(
                 let blocker = recorded_delivery_blocker(&record).filter(|blocker| {
                     blocker.recovery_step() == Some(CookRecoveryStep::RepairTarget)
                 });
-                if let Some(blocker) = &blocker {
-                    blocker.require_target_tip(&report.cook_id)?;
-                }
                 (
                     super::cook_feedback::submit_delivery_feedback(
+                        &super::CookRecipeStore::for_lifecycle_store(&store),
                         &report.cook_id,
                         &record,
                         blocker.as_ref(),
+                        true,
                     )?,
                     0,
                 )
