@@ -414,15 +414,19 @@ fn an_expired_deadline_still_progresses_and_the_next_pass_resumes() {
     let fixture = fixture();
     let workspace = fixture.finished_attempt("bounded");
     let mut passes = 0;
+    let mut paused_tree = false;
     loop {
         let output = run_cleanup_until(true, Some(Instant::now()));
         passes += 1;
         assert!(passes < 100, "passes must converge");
         if output.dependency_trees.complete {
+            assert!(!output.dependency_trees.paused_tree);
             break;
         }
+        paused_tree |= output.dependency_trees.paused_tree;
     }
     assert!(passes > 1);
+    assert!(paused_tree, "the tree inspection or removal had to resume");
     assert!(!workspace.join("deps").exists());
     assert!(!workspace.join("packages/app/deps").exists());
     assert_work_is_kept(&workspace);
@@ -525,6 +529,7 @@ fn low_inodes_shorten_the_window_and_keep_every_guard() {
         !trees.dependency_trees.complete,
         "newly settled leases need a pressure pass"
     );
+    assert!(!trees.dependency_trees.paused_tree);
     assert!(clean.join("source.txt").exists());
     let output = run_cleanup(true);
     let window = output.dependency_trees.recovery_window.expect("pressure");

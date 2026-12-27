@@ -58,9 +58,10 @@ the launching CLI opens. A launch truncates the file first once it has grown
 past 4 MiB; it is never rotated. When a launch fails, the startup error's
 `daemon_log` detail carries a bounded, redacted tail of what that launch wrote.
 
-Storage maintenance runs independently of the orchestration tick. It resumes
-bounded passes after a short pause while a cleanup backlog remains, and waits
-one minute between complete passes.
+Storage maintenance runs independently of the orchestration tick. It follows
+up after a short pause when a bounded category has work left after reclaiming
+storage or pausing inside an admitted dependency tree. A pass that only pages
+through retained inventory saves its cursors and waits the usual minute.
 
 The daemon also logs its own cost there:
 

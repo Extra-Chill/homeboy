@@ -10,15 +10,24 @@ use std::time::{Duration, Instant};
 use crate::error::Result;
 
 pub trait StorageMaintenanceProvider: Send + Sync {
-    /// Run one bounded pass. Return true if there is work to resume promptly.
-    fn reclaim(&self, deadline: Instant) -> Result<bool>;
+    /// Run one bounded pass and report scheduling and health independently.
+    fn reclaim(&self, deadline: Instant) -> StorageMaintenanceOutcome;
+}
+
+pub struct StorageMaintenanceOutcome {
+    /// Whether there is reclamation work to resume promptly.
+    pub backlog: bool,
+    pub health: Result<()>,
 }
 
 struct NoopProvider;
 
 impl StorageMaintenanceProvider for NoopProvider {
-    fn reclaim(&self, _deadline: Instant) -> Result<bool> {
-        Ok(false)
+    fn reclaim(&self, _deadline: Instant) -> StorageMaintenanceOutcome {
+        StorageMaintenanceOutcome {
+            backlog: false,
+            health: Ok(()),
+        }
     }
 }
 
@@ -43,9 +52,10 @@ pub fn spawn(stop: mpsc::Receiver<()>) -> std::thread::JoinHandle<()> {
             while stop.try_recv() == Err(mpsc::TryRecvError::Empty) {
                 let mut backlog = false;
                 super::observed_daemon_pass("storage", || {
-                    backlog =
-                        with_provider(|provider| provider.reclaim(Instant::now() + PASS_BUDGET))?;
-                    Ok(())
+                    let outcome =
+                        with_provider(|provider| provider.reclaim(Instant::now() + PASS_BUDGET));
+                    backlog = outcome.backlog;
+                    outcome.health
                 });
                 let delay = if backlog {
                     BACKLOG_PAUSE
@@ -69,29 +79,46 @@ mod tests {
         struct Passes(mpsc::Sender<Instant>, std::sync::atomic::AtomicBool);
 
         impl StorageMaintenanceProvider for Passes {
-            fn reclaim(&self, deadline: Instant) -> Result<bool> {
+            fn reclaim(&self, deadline: Instant) -> StorageMaintenanceOutcome {
                 let _ = self.0.send(deadline);
-                Ok(self.1.swap(false, std::sync::atomic::Ordering::Relaxed))
+                let backlog = self.1.swap(false, std::sync::atomic::Ordering::Relaxed);
+                StorageMaintenanceOutcome {
+                    backlog,
+                    // Failure must not suppress the follow-up for productive work.
+                    health: if backlog {
+                        Err(crate::Error::internal_unexpected("fixture failure"))
+                    } else {
+                        Ok(())
+                    },
+                }
             }
         }
 
-        let (passes, observed) = mpsc::channel();
-        register_storage_maintenance_provider(Box::new(Passes(passes, true.into())));
-        let (stop, stopped) = mpsc::channel();
-        let worker = spawn(stopped);
-        let first = observed
-            .recv_timeout(Duration::from_secs(5))
-            .expect("initial pass");
-        let second = observed
-            .recv_timeout(Duration::from_secs(5))
-            .expect("backlog pass");
-        assert!(second.duration_since(first) >= BACKLOG_PAUSE);
-        assert_eq!(
-            observed.recv_timeout(BACKLOG_PAUSE * 2),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        );
-        drop(stop);
-        worker.join().expect("maintenance stops during idle wait");
-        register_storage_maintenance_provider(Box::new(NoopProvider));
+        crate::test_support::with_isolated_home(|_| {
+            let (passes, observed) = mpsc::channel();
+            register_storage_maintenance_provider(Box::new(Passes(passes, true.into())));
+            let (stop, stopped) = mpsc::channel();
+            let worker = spawn(stopped);
+            let first = observed
+                .recv_timeout(Duration::from_secs(5))
+                .expect("initial pass");
+            let second = observed
+                .recv_timeout(Duration::from_secs(5))
+                .expect("backlog pass");
+            assert!(second.duration_since(first) >= BACKLOG_PAUSE);
+            let store = crate::observation::ObservationStore::open_initialized().unwrap();
+            let health = store
+                .coordination_record(super::super::DAEMON_PASS_HEALTH_NAMESPACE, "storage")
+                .unwrap()
+                .expect("failure recorded despite backlog");
+            assert_eq!(health.payload["failure_count"], 1);
+            assert_eq!(
+                observed.recv_timeout(BACKLOG_PAUSE * 2),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+            drop(stop);
+            worker.join().expect("maintenance stops during idle wait");
+            register_storage_maintenance_provider(Box::new(NoopProvider));
+        });
     }
 }

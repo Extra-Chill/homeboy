@@ -101,6 +101,9 @@ pub struct DependencyTreeReport {
     pub retained: Vec<RetainedDependencyTree>,
     /// False when the deadline or limit stopped the pass; the next one resumes.
     pub complete: bool,
+    /// The pass stopped inside an admitted tree's inspection or removal.
+    /// Unlike `complete`, this does not describe pagination between leases.
+    pub paused_tree: bool,
     /// Present only while the scratch volume is below its configured reserve.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recovery_window: Option<ShortenedRecoveryWindow>,
@@ -374,6 +377,7 @@ pub(super) fn reclaim(
         }
         if paused {
             pass.report.complete = false;
+            pass.report.paused_tree = true;
             return Ok((pass.report, Some(previous)));
         }
     }
