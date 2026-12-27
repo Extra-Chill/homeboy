@@ -754,84 +754,34 @@ fn verify_runner_build(runner_id: &str) -> Result<()> {
     }
 }
 
-/// Freshness of the runner daemon observation behind one gate admission.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LabGateFreshness {
-    Fresh,
-    /// The daemon lease or freshness report has not been observed yet.
-    NotObserved,
-    /// A daemon fault refuses admission (for example `version_drift`).
-    Refused(String),
-}
-
-impl LabGateFreshness {
-    pub fn as_str(&self) -> &str {
-        match self {
-            Self::Fresh => "fresh",
-            Self::NotObserved => "not_observed",
-            Self::Refused(code) => code,
-        }
+/// Report a named Lab gate admission refusal. Freshness is diagnostic;
+/// queued gates and steps use the same wait policy for the refusal reason.
+pub fn lab_gate_admission_error(
+    runner_id: &str,
+    reason: &str,
+    freshness: &str,
+    next_action: Option<&str>,
+) -> Error {
+    let mut message = format!(
+        "Lab gate runner `{runner_id}` cannot accept jobs (reasons: {reason}; daemon freshness: {freshness})"
+    );
+    if let Some(next_action) = next_action {
+        message.push_str(&format!("; next: {next_action}"));
     }
-}
-
-/// One observation of a runner's Lab admission, carrying the same
-/// `RunnerAvailability` reasons `runner status` reports.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LabGateAdmission {
-    pub accepts_jobs: bool,
-    pub reasons: Vec<String>,
-    pub freshness: LabGateFreshness,
-    pub next_action: Option<String>,
-}
-
-impl LabGateAdmission {
-    /// Admitted gates wait through the same runner outages as queued steps,
-    /// unless we have evidence of a daemon fault that blocks admission.
-    pub fn is_transient(&self) -> bool {
-        !self.accepts_jobs
-            && !self.reasons.is_empty()
-            && !matches!(self.freshness, LabGateFreshness::Refused(_))
-            && self
-                .reasons
-                .iter()
-                .all(|reason| homeboy_core::substrate_wait::admitted_work_waits_through(reason))
-    }
-
-    /// The typed admission refusal, naming the reasons and freshness state.
-    pub fn refusal(&self, runner_id: &str, waited: Option<Duration>) -> Error {
-        let reasons = if self.reasons.is_empty() {
-            "none reported".to_string()
-        } else {
-            self.reasons.join(", ")
-        };
-        let mut message = format!(
-            "Lab gate runner `{runner_id}` cannot accept jobs (reasons: {reasons}; daemon freshness: {})",
-            self.freshness.as_str()
-        );
-        if let Some(waited) = waited {
-            message.push_str(&format!(
-                " after waiting {}s for admission",
-                waited.as_secs()
-            ));
-        }
-        if let Some(next_action) = &self.next_action {
-            message.push_str(&format!("; next: {next_action}"));
-        }
-        Error::new(
-            homeboy_core::ErrorCode::RunnerLabTransportFailure,
-            message,
-            serde_json::json!({
-                "gate_disposition": "unavailable",
-                "stage": "admission",
-                "runner_id": runner_id,
-                "reasons": self.reasons,
-                "freshness": self.freshness.as_str(),
-                "transient": self.is_transient(),
-                "waited_seconds": waited.map(|waited| waited.as_secs()),
-                "next_action": self.next_action,
-            }),
-        )
-    }
+    Error::new(
+        homeboy_core::ErrorCode::RunnerLabTransportFailure,
+        message,
+        serde_json::json!({
+            "gate_disposition": "unavailable",
+            "stage": "admission",
+            "runner_id": runner_id,
+            "reasons": [reason],
+            "freshness": freshness,
+            "transient": homeboy_core::substrate_wait::admitted_work_waits_through(reason),
+            "waited_seconds": null,
+            "next_action": next_action,
+        }),
+    )
 }
 
 /// A remote runner that can accept a gate now, not merely queue it.
@@ -3044,13 +2994,12 @@ mod tests {
                     return self.previous.execute(cwd, request, supervision);
                 }
                 if !self.refused.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                    let admission = LabGateAdmission {
-                        accepts_jobs: false,
-                        reasons: vec!["pressure".to_string()],
-                        freshness: LabGateFreshness::Fresh,
-                        next_action: None,
-                    };
-                    return Err(admission.refusal(&request.runner_id, None));
+                    return Err(lab_gate_admission_error(
+                        &request.runner_id,
+                        "pressure",
+                        "fresh",
+                        None,
+                    ));
                 }
                 execute_with_context(request.clone(), cwd, &runner_context("pressured-runner"))
             }
@@ -3464,13 +3413,12 @@ mod tests {
                 return self.previous.execute(cwd, request, supervision);
             }
             if !self.online.load(SeqCst) {
-                return Err(LabGateAdmission {
-                    accepts_jobs: false,
-                    reasons: vec!["not_connected".into()],
-                    freshness: LabGateFreshness::NotObserved,
-                    next_action: Some("homeboy runner connect outage-runner".into()),
-                }
-                .refusal(&request.runner_id, None));
+                return Err(lab_gate_admission_error(
+                    &request.runner_id,
+                    "not_connected",
+                    "not_observed",
+                    Some("homeboy runner connect outage-runner"),
+                ));
             }
             self.executions.fetch_add(1, SeqCst);
             execute_with_context(request.clone(), cwd, &runner_context(&request.runner_id))
