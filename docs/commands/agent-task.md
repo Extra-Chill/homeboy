@@ -2062,12 +2062,18 @@ not a replay of the previous attempt's gate-repair baseline. A feedback attempt
 that fails before provider execution can still be replaced in the same budget
 slot. Normal gates and publication apply. A queued
 receipt confirms storage, not that GitHub accepted the rework or that another
-attempt has started. The continuation waits for the finding to be consumed.
-If admission is refused, the successor finishes without consuming it, or the
-24-hour delivery window expires, the finding becomes `stale` with a reason.
-The continuation job fails and its work intent records the error. `agent-task
-status` and `agent-task diagnose <cook>` show the refusal, and `agent-task ship`
-blocks a child waiting on that repair instead of waiting for its timeout.
+attempt has started. If admission is refused, the successor finishes without
+consuming the finding, or the 24-hour delivery window expires, the finding
+becomes `stale` with a reason. The continuation job fails and its work intent
+records the error. `agent-task status` and `agent-task diagnose <cook>` show
+that refusal.
+
+If the attempt consumes the finding but ends without publishing, the finding
+returns to `pending` and still names that attempt. Status shows it as
+undelivered with the attempt's diagnostic. This does not start another
+attempt by itself: the next attempt can pick it up, or `recover` can act on
+it. If recovery publishes the candidate that already carried the finding,
+publication consumes it again.
 
 When a promotion's gates fail, Cook converts the promotion report and the
 original `AgentTaskRequest` into a provider-neutral feedback decision

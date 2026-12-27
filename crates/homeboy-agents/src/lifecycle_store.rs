@@ -2122,6 +2122,9 @@ impl AgentTaskLifecycleStore {
             return Ok(Err(conflict(stored.revision, Some(stored.state()))));
         }
         let from = stored.state();
+        let continuation_failed = stored
+            .cook_continuation_work()
+            .is_some_and(|work| matches!(work.stage, super::CookContinuationStage::Failed { .. }));
         let stored_aggregate = read_mirrored_aggregate_in_store(self, &run_id)?;
         let (next, aggregate) = transition.apply(stored, stored_aggregate, &SealedWrite(()))?;
         let guard = RecordWriteGuard {
@@ -2142,7 +2145,19 @@ impl AgentTaskLifecycleStore {
                 actual_revision,
                 actual_state,
             } => Ok(Err(conflict(actual_revision, actual_state))),
-            GuardedRecordWrite::Committed(committed) => Ok(Ok(committed)),
+            GuardedRecordWrite::Committed(committed) => {
+                let cancelled = from != RunExecutionState::Cancelled
+                    && committed.state() == RunExecutionState::Cancelled;
+                let failed = !continuation_failed
+                    && committed.cook_continuation_work().is_some_and(|work| {
+                        matches!(work.stage, super::CookContinuationStage::Failed { .. })
+                    });
+                if let Some(cook_id) = committed.cook_id().filter(|_| cancelled || failed) {
+                    crate::agent_task_feedback::CookFeedbackStore::new(self.data_root())
+                        .settle_attempt(cook_id, &committed)?;
+                }
+                Ok(Ok(committed))
+            }
         }
     }
 

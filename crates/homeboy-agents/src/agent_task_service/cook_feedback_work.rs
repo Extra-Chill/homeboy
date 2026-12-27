@@ -68,7 +68,9 @@ pub(crate) fn target_repair_queued(
     }
     let feedback = CookFeedbackStore::new(lifecycle.data_root()).list(cook_id)?;
     let Some(finding) = feedback.iter().find(|item| {
-        item.idempotency_key.starts_with(&key) && item.state == FeedbackState::Pending
+        item.idempotency_key.starts_with(&key)
+            && item.state == FeedbackState::Pending
+            && item.consumed_by_attempt_id.is_none()
     }) else {
         return Ok(false);
     };
@@ -320,8 +322,8 @@ fn drive_feedback(
     };
     if checkpoint["gates"].is_null() && !pending {
         let consumer = feedback.and_then(|item| item.consumed_by_attempt_id);
-        // A running attempt can still return its findings to pending if
-        // verification cannot run. Observe its settlement before completing.
+        // A running attempt can still return its findings to pending if it
+        // ends unpublished. Observe its settlement before completing.
         if !expired {
             if let Some(run_id) = consumer.as_deref() {
                 let record = lifecycle.read_record_bounded(run_id)?;
@@ -334,21 +336,24 @@ fn drive_feedback(
             json!({"state": "settled", "run_id": consumer}),
         ));
     }
+    // The original delivery job has done its handoff. Leave a returned
+    // finding pending for the next attempt or explicit recovery, even if
+    // the Cook index has advanced since it was returned.
+    if let Some(run_id) = feedback
+        .as_ref()
+        .and_then(|item| item.consumed_by_attempt_id.as_deref())
+    {
+        return Ok(WorkJobStep::Complete(
+            json!({"state": "settled", "run_id": run_id}),
+        ));
+    }
     if index.cancellation_fence.is_some() {
         return Err(refusal(cook_id, "the Cook mission was cancelled"));
     }
     if expired {
         return Err(refusal(cook_id, "timed out waiting to deliver the finding"));
     }
-    // A finding can be returned to pending after its provider received it
-    // if verification could not run (#19693). It still names the attempt
-    // holding it; do not start (or replay) another attempt for that finding.
-    let carrier = feedback.as_ref().and_then(|item| {
-        item.consumed_by_attempt_id
-            .as_deref()
-            .filter(|run_id| *run_id == index.latest_run_id)
-    });
-    if let Some(run_id) = checkpoint["delivery_run_id"].as_str().or(carrier) {
+    if let Some(run_id) = checkpoint["delivery_run_id"].as_str() {
         let delivery = lifecycle.read_record_bounded(run_id)?;
         if attempt_in_flight(&lifecycle, &delivery)? {
             return Ok(wait_for_attempt(checkpoint));
