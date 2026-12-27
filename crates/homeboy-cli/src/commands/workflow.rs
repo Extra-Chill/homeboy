@@ -801,7 +801,47 @@ fn load(workflow: &str) -> Result<(WorkflowDefinition, String)> {
 }
 
 pub(crate) fn validate(definition: &WorkflowDefinition) -> Result<()> {
-    definition.validate(&cook_flag_exists)
+    definition.validate(&cook_flag_exists)?;
+    for step in &definition.steps {
+        for (key, value) in step.cook.iter().flatten() {
+            validate_cook_choice(&step.id, key, value)?;
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a literal value outside the closed set its Cook flag declares. A
+/// templated value is only known once the step renders, where clap judges it.
+fn validate_cook_choice(step: &str, key: &str, value: &Value) -> Result<()> {
+    let root = crate::cli_surface::Cli::command();
+    let choices = root
+        .find_subcommand("agent-task")
+        .and_then(|agent_task| agent_task.find_subcommand("cook"))
+        .and_then(|cook| cook.get_arguments().find(|arg| arg.get_long() == Some(key)))
+        .filter(|arg| arg.get_action().takes_values() && arg.get_value_delimiter().is_none())
+        .map(|arg| (arg.get_possible_values(), arg.is_ignore_case_set()));
+    let (Some((choices, ignore_case)), Some(text)) = (choices, value.as_str()) else {
+        return Ok(());
+    };
+    if choices.is_empty()
+        || text.contains("{{")
+        || choices
+            .iter()
+            .any(|choice| choice.matches(text, ignore_case))
+    {
+        return Ok(());
+    }
+    let expected = choices
+        .iter()
+        .map(|choice| choice.get_name())
+        .collect::<Vec<_>>()
+        .join("`, `");
+    Err(homeboy::core::Error::validation_invalid_argument(
+        format!("steps.{step}.cook.{key}"),
+        format!("`{text}` is not a `--{key}` value; use `{expected}`"),
+        None,
+        None,
+    ))
 }
 
 /// Whether `key` is a real `agent-task cook` flag (or a global flag the Cook
@@ -923,6 +963,31 @@ mod tests {
         }
         for flag in ["bogus", "cook-id"] {
             assert!(!cook_flag_exists(flag), "{flag}");
+        }
+    }
+
+    #[test]
+    fn cook_choices_are_checked_against_the_live_cook_flags() {
+        for (value, valid) in [
+            (json!("pr-checks"), true),
+            (json!("reverify"), true),
+            (json!("{{inputs.policy}}"), true),
+            (json!("later"), false),
+        ] {
+            let definition = WorkflowDefinition::from_value(json!({
+                "schema": "homeboy/workflow/v1",
+                "id": "import",
+                "inputs": {"policy": {"required": true}},
+                "steps": [{"id": "fix", "cook": {"prompt": "fix", "moved-target": value}}]
+            }))
+            .unwrap();
+            match validate(&definition) {
+                Ok(()) => assert!(valid, "{value}"),
+                Err(error) => {
+                    assert!(!valid, "{value}: {}", error.message);
+                    assert!(error.message.contains("pr-checks"), "{}", error.message);
+                }
+            }
         }
     }
 

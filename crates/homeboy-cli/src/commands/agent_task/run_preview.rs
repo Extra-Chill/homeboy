@@ -402,6 +402,7 @@ fn cook_requested_gates(
     args.repro.apply_to(&mut gates);
     args.self_review.apply_to(&mut gates);
     gates.withhold_gate_output = args.withhold_gate_output;
+    gates.moved_target = args.moved_target;
     gates
 }
 
@@ -1118,6 +1119,12 @@ pub(crate) fn cook_replay_argv(args: &AgentTaskCookArgs) -> Vec<String> {
     }
     if args.withhold_gate_output {
         argv.push("--withhold-gate-output".to_string());
+    }
+    if !args.moved_target.is_default() {
+        argv.extend([
+            "--moved-target".to_string(),
+            args.moved_target.as_str().to_string(),
+        ]);
     }
     argv
 }

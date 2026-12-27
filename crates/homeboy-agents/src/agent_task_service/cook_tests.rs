@@ -19550,21 +19550,24 @@ fn withheld_gate_output_reaches_the_agent_but_nothing_published() {
     }
 }
 
-/// #21271: the recipe is the only place the choice is stored, so replacing a
-/// Cook's gates, before or after its provider ran, does not drop it.
+/// #21271, #21285: the recipe is the only place these choices are stored, so
+/// replacing a Cook's gates, before or after its provider ran, drops neither.
 #[test]
-fn withheld_gate_output_survives_the_recipe_and_replacement_gates() {
+fn publication_choices_survive_the_recipe_and_replacement_gates() {
     homeboy_core::test_support::with_isolated_home(|_| {
+        let pr_checks = crate::agent_task_gate::MovedTargetPolicy::PrChecks;
         let cook_id = "withheld-recipe";
         let run_id = "withheld-recipe-attempt-1";
-        let (mut options, _) = seed_moving_base_attempt_with(cook_id, run_id, |options| {
+        let (mut options, promotion) = seed_moving_base_attempt_with(cook_id, run_id, |options| {
             options.gates.withhold_gate_output = true;
+            options.gates.moved_target = pr_checks;
         });
         let recipes = CookRecipeStore::from_current_data_root().unwrap();
         let recorded = |cook_id: &str| -> VerifyGateOptions {
             serde_json::from_value(recipes.load_recipe(cook_id).unwrap().gate_policy).unwrap()
         };
         assert!(recorded(cook_id).withhold_gate_output);
+        assert_eq!(recorded(cook_id).moved_target, pr_checks);
 
         let replacement = VerifyGateOptions {
             verify: vec!["./replacement".to_string()],
@@ -19579,12 +19582,26 @@ fn withheld_gate_output_survives_the_recipe_and_replacement_gates() {
             .unwrap();
         assert_eq!(regated.verify, replacement.verify);
         assert!(regated.withhold_gate_output);
+        assert_eq!(regated.moved_target, pr_checks);
 
         recipes
             .amend_gate_policy(cook_id, &inputs, "replace the gate")
             .unwrap();
         assert_eq!(recorded(cook_id).verify, replacement.verify);
         assert!(recorded(cook_id).withhold_gate_output);
+        assert_eq!(recorded(cook_id).moved_target, pr_checks);
+
+        // A recovered Cook publishes under the policy its recipe records.
+        let recovered = super::super::cook_recipe::reconstruct_options_without_dispatcher(
+            &recipes.load_recipe(cook_id).unwrap(),
+        )
+        .unwrap();
+        let finalization =
+            cook_finalization_options(&recovered, run_id, &promotion, Vec::new()).unwrap();
+        assert!(matches!(
+            finalization.reverification_skip,
+            Some(crate::agent_task_finalization::PublicationReverificationSkip::CookPolicy)
+        ));
 
         // This Cook has not reached its provider.
         let stopped = "withheld-pre-provider";
@@ -19600,6 +19617,7 @@ fn withheld_gate_output_survives_the_recipe_and_replacement_gates() {
             .unwrap();
         assert_eq!(recorded(stopped).verify, corrected.verify);
         assert!(recorded(stopped).withhold_gate_output);
+        assert_eq!(recorded(stopped).moved_target, pr_checks);
     });
 }
 

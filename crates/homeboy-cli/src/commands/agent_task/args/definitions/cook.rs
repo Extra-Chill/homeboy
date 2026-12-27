@@ -13,7 +13,7 @@ use homeboy::agents::agent_task_gate::{
     AgentTaskGateEnvironmentMode, AgentTaskGateEnvironmentPolicy, AgentTaskGateExecutionPolicy,
     AgentTaskGateExtensionInput, AgentTaskGateInputSource, AgentTaskGatePackageArtifactRequirement,
     AgentTaskGateRevealPolicy, AgentTaskGateToolchainRequirement, AgentTaskGateVisibility,
-    VerifyGateOptions,
+    MovedTargetPolicy, VerifyGateOptions,
 };
 use homeboy::agents::agent_task_prerequisites::CookPrerequisite;
 use homeboy::agents::agent_task_scheduler::AgentTaskCandidateCompletionPolicy;
@@ -70,6 +70,19 @@ pub struct CookOptionValues {
     /// output. The agent, `status`, `diagnose` and retained logs still get it.
     #[arg(long)]
     pub withhold_gate_output: bool,
+    /// Who judges a candidate that passed its gates when the target branch has
+    /// since moved onto its files. `reverify` runs the gates again on the new
+    /// tip. `pr-checks` publishes a clean replay without running them and
+    /// leaves it to the pull request's checks; the Cook does not wait for
+    /// those. A replay conflict or a rewritten target is handled the same way
+    /// under both.
+    #[arg(
+        long = "moved-target",
+        value_name = "POLICY",
+        default_value = "reverify",
+        value_parser = moved_target_parser()
+    )]
+    pub moved_target: MovedTargetPolicy,
     /// Start the Cook only after this prerequisite: a pull request URL
     /// (satisfied when merged), an issue URL (satisfied when closed as
     /// completed), or a Homeboy run or Cook id (satisfied when it succeeds).
@@ -1045,8 +1058,9 @@ impl From<VerifyGateArgs> for VerifyGateOptions {
             test_execution_plan: None,
             input_sources: args.input_sources,
             private_gate_reveal: args.private_gate_reveal,
-            // Cook-only; the Cook builders set it from `CookOptionValues`.
+            // Cook-only; the Cook builders set both from `CookOptionValues`.
             withhold_gate_output: false,
+            moved_target: MovedTargetPolicy::default(),
             execution_policy: match args.gate_execution_policy.as_str() {
                 "continue-all" => AgentTaskGateExecutionPolicy::ContinueAll,
                 _ => AgentTaskGateExecutionPolicy::OrderedFailFast,
@@ -1431,6 +1445,7 @@ mod tests {
             ("gate-input", gate_input.as_str()),
             ("isolate-gate-home", "false"), ("isolate-gate-xdg", "false"),
             ("self-review", "fixture-reviewer"),
+            ("moved-target", "pr-checks"),
             ("after", "https://github.com/Extra-Chill/homeboy/pull/20586"),
             ("after-timeout", "3600"),
         ].into_iter().collect::<BTreeMap<_, _>>();
@@ -2341,6 +2356,15 @@ pub(crate) fn publish_mode_parser(
                 .parse::<homeboy::core::defaults::AgentTaskPublishMode>()
                 .expect("possible values parse")
         })
+}
+
+fn moved_target_parser() -> impl clap::builder::TypedValueParser<Value = MovedTargetPolicy> {
+    use clap::builder::TypedValueParser;
+    clap::builder::PossibleValuesParser::new(MovedTargetPolicy::VALUES).map(|value| {
+        value
+            .parse::<MovedTargetPolicy>()
+            .expect("possible values parse")
+    })
 }
 
 fn parse_prepared_base_sha(value: &str) -> Result<String, String> {

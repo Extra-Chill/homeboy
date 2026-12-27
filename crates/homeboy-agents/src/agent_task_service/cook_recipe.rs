@@ -588,8 +588,9 @@ impl CookRecipeStore {
                 None,
             ));
         }
-        // Corrected commands do not restate what the Cook may publish.
+        // Corrected commands do not restate the Cook's publication choices.
         gates.withhold_gate_output = recipe.withholds_gate_output();
+        gates.moved_target = recipe.moved_target();
         let mut replacement = recipe.clone();
         replacement.gate_policy = serde_json::to_value(gates)
             .map_err(|error| Error::internal_json(error.to_string(), None))?;
@@ -1034,6 +1035,11 @@ impl AgentTaskCookRecipe {
     /// Whether this Cook keeps gate output out of what Homeboy publishes.
     pub(crate) fn withholds_gate_output(&self) -> bool {
         self.gate_policy["withhold_gate_output"] == true
+    }
+
+    /// Who judges this Cook's green candidate on a moved target.
+    fn moved_target(&self) -> crate::agent_task_gate::MovedTargetPolicy {
+        serde_json::from_value(self.gate_policy["moved_target"].clone()).unwrap_or_default()
     }
 }
 

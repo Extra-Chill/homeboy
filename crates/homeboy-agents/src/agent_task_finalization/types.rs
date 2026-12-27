@@ -148,15 +148,14 @@ pub enum PublicationBaseMove {
     Unmoved,
     /// The target advanced by `target_commits` commits disjoint from the
     /// candidate, so re-verification was skipped (#20562).
-    Disjoint {
-        target_commits: u64,
-    },
+    Disjoint { target_commits: u64 },
     /// The candidate's gates re-ran green on the moved target.
     Reverified,
     /// The replay had the exact gated tree, so its passing verdict was reused.
     ReusedGates,
     /// A previous target verification was blocked by infrastructure.
     SkippedWithOperatorEvidence,
+    /// The PR's checks judge the replay instead of the Cook's gates.
     SkippedForPrCi,
     /// Published on a moved target without re-verification: a manual
     /// finalization, or the draft of a candidate its own gates rejected.
@@ -418,7 +417,7 @@ pub struct AgentTaskPrFinalizationOptions {
     pub gate_failed_draft: bool,
     /// Inputs for a retry of moved-target gates, not a replacement candidate proof.
     pub reverification: Option<crate::agent_task_service::CookRegateInputs>,
-    /// Explicit authorization to skip an infrastructure-blocked re-verification.
+    /// Authorization to publish a green candidate's replay without re-running its gates.
     pub reverification_skip: Option<PublicationReverificationSkip>,
     /// `ready` marks a draft PR ready once its head is the pushed candidate;
     /// it never overrides a draft the publication policy requires (#20636).
@@ -445,6 +444,22 @@ impl AgentTaskPrFinalizationOptions {
 pub enum PublicationReverificationSkip {
     OperatorEvidence(String),
     PrCi,
+    /// The Cook's `--moved-target pr-checks`. Unlike an operator's recovery it
+    /// covers only a target that advanced, never a rewritten one.
+    CookPolicy,
+}
+
+impl PublicationReverificationSkip {
+    pub(super) fn covers(&self, target: &super::PublicationTarget) -> bool {
+        !matches!(self, Self::CookPolicy) || target.ahead == Some(0)
+    }
+
+    pub(super) fn base_move(&self) -> PublicationBaseMove {
+        match self {
+            Self::OperatorEvidence(_) => PublicationBaseMove::SkippedWithOperatorEvidence,
+            Self::PrCi | Self::CookPolicy => PublicationBaseMove::SkippedForPrCi,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

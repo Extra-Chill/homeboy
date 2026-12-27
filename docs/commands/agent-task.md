@@ -1117,6 +1117,19 @@ movement is ordinary PR drift that the PR's own checks cover, so an active
 target cannot starve publication. The completion reports the original gated
 base, the observed target tip, and whether Cook re-verified.
 
+`--moved-target pr-checks` skips that rerun. When a candidate that passed its own
+gates replays cleanly onto a target that advanced onto its files, Cook publishes
+the replay on the live tip without running the gates on it, and the receipt,
+`status` and the PR body say that the re-check was left to the PR's checks. Use it
+when the gates are slow and the repository's PR checks judge the merged result
+anyway. The default, `reverify`, reruns the gates. Conflicts, contained
+candidates, rewritten targets and candidates with red gates are handled the same
+way under both. Unlike `--verify-ci`, it does not make the Cook wait for or react
+to CI; it only decides who judges a moved target. The choice is stored with the
+gate policy, so retries and `recover` keep it, except that an explicit
+`recover --regate` runs the gates. A workflow `cook` step sets
+`"moved-target": "pr-checks"`.
+
 ### Gate execution and reports
 
 When a Cook continuation starts, it records an execution budget based on the

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::target::PublicationTarget;
 use super::{
-    AgentTaskPrFinalizationBackend, AgentTaskPrFinalizationOptions,
+    AgentTaskPrFinalizationBackend, AgentTaskPrFinalizationOptions, PublicationBaseMove,
     RealAgentTaskPrFinalizationBackend,
 };
 use crate::agent_task::AgentTaskCandidate;
@@ -51,6 +51,7 @@ pub enum TargetMove {
     Skipped {
         commit: String,
         changed_files: Vec<String>,
+        base_move: PublicationBaseMove,
     },
     /// Re-verification reached no verdict: the `blocked` gates never
     /// executed, or (manual finalization) there is no gate contract to run.
@@ -324,12 +325,20 @@ pub(super) fn reconcile_with_target(
             verified_commands: verified_commands_from_promotion(promotion),
         });
     }
-    if promotion.rejected_by_gates()
-        || (options.reverification_skip.is_some() && promotion.applied_with_passing_verdict())
-    {
+    let skipped = if promotion.rejected_by_gates() {
+        Some(PublicationBaseMove::NotReverified)
+    } else {
+        options
+            .reverification_skip
+            .as_ref()
+            .filter(|skip| promotion.applied_with_passing_verdict() && skip.covers(target))
+            .map(|skip| skip.base_move())
+    };
+    if let Some(base_move) = skipped {
         return Ok(TargetMove::Skipped {
             commit,
             changed_files,
+            base_move,
         });
     }
     replayed.candidate_sha.clone_from(&commit);

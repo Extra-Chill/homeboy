@@ -2971,7 +2971,7 @@ fn cook_finalization_options_with_receipt(
         protected_branches: options.finalization.protected_branches.clone(),
         draft_pr,
         reverification: None,
-        reverification_skip: None,
+        reverification_skip: options.gates.moved_target.reverification_skip(),
         gate_failed_draft: infrastructure_waiver
             || (options.finalization.publish_incomplete_draft && failed_draft_candidate(promotion)),
         publish_mode: options.finalization.publish_mode,
@@ -3196,7 +3196,11 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
             receipt,
         )?;
         finalization.reverification = reverification.cloned();
-        finalization.reverification_skip = reverification_skip;
+        // An explicit regate runs the gates; an explicit recovery skip replaces
+        // the Cook's own policy.
+        if reverification.is_some() || reverification_skip.is_some() {
+            finalization.reverification_skip = reverification_skip;
+        }
         if let (false, Some(submission)) = (preflight, supplied_form) {
             persist_supplied_review_form(
                 lifecycle_store,
