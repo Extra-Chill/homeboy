@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use homeboy::core::cleanup;
 use homeboy::core::daemon::storage_maintenance::{
-    register_storage_maintenance_provider, StorageMaintenanceProvider,
+    register_storage_maintenance_provider, StorageMaintenanceOutcome, StorageMaintenanceProvider,
 };
 use serde_json::Value;
 
@@ -87,16 +87,23 @@ pub(crate) fn register_storage_maintenance() {
 struct PerAttemptStorageMaintenance;
 
 impl StorageMaintenanceProvider for PerAttemptStorageMaintenance {
-    fn reclaim(&self, deadline: Instant) -> homeboy::core::Result<()> {
-        let failures = reclaim_per_attempt_storage(deadline)?;
-        if failures.is_empty() {
-            return Ok(());
-        }
-        Err(homeboy::core::Error::internal_unexpected(format!(
-            "per-attempt storage maintenance: {}",
-            failures.join("; ")
-        )))
+    fn reclaim(&self, deadline: Instant) -> StorageMaintenanceOutcome {
+        reclaim_per_attempt_storage(deadline)
     }
+}
+
+/// A cursor through retained inventory is not a reclamation backlog. A tree
+/// inspection, unlike a lease walk, can be productive before anything goes.
+fn has_reclamation_backlog(row: &CleanupInventoryCategory) -> bool {
+    if !is_bounded_continuation(row) {
+        return false;
+    }
+    let trees = &row.output["dependency_trees"];
+    row.applied_count > 0
+        || row.reclaimed_bytes > 0
+        || row.reclaimed_inodes.unwrap_or_default() > 0
+        || trees["removed_count"].as_u64().unwrap_or_default() > 0
+        || trees["paused_tree"].as_bool() == Some(true)
 }
 
 /// Run one bounded pass over [`DAEMON_MAINTENANCE_CATEGORIES`].
@@ -105,13 +112,13 @@ impl StorageMaintenanceProvider for PerAttemptStorageMaintenance {
 /// category with a large backlog cannot starve the others; time a category
 /// leaves unused flows to the ones after it. Each resumes from the cursor the
 /// previous pass persisted for it. A category that fails is reported and the
-/// pass moves on to the next one; the returned lines name each failure for the
-/// observed daemon pass.
-fn reclaim_per_attempt_storage(deadline: Instant) -> homeboy::core::Result<Vec<String>> {
+/// pass moves on to the next one; health and continuation are independent.
+fn reclaim_per_attempt_storage(deadline: Instant) -> StorageMaintenanceOutcome {
     let pass_deadline = SystemTime::now()
         .checked_add(deadline.saturating_duration_since(Instant::now()))
         .unwrap_or_else(SystemTime::now);
     let mut failures = Vec::new();
+    let mut backlog = false;
     // The pass lease admits one pass at a time and holds the cursors; it is
     // released when this function returns, which the deadline bounds.
     let mut retention =
@@ -124,7 +131,12 @@ fn reclaim_per_attempt_storage(deadline: Instant) -> homeboy::core::Result<Vec<S
                 )
             }) {
             Ok(Some(pass)) => Some(pass),
-            Ok(None) => return Ok(failures),
+            Ok(None) => {
+                return StorageMaintenanceOutcome {
+                    backlog: false,
+                    health: Ok(()),
+                };
+            }
             // Reclaiming is most urgent exactly when the store cannot be written;
             // the pass runs without resume cursors and reports why.
             Err(error) => {
@@ -141,6 +153,9 @@ fn reclaim_per_attempt_storage(deadline: Instant) -> homeboy::core::Result<Vec<S
     let _in_process = InProcessCategories::enter();
     let mut categories: Vec<CleanupInventoryCategory> = Vec::new();
     for (index, category) in DAEMON_MAINTENANCE_CATEGORIES.into_iter().enumerate() {
+        if Instant::now() >= deadline {
+            break;
+        }
         let name = cleanup_category_metadata(category).category;
         let remote = category == CleanupCategoryArg::RemoteLabWorkspaces;
         // Scratch checkpoints into its own index under the deletion lock.
@@ -186,6 +201,7 @@ fn reclaim_per_attempt_storage(deadline: Instant) -> homeboy::core::Result<Vec<S
         let first = categories.len();
         run_cleanup_category(&sweep, category, &mut budget, &mut categories);
         let rows = &categories[first..];
+        backlog |= rows.iter().any(has_reclamation_backlog);
         for row in rows {
             if let Some(failure) = row
                 .failure
@@ -225,7 +241,17 @@ fn reclaim_per_attempt_storage(deadline: Instant) -> homeboy::core::Result<Vec<S
             failures.push(format!("persist resume cursors: {}", error.message));
         }
     }
-    Ok(failures)
+    StorageMaintenanceOutcome {
+        backlog,
+        health: if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(homeboy::core::Error::internal_unexpected(format!(
+                "per-attempt storage maintenance: {}",
+                failures.join("; ")
+            )))
+        },
+    }
 }
 
 #[cfg(test)]
@@ -402,7 +428,7 @@ mod tests {
                 Some(value) => std::env::set_var("HOMEBOY_RUNTIME_TMPDIR", value),
                 None => std::env::remove_var("HOMEBOY_RUNTIME_TMPDIR"),
             }
-            result.expect("maintenance pass");
+            result.health.expect("maintenance pass");
 
             assert!(!released.path.exists(), "released scratch was kept");
             assert!(
@@ -422,6 +448,68 @@ mod tests {
                 live_tmp.path().join("payload").exists(),
                 "live runtime temp root was reclaimed"
             );
+        });
+    }
+
+    #[test]
+    fn runtime_cursor_only_requests_a_short_retry_after_reclaiming() {
+        use homeboy::core::test_support::EnvVarGuard;
+
+        homeboy::test_support::with_isolated_home(|_| {
+            let runtime = tempfile::tempdir_in("/tmp").unwrap();
+            let _runtime = EnvVarGuard::set("HOMEBOY_RUNTIME_TMPDIR", runtime.path());
+            let limit = cleanup::resolve_cleanup_policy(Default::default())
+                .unwrap()
+                .scan_limit();
+            let entries: Vec<_> = (0..=limit)
+                .map(|index| {
+                    let path = runtime.path().join(format!("homeboy-stray-{index:08}"));
+                    std::fs::create_dir(&path).unwrap();
+                    path
+                })
+                .collect();
+            let read_cursor = || {
+                let store =
+                    homeboy::core::observation::ObservationStore::open_initialized().unwrap();
+                let pass = cleanup::begin_automatic_retention_pass(
+                    store,
+                    cleanup::AutomaticRetentionKind::DaemonStorage,
+                    SystemTime::now(),
+                )
+                .unwrap()
+                .unwrap();
+                let cursors: BTreeMap<String, String> =
+                    serde_json::from_str(pass.cursor().expect("saved cursor map")).unwrap();
+                let cursor = cursors["runtime_tmp"].clone();
+                pass.finish("completed", Some(serde_json::to_string(&cursors).unwrap()))
+                    .unwrap();
+                cursor
+            };
+
+            register_storage_maintenance();
+            let reclaim = |budget| {
+                homeboy::core::daemon::storage_maintenance::with_provider(|provider| {
+                    provider.reclaim(Instant::now() + budget)
+                })
+            };
+
+            // The runtime share is smaller than its reporting headroom:
+            // a bounded inventory with no removals saves the start of the walk.
+            let idle = reclaim(Duration::from_secs(4));
+            idle.health.unwrap();
+            assert!(!idle.backlog);
+            let idle_cursor = read_cursor();
+            assert!(entries.iter().all(|path| path.exists()));
+
+            for path in &entries {
+                age_directory(path);
+            }
+            let productive = reclaim(Duration::from_secs(60));
+            productive.health.unwrap();
+            assert!(productive.backlog);
+            assert_ne!(read_cursor(), idle_cursor);
+            assert!(!entries[0].exists());
+            assert!(entries[limit].exists(), "next page must still have work");
         });
     }
 
@@ -580,6 +668,7 @@ mod tests {
             homeboy::core::daemon::storage_maintenance::with_provider(|provider| {
                 provider.reclaim(Instant::now() + Duration::from_secs(60))
             })
+            .health
             .expect("maintenance pass");
 
             assert!(!cooks.join("cook-settled").exists(), "settled Cook kept");
@@ -803,6 +892,7 @@ mod tests {
             homeboy::core::daemon::storage_maintenance::with_provider(|provider| {
                 provider.reclaim(Instant::now() + Duration::from_secs(60))
             })
+            .health
             .expect("maintenance pass");
             for case in &cases {
                 assert_eq!(
