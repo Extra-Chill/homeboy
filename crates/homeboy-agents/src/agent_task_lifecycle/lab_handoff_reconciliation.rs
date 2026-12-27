@@ -1,7 +1,7 @@
 //! Lab-runner handoff reconciliation.
 //!
 //! The volatile heart of the durable-run control plane: expiring unaccepted
-//! runner handoffs, terminalizing lost accepted lab jobs, and the
+//! runner handoffs, settling accepted Lab attempts from runner evidence, and the
 //! handoff/candidate follow-up predicates. Fleet liveness is owned by
 //! `agent_task_service::reconcile::reconcile_stale_active_runs`.
 //! Extracted from the high-churn `lifecycle_ops` god file to isolate this
@@ -187,10 +187,7 @@ pub(crate) fn expire_unaccepted_lab_handoff_in_store(
 /// Project the runner daemon's view of an accepted job back onto the durable
 /// record below explicitly injected lifecycle roots.
 ///
-/// There is deliberately no ambient wrapper. Both outcomes this dispatches to
-/// write: the snapshot branch commits a binding, a live-progress update, or a
-/// terminal aggregate, and the confirmed-absence branch replaces the record
-/// with a terminal pre-execution failure. Status convergence and the stale
+/// There is deliberately no ambient wrapper. Status convergence and the stale
 /// run sweep already hold the store whose record they are reconciling.
 /// An ambient form would exist only to let a rooted status decide
 /// liveness against one installation's record and commit the result into
@@ -215,36 +212,43 @@ pub(crate) fn reconcile_runner_job_state_in_store(
     ) else {
         return Ok(());
     };
-    if observe_terminal_runner_record_in_store(lifecycle_store, record, true)? {
-        return Ok(());
-    }
+    use super::runner_continuation::RunnerJobReconciliation;
+
     let (evidence, disconnected) = read_in_flight_runner_job(&runner_id, &job_id);
+    if let RunnerJobReconciliation::Snapshot(snapshot) = &evidence {
+        if !snapshot.job.status.is_terminal() {
+            return reconcile_runner_job_snapshot_in_store(lifecycle_store, record, snapshot);
+        }
+        if observe_terminal_runner_record_in_store(lifecycle_store, record, true)? {
+            return Ok(());
+        }
+        return reconcile_runner_job_snapshot_in_store(lifecycle_store, record, snapshot);
+    }
+    // A daemon job can expire while its run and candidate are still retained.
+    // Look up the exact attempt after the job probe, which can reconnect Lab.
+    // Only an explicit miss can establish absence from both stores.
+    let run_missing = match lookup_runner_run(record) {
+        Ok(Some(source)) => {
+            super::lifecycle_runner_projection::project_terminal_runner_record_in_store(
+                lifecycle_store,
+                record,
+                &source,
+            )?;
+            return Ok(());
+        }
+        Ok(None) => true,
+        Err(_) => false,
+    };
     match evidence {
-        super::runner_continuation::RunnerJobReconciliation::Snapshot(snapshot) => {
-            reconcile_runner_job_snapshot_in_store(lifecycle_store, record, &snapshot)
+        RunnerJobReconciliation::LedgerAbsent(error) if run_missing => {
+            settle_lost_lab_attempt_in_store(
+                lifecycle_store,
+                record,
+                "runner_job_absent",
+                &error.details,
+            )
         }
-        super::runner_continuation::RunnerJobReconciliation::LedgerAbsent(error) => {
-            let evidence = error.details.clone();
-            if cook_cancellation_fence(lifecycle_store, record).is_some() {
-                project_ledger_terminal_in_store(
-                    lifecycle_store,
-                    record,
-                    RunExecutionState::Cancelled,
-                    &evidence,
-                )?;
-            } else {
-                terminalize_lost_accepted_lab_job_in_store(lifecycle_store, record, 1)?;
-            }
-            *record = lifecycle_store
-                .advance_runner_phase(&record.run_id, |stored, write| {
-                    stored.runner_phase_mut(write).reconciliation =
-                        Some(json!({"reason": "runner_job_absent", "evidence": evidence}));
-                    true
-                })?
-                .expect("reconciliation annotation");
-            Ok(())
-        }
-        super::runner_continuation::RunnerJobReconciliation::LedgerTerminal(status, error) => {
+        RunnerJobReconciliation::LedgerTerminal(status, error) if run_missing => {
             let state = if cook_cancellation_fence(lifecycle_store, record).is_some() {
                 RunExecutionState::Cancelled
             } else {
@@ -256,7 +260,7 @@ pub(crate) fn reconcile_runner_job_state_in_store(
             };
             project_ledger_terminal_in_store(lifecycle_store, record, state, &error.details)
         }
-        super::runner_continuation::RunnerJobReconciliation::UnconfirmedAbsence => {
+        _ => {
             if disconnected && !persist_disconnect {
                 lifecycle_store.prepare_transition(record, |record, write| {
                     record.annotate_runner_disconnected(write)
@@ -405,6 +409,22 @@ pub(crate) fn project_ledger_terminal_in_store(
     state: RunExecutionState,
     evidence: &Value,
 ) -> Result<()> {
+    project_reconciled_terminal_in_store(
+        lifecycle_store,
+        record,
+        state,
+        "runner_job_terminal",
+        evidence,
+    )
+}
+
+fn project_reconciled_terminal_in_store(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    record: &mut AgentTaskRunRecord,
+    state: RunExecutionState,
+    reason: &str,
+    evidence: &Value,
+) -> Result<()> {
     let task_state = match state {
         RunExecutionState::Succeeded => ControlPlaneState::Succeeded,
         RunExecutionState::Cancelled => ControlPlaneState::Cancelled,
@@ -414,7 +434,7 @@ pub(crate) fn project_ledger_terminal_in_store(
     record.updated_at = Some(now_timestamp());
     lifecycle_store.prepare_transition(record, |record, write| {
         record.runner_phase_mut(write).reconciliation =
-            Some(json!({"reason": "runner_job_terminal", "evidence": evidence}));
+            Some(json!({"reason": reason, "evidence": evidence}));
     });
     *record = match lifecycle_store.commit_terminal_record(record)? {
         super::terminal_transition::TerminalRecordCommit::Committed(record)
@@ -430,13 +450,7 @@ pub(crate) fn observe_terminal_runner_record_in_store(
     record: &mut AgentTaskRunRecord,
     persist: bool,
 ) -> Result<bool> {
-    let Some(runner_id) = record.runner_id() else {
-        return Ok(false);
-    };
-    let source = super::runner_continuation::with_runner_continuation(|p| {
-        p.runner_run_record(runner_id, &record.run_id)
-    });
-    match source {
+    match lookup_runner_run(record) {
         Ok(Some(source)) if persist => {
             super::lifecycle_runner_projection::project_terminal_runner_record_in_store(
                 lifecycle_store,
@@ -454,77 +468,53 @@ pub(crate) fn observe_terminal_runner_record_in_store(
     }
 }
 
-/// Terminalize an accepted Lab job the daemon can no longer account for, below
-/// explicitly injected lifecycle roots.
-///
-/// Every step here has to name the same installation. The controller plan it
-/// reads is the plan the terminal failure is shaped from; the managed-service
-/// ledger it reaps is the one this run wrote; the terminal record it commits
-/// replaces the record the caller is holding. Reading a plan from one home and
-/// reaping another home's service ledger would report a cleanup proof for
-/// services this run never started, which is the same failure class as the
-/// permission gate that failed open in #7505.
-///
-/// Only the *local* branch of `reconcile_run_services_on_owner_at` reads a root
-/// at all — the runner branch dispatches a command the runner interprets
-/// against its own HOME — so passing this store's data root is precise rather
-/// than merely conservative.
-pub(crate) fn terminalize_lost_accepted_lab_job_in_store(
+fn lookup_runner_run(
+    record: &AgentTaskRunRecord,
+) -> Result<Option<homeboy_core::observation::RunRecord>> {
+    let Some(runner_id) = record.runner_id() else {
+        return Ok(None);
+    };
+    super::runner_continuation::with_runner_continuation(|provider| {
+        provider.runner_run_record(runner_id, &record.run_id)
+    })
+}
+
+/// Record lost runner evidence without claiming the provider never ran.
+pub(crate) fn settle_lost_lab_attempt_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     record: &mut AgentTaskRunRecord,
-    checked_generations: usize,
+    reason: &str,
+    evidence: &Value,
 ) -> Result<()> {
-    if !CookRunState::accepted_lab_handoff(record) {
-        return Ok(());
-    }
-    let plan = lifecycle_store.read_controller_plan(&record.run_id)?;
-    let run_id = record.run_id.clone();
-    let runner_id = record.runner_id().unwrap_or_default().to_string();
-    let runner_job_id = record.runner_job_id().unwrap_or_default().to_string();
-    let mut error = Error::new(homeboy_core::error::ErrorCode::RunnerJobLost, format!(
-        "accepted Lab runner job '{runner_job_id}' was not found in any of {checked_generations} authoritative known daemon generation(s)"
-    ), Value::Null)
-    .with_hint(format!("Recover safely: homeboy agent-task recover {run_id}"));
-    error.retryable = Some(true);
-    // The daemon no longer owns this accepted job, but its runner may still own
-    // a service supervisor. Resolve that owner before replacing the run record
-    // with a terminal failure so the cleanup proof remains durable.
-    let service_cleanup =
-        crate::agent_task_scheduler::managed_services::reconcile_run_services_on_owner_at(
-            &lifecycle_store.data_root(),
-            &run_id,
-            record.materialization().service_supervisor.as_ref(),
-            "accepted_lab_runner_job_lost",
-        )
-        .map_err(Error::internal_unexpected)?;
-    crate::agent_task_lifecycle::record_pre_execution_failure_in_store(
-        lifecycle_store,
-        &run_id,
-        &plan,
-        "accepted_lab_runner_job_lost",
-        &error,
-    )?;
-    *record = lifecycle_store
-        .advance_runner_phase(&run_id, |stored, write| {
-            let phase = stored.runner_phase_mut(write);
-            phase.enter(
-                "accepted_lab_runner_job_lost",
-                "accepted runner job was confirmed absent across authoritative daemon generations",
-            );
-            phase.retryable = Some(true);
-            phase.lost_accepted_runner_job = Some(LostAcceptedRunnerJob {
-                runner_id,
-                runner_job_id,
-                checked_generations,
-                safe_next_action: format!("homeboy agent-task retry {run_id} --run"),
-            });
-            if service_cleanup != serde_json::json!({ "transport": "local", "services": [] }) {
-                stored.annotate(RunAnnotation::ManagedServiceCleanup, service_cleanup);
-            }
-            true
-        })?
-        .expect("lost runner annotation");
-    Ok(())
+    let state = if cook_cancellation_fence(lifecycle_store, record).is_some() {
+        RunExecutionState::Cancelled
+    } else {
+        let service_cleanup =
+            crate::agent_task_scheduler::managed_services::reconcile_run_services_on_owner_at(
+                &lifecycle_store.data_root(),
+                &record.run_id,
+                record.materialization().service_supervisor.as_ref(),
+                reason,
+            )
+            .map_err(Error::internal_unexpected)?;
+        if service_cleanup != json!({ "transport": "local", "services": [] }) {
+            record.annotate(RunAnnotation::ManagedServiceCleanup, service_cleanup);
+        }
+        lifecycle_store.prepare_transition(record, |record, write| {
+            record.runner_phase_mut(write).retryable = Some(true);
+        });
+        RunExecutionState::Failed
+    };
+    let loss = json!({
+        "error_code": homeboy_core::error::ErrorCode::RunnerJobLost.as_str(),
+        "job": evidence,
+    });
+    let evidence = if state == RunExecutionState::Failed {
+        &loss
+    } else {
+        evidence
+    };
+    project_reconciled_terminal_in_store(lifecycle_store, record, state, reason, evidence)
 }
 
 #[cfg(test)]
