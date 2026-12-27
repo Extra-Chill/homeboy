@@ -143,4 +143,49 @@ if ! jq -e 'length == 1 and .[0].cache_status == "miss" and (.[0].cache_key | ty
     exit 1
 fi
 
+# A manifest that only names Composer's installer has nothing to prepare, so
+# Composer, and any advisory against that installer, stays out of the way.
+INSTALLER_ONLY_DIR="${TMP_ROOT}/installer-only"
+mkdir -p "$INSTALLER_ONLY_DIR"
+cat > "${INSTALLER_ONLY_DIR}/installer-only.php" <<'PHP'
+<?php
+/**
+ * Plugin Name: Installer Only
+ */
+PHP
+
+assert_composer_calls() {
+    local expected="$1" reason="$2" actual
+    actual=$(wc -l < "$CALLS_FILE" | tr -d '[:space:]')
+    if [ "$actual" != "$expected" ]; then
+        echo "ERROR: ${reason}: expected ${expected} Composer invocations, got ${actual}." >&2
+        exit 1
+    fi
+}
+
+printf '%s\n' '{"require":{"composer/installers":"~1.0","php":">=7.2","ext-json":"*"}}' > "${INSTALLER_ONLY_DIR}/composer.json"
+installer_only_prepared=$(homeboy_prepare_validation_dependency_for_wp_codebox_bench "$INSTALLER_ONLY_DIR" "${TMP_ROOT}/artifacts-five")
+if [ "$installer_only_prepared" != "$INSTALLER_ONLY_DIR" ]; then
+    echo "ERROR: expected an installer-only dependency to be used from its source, got '${installer_only_prepared}'." >&2
+    exit 1
+fi
+assert_composer_calls 3 'installer-only manifest'
+
+expected_calls=3
+for manifest in \
+    '{"require":{"composer/installers":"~1.0","fixture/library":"^1.0"}}' \
+    '{"require":{"composer/installers":"~1.0"},"autoload":{"files":["functions.php"]}}' \
+    '{"require":{"composer/installers":"~1.0"},"scripts":{"post-install-cmd":"php build.php"}}' \
+    '{"name":"fixture/no-installer"}'; do
+    printf '%s\n' "$manifest" > "${INSTALLER_ONLY_DIR}/composer.json"
+    homeboy_prepare_validation_dependency_for_wp_codebox_bench "$INSTALLER_ONLY_DIR" "${TMP_ROOT}/artifacts-five" >/dev/null
+    expected_calls=$((expected_calls + 1))
+    assert_composer_calls "$expected_calls" "manifest ${manifest}"
+done
+
+printf '%s\n' '{"require":{"composer/installers":"~1.0"}}' > "${INSTALLER_ONLY_DIR}/composer.json"
+printf '%s\n' "require __DIR__ . '/vendor/autoload.php';" >> "${INSTALLER_ONLY_DIR}/installer-only.php"
+homeboy_prepare_validation_dependency_for_wp_codebox_bench "$INSTALLER_ONLY_DIR" "${TMP_ROOT}/artifacts-five" >/dev/null
+assert_composer_calls $((expected_calls + 1)) 'plugin that loads the autoloader'
+
 echo "prepared bench dependency cache smoke passed"

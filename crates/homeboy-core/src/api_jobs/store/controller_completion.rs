@@ -533,11 +533,9 @@ impl JobStore {
                 submission.terminal_job = Some(job.clone());
             }
         }
-        if transaction.is_some() {
-            if let Err(error) = self.persist_inner_already_locked(&mut inner) {
-                *inner = prior;
-                return Err(error);
-            }
+        if let Err(error) = self.persist_inner_already_locked(&mut inner) {
+            self.roll_back(&mut inner, prior);
+            return Err(error);
         }
         let _ = self.clear_controller_completion(job_id);
         drop(inner);

@@ -1344,6 +1344,13 @@ fn finalizing_cook_applies_intentional_no_change_policy() {
         homeboy_core::test_support::with_isolated_home(|_| {
             let (result, run_id, options) =
                 run_intentional_no_change_cook(input.0, input.1, input.2);
+            let stop_reason = result.value.stop_reason.clone();
+            assert!(
+                stop_reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("Retain the review evidence.")),
+                "{case}: {stop_reason:?}"
+            );
             assert_eq!(result.exit_code, expected.0, "{case}");
             assert_eq!(result.value.status.as_str(), expected.1, "{case}");
             assert_eq!(
@@ -1374,6 +1381,10 @@ fn finalizing_cook_applies_intentional_no_change_policy() {
                 (replay.exit_code, replay.value.status.as_str()),
                 (expected.0, expected.1),
                 "{case}: restart"
+            );
+            assert_eq!(
+                replay.value.stop_reason, stop_reason,
+                "{case}: a restart keeps the recorded reason"
             );
         });
     }
@@ -2168,6 +2179,37 @@ struct RecordingDetachedAttemptDispatcher {
     dispatches: Arc<AtomicUsize>,
 }
 
+/// Guard against a hang, not an expectation about speed: waits end as soon as
+/// their event arrives. Shorter than the 120 s nextest limit, so a hang still
+/// reports which event was missing.
+const EVENT_HANG_GUARD: Duration = Duration::from_secs(60);
+
+/// Wait for an event sent by a running Cook. Fails as soon as the Cook thread
+/// ends without sending it.
+fn await_cook_event<E, T>(
+    events: &mpsc::Receiver<E>,
+    cook: &std::thread::ScopedJoinHandle<'_, T>,
+    expected: &str,
+) -> E {
+    let started = Instant::now();
+    loop {
+        // Read before receiving, so an event sent just before the thread ended
+        // is still delivered.
+        let cook_ended = cook.is_finished();
+        match events.recv_timeout(Duration::from_millis(25)) {
+            Ok(event) => return event,
+            Err(error) => {
+                assert!(!cook_ended, "Cook thread ended before: {expected}");
+                assert!(
+                    error == mpsc::RecvTimeoutError::Timeout
+                        && started.elapsed() < EVENT_HANG_GUARD,
+                    "{expected}: {error}"
+                );
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 struct BlockingDetachedAttemptDispatcher {
     inner: RecordingDetachedAttemptDispatcher,
@@ -2192,7 +2234,7 @@ impl AgentTaskCookAttemptDispatcher for BlockingDetachedAttemptDispatcher {
         self.release
             .lock()
             .expect("release channel")
-            .recv_timeout(std::time::Duration::from_secs(10))
+            .recv_timeout(EVENT_HANG_GUARD)
             .expect("release live driver");
         self.inner.dispatch_attempt(plan, run_id, baseline)
     }
@@ -2671,9 +2713,11 @@ fn cook_runtime_admission_projects_waiting_owner_and_rejects_duplicate_resume() 
                     &options.identity.initial_run_id,
                 )
             });
-            let (phase, detail) = event_rx
-                .recv_timeout(Duration::from_secs(1))
-                .expect("Cook publishes a durable runtime admission wait");
+            let (phase, detail) = await_cook_event(
+                &event_rx,
+                &first,
+                "Cook publishes a durable runtime admission wait",
+            );
             assert_eq!(phase, "runtime_promotion_wait");
             assert!(detail
                 .as_deref()
@@ -2790,9 +2834,7 @@ fn cook_runtime_admission_cancellation_stops_wait_before_provider_execution() {
                     &options.identity.initial_run_id,
                 )
             });
-            event_rx
-                .recv_timeout(Duration::from_secs(1))
-                .expect("Cook reaches cancellable runtime wait");
+            await_cook_event(&event_rx, &first, "Cook reaches cancellable runtime wait");
             agent_task_lifecycle::cancel_run_in_store(
                 &lifecycle_store,
                 &options.identity.initial_run_id,
@@ -2824,7 +2866,7 @@ fn cook_runtime_admission_cancellation_stops_wait_before_provider_execution() {
 }
 
 fn runtime_admission_owner_process() -> std::process::Child {
-    let child = Command::new(std::env::current_exe().expect("resolve test executable"))
+    let mut child = Command::new(std::env::current_exe().expect("resolve test executable"))
         .args([
             "--ignored",
             "--exact",
@@ -2832,16 +2874,24 @@ fn runtime_admission_owner_process() -> std::process::Child {
         ])
         .spawn()
         .expect("start runtime admission owner");
-    let lease = homeboy_core::paths::runtime_promotion_dir()
+    // The lease directory appears before the owner holds the admission lock, so
+    // wait for the owner to report that acquisition finished.
+    let ready = homeboy_core::paths::runtime_promotion_dir()
         .expect("runtime promotion directory")
-        .join("promotion.lock");
-    for _ in 0..100 {
-        if lease.exists() {
-            return child;
-        }
+        .join("runtime-admission-test-ready");
+    let started = Instant::now();
+    while !ready.exists() {
+        assert!(
+            child.try_wait().expect("inspect runtime owner").is_none(),
+            "runtime admission owner exited before acquiring the lease"
+        );
+        assert!(
+            started.elapsed() < EVENT_HANG_GUARD,
+            "runtime admission owner did not acquire lease"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
-    panic!("runtime admission owner did not acquire lease");
+    child
 }
 
 #[test]
@@ -2849,9 +2899,11 @@ fn runtime_admission_owner_process() -> std::process::Child {
 fn runtime_admission_owner_process_child() {
     let _lease = homeboy_core::runtime_promotion::acquire("process promotion owner", "controller")
         .expect("runtime owner acquires lease");
-    let release = homeboy_core::paths::runtime_promotion_dir()
-        .expect("runtime promotion directory")
-        .join("runtime-admission-test-release");
+    let promotion_dir =
+        homeboy_core::paths::runtime_promotion_dir().expect("runtime promotion directory");
+    std::fs::write(promotion_dir.join("runtime-admission-test-ready"), b"ready")
+        .expect("report acquired runtime lease");
+    let release = promotion_dir.join("runtime-admission-test-release");
     while !release.exists() {
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -4642,9 +4694,11 @@ fn run_concurrent_first_cooks_recipe_creator_fixture() -> String {
                 ..CookContext::new(winner, Arc::new(UnusedExecutor))
             })
         });
-        entered_rx
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("first controller holds ownership at provider boundary");
+        await_cook_event(
+            &entered_rx,
+            &winner,
+            "first controller holds ownership at provider boundary",
+        );
         let loser = scope.spawn(|| {
             run_cook(CookContext {
                 store: Some(&store),

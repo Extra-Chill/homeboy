@@ -153,6 +153,14 @@ impl CookOutcome {
         self.status.is_some() && self.exit_code.is_some()
     }
 
+    /// The settled status and why the Cook stopped there. `status` and
+    /// `diagnose` both read the reason here.
+    pub fn stop(&self) -> Option<(CookStatus, &str)> {
+        let status = self.status.filter(|status| !status.is_in_flight())?;
+        let reason = self.stop_reason.as_deref()?;
+        (!reason.trim().is_empty()).then_some((status, reason))
+    }
+
     /// `outcome` with the status `delivery` reports, when it reports one. A
     /// settled outcome whose status changes takes that status's exit code; a
     /// failure keeps why the Cook stopped.

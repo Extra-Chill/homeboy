@@ -5023,11 +5023,214 @@ fn diagnose_drops_heartbeat_noise_when_the_provider_succeeded_and_no_gate_ran() 
         .expect("diagnose loaded");
 
         assert_eq!(exit_code, 0);
-        assert_ne!(
-            diagnosis["root_cause"]["class"], "provider.process_stream",
-            "heartbeat noise was reported as the root cause: {diagnosis}"
+        assert!(
+            diagnosis["root_cause"].is_null(),
+            "a completed provider was reported as the root cause: {diagnosis}"
         );
     });
+}
+
+/// #21283: `diagnose` names the reason `status` records for the Cook, never a
+/// provider's completion message, and never sends the reader back to itself.
+#[test]
+fn diagnose_reports_the_recorded_reason_a_cook_stopped() {
+    let verdict = |verdict: &str| {
+        json!({"intentional_no_change": {
+            "schema": "homeboy/intentional-no-change/v1",
+            "verdict": verdict,
+            "inspected_revision": "0123456789abcdef",
+            "next_action": "Land the parser fix first.",
+        }})
+    };
+    let failed = |status, classification, class: &str, message: &str| AgentTaskOutcome {
+        status,
+        failure_classification: Some(classification),
+        summary: Some(message.to_string()),
+        diagnostics: vec![AgentTaskDiagnostic {
+            class: class.to_string(),
+            message: message.to_string(),
+            data: Value::Null,
+        }],
+        ..Default::default()
+    };
+    let succeeded = |metadata| AgentTaskOutcome {
+        status: AgentTaskOutcomeStatus::Succeeded,
+        summary: Some("The agent finished its turn.".to_string()),
+        metadata,
+        ..Default::default()
+    };
+    // (case, provider outcome, failed gate, root cause class, cause text, agent's next action)
+    for (case, outcome, gate, class, cause, next_action) in [
+        (
+            "blocked",
+            succeeded(verdict("blocked")),
+            None,
+            "no_candidate",
+            "provider returned a verified blocked verdict",
+            Some("Land the parser fix first."),
+        ),
+        (
+            "investigation-only",
+            succeeded(verdict("investigation_only")),
+            None,
+            "no_candidate",
+            "task policy requires a substantive candidate patch",
+            Some("Land the parser fix first."),
+        ),
+        (
+            "gate-failure",
+            succeeded(Value::Null),
+            Some("gate proof failed"),
+            "agent_task.promotion_gate_failed",
+            "gate proof failed",
+            None,
+        ),
+        (
+            "provider-timeout",
+            failed(
+                AgentTaskOutcomeStatus::Timeout,
+                AgentTaskFailureClassification::Timeout,
+                "agent_task.provider_timeout",
+                "provider exceeded timeout_ms=1000",
+            ),
+            None,
+            "agent_task.provider_timeout",
+            "provider exceeded timeout_ms=1000",
+            None,
+        ),
+        (
+            "invalid-input",
+            failed(
+                AgentTaskOutcomeStatus::Failed,
+                AgentTaskFailureClassification::InvalidInput,
+                "agent_task.secret_env_missing",
+                "required secret FIXTURE_TOKEN is not set",
+            ),
+            None,
+            "agent_task.secret_env_missing",
+            "required secret FIXTURE_TOKEN is not set",
+            None,
+        ),
+    ] {
+        with_temp_home(|| {
+            let cook_id = format!("cook-21283-{case}");
+            let run_id = format!("{cook_id}-attempt-1");
+            let mut plan = test_plan();
+            plan.tasks[0].policy.write = "patch".to_string();
+            plan.tasks[0].policy.apply = "manual".to_string();
+            plan.tasks[0].expected_artifacts = vec!["patch".to_string()];
+            persist_fixture_recipe(&cook_id, &run_id, plan.clone(), None);
+            agent_task_lifecycle::submit_plan(&plan, Some(&run_id)).expect(case);
+            agent_task_lifecycle::record_cook_attempt_in_store(
+                &test_lifecycle_store(),
+                &cook_id,
+                1,
+                &run_id,
+            )
+            .expect(case);
+            // What a provider that finished its turn leaves behind.
+            let evidence_dir = tempfile::tempdir().expect("evidence dir");
+            let evidence = evidence_dir.path().join("executor-result.json");
+            std::fs::write(
+                &evidence,
+                json!({"diagnostics": [{
+                    "class": "provider",
+                    "message": "Pi finished after 27 turn(s) and 35 tool call(s).",
+                }]})
+                .to_string(),
+            )
+            .expect("write evidence");
+            let mut outcome = outcome.clone();
+            outcome.task_id = plan.tasks[0].task_id.clone();
+            if outcome.status == AgentTaskOutcomeStatus::Succeeded {
+                outcome.evidence_refs = vec![AgentTaskEvidenceRef {
+                    kind: "executor-result".to_string(),
+                    uri: format!("file://{}", evidence.display()),
+                    label: None,
+                }];
+            }
+            let aggregate: AgentTaskAggregate = serde_json::from_value(json!({
+                "schema": "homeboy/agent-task-aggregate/v1",
+                "plan_id": plan.plan_id,
+                "totals": { "skipped": 0 },
+                "outcomes": [outcome],
+            }))
+            .expect(case);
+            agent_task_lifecycle::record_run_aggregate(&run_id, &plan, &aggregate).expect(case);
+            if let Some(message) = gate {
+                agent_task_lifecycle::record_promotion(
+                    &run_id,
+                    json!({
+                        "schema": "homeboy/agent-task-promotion-report/v1",
+                        "status": "gate_failed",
+                        "deterministic_gates": [{
+                            "name": "cargo test", "status": "failed", "message": message,
+                        }],
+                    }),
+                )
+                .expect(case);
+            } else {
+                // The Cook decides the attempt and records why it stopped.
+                let recipes =
+                    homeboy::agents::agent_task_service::CookRecipeStore::from_current_data_root()
+                        .expect(case);
+                homeboy::agents::agent_task_service::CookService::advance(
+                    &cook_id,
+                    &run_id,
+                    &|_| Ok(None),
+                    homeboy::agents::agent_task_service::CookRuntime::production(
+                        Arc::new(CountingCookExecutor::default()),
+                        &recipes,
+                        &test_lifecycle_store(),
+                    ),
+                )
+                .expect(case);
+            }
+
+            let (diagnosis, exit_code) = diagnose(DiagnoseArgs {
+                run_id: run_id.clone(),
+                full: false,
+            })
+            .expect(case);
+
+            assert_eq!(exit_code, 0, "{case}");
+            assert_eq!(
+                diagnosis["root_cause"]["class"], class,
+                "{case}: {diagnosis:#}"
+            );
+            let message = diagnosis["root_cause"]["message"].as_str().expect(case);
+            assert!(message.contains(cause), "{case}: {message}");
+            let rendered = crate::commands::agent_task_summary::render_agent_task_summary(
+                crate::commands::agent_task_summary::AgentTaskSummaryKind::Diagnose,
+                &diagnosis,
+            )
+            .expect(case);
+            assert!(
+                !rendered.contains("agent-task diagnose"),
+                "{case}: {rendered}"
+            );
+            for field in ["next_action", "next_commands", "_homeboy_actionable"] {
+                let field = diagnosis[field].to_string();
+                assert!(!field.contains("agent-task diagnose"), "{case}: {field}");
+            }
+            if let Some(next_action) = next_action {
+                assert_eq!(
+                    diagnosis["next_action"]["description"], next_action,
+                    "{case}"
+                );
+                assert!(rendered.contains(cause), "{case}: {rendered}");
+                assert!(rendered.contains(next_action), "{case}: {rendered}");
+                let status =
+                    homeboy::agents::orchestration::run_exact_from_current_environment(&run_id)
+                        .expect(case);
+                assert_eq!(
+                    status.blocker.expect(case).message,
+                    diagnosis["summary"].as_str().expect(case),
+                    "{case}: status and diagnose name one reason"
+                );
+            }
+        });
+    }
 }
 
 #[test]
@@ -6430,7 +6633,7 @@ fn diagnose_hydrates_executor_result_evidence_root_cause() {
             .contains("[REDACTED]"));
         assert_eq!(
             value["next_commands"][0],
-            "homeboy --placement local agent-task diagnose run-cli-diagnose-evidence --full"
+            "homeboy --placement local runs artifacts run-cli-diagnose-evidence"
         );
     });
 }
@@ -6938,9 +7141,6 @@ fn diagnose_derives_next_actions_from_the_failure_classification() {
         assert_eq!(
             value["next_commands"],
             json!([
-                // Diagnose is the evidence-first recovery verb; --full is the
-                // bounded command needed to inspect all retained evidence.
-                format!("homeboy --placement local agent-task diagnose {run_id} --full"),
                 format!("homeboy --placement local runs artifacts {run_id}"),
                 format!("homeboy --placement local agent-task review {run_id}"),
             ])

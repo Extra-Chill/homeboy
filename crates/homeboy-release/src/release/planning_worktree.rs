@@ -1,11 +1,11 @@
 use crate::release::changelog;
+use crate::release::scope::ReleaseScope;
 use crate::release::version::ComponentVersionInfo;
 use homeboy_core::component::Component;
 use homeboy_core::error::{Error, Result};
 use homeboy_core::git::UncommittedChanges;
-use homeboy_core::paths::{
-    canonical_or_normalized_local_path, normalize_repo_path, RepoPathPolicy,
-};
+use homeboy_core::paths::canonical_or_normalized_local_path;
+use std::collections::HashMap;
 use std::path::Path;
 
 use super::types::ReleaseOptions;
@@ -22,10 +22,11 @@ pub(super) fn validate_release_worktree(
         return Ok(None);
     }
 
-    let uncommitted = homeboy_core::git::get_uncommitted_changes(&component.local_path)?;
+    let mut uncommitted = homeboy_core::git::get_uncommitted_changes(&component.local_path)?;
     if !uncommitted.has_changes {
         return Ok(None);
     }
+    drop_release_owned_notes(&mut uncommitted, component, release_notes_tag)?;
 
     let changelog_path = changelog::resolve_changelog_path(component)?;
     let version_targets: Vec<String> = version_info
@@ -40,8 +41,7 @@ pub(super) fn validate_release_worktree(
         Path::new(&component.local_path),
     );
     let build_artifacts = declared_build_artifact_paths(component);
-    let mut unexpected = get_unexpected_uncommitted_files(&uncommitted, &allowed, &build_artifacts);
-    filter_release_owned_notes(&mut unexpected, &uncommitted, component, release_notes_tag);
+    let unexpected = get_unexpected_uncommitted_files(&uncommitted, &allowed, &build_artifacts);
 
     if !unexpected.is_empty() {
         return Ok(Some(serde_json::json!({
@@ -81,10 +81,11 @@ pub(super) fn validate_working_tree_fail_fast(
     component: &Component,
     release_notes_tag: Option<&str>,
 ) -> Result<()> {
-    let uncommitted = homeboy_core::git::get_uncommitted_changes(&component.local_path)?;
+    let mut uncommitted = homeboy_core::git::get_uncommitted_changes(&component.local_path)?;
     if !uncommitted.has_changes {
         return Ok(());
     }
+    drop_release_owned_notes(&mut uncommitted, component, release_notes_tag)?;
 
     let all_files: Vec<String> = uncommitted
         .staged
@@ -106,52 +107,184 @@ pub(super) fn validate_working_tree_fail_fast(
             .iter()
             .any(|allowed| paths_match(file, allowed))
     });
-    filter_release_owned_notes(&mut unexpected, &uncommitted, component, release_notes_tag);
     if unexpected.is_empty() {
         return Ok(());
     }
 
+    // Every failure surface (step error, release summary, failure cause) renders
+    // the message, so the file names belong there rather than in a hint.
     Err(Error::validation_invalid_argument(
         "working_tree",
-        "Uncommitted changes detected — refusing to release",
+        format!(
+            "Uncommitted changes detected — refusing to release. Unexpected dirty files ({}): {}{}",
+            unexpected.len(),
+            unexpected
+                .iter()
+                .take(10)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", "),
+            if unexpected.len() > 10 { ", …" } else { "" }
+        ),
         None,
         Some(vec![
-            "Commit, stash, or discard changes before releasing".to_string(),
-            format!(
-                "Unexpected dirty files ({}): {}{}",
-                unexpected.len(),
-                unexpected
-                    .iter()
-                    .take(10)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                if unexpected.len() > 10 { ", …" } else { "" }
-            ),
+            "Commit, stash, or discard changes before releasing".to_string()
         ]),
     ))
 }
 
-fn filter_release_owned_notes(
-    unexpected: &mut Vec<String>,
-    uncommitted: &UncommittedChanges,
+/// Remove the release notes Homeboy persisted for any component in this
+/// repository from the untracked entries. Staged and unstaged entries are left
+/// alone, so a tracked notes file still blocks.
+///
+/// Git reports entries relative to the repository root and collapses a wholly
+/// untracked directory into `dir/`. A collapsed directory that holds notes is
+/// replaced by whatever else is in it.
+fn drop_release_owned_notes(
+    uncommitted: &mut UncommittedChanges,
     component: &Component,
     release_notes_tag: Option<&str>,
-) {
-    let Some(tag) = release_notes_tag else {
-        return;
-    };
-    let release_notes_path = super::executor::github_release_notes_path(tag);
-    unexpected.retain(|file| {
-        !uncommitted.untracked.iter().any(|untracked| {
-            paths_are_equal(untracked, file)
-                && untracked_entry_is_only_release_notes(
-                    Path::new(&component.local_path),
-                    untracked,
-                    &release_notes_path,
-                )
+) -> Result<()> {
+    if uncommitted.untracked.is_empty() {
+        return Ok(());
+    }
+    let git_root = homeboy_core::git::get_git_root(&component.local_path)?;
+    let notes = PersistedNotes::load(&git_root, component, release_notes_tag)?;
+
+    let mut remaining = Vec::new();
+    for entry in std::mem::take(&mut uncommitted.untracked) {
+        let files = if entry.ends_with('/') {
+            untracked_files_under(&git_root, &entry)?
+        } else {
+            vec![entry.clone()]
+        };
+        let total = files.len();
+        let other: Vec<String> = files
+            .into_iter()
+            .filter(|file| !notes.contains(file))
+            .collect();
+        if other.len() == total {
+            remaining.push(entry);
+        } else {
+            remaining.extend(other);
+        }
+    }
+    uncommitted.untracked = remaining;
+    Ok(())
+}
+
+fn untracked_files_under(git_root: &str, directory: &str) -> Result<Vec<String>> {
+    let output = homeboy_core::git::run_git_output(
+        Path::new(git_root),
+        &[
+            "--literal-pathspecs",
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            directory,
+        ],
+        "list untracked release files",
+    )?;
+    if !output.status.success() {
+        return Err(Error::git_command_failed(format!(
+            "git ls-files failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(output
+        .stdout
+        .split(|byte| *byte == b'\0')
+        .filter(|path| !path.is_empty())
+        .map(|path| String::from_utf8_lossy(path).to_string())
+        .collect())
+}
+
+/// Recognizes the release-notes files Homeboy persists in one repository.
+struct PersistedNotes<'a> {
+    git_root: &'a str,
+    component: &'a Component,
+    /// Repository-relative root of `component`; empty at the repository root.
+    component_root: String,
+    /// Notes path of the tag being finalized, which may not exist locally yet.
+    current_notes_path: Option<String>,
+    /// Existing tags by the component-relative notes path each one reserves.
+    tags_by_notes_path: HashMap<String, Vec<String>>,
+}
+
+impl<'a> PersistedNotes<'a> {
+    fn load(
+        git_root: &'a str,
+        component: &'a Component,
+        release_notes_tag: Option<&str>,
+    ) -> Result<Self> {
+        let tags = homeboy_core::git::run_git_trimmed(
+            Path::new(git_root),
+            &["for-each-ref", "--format=%(refname:strip=2)", "refs/tags"],
+        )?;
+        let mut tags_by_notes_path: HashMap<String, Vec<String>> = HashMap::new();
+        for tag in tags.lines() {
+            tags_by_notes_path
+                .entry(super::executor::github_release_notes_path(tag))
+                .or_default()
+                .push(tag.to_string());
+        }
+        Ok(Self {
+            git_root,
+            component,
+            component_root: homeboy_core::git::component_path_prefix_in(
+                git_root,
+                &component.local_path,
+            )
+            .unwrap_or_default(),
+            current_notes_path: release_notes_tag.map(super::executor::github_release_notes_path),
+            tags_by_notes_path,
         })
-    });
+    }
+
+    /// Whether `file` is a regular file at the notes path of a component root
+    /// and one of that component's own release tags.
+    fn contains(&self, file: &str) -> bool {
+        // Each split is a candidate `<component root>/<notes path>`.
+        let is_notes_path = std::iter::once(("", file))
+            .chain(
+                file.match_indices('/')
+                    .map(|(index, _)| (&file[..index], &file[index + 1..])),
+            )
+            .any(|(root, notes_path)| self.is_component_notes(root, notes_path));
+        is_notes_path
+            && std::fs::symlink_metadata(Path::new(self.git_root).join(file))
+                .is_ok_and(|metadata| metadata.file_type().is_file())
+    }
+
+    fn is_component_notes(&self, root: &str, notes_path: &str) -> bool {
+        let is_current_component = root == self.component_root;
+        if is_current_component && self.current_notes_path.as_deref() == Some(notes_path) {
+            return true;
+        }
+        let Some(tags) = self.tags_by_notes_path.get(notes_path) else {
+            return false;
+        };
+        let owner = if is_current_component {
+            Some(self.component.clone())
+        } else {
+            homeboy_core::component::try_discover_from_portable(
+                &Path::new(self.git_root).join(root),
+            )
+            .ok()
+            .flatten()
+        };
+        let Some(scope) = owner.and_then(|owner| ReleaseScope::resolve(&owner, &owner.id).ok())
+        else {
+            return false;
+        };
+        let tag_namespace = scope.tag_name("");
+        tags.iter().any(|tag| {
+            tag.strip_prefix(&tag_namespace)
+                .is_some_and(|version| semver::Version::parse(version).is_ok())
+        })
+    }
 }
 
 /// Paths a first-release changelog bootstrap can legitimately make dirty.
@@ -320,83 +453,6 @@ fn paths_match(file: &str, allowed: &str) -> bool {
     file == allowed || file.ends_with(allowed) || allowed.ends_with(file)
 }
 
-fn paths_are_equal(left: &str, right: &str) -> bool {
-    normalize_repo_path(left, RepoPathPolicy::CollapseWithinRoot).is_some_and(|left| {
-        normalize_repo_path(right, RepoPathPolicy::CollapseWithinRoot).as_deref() == Some(&left)
-    })
-}
-
-fn untracked_entry_is_only_release_notes(
-    repo_root: &Path,
-    entry: &str,
-    release_notes_path: &str,
-) -> bool {
-    let Some(entry) = normalize_repo_path(entry, RepoPathPolicy::CollapseWithinRoot) else {
-        return false;
-    };
-    let Some(release_notes_path) =
-        normalize_repo_path(release_notes_path, RepoPathPolicy::CollapseWithinRoot)
-    else {
-        return false;
-    };
-    if entry == release_notes_path {
-        return std::fs::symlink_metadata(repo_root.join(&entry))
-            .is_ok_and(|metadata| metadata.file_type().is_file());
-    }
-    if !release_notes_path.starts_with(&format!("{entry}/")) {
-        return false;
-    }
-
-    let entry_path = repo_root.join(&entry);
-    let Ok(entries) = std::fs::read_dir(entry_path) else {
-        return false;
-    };
-    let mut files = Vec::new();
-    for entry in entries {
-        let Ok(dir_entry) = entry else {
-            return false;
-        };
-        let path = dir_entry.path();
-        let Ok(file_type) = dir_entry.file_type() else {
-            return false;
-        };
-        if file_type.is_symlink() {
-            return false;
-        }
-        if file_type.is_dir() {
-            let relative = match path.strip_prefix(repo_root) {
-                Ok(relative) => relative,
-                Err(_) => return false,
-            };
-            if !untracked_entry_is_only_release_notes(
-                repo_root,
-                &relative.to_string_lossy(),
-                &release_notes_path,
-            ) {
-                return false;
-            }
-        } else if file_type.is_file() {
-            let relative = match path.strip_prefix(repo_root) {
-                Ok(relative) => {
-                    let Some(relative) = normalize_repo_path(
-                        &relative.to_string_lossy(),
-                        RepoPathPolicy::CollapseWithinRoot,
-                    ) else {
-                        return false;
-                    };
-                    relative
-                }
-                Err(_) => return false,
-            };
-            files.push(relative);
-        } else {
-            return false;
-        }
-    }
-
-    files.len() == 1 && files[0] == release_notes_path
-}
-
 fn declared_build_artifact_paths(component: &Component) -> Vec<String> {
     let status_root = Path::new(&component.local_path);
     let scan_root = homeboy_core::component::resolution::detect_git_root(status_root)
@@ -488,6 +544,12 @@ mod tests {
             changelog_target: Some("CHANGELOG.md".to_string()),
             ..Default::default()
         }
+    }
+
+    fn write_file(root: &std::path::Path, path: &str, content: &str) {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
     }
 
     fn version_info(dir: &std::path::Path) -> ComponentVersionInfo {
@@ -684,7 +746,102 @@ mod tests {
         std::fs::write(dir.join("build/other-release-notes.md"), "other\n").unwrap();
         let err = validate_working_tree_fail_fast(&git_component(dir), Some("v1.2.3"))
             .expect_err("other build files must remain blocked");
-        assert!(err.details.to_string().contains("build/"));
+        assert!(err
+            .message
+            .contains("Unexpected dirty files (1): build/other-release-notes.md"));
+    }
+
+    /// Components of one repository are released one after another in a shared
+    /// checkout, so notes persisted for one must not block the next.
+    #[test]
+    fn working_tree_gate_allows_only_notes_persisted_for_a_component_in_the_repository() {
+        // (untracked files, files named by the refusal; empty when allowed)
+        let cases: &[(&[&str], &[&str])] = &[
+            // `beta/build/` is wholly untracked, `gamma/build/` is not.
+            (&["packages/beta/build/beta-v2.0.0-release-notes.md"], &[]),
+            (&["packages/gamma/build/gamma-v3.0.0-release-notes.md"], &[]),
+            // The component being released, for this release and an earlier one.
+            (
+                &[
+                    "packages/alpha/build/alpha-v1.1.0-release-notes.md",
+                    "packages/alpha/build/alpha-v1.0.0-release-notes.md",
+                ],
+                &[],
+            ),
+            (&["build/v4.0.0-release-notes.md"], &[]),
+            (
+                &[
+                    "packages/beta/build/beta-v2.0.0-release-notes.md",
+                    "packages/beta/build/notes.md",
+                ],
+                &["packages/beta/build/notes.md"],
+            ),
+            (
+                &[
+                    "packages/gamma/build/gamma-v3.0.0-release-notes.md",
+                    "packages/gamma/build/notes.md",
+                ],
+                &["packages/gamma/build/notes.md"],
+            ),
+            // A tag that does not exist, another component's tag, a nested
+            // copy, and a directory that is not a component.
+            (
+                &["packages/gamma/build/gamma-v9.9.9-release-notes.md"],
+                &["packages/gamma/build/gamma-v9.9.9-release-notes.md"],
+            ),
+            (
+                &["packages/gamma/build/beta-v2.0.0-release-notes.md"],
+                &["packages/gamma/build/beta-v2.0.0-release-notes.md"],
+            ),
+            (
+                &["packages/gamma/build/build/gamma-v3.0.0-release-notes.md"],
+                &["packages/gamma/build/build/"],
+            ),
+            (
+                &["packages/build/beta-v2.0.0-release-notes.md"],
+                &["packages/build/"],
+            ),
+        ];
+
+        for (untracked, blocked) in cases {
+            let temp = git_repo();
+            let dir = temp.path();
+            write_file(dir, "homeboy.json", r#"{"id":"root"}"#);
+            for id in ["alpha", "beta", "gamma"] {
+                write_file(
+                    dir,
+                    &format!("packages/{id}/homeboy.json"),
+                    &format!(r#"{{"id":"{id}"}}"#),
+                );
+            }
+            write_file(dir, "packages/gamma/build/tracked.txt", "tracked\n");
+            run_git(dir, &["add", "."]);
+            run_git(dir, &["commit", "-q", "-m", "chore: initial"]);
+            for tag in ["alpha-v1.0.0", "beta-v2.0.0", "gamma-v3.0.0", "v4.0.0"] {
+                run_git(dir, &["tag", tag]);
+            }
+            for path in *untracked {
+                write_file(dir, path, "notes\n");
+            }
+            let component = Component {
+                id: "alpha".to_string(),
+                local_path: dir.join("packages/alpha").to_string_lossy().to_string(),
+                ..Default::default()
+            };
+
+            let result = validate_working_tree_fail_fast(&component, Some("alpha-v1.1.0"));
+            if blocked.is_empty() {
+                result.unwrap_or_else(|err| panic!("{untracked:?}: {}", err.message));
+                continue;
+            }
+            let message = result.expect_err("unrelated files must block").message;
+            let expected = format!(
+                "Unexpected dirty files ({}): {}",
+                blocked.len(),
+                blocked.join(", ")
+            );
+            assert!(message.ends_with(&expected), "{untracked:?}: {message}");
+        }
     }
 
     #[test]
@@ -703,6 +860,21 @@ mod tests {
             .details
             .to_string()
             .contains("build/v1.2.3-release-notes.md"));
+
+        // Removed from the index but still on disk: Git reports the same path
+        // as both a staged deletion and an untracked file.
+        run_git(
+            dir,
+            &[
+                "rm",
+                "-q",
+                "--cached",
+                "-f",
+                "build/v1.2.3-release-notes.md",
+            ],
+        );
+        validate_working_tree_fail_fast(&git_component(dir), Some("v1.2.3"))
+            .expect_err("a staged deletion of tracked release notes must remain blocked");
     }
 
     #[cfg(unix)]
