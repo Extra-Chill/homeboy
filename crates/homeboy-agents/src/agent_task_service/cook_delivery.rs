@@ -145,6 +145,9 @@ pub struct CookOutcome {
     /// Why the terminal report stopped, when it supplied a reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
+    /// The next action from a verified blocked declaration (empty if omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_blocked_next_action: Option<String>,
 }
 
 impl CookOutcome {
@@ -181,6 +184,7 @@ impl CookOutcome {
             status: Some(status),
             exit_code: exit_code.map(|_| i32::from(!status.is_success_exit())),
             stop_reason: stop_reason.filter(|_| !status.is_success_exit()),
+            agent_blocked_next_action: None,
         })
     }
 
@@ -356,6 +360,7 @@ impl CookDeliveryRecord {
             .filter(|outcome| reported.is_some() && outcome.status != reported)
         {
             outcome.stop_reason = None;
+            outcome.agent_blocked_next_action = None;
         }
         self.delivery = delivery.cloned();
         self.artifacts = artifacts.clone();
@@ -389,6 +394,7 @@ impl CookDeliveryRecord {
             status: Some(status),
             exit_code: None,
             stop_reason: None,
+            agent_blocked_next_action: None,
         }));
     }
 

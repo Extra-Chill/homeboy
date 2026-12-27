@@ -59,6 +59,8 @@ pub struct CookListRow {
     pub placement: serde_json::Value,
     pub elapsed_seconds: Option<u64>,
     pub pr_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_blocked_next_action: Option<String>,
     /// Stable token naming what a held Cook waits on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waiting_for: Option<String>,
@@ -91,12 +93,19 @@ pub fn list_cooks(options: CookListOptions) -> Result<CookList> {
         .map(|entry| entry.record)
         .filter(|record| !options.active || !record.state().is_terminal())
         .collect();
-    let mut page = fold_cooks(records, &options, Utc::now(), &SupervisorJobs::read());
+    let mut page = fold_cooks(
+        &store,
+        records,
+        &options,
+        Utc::now(),
+        &SupervisorJobs::read(),
+    );
     page.next_cursor = next_cursor;
     Ok(page)
 }
 
 fn fold_cooks(
+    store: &AgentTaskLifecycleStore,
     records: Vec<AgentTaskRunRecord>,
     options: &CookListOptions,
     now: DateTime<Utc>,
@@ -118,7 +127,9 @@ fn fold_cooks(
     let local = homeboy_core::local_gate_admission::snapshot().unwrap_or_default();
     let mut cooks = groups
         .into_iter()
-        .filter_map(|(cook_id, records)| cook_row(cook_id, records, options, now, live, &local))
+        .filter_map(|(cook_id, records)| {
+            cook_row(store, cook_id, records, options, now, live, &local)
+        })
         .collect::<Vec<_>>();
     cooks.sort_by(|a, b| {
         b.submitted_at
@@ -134,6 +145,7 @@ fn fold_cooks(
 }
 
 fn cook_row(
+    store: &AgentTaskLifecycleStore,
     cook_id: String,
     mut records: Vec<AgentTaskRunRecord>,
     options: &CookListOptions,
@@ -184,7 +196,21 @@ fn cook_row(
     let admission_wait =
         homeboy_core::local_gate_admission::waiting_cook(local, &[&cook_id, &owner.run_id])
             .or_else(|| records.iter().find_map(super::admission_queue_blocker));
+    // A detached Cook's root stores the settled state, not the declaration.
+    // Follow the durable alias: its current attempt may be outside this page.
+    let agent_blocked_next_action = if owner.state().is_terminal() && owner.run_id == cook_id {
+        store
+            .read_cook_status_record(&cook_id)
+            .ok()
+            .as_ref()
+            .unwrap_or(owner)
+            .agent_blocked_next_action()
+            .map(str::to_owned)
+    } else {
+        owner.agent_blocked_next_action().map(str::to_owned)
+    };
     Some(CookListRow {
+        agent_blocked_next_action,
         repo: identity.repo,
         task_url: identity.task_url,
         phase,

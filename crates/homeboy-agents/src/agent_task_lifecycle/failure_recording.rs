@@ -267,6 +267,7 @@ fn record_interrupted_local_owner_locked(
                 status: None,
                 exit_code: Some(i32::from(!harvested)),
                 stop_reason: None,
+                agent_blocked_next_action: None,
             },
         ));
         record.runner_phase_mut(write).retryable = Some(true);

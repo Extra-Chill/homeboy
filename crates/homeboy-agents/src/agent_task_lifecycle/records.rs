@@ -244,6 +244,7 @@ pub enum CookTerminalOutcome {
         refused_gate: Option<String>,
     },
     NoChange,
+    /// The agent declined delivery, including a verified blocked declaration.
     AgentDeclined,
     GateRefused {
         gate: String,
@@ -964,6 +965,17 @@ impl AgentTaskRunRecord {
         }
     }
 
+    /// A terminal Cook's verified blocked declaration, expressed as its next action.
+    pub fn agent_blocked_next_action(&self) -> Option<&str> {
+        if !self.state().is_terminal() {
+            return None;
+        }
+        self.cook_delivery()
+            .outcome()?
+            .agent_blocked_next_action
+            .as_deref()
+    }
+
     /// Derive the terminal outcome from the current execution and delivery facts.
     pub fn terminal_outcome(&self) -> Option<CookTerminalOutcome> {
         use crate::agent_task_service::CookDeliveryBlockerCode;
@@ -1022,11 +1034,13 @@ impl AgentTaskRunRecord {
                 }
             } else if let Some(gate) = refused_gate {
                 CookTerminalOutcome::GateRefused { gate }
-            } else if delivery.as_ref().is_some_and(|delivery| {
-                delivery.blocker.as_ref().is_some_and(|blocker| {
-                    blocker.code == CookDeliveryBlockerCode::ReviewFormIncomplete
+            } else if self.agent_blocked_next_action().is_some()
+                || delivery.as_ref().is_some_and(|delivery| {
+                    delivery.blocker.as_ref().is_some_and(|blocker| {
+                        blocker.code == CookDeliveryBlockerCode::ReviewFormIncomplete
+                    })
                 })
-            }) {
+            {
                 CookTerminalOutcome::AgentDeclined
             } else if delivery
                 .as_ref()

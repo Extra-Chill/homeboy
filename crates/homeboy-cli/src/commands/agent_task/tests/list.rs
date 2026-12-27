@@ -37,6 +37,56 @@ fn list(args: &[&str]) -> crate::commands::CmdResult<Value> {
 }
 
 #[test]
+fn verified_blocked_cook_has_a_human_line_in_list_and_status() {
+    use crate::commands::agent_task_summary::{render_agent_task_summary, AgentTaskSummaryKind};
+
+    with_isolated_home(|_| {
+        let cook_id = "cook-blocked";
+        let run_id = "cook-blocked-attempt-1";
+        let url = "https://github.com/example/repo/issues/1";
+        persist_run(cook_id, "repo", url, 0, json!({}));
+        persist_run(run_id, "repo", url, 1, json!({}));
+        let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment().unwrap();
+        agent_task_lifecycle::record_cook_attempt_in_store(&store, cook_id, 1, run_id).unwrap();
+        agent_task_lifecycle::record_cook_terminal_result_with_reason_in_store(
+            &store,
+            run_id,
+            homeboy::core::cook_status::CookStatus::NoCandidate,
+            1,
+            None,
+        )
+        .unwrap();
+        agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
+            record.set_cook_delivery_for_test(json!({
+                "outcome": {
+                    "status": "no_candidate",
+                    "exit_code": 1,
+                    "agent_blocked_next_action": "Check upstream.\nThen retry the import."
+                }
+            }));
+        })
+        .unwrap();
+
+        // The latest attempt is outside the physical list page.
+        let (listing, _) = list(&["list", "--limit", "1", "--human"]).unwrap();
+        let (status, _) = list(&["status", cook_id, "--human"]).unwrap();
+        assert_eq!(status["terminal_outcome"]["kind"], "agent_declined");
+        for (kind, payload) in [
+            (AgentTaskSummaryKind::List, listing),
+            (AgentTaskSummaryKind::StatusLine, status),
+        ] {
+            let line = render_agent_task_summary(kind, &payload).unwrap();
+            assert!(line.starts_with("cook-blocked blocked by agent "), "{line}");
+            assert!(
+                line.contains("; next action: Check upstream. Then retry the import."),
+                "{line}"
+            );
+            assert!(!line.contains("partial_failure failed"), "{line}");
+        }
+    });
+}
+
+#[test]
 fn list_active_folds_attempts_into_one_row_per_cook_across_repos() {
     with_isolated_home(|_| {
         let alpha_url = "https://github.com/example/alpha/issues/1";
