@@ -224,14 +224,7 @@ fn a_successful_provider_process_exit_is_never_a_failure_cause() {
         },
         CollectedDiagnostic {
             task_id: "cook".to_string(),
-            class: "agent_task.provider_outcome_contract_violation".to_string(),
-            message: "Provider result violates the required output contract.".to_string(),
-            source: "diagnostics".to_string(),
-            data: Value::Null,
-        },
-        CollectedDiagnostic {
-            task_id: "cook".to_string(),
-            class: "agent_task.required_output_missing".to_string(),
+            class: "pi.required_outputs_missing".to_string(),
             message: "Required output review_form was not produced.".to_string(),
             source: "diagnostics".to_string(),
             data: Value::Null,
@@ -256,11 +249,7 @@ fn a_successful_provider_process_exit_is_never_a_failure_cause() {
             .iter()
             .map(|diagnostic| diagnostic.class.as_str())
             .collect::<Vec<_>>(),
-        vec![
-            "agent_tool.command_denied",
-            "agent_task.required_output_missing",
-            "agent_task.provider_outcome_contract_violation",
-        ]
+        vec!["agent_tool.command_denied", "pi.required_outputs_missing"]
     );
     assert_eq!(
         collected_diagnostic_value(diagnostics[0].clone())["details"]["canonical_path"],

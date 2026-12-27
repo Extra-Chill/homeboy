@@ -528,7 +528,6 @@ pub fn retryable_pre_execution_failure(record: &agent_task_lifecycle::AgentTaskR
     let failure = record.runner_phase().failure();
     !record.has_cook_agent_progress()
         && (failure["retryable"] == Value::Bool(true)
-            || failure["phase"] == "local_retry_supervisor"
             || (can_replace_pre_execution_attempt(record)
                 && homeboy_core::admission_verdict::AdmissionVerdict::for_refusal(
                     failure["error_code"].as_str().unwrap_or_default(),

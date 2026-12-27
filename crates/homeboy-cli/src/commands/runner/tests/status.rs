@@ -9,7 +9,7 @@ use homeboy::runner::runners::{
     self as runner, Runner, RunnerDaemonLeaseVerdict, RunnerSession, RunnerStatusReport,
     RunnerTunnelMode,
 };
-use homeboy::runner::{RunnerActiveJobError, RunnerActiveJobSource, RunnerActiveJobState};
+use homeboy::runner::{RunnerActiveJobSource, RunnerActiveJobState};
 use homeboy_runner_contract::RunnerKind;
 
 use super::super::jobs::format_job_event;
@@ -650,10 +650,7 @@ fn disconnected_split_view_status_exposes_bounded_reconciliation_command() {
         stale_runner_job_count: 0,
         active_job_state: RunnerActiveJobState::Available,
         active_job_source: Some(RunnerActiveJobSource::DirectDaemon),
-        active_job_error: Some(RunnerActiveJobError {
-            code: "active_job_view_inconsistent".to_string(),
-            message: "freshness has one job while /jobs has none".to_string(),
-        }),
+        active_job_error: None,
         recent_observation_failure: None,
         session_path: "/tmp/session.json".to_string(),
     };

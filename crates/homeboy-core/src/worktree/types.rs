@@ -223,7 +223,7 @@ impl TerminalWorkspaceAuthorityProof {
                 observation.capability == TERMINAL_WORKSPACE_AUTHORITY_CAPABILITY
                     && observation.capability_version == 1
                     && !observation.authority.trim().is_empty()
-                    && matches!(observation.status.as_str(), "terminal" | "absent_terminal")
+                    && observation.status == "terminal"
             })
             && self
                 .observations

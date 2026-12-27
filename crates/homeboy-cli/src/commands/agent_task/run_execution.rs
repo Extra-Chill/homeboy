@@ -1171,7 +1171,7 @@ pub(crate) fn compile_cook_plan(
 ) -> homeboy::core::Result<AgentTaskPlan> {
     let pending_lookup = matches!(
         provision.get("action").and_then(Value::as_str),
-        Some("lookup_pending" | "attestation_pending" | "planned_create" | "planned_unshallow")
+        Some("lookup_pending" | "planned_create" | "planned_unshallow")
     );
     let requested_workspace = (!pending_lookup)
         .then(|| {

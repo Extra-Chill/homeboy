@@ -1866,7 +1866,6 @@ mod execution_budget_evidence_tests {
 
 /// Names of the required outputs an executor reported missing, read from the
 /// executor's summary: `… completed without required structured output(s): a, b.`
-/// (executor code `agent_task.required_outputs_missing`).
 fn missing_required_output_names(outcome: &AgentTaskOutcome) -> Option<Vec<String>> {
     const MARKER: &str = "completed without required structured output(s):";
     let text = outcome.summary.as_deref()?;

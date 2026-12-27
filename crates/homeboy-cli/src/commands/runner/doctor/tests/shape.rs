@@ -35,6 +35,8 @@ fn healthy_report() -> types::RunnerDoctorOutput {
 
 #[test]
 fn local_alias_report_has_stable_top_level_shape() {
+    // Keep this probe from recording pressure against another test's roots.
+    let _home = crate::test_support::HomeGuard::new();
     let (report, exit_code) = run("local").expect("local doctor report");
     assert_eq!(exit_code, 0);
     let value = serde_json::to_value(report).expect("serialize report");
@@ -258,7 +260,6 @@ fn doctor_projection_retains_provider_readiness_in_compact_and_full_modes() {
     for full in [false, true] {
         let mut report = healthy_report();
         report.provider_readiness = Some(types::RunnerDoctorProviderReadiness {
-            ready_for: vec!["ready.provider".to_string()],
             blocked_for: vec!["blocked.provider".to_string()],
             unverified_for: vec!["unverified.provider".to_string()],
             unverified_remediation: Some("Authentication has not been verified.".to_string()),
@@ -266,11 +267,7 @@ fn doctor_projection_retains_provider_readiness_in_compact_and_full_modes() {
 
         let projection = output_projection(report, full);
 
-        assert_eq!(
-            projection["provider_readiness"]["ready_for"],
-            serde_json::json!(["ready.provider"]),
-            "full={full}"
-        );
+        assert!(projection["provider_readiness"].get("ready_for").is_none());
         assert_eq!(
             projection["provider_readiness"]["blocked_for"],
             serde_json::json!(["blocked.provider"]),
@@ -741,28 +738,9 @@ fn overall_status_promotes_errors_over_warnings() {
 }
 
 #[test]
-fn lab_offload_readiness_keeps_a_healthy_eligible_provider_ready() {
-    let checks = vec![
-        live_auth_provider_check("selected.provider", RunnerDoctorStatus::Ok),
-        provider_check("optional.provider", RunnerDoctorStatus::Error),
-    ];
-    let eligible = vec![
-        "selected.provider".to_string(),
-        "optional.provider".to_string(),
-    ];
-
-    let (status, readiness) = checks::lab_offload_status(&checks, &eligible);
-
-    assert_eq!(status, RunnerDoctorStatus::Ok);
-    assert_eq!(readiness.ready_for, vec!["selected.provider"]);
-    assert_eq!(readiness.blocked_for, vec!["optional.provider"]);
-    assert!(readiness.unverified_for.is_empty());
-}
-
-#[test]
 fn lab_offload_readiness_blocks_a_failed_selected_provider() {
     let checks = vec![
-        live_auth_provider_check("selected.provider", RunnerDoctorStatus::Error),
+        provider_check("selected.provider", RunnerDoctorStatus::Error),
         provider_check("optional.provider", RunnerDoctorStatus::Ok),
     ];
     let eligible = vec!["selected.provider".to_string()];
@@ -770,30 +748,8 @@ fn lab_offload_readiness_blocks_a_failed_selected_provider() {
     let (status, readiness) = checks::lab_offload_status(&checks, &eligible);
 
     assert_eq!(status, RunnerDoctorStatus::Error);
-    assert!(readiness.ready_for.is_empty());
     assert_eq!(readiness.blocked_for, vec!["selected.provider"]);
     assert!(readiness.unverified_for.is_empty());
-}
-
-#[test]
-fn lab_offload_readiness_error_dominates_live_auth_in_any_order() {
-    let eligible = vec!["selected.provider".to_string()];
-    for checks in [
-        vec![
-            provider_check("selected.provider", RunnerDoctorStatus::Error),
-            live_auth_provider_check("selected.provider", RunnerDoctorStatus::Ok),
-        ],
-        vec![
-            live_auth_provider_check("selected.provider", RunnerDoctorStatus::Ok),
-            provider_check("selected.provider", RunnerDoctorStatus::Error),
-            live_auth_provider_check("selected.provider", RunnerDoctorStatus::Ok),
-        ],
-    ] {
-        let (status, readiness) = checks::lab_offload_status(&checks, &eligible);
-        assert_eq!(status, RunnerDoctorStatus::Error);
-        assert!(readiness.ready_for.is_empty());
-        assert_eq!(readiness.blocked_for, eligible);
-    }
 }
 
 #[test]
@@ -804,7 +760,6 @@ fn lab_offload_readiness_does_not_treat_a_resolved_require_graph_as_live_auth() 
     let (status, readiness) = checks::lab_offload_status(&checks, &eligible);
 
     assert_eq!(status, RunnerDoctorStatus::Warning);
-    assert!(readiness.ready_for.is_empty());
     assert!(readiness.blocked_for.is_empty());
     assert_eq!(readiness.unverified_for, eligible);
     assert_eq!(
@@ -829,7 +784,6 @@ fn lab_offload_readiness_blocks_all_providers_on_a_runner_prerequisite_error() {
     let (status, readiness) = checks::lab_offload_status(&checks, &eligible);
 
     assert_eq!(status, RunnerDoctorStatus::Error);
-    assert!(readiness.ready_for.is_empty());
     assert_eq!(readiness.blocked_for, eligible);
     assert!(readiness.unverified_for.is_empty());
 }
@@ -843,12 +797,4 @@ fn provider_check(provider_id: &str, status: RunnerDoctorStatus) -> types::Runne
         remediation_action: None,
         details: BTreeMap::from([("provider_id".to_string(), provider_id.to_string())]),
     }
-}
-
-fn live_auth_provider_check(provider_id: &str, status: RunnerDoctorStatus) -> types::RunnerCheck {
-    let mut check = provider_check(provider_id, status);
-    check
-        .details
-        .insert("readiness_scope".to_string(), "live_auth".to_string());
-    check
 }

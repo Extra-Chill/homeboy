@@ -449,21 +449,8 @@ fn intercept_local_detached_cook_once(
     // When authoritative daemon status authorizes a confirmation-free idle
     // restart, recover under the exact lease and continue this same request
     // instead of making the operator reconstruct it (#13513).
-    let controller_client = if cli.detach_after_handoff() {
-        admission
-            .record(homeboy::core::daemon::LocalControllerJobClient::connect_current_build())?
-    } else {
-        match homeboy::core::daemon::LocalControllerJobClient::connect_current_build() {
-            Ok(client) => client,
-            Err(error) if controller_job_daemon_build_mismatch(&error) => {
-                if durable_local_ownership {
-                    return Err(error);
-                }
-                return Ok(None);
-            }
-            Err(error) => return admission.record(Err(error)),
-        }
-    };
+    let controller_client = admission
+        .record(homeboy::core::daemon::LocalControllerJobClient::connect_current_build())?;
     let mut overrides = vec![(
         crate::cli_runtime::COOK_STARTUP_LAUNCHER_ID_ENV.to_string(),
         admission.launcher_id.clone(),
@@ -709,10 +696,6 @@ fn pause_after_controller_start_for_test() -> homeboy::core::Result<()> {
     loop {
         std::thread::sleep(Duration::from_secs(1));
     }
-}
-
-fn controller_job_daemon_build_mismatch(error: &Error) -> bool {
-    error.details["classification"] == "controller_job_daemon_build_mismatch"
 }
 
 /// Serialize once, then write that exact acknowledgement wherever the caller
@@ -1199,23 +1182,6 @@ mod tests {
             None,
         );
         assert!(!is_platform_trust_failure(&dns));
-    }
-
-    #[test]
-    fn daemon_build_mismatch_is_an_explicit_foreground_fallback_signal() {
-        let mut mismatch = Error::validation_invalid_argument(
-            "daemon_build_identity",
-            "resident daemon differs",
-            None,
-            None,
-        );
-        mismatch.details = serde_json::json!({
-            "classification": "controller_job_daemon_build_mismatch"
-        });
-        assert!(controller_job_daemon_build_mismatch(&mismatch));
-
-        let unrelated = Error::internal_unexpected("daemon unavailable");
-        assert!(!controller_job_daemon_build_mismatch(&unrelated));
     }
 
     /// The child pins exactly one `--cook-id`, whether generated or taken from

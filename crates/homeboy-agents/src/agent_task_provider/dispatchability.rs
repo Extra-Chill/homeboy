@@ -801,13 +801,7 @@ pub fn preflight_provider_dispatchability(
         &mut None,
         None,
     );
-    if verdict.ready
-        || (!probe_runtime
-            && matches!(
-                verdict.state,
-                "credentials_present" | "credentials_unverified"
-            ))
-    {
+    if verdict.ready || (!probe_runtime && verdict.state == "credentials_unverified") {
         return Ok(verdict);
     }
     let detail = verdict

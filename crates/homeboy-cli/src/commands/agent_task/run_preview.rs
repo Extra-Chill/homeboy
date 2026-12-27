@@ -138,37 +138,6 @@ pub(crate) fn preview_cook(
             .chain(&args.gates.private_verify)
             .cloned(),
     )?;
-    if matches!(
-        provision["action"].as_str(),
-        Some("materialization_required" | "unresolved_provider")
-    ) {
-        let failure = provision.get("failure").cloned();
-        let exit_code = if provision["action"] == "unresolved_provider" {
-            1
-        } else {
-            0
-        };
-        let mut resolved = cook_preview_resolved_request(
-            &args,
-            placement,
-            &skipped_default_gates,
-            missing_gate_warning.as_deref(),
-        );
-        resolved["base_preparation"] = provision["base_preparation"].clone();
-        resolved["dependency_setup"] =
-            preview_dependency_setup(&args, &provision, &resolved["placement"])?;
-        resolved["workspace"] = provision;
-        apply_preview_worktree_capacity(
-            &mut resolved,
-            capacity.as_ref(),
-            args.repository_identity.as_ref(),
-        );
-        attach_preview_staging_component(&mut resolved, staging_component.as_ref());
-        return Ok((
-            cook_preview_result(resolved, progress, replay, None, failure),
-            exit_code,
-        ));
-    }
     let gate_workspace = args.dispatch.cwd.as_deref().map(Path::new).or_else(|| {
         args.to_worktree
             .as_deref()

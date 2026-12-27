@@ -908,13 +908,6 @@ fn failure_diagnostics_for_data(
     if let Some(failure) = bounded_refresh_typed_error(data) {
         return Some(declared_failure_diagnostics(exit_code, failure, "/error"));
     }
-    if let Some(failure) = unresolved_provider_workspace_failure(data) {
-        return Some(declared_failure_diagnostics(
-            exit_code,
-            failure,
-            "/resolved/workspace",
-        ));
-    }
     if let Some(failure) = cook_failure_context_diagnostics(data) {
         return Some(declared_failure_diagnostics(
             exit_code,
@@ -1734,55 +1727,6 @@ fn declared_failure_object(object: &Map<String, Value>) -> Option<DeclaredFailur
             .collect(),
         details,
         retryable,
-    })
-}
-
-/// An unresolved provider is the current failure only in the Cook preview
-/// envelope. Other nested workspace records can be historical observations.
-fn unresolved_provider_workspace_failure(data: &Value) -> Option<DeclaredFailure> {
-    if data.get("schema").and_then(Value::as_str) != Some("homeboy/agent-task-cook-preview/v1") {
-        return None;
-    }
-    let workspace = data.pointer("/resolved/workspace")?.as_object()?;
-    if workspace.get("action").and_then(Value::as_str) != Some("unresolved_provider") {
-        return None;
-    }
-    let message = workspace.get("reason").and_then(Value::as_str)?.trim();
-    if message.is_empty() {
-        return None;
-    }
-    let mut details = workspace
-        .get("details")
-        .map(bounded_failure_detail)
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default();
-    if let Some(remediation) = workspace
-        .get("remediation")
-        .filter(|value| !value.is_null())
-    {
-        details.insert(
-            "remediation".to_string(),
-            bounded_failure_detail(remediation),
-        );
-    }
-    if let Some(provider_id) = workspace
-        .get("provider_id")
-        .filter(|value| !value.is_null())
-    {
-        details.insert(
-            "provider_id".to_string(),
-            bounded_failure_detail(provider_id),
-        );
-    }
-    let next_actions = failure_replay_action(&details).into_iter().collect();
-    Some(DeclaredFailure {
-        code: "worktree.provider_unresolved".to_string(),
-        message: truncate_chars(message, 1_000, "..."),
-        stdout_tail: None,
-        stderr_tail: None,
-        next_actions,
-        details,
-        retryable: None,
     })
 }
 
@@ -2958,9 +2902,8 @@ mod tests {
             "resolved": {
                 "worktree": "example@fix-13848",
                 "workspace": {
-                    "action": "unresolved_provider",
-                    "disposition": "unresolved",
-                    "kind": "provider",
+                    "action": "planned_create",
+                    "kind": "native",
                     "handle": "example@fix-13848",
                     "provider_id": "fixture",
                     "reason": "worktree provider plan command failed with exit code 1",
@@ -3031,53 +2974,6 @@ mod tests {
         assert_eq!(
             value["data"]["resolved"]["workspace"]["details"]["worktree_provider_replay_command"],
             "workspace-provider plan example@fix-13848"
-        );
-        assert_eq!(value["data"], payload, "nested evidence remains lossless");
-    }
-
-    #[test]
-    fn cook_preview_lifts_unresolved_provider_workspace_reason_without_failure() {
-        let payload = json!({
-            "schema": "homeboy/agent-task-cook-preview/v1",
-            "mutates": false,
-            "failure": null,
-            "resolved": {
-                "workspace": {
-                    "action": "unresolved_provider",
-                    "disposition": "unresolved",
-                    "provider_id": "fixture",
-                    "reason": "Component not found",
-                    "remediation": ["Register the component, then replay the provider plan."],
-                    "details": {
-                        "id": "example-repository",
-                        "field": "repository",
-                        "worktree_provider_phase": "worktree_provider_plan",
-                        "worktree_provider_replay_command": "workspace-provider plan example-repository",
-                    },
-                },
-            },
-        });
-        let response = cli_response_for_json_result_for_identity(
-            &Ok(payload.clone()),
-            1,
-            &CommandIdentity::with_operation("agent-task", "cook"),
-            None,
-        );
-        let value = serde_json::to_value(response).expect("serialize response");
-
-        assert_eq!(value["diagnostics"]["code"], "worktree.provider_unresolved");
-        assert_eq!(value["summary"], "Component not found");
-        assert_eq!(
-            value["diagnostics"]["details"]["remediation"],
-            json!(["Register the component, then replay the provider plan."])
-        );
-        assert_eq!(
-            value["diagnostics"]["details"]["source_pointer"],
-            "/resolved/workspace"
-        );
-        assert_eq!(
-            value["next_actions"][0]["command"],
-            "workspace-provider plan example-repository"
         );
         assert_eq!(value["data"], payload, "nested evidence remains lossless");
     }

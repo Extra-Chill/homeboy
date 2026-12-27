@@ -4610,10 +4610,10 @@ fn continuation_preflight_bypasses_model_provenance_for_retryable_pre_execution_
         agent_task_lifecycle::record_pre_execution_failure(
             run_id,
             &plan,
-            "local_retry_supervisor",
-            &Error::internal_unexpected("launcher exited before provider execution"),
+            "retry_preparation",
+            &Error::internal_unexpected("retry preparation failed").with_retryable(true),
         )
-        .expect("record legacy pre-execution failure without retryable metadata");
+        .expect("record retryable pre-execution failure");
         let (report, exit_code) = super::super::run::preflight_continue_cook(CookContinueArgs {
             cook_or_attempt_id: cook_id.to_string(),
             rearm: false,
@@ -4736,9 +4736,8 @@ fn cook_retry_run_recovers_a_historical_transport_recipe_after_zero_provider_exe
         agent_task_lifecycle::record_pre_execution_failure(
             run_id,
             &plan,
-            "local_retry_supervisor",
-            &Error::internal_unexpected("launcher exited before provider execution")
-                .with_retryable(true),
+            "retry_preparation",
+            &Error::internal_unexpected("retry preparation failed").with_retryable(true),
         )
         .expect("record retryable pre-execution failure");
         let recipe_path = homeboy::core::paths::homeboy_data()
@@ -6733,12 +6732,8 @@ fn diagnose_prioritizes_structured_policy_denial_over_successful_provider_exit()
                         }
                     },
                     {
-                        "class": "agent_task.required_output_missing",
+                        "class": "pi.required_outputs_missing",
                         "message": "Required output review_form was not produced."
-                    },
-                    {
-                        "class": "agent_task.provider_outcome_contract_violation",
-                        "message": "Provider result violates the required output contract."
                     }
                 ]
             }))
@@ -6781,7 +6776,7 @@ fn diagnose_prioritizes_structured_policy_denial_over_successful_provider_exit()
             .as_array()
             .expect("diagnostic chain")
             .iter()
-            .any(|diagnostic| diagnostic["class"] == "agent_task.required_output_missing"));
+            .any(|diagnostic| diagnostic["class"] == "pi.required_outputs_missing"));
         assert_eq!(
             value["diagnostic_chain"]
                 .as_array()
