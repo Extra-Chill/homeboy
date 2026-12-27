@@ -26,9 +26,8 @@ use super::{
 
 /// The categories the daemon reclaims, in the order one pass visits them.
 ///
-/// Remote workspaces run last: they are the only category that talks to
-/// another host, so a slow runner can only spend the budget nothing after it
-/// needs.
+/// Scratch runs last: once admitted, a tree gets time to inspect and remove
+/// entries even when synchronous setup runs past the category's cutoff.
 ///
 /// Terminal runs carry each finished attempt's run directory and, once every
 /// attempt is gone, its Cook directory (#20430).
@@ -36,10 +35,10 @@ use super::{
 /// Task worktrees are operator work: like automatic retention, the daemon
 /// never reclaims them unattended.
 pub(super) const DAEMON_MAINTENANCE_CATEGORIES: [CleanupCategoryArg; 4] = [
-    CleanupCategoryArg::ControllerScratch,
     CleanupCategoryArg::RuntimeTmp,
     CleanupCategoryArg::TerminalRuns,
     CleanupCategoryArg::RemoteLabWorkspaces,
+    CleanupCategoryArg::ControllerScratch,
 ];
 
 /// Whether `category` (an inventory category name) is reclaimed by the daemon
@@ -92,18 +91,23 @@ impl StorageMaintenanceProvider for PerAttemptStorageMaintenance {
     }
 }
 
-/// A cursor through retained inventory is not a reclamation backlog. A tree
-/// inspection, unlike a lease walk, can be productive before anything goes.
+/// A cursor through retained inventory is not a reclamation backlog. An
+/// incomplete tree must do more than its guaranteed first step to get a retry.
 fn has_reclamation_backlog(row: &CleanupInventoryCategory) -> bool {
     if !is_bounded_continuation(row) {
         return false;
     }
     let trees = &row.output["dependency_trees"];
+    if trees["paused_tree"].as_bool() == Some(true) {
+        return row.applied_count > 0
+            || trees["removed_count"].as_u64().unwrap_or_default() > 0
+            || trees["reclaimed_inodes"].as_u64().unwrap_or_default() > 1
+            || trees["inspected_inodes"].as_u64().unwrap_or_default() > 1;
+    }
     row.applied_count > 0
         || row.reclaimed_bytes > 0
         || row.reclaimed_inodes.unwrap_or_default() > 0
         || trees["removed_count"].as_u64().unwrap_or_default() > 0
-        || trees["paused_tree"].as_bool() == Some(true)
 }
 
 /// Run one bounded pass over [`DAEMON_MAINTENANCE_CATEGORIES`].
@@ -197,6 +201,13 @@ fn reclaim_per_attempt_storage(deadline: Instant) -> StorageMaintenanceOutcome {
             .duration_since(SystemTime::now())
             .unwrap_or(Duration::ZERO)
             / categories_left;
+        // Scratch can finish an admitted tree with fresh inspection and removal
+        // slices. Leave room for those inside its share of the daemon pass.
+        let share = if scratch {
+            share.saturating_sub(homeboy::agents::controller_scratch::TREE_WORK_HEADROOM)
+        } else {
+            share
+        };
         let mut budget = CleanupPassBudget::until(SystemTime::now().checked_add(share));
         let first = categories.len();
         run_cleanup_category(&sweep, category, &mut budget, &mut categories);
@@ -511,6 +522,37 @@ mod tests {
             assert!(!entries[0].exists());
             assert!(entries[limit].exists(), "next page must still have work");
         });
+    }
+
+    #[test]
+    fn paused_tree_needs_more_than_token_progress_for_a_short_retry() {
+        use super::super::{category_from_output, CleanupCategoryMetrics};
+
+        let row = |inspected, removed| {
+            let mut row = category_from_output(
+                cleanup_category_metadata(CleanupCategoryArg::ControllerScratch),
+                true,
+                CleanupCategoryMetrics {
+                    candidate_count: 0,
+                    applied_count: 0,
+                    skipped_count: 0,
+                    estimated_bytes: 0,
+                    reclaimed_bytes: removed,
+                },
+                serde_json::json!({"dependency_trees": {
+                    "paused_tree": true,
+                    "inspected_inodes": inspected,
+                    "reclaimed_inodes": removed,
+                }}),
+            )
+            .unwrap();
+            row.inventory_completeness = "partial".into();
+            row
+        };
+        assert!(!has_reclamation_backlog(&row(1, 0)));
+        assert!(!has_reclamation_backlog(&row(0, 1)));
+        assert!(has_reclamation_backlog(&row(2, 0)));
+        assert!(has_reclamation_backlog(&row(0, 2)));
     }
 
     /// Persist a Cook recipe declaring one attempt, as Cook admission does.

@@ -14,7 +14,7 @@ use homeboy_error::posix_quote_arg;
 mod dependency_trees;
 pub use dependency_trees::{
     DependencyTree, DependencyTreeReport, DependencyTreeState, RetainedDependencyTree,
-    ShortenedRecoveryWindow,
+    ShortenedRecoveryWindow, TREE_WORK_HEADROOM,
 };
 
 pub const CONTROLLER_SCRATCH_SCHEMA: &str = "homeboy/controller-scratch/v1";
@@ -4663,6 +4663,8 @@ mod tests {
     /// other index write may fail on a full filesystem without ending the pass.
     #[test]
     fn a_full_filesystem_keeps_only_live_and_unrecorded_scratch() {
+        // Whole-lease cleanup reads live Cook evidence from the configured home.
+        let _home = homeboy_core::test_support::HomeGuard::new();
         let data_root = tempfile::tempdir().expect("data root");
         let (_observation_root, observation) = observation_store();
         let root = tempfile::tempdir().expect("root");
@@ -7008,6 +7010,7 @@ mod tests {
     /// there after the row it names has left the index.
     #[test]
     fn walk_resumes_in_creation_order_after_its_row_is_dropped() {
+        let _home = homeboy_core::test_support::HomeGuard::new();
         let data_root = tempfile::tempdir().expect("data root");
         let (_observation_root, observation) = observation_store();
         let root = tempfile::tempdir().expect("root");

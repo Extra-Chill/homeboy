@@ -1,7 +1,7 @@
 use homeboy_lifecycle_contract::RunExecutionState;
 use std::fs;
 use std::ops::ControlFlow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -642,7 +642,28 @@ impl AgentTaskLifecycleStore {
         #[cfg(test)]
         PLAN_READS.with(|reads| reads.set(reads.get() + 1));
         let path = self.controller_plan_path(run_id);
-        let plan = read_json(&path).map_err(|error| {
+        Self::controller_plan_result(run_id, &path, read_json(&path))
+    }
+
+    pub(super) fn decode_controller_plan(
+        run_id: &str,
+        path: &Path,
+        bytes: &[u8],
+    ) -> Result<AgentTaskPlan> {
+        Self::controller_plan_result(
+            run_id,
+            path,
+            serde_json::from_slice(bytes)
+                .map_err(|error| Error::internal_json(error.to_string(), None)),
+        )
+    }
+
+    fn controller_plan_result(
+        run_id: &str,
+        path: &Path,
+        plan: Result<AgentTaskPlan>,
+    ) -> Result<AgentTaskPlan> {
+        let plan = plan.map_err(|error| {
             Error::internal_io(
                 format!(
                     "authoritative controller-owned plan for agent-task run `{run_id}` is unavailable at {}; lifecycle record plan_path is runner execution transport and cannot be used for controller readback: {}; re-cook this work with the current binary",
@@ -1080,12 +1101,15 @@ impl AgentTaskLifecycleStore {
         &self,
     ) -> Result<(Vec<AgentTaskRunRecord>, super::AgentTaskRecordHealthSummary)> {
         let store = self.open_observation_readonly()?;
-        let active: Vec<RunRecord> = store
-            .list_active_runs()?
-            .into_iter()
-            .filter(|run| run.kind == "agent-task")
-            .collect();
-        let (mut records, health) = records_with_health(&store, active)?;
+        Self::active_records_from_observations(&store, store.list_active_runs()?)
+    }
+
+    pub(super) fn active_records_from_observations(
+        store: &ObservationStore,
+        mut active: Vec<RunRecord>,
+    ) -> Result<(Vec<AgentTaskRunRecord>, super::AgentTaskRecordHealthSummary)> {
+        active.retain(|run| run.kind == "agent-task");
+        let (mut records, health) = records_with_health(store, active)?;
         records.retain(|record| !record.state().is_terminal());
         Ok((records, health))
     }
@@ -1096,11 +1120,7 @@ impl AgentTaskLifecycleStore {
     /// [`super::cook_live_phase`] can answer for; settled history is never
     /// decoded (#20407).
     pub fn read_live_cook_candidates(&self) -> Result<Vec<AgentTaskRunRecord>> {
-        self.read_orchestration_candidates(&AgentTaskOrchestrationCandidates {
-            running: true,
-            continuation_states: &["pending", "claimed"],
-            active_promotion: true,
-        })
+        self.read_orchestration_candidates(&live_cook_candidate_filter())
     }
 
     /// Records whose Cook continuation work is pending, without decoding
@@ -3270,7 +3290,15 @@ pub(super) fn read_retry_successors(
     AgentTaskLifecycleStore::from_environment()?.read_retry_successors(source_run_id, run_id_prefix)
 }
 
-fn records_with_health(
+pub(super) fn live_cook_candidate_filter() -> AgentTaskOrchestrationCandidates<'static> {
+    AgentTaskOrchestrationCandidates {
+        running: true,
+        continuation_states: &["pending", "claimed"],
+        active_promotion: true,
+    }
+}
+
+pub(super) fn records_with_health(
     store: &ObservationStore,
     observation_runs: Vec<RunRecord>,
 ) -> Result<(Vec<AgentTaskRunRecord>, super::AgentTaskRecordHealthSummary)> {

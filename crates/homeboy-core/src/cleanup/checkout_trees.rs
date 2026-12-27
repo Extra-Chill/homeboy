@@ -9,14 +9,15 @@ use std::cell::Cell;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use super::path_usage::{walk_paths, PathUsageOptions};
 use super::{
     artifact_declarations, cargo_build_lock_is_held, git_safety, has_tracked_changes_under,
-    has_untracked_work_at, is_safe_artifact_path, tracks_files_under, GitSafety,
+    has_untracked_work_at, is_safe_artifact_path, tracked_files, tracked_pathspec,
+    tracks_files_under, GitSafety, LITERAL_PATHSPEC_PREFIX,
 };
 use crate::{Error, Result};
 
@@ -49,6 +50,7 @@ pub struct CheckoutTrees {
 pub fn checkout_trees(checkout: &Path) -> Result<CheckoutTrees> {
     let mut trees = CheckoutTrees::default();
     let mut safety = None;
+    let mut eligible = Vec::new();
     for declaration in artifact_declarations(checkout)? {
         let relative_path = declaration.relative_path;
         if fs::symlink_metadata(checkout.join(&relative_path)).is_err() {
@@ -56,7 +58,7 @@ pub fn checkout_trees(checkout: &Path) -> Result<CheckoutTrees> {
         }
         let blocked = if declaration.reconstructable {
             let safety = match &mut safety {
-                Some(safety) => safety,
+                Some(safety) => &*safety,
                 empty => empty.insert(git_safety(checkout)?),
             };
             tree_block_reason(checkout, safety, &relative_path)?
@@ -69,12 +71,40 @@ pub fn checkout_trees(checkout: &Path) -> Result<CheckoutTrees> {
                 reason: reason.to_string(),
                 transient,
             }),
-            None => trees.removable.push(CheckoutTree {
+            None => eligible.push(CheckoutTree {
                 relative_path,
                 kind: declaration.kind,
                 declared_by: declaration.declared_by,
                 rehydrate_command: declaration.rehydrate_command,
             }),
+        }
+    }
+    let pathspecs: Vec<_> = eligible
+        .iter()
+        .map(|tree| tracked_pathspec(&tree.relative_path))
+        .collect();
+    let listing = tracked_files(checkout, &pathspecs)?;
+    let tracked: std::collections::BTreeSet<_> = listing.split(|byte| *byte == 0).collect();
+    for (tree, pathspec) in eligible.into_iter().zip(pathspecs) {
+        let path = pathspec
+            .strip_prefix(LITERAL_PATHSPEC_PREFIX)
+            .expect("literal pathspec");
+        let prefix = format!("{path}/");
+        if let Some((reason, transient)) = tracked_or_build_block_reason(
+            checkout,
+            tracked.contains(path.as_bytes())
+                || tracked
+                    .range(prefix.as_bytes()..)
+                    .next()
+                    .is_some_and(|file| file.starts_with(prefix.as_bytes())),
+        ) {
+            trees.retained.push(RetainedCheckoutTree {
+                relative_path: tree.relative_path,
+                reason: reason.to_string(),
+                transient,
+            });
+        } else {
+            trees.removable.push(tree);
         }
     }
     Ok(trees)
@@ -125,13 +155,17 @@ fn tree_block_reason(
             false,
         )));
     }
-    if tracks_files_under(checkout, relative_path)? {
-        return Ok(Some(("artifact path contains files tracked by Git", false)));
-    }
-    if cargo_build_lock_is_held(checkout) {
-        return Ok(Some(("a Cargo build holds the target lock", true)));
-    }
     Ok(None)
+}
+
+fn tracked_or_build_block_reason(checkout: &Path, tracked: bool) -> Option<(&'static str, bool)> {
+    if tracked {
+        Some(("artifact path contains files tracked by Git", false))
+    } else if cargo_build_lock_is_held(checkout) {
+        Some(("a Cargo build holds the target lock", true))
+    } else {
+        None
+    }
 }
 
 fn is_git(name: &std::ffi::OsStr) -> bool {
@@ -150,6 +184,15 @@ pub struct CheckoutTreeInspection {
 }
 
 impl CheckoutTreeInspection {
+    /// Checkpoint a tree whose inspection has not started yet.
+    pub fn new(checkout: &Path, relative_path: &str) -> Self {
+        Self {
+            relative_path: relative_path.to_string(),
+            pending: vec![checkout.join(relative_path)],
+            ..Default::default()
+        }
+    }
+
     pub fn is_complete(&self) -> bool {
         self.pending.is_empty()
     }
@@ -170,11 +213,7 @@ pub fn inspect_checkout_tree(
 ) -> Result<CheckoutTreeInspection> {
     let mut inspection = resume
         .filter(|resume| resume.relative_path == relative_path && !resume.is_complete())
-        .unwrap_or_else(|| CheckoutTreeInspection {
-            relative_path: relative_path.to_string(),
-            pending: vec![checkout.join(relative_path)],
-            ..Default::default()
-        });
+        .unwrap_or_else(|| CheckoutTreeInspection::new(checkout, relative_path));
     // A resumed entry can have vanished since the previous pass.
     inspection
         .pending
@@ -224,6 +263,7 @@ pub fn remove_checkout_tree(
     checkout: &Path,
     tree: &CheckoutTree,
     deadline: Option<Instant>,
+    minimum_work: Duration,
 ) -> Result<CheckoutTreeRemoval> {
     let mut removal = CheckoutTreeRemoval::default();
     let retained = |reason: String, transient| {
@@ -233,12 +273,18 @@ pub fn remove_checkout_tree(
             transient,
         })
     };
-    if let Some((reason, transient)) =
-        tree_block_reason(checkout, &git_safety(checkout)?, &tree.relative_path)?
-    {
+    let blocked = match tree_block_reason(checkout, &git_safety(checkout)?, &tree.relative_path)? {
+        Some(reason) => Some(reason),
+        None => tracked_or_build_block_reason(
+            checkout,
+            tracks_files_under(checkout, &tree.relative_path)?,
+        ),
+    };
+    if let Some((reason, transient)) = blocked {
         removal.retained = retained(reason.to_string(), transient);
         return Ok(removal);
     }
+    let deadline = deadline.map(|end| end.max(Instant::now() + minimum_work));
     match remove_entries(&checkout.join(&tree.relative_path), deadline, &mut removal) {
         Ok(complete) => removal.complete = complete,
         Err(error) => {

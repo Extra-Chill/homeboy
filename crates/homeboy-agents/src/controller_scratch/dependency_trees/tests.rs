@@ -296,22 +296,37 @@ fn a_fresh_declared_tree_is_reclaimed_only_after_the_cook_is_no_longer_live() {
     })
     .expect("persist old retry");
 
-    let mut request: crate::agent_task::AgentTaskRequest =
-        serde_json::from_value(serde_json::json!({
-            "task_id": "provider",
-            "executor": { "backend": "fixture", "model": "fixture-model" },
-            "instructions": "continue"
-        }))
-        .expect("request");
-    request.workspace.root = Some(workspace.display().to_string());
-    AgentTaskLifecycleStore::from_environment()
-        .expect("store")
-        .submit_plan_with_runtime_admission(
-            &crate::agent_task_scheduler::AgentTaskPlan::new("continuation", vec![request]),
-            "continuation",
-            |_| Ok(serde_json::json!({})),
-        )
+    let request: crate::agent_task::AgentTaskRequest = serde_json::from_value(serde_json::json!({
+        "task_id": "provider",
+        "executor": { "backend": "fixture", "model": "fixture-model" },
+        "instructions": "continue"
+    }))
+    .expect("request");
+    let store = AgentTaskLifecycleStore::from_environment().expect("store");
+    let mut plan = crate::agent_task_scheduler::AgentTaskPlan::new("continuation", vec![request]);
+    store
+        .submit_plan_with_runtime_admission(&plan, "continuation", |_| Ok(serde_json::json!({})))
         .expect("queued continuation");
+
+    // The plan is rebound after admission, under a different run ID from the
+    // lease. The fresh deletion proof must not trust the cached empty roots.
+    let mut uses = WorkspaceUses::read();
+    let resource = read_index_at_unlocked(&index_path)
+        .unwrap()
+        .resources
+        .remove(0);
+    assert_eq!(uses.block_reason(&resource), None);
+    fs::write(store.controller_plan_path("continuation"), "{").unwrap();
+    assert_eq!(
+        uses.recheck(&resource),
+        Some("live Cook ownership could not be read")
+    );
+    plan.tasks[0].workspace.root = Some(workspace.display().to_string());
+    store.write_controller_plan("continuation", &plan).unwrap();
+    assert_eq!(
+        uses.recheck(&resource),
+        Some("a live Cook or gate uses this workspace")
+    );
 
     let output = run_cleanup(true);
     assert!(workspace.join("installed/library.js").exists());
@@ -382,25 +397,32 @@ fn tracked_linked_and_nested_checkout_trees_are_kept() {
     write(
         &workspace,
         "homeboy.json",
-        r#"{"artifact_cleanup_paths":["vendor","linked","parent/deps","nested","deps"]}"#,
+        r#"{"artifact_cleanup_paths":[":vend[or]\n","linked","parent/deps","nested","deps[1]"]}"#,
     );
-    write(&workspace, "vendor/library.php", "tracked\n");
-    write(&workspace, ".gitignore", "deps\nlinked\nparent\nnested\n");
+    write(&workspace, ":vend[or]\n/library.php", "tracked\n");
+    // A glob interpretation of deps[1] would match this unrelated source.
+    write(&workspace, "deps1/library.php", "tracked\n");
+    write(
+        &workspace,
+        ".gitignore",
+        "deps\ndeps[[]1]\nlinked\nparent\nnested\n",
+    );
     commit(&workspace);
     write(&workspace, "source.txt", "candidate\n");
-    write(&workspace, "vendor/generated.php", "untracked\n");
+    write(&workspace, "deps[1]/library.php", "ignored\n");
     write(&workspace, "nested/library/file.txt", "work\n");
     run_git(workspace.join("nested/library"), &["init"]);
     let outside = fixture.data.join("outside");
     write(&outside, "deps/file.txt", "outside\n");
     std::os::unix::fs::symlink(&outside, workspace.join("linked")).expect("link");
     std::os::unix::fs::symlink(&outside, workspace.join("parent")).expect("parent link");
-    std::os::unix::fs::symlink(&outside, workspace.join("deps/escape")).expect("inner link");
+    std::os::unix::fs::symlink(&outside, workspace.join("deps[1]/escape")).expect("inner link");
 
     let output = run_cleanup(true);
-    assert!(!workspace.join("deps").exists());
-    assert!(workspace.join("vendor/library.php").exists());
-    assert!(workspace.join("vendor/generated.php").exists());
+    assert!(!workspace.join("deps[1]").exists());
+    assert!(workspace.join(":vend[or]\n/library.php").exists());
+    assert!(workspace.join("deps1/library.php").exists());
+    assert_retained(&output, "artifact path contains files tracked by Git");
     assert!(workspace.join("nested/library/file.txt").exists());
     assert!(workspace.join("linked").exists());
     assert!(outside.join("deps/file.txt").exists());
@@ -410,23 +432,30 @@ fn tracked_linked_and_nested_checkout_trees_are_kept() {
 }
 
 #[test]
-fn an_expired_deadline_still_progresses_and_the_next_pass_resumes() {
+fn setup_outlasts_pass_but_dependency_trees_are_inspected_and_removed() {
     let fixture = fixture();
     let workspace = fixture.finished_attempt("bounded");
-    let mut passes = 0;
-    let mut paused_tree = false;
-    loop {
+    for entry in 0..32 {
+        write(
+            &workspace,
+            &format!("deps/library/{entry}.js"),
+            "dependency\n",
+        );
+    }
+    // Already expired at entry: deterministic equivalent of setup consuming
+    // the entire pass budget before the first admitted tree can start.
+    let mut removed = 0;
+    let mut reclaimed = 0;
+    for _ in 0..3 {
         let output = run_cleanup_until(true, Some(Instant::now()));
-        passes += 1;
-        assert!(passes < 100, "passes must converge");
+        removed += output.dependency_trees.removed_count;
+        reclaimed += output.dependency_trees.reclaimed_inodes;
         if output.dependency_trees.complete {
-            assert!(!output.dependency_trees.paused_tree);
             break;
         }
-        paused_tree |= output.dependency_trees.paused_tree;
     }
-    assert!(passes > 1);
-    assert!(paused_tree, "the tree inspection or removal had to resume");
+    assert_eq!(removed, 2);
+    assert_eq!(reclaimed, 37);
     assert!(!workspace.join("deps").exists());
     assert!(!workspace.join("packages/app/deps").exists());
     assert_work_is_kept(&workspace);
@@ -437,6 +466,34 @@ fn an_expired_deadline_still_progresses_and_the_next_pass_resumes() {
         .unwrap()
         .inspection
         .is_none());
+}
+
+thread_local! {
+    pub(super) static EXPIRE_BETWEEN_TREES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[test]
+fn expired_slice_resumes_after_a_retained_tree() {
+    let fixture = fixture();
+    let workspace = fixture.finished_attempt("nested-first");
+    run_git(workspace.join("deps/library"), &["init"]);
+    let mut inspected = 0;
+    for _ in 0..3 {
+        // Let the first inspection use its working slice, but exercise an
+        // expired deadline before the next tree without relying on timing.
+        EXPIRE_BETWEEN_TREES.set(true);
+        let output = run_cleanup_until(true, Some(Instant::now()));
+        EXPIRE_BETWEEN_TREES.set(false);
+        inspected += output.dependency_trees.inspected_inodes;
+        if !workspace.join("packages/app/deps").exists() {
+            break;
+        }
+    }
+    assert!(!workspace.join("packages/app/deps").exists());
+    assert!(workspace.join("deps/library/.git").exists());
+    assert!(workspace.join("deps/library/index.js").exists());
+    assert!(inspected > 2, "count completed inspections too");
+    assert_work_is_kept(&workspace);
 }
 
 #[test]
