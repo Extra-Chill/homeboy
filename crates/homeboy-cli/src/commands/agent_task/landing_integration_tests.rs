@@ -767,8 +767,10 @@ fn ship_judges_each_check_by_its_latest_run() {
 set -eu
 cd "${SHIP_FORGE_DIR:?}"
 case "$1 $2" in
-  'pr view') cat pr.json ;;
-  'pr merge') ;;
+  'pr view')
+    if [ -f merge-attempted ]; then printf '{"state":"MERGED"}'; else cat pr.json; fi ;;
+  'pr merge') touch merge-attempted ;;
+  'api repos/o/r/rules/branches/main') cat rules.json ;;
   'pr diff') echo src/lib.php ;;
   'run view')
     if grep -q Offline pr.json; then echo 'error connecting to api.github.com' >&2; exit 1; fi
@@ -790,7 +792,7 @@ esac
         &'static str,
         &'static str,
     );
-    let rows: [Row; 8] = [
+    let rows: [Row; 9] = [
         (
             "cancelled then passed",
             &[("CI", "CANCELLED"), ("CI", "SUCCESS")],
@@ -834,6 +836,12 @@ esac
             "waiting",
             "error connecting to api.github.com",
         ),
+        (
+            "passed before a ruleset check is listed",
+            &[("CI", "SUCCESS")],
+            "waiting",
+            "required check missing: CI required",
+        ),
     ];
     crate::test_support::with_isolated_home(|home| {
         let root = home.path();
@@ -868,7 +876,22 @@ esac
                 );
                 check_runs.push(json!({"id": id, "name": "test", "details_url": job(id)}));
             }
-            let view = json!({"state": "OPEN", "isDraft": false, "headRefName": "cook",
+            let ruleset_check =
+                (row == "passed before a ruleset check is listed").then_some("CI required");
+            let rules = ruleset_check.map_or_else(
+                || json!([]),
+                |context| {
+                    json!([{"type": "required_status_checks", "parameters": {
+                        "required_status_checks": [{"context": context}]
+                    }}])
+                },
+            );
+            std::fs::write(root.join("rules.json"), rules.to_string()).unwrap();
+            let merge_attempted = root.join("merge-attempted");
+            if merge_attempted.exists() {
+                std::fs::remove_file(&merge_attempted).unwrap();
+            }
+            let mut view = json!({"state": "OPEN", "isDraft": false, "headRefName": "cook",
                 "headRefOid": format!("pub-{number}"), "baseRefName": "main",
                 "mergeStateStatus": "CLEAN", "statusCheckRollup": rollup});
             std::fs::write(root.join("pr.json"), view.to_string()).unwrap();
@@ -908,6 +931,21 @@ esac
                 "{row}: {:?}",
                 child.observed
             );
+            if let Some(name) = ruleset_check {
+                assert_eq!(child.state(), ("waiting", Some(names)));
+                assert!(!merge_attempted.exists());
+
+                view["statusCheckRollup"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"name": name, "status": "COMPLETED", "conclusion": "SUCCESS"}));
+                std::fs::write(root.join("pr.json"), view.to_string()).unwrap();
+                advance(&mut child, &args, true, 1).unwrap();
+                assert_eq!(child.events.last().unwrap()["action"], "merge");
+                assert!(merge_attempted.exists());
+                advance(&mut child, &args, true, 1).unwrap();
+                assert_eq!(child.state(), ("merged", None));
+            }
         }
     });
 }

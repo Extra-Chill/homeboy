@@ -238,7 +238,7 @@ impl GitHubRepo {
     }
 }
 
-fn encode_ref_path_segment(value: &str) -> String {
+pub(super) fn encode_ref_path_segment(value: &str) -> String {
     use std::fmt::Write as _;
 
     let mut encoded = String::new();

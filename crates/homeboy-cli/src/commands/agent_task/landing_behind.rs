@@ -5,9 +5,7 @@
 //! as is when the base does not require up-to-date branches, the merge is
 //! clean, and the base's changes since the merge base touch none of the
 //! head's files.
-use super::gh_json;
 use homeboy::core::{Error, Result};
-use serde_json::Value;
 use std::{collections::BTreeSet, path::Path, time::Duration};
 
 /// Local merge evidence for a behind head against the current base.
@@ -49,34 +47,6 @@ pub(super) fn decide(
         }
         Ok(_) => BehindLanding::Merge,
     }
-}
-
-/// Whether branch protection or a ruleset on `branch` requires heads to be up
-/// to date. Unreadable protection counts as required.
-pub(super) fn requires_up_to_date(repo: &str, branch: &str, merge_state: &Value) -> bool {
-    // GitHub reports BEHIND only when protection requires an up-to-date head.
-    if merge_state == "BEHIND" {
-        return true;
-    }
-    let classic = gh_json(&[
-        "api",
-        &format!("repos/{repo}/branches/{branch}/protection/required_status_checks"),
-    ]);
-    let classic_strict = match classic {
-        Ok(checks) => checks["strict"] == true,
-        // Unprotected, or protected without required status checks.
-        Err(error) if error.message.contains("HTTP 404") => false,
-        Err(_) => return true,
-    };
-    let rules = match gh_json(&["api", &format!("repos/{repo}/rules/branches/{branch}")]) {
-        Ok(rules) => rules,
-        Err(_) => return true,
-    };
-    classic_strict
-        || rules.as_array().into_iter().flatten().any(|rule| {
-            rule["type"] == "required_status_checks"
-                && rule["parameters"]["strict_required_status_checks_policy"] == true
-        })
 }
 
 /// Fetch `base` and `head` into a scratch blobless repository and read the
