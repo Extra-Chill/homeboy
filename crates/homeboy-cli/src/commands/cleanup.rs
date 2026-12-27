@@ -2115,15 +2115,11 @@ fn automatic_retention() -> CmdResult<Value> {
     for phase in rotation_order {
         let started = match phase {
             AutomaticRetentionPhase::Category(category) => {
-                // Only the remote workspace child receives the automatic per-runner map.
-                args.cursor = (category == CleanupCategoryArg::RemoteLabWorkspaces).then(|| {
-                    serde_json::to_string(pass.remote_workspace_cursors()).expect("cursor map")
-                });
+                args.cursor = automatic_category_cursor(Some(&pass), category);
                 let sweep = CleanupSweep::new(&args)?;
+                let first = categories.len();
                 let started = run_cleanup_category(&sweep, category, &mut budget, &mut categories);
-                if category == CleanupCategoryArg::RemoteLabWorkspaces {
-                    save_remote_workspace_cursors(&mut pass, &categories);
-                }
+                save_automatic_category_cursor(&mut pass, category, &categories[first..]);
                 save_category_size(&mut pass, category, &categories);
                 started
             }
@@ -4996,6 +4992,50 @@ fn persisted_artifacts_category(
     )
 }
 
+fn automatic_category_cursor(
+    pass: Option<&cleanup::AutomaticRetentionPass>,
+    category: CleanupCategoryArg,
+) -> Option<String> {
+    let pass = pass?;
+    match category {
+        CleanupCategoryArg::ControllerScratch => None, // Checkpoints in its own index.
+        CleanupCategoryArg::RemoteLabWorkspaces => {
+            Some(serde_json::to_string(pass.remote_workspace_cursors()).expect("cursor map"))
+        }
+        _ => pass
+            .category_cursor(cleanup_category_metadata(category).category)
+            .map(str::to_owned),
+    }
+}
+
+fn save_automatic_category_cursor(
+    pass: &mut cleanup::AutomaticRetentionPass,
+    category: CleanupCategoryArg,
+    rows: &[CleanupInventoryCategory],
+) {
+    match category {
+        CleanupCategoryArg::ControllerScratch => return,
+        CleanupCategoryArg::RemoteLabWorkspaces => {
+            save_remote_workspace_cursors(pass, rows);
+            return;
+        }
+        _ => {}
+    }
+    let name = cleanup_category_metadata(category).category;
+    let Some(row) = rows.iter().find(|row| {
+        row.category == name
+            && row.failure.is_none()
+            && row.outcome != CLEANUP_PHASE_OUTCOME_DEFERRED
+    }) else {
+        return;
+    };
+    if let Some(next) = row.output.get("next_cursor").and_then(Value::as_str) {
+        pass.set_category_cursor(name, Some(next));
+    } else if row.inventory_completeness == "complete" {
+        pass.set_category_cursor(name, None);
+    }
+}
+
 fn save_remote_workspace_cursors(
     pass: &mut cleanup::AutomaticRetentionPass,
     categories: &[CleanupInventoryCategory],
@@ -7528,6 +7568,49 @@ mod tests {
             let error = run(homeboy::core::Error::internal_unexpected("daemon is down"))
                 .expect_err("other failures are reported");
             assert_eq!(error.message, "daemon is down");
+        });
+    }
+
+    #[test]
+    fn automatic_retention_resumes_cook_baselines_where_it_stopped() {
+        homeboy::test_support::with_isolated_home(|_| {
+            let mut config = defaults::load_config();
+            config.retention.limit = 1;
+            defaults::save_config(&config).unwrap();
+            let artifacts = homeboy::core::artifacts::root().unwrap();
+            let paths = ["baseline-a", "baseline-b", "baseline-c"].map(|name| {
+                let path = artifacts.join("cook-baseline").join(name);
+                std::fs::create_dir_all(&path).unwrap();
+                path.canonicalize().unwrap()
+            });
+            for (index, expected) in paths.iter().enumerate() {
+                let (output, code) = automatic_retention().unwrap();
+                assert_eq!(code, 0, "{output:#}");
+                let category = output["cleanup"]["categories"]["categories"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["category"] == "cook_baselines")
+                    .unwrap();
+                let path = expected.to_str().unwrap();
+                assert_eq!(category["output"]["skipped"][0]["path"], path);
+                let next = (index < paths.len() - 1).then_some(path);
+                assert_eq!(category["output"]["next_cursor"].as_str(), next);
+                let store =
+                    homeboy::core::observation::ObservationStore::open_initialized().unwrap();
+                let pass = cleanup::begin_automatic_retention_pass(
+                    store,
+                    cleanup::AutomaticRetentionKind::Controller,
+                    SystemTime::now(),
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(pass.category_cursor("cook_baselines"), next);
+                // An entry at a saved boundary can disappear between passes.
+                if index == 0 {
+                    std::fs::remove_dir(expected).unwrap();
+                }
+            }
         });
     }
 

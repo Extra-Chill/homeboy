@@ -61,10 +61,15 @@ pub(super) fn category(
         let mut remaining = paths
             .into_iter()
             .filter(|path| cursor.is_none_or(|after| path.as_str() > after));
-        for path in remaining.by_ref().take(limit) {
+        for (index, path) in remaining.by_ref().take(limit).enumerate() {
             if expired() {
                 timed_out = true;
                 break;
+            }
+            // If even the first admitted entry cannot finish in a page, let
+            // later entries have a turn. A fresh walk retries this checkout.
+            if index == 0 {
+                last.clone_from(&path);
             }
             let checkout = PathBuf::from(&path);
             eprintln!("Inspecting Cook baseline {}", checkout.display());
@@ -181,4 +186,59 @@ fn discover(root: &Path) -> Result<Vec<String>> {
     }
     paths.sort_unstable();
     Ok(paths)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use homeboy::test_support::{with_isolated_home, EnvVarGuard};
+
+    #[test]
+    fn a_slow_first_cook_baseline_does_not_hold_the_cursor() {
+        with_isolated_home(|temp| {
+            let root = homeboy::core::artifacts::root()
+                .unwrap()
+                .join(COOK_BASELINE_DIR);
+            let slow = root.join("baseline-a");
+            let next = root.join("baseline-b");
+            fs::create_dir_all(&slow).unwrap();
+            fs::create_dir_all(&next).unwrap();
+            // Block the first Git inspection until the category's deadline kills it.
+            homeboy_test_support::write_executable(
+                &temp.path().join("git"),
+                "#!/bin/sh\ncase \"$PWD\" in\n  */baseline-a) touch inspected; exec sleep 60;;\nesac\nexit 1\n",
+                0o755,
+            )
+            .unwrap();
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let path = std::env::join_paths(
+                std::iter::once(temp.path().to_owned()).chain(std::env::split_paths(&path)),
+            )
+            .unwrap();
+            let _git = EnvVarGuard::set("PATH", path);
+
+            let first = category(
+                true,
+                2,
+                None,
+                Some(SystemTime::now() + Duration::from_secs(2)),
+            )
+            .unwrap();
+            assert!(slow.join("inspected").exists());
+            assert_eq!(
+                first.outcome,
+                super::super::CLEANUP_CATEGORY_OUTCOME_TIMED_OUT
+            );
+            let cursor = first.output["next_cursor"].as_str().unwrap();
+            assert_eq!(Path::new(cursor), slow.canonicalize().unwrap());
+            assert_eq!(first.applied_count, 0);
+
+            let resumed = category(true, 2, Some(cursor), None).unwrap();
+            assert_eq!(
+                resumed.output["skipped"][0]["path"],
+                next.canonicalize().unwrap().to_str().unwrap()
+            );
+            assert!(resumed.output["next_cursor"].is_null());
+        });
+    }
 }
