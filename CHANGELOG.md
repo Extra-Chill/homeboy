@@ -4,6 +4,19 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.570.0] - 2026-12-27
+
+### Added
+- add --moved-target to leave a moved target to PR checks
+
+### Changed
+- remove readers for unwritten orchestration values
+
+### Fixed
+- report verified blocked Cooks as agent declines
+- reconcile pruned Lab jobs from durable run records
+- reclaim finished Lab workspaces from any controller on the runner that holds them
+
 ## [0.569.3] - 2026-12-27
 
 ### Fixed
