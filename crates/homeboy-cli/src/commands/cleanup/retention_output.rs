@@ -138,7 +138,7 @@ fn retain_progress(value: &mut Value) {
                 | "reconciliation"
                 | "storage"
                 | "summary"
-                | "persisted_artifacts"
+                | "metadata_payloads"
                 | "resource_lifecycle"
                 | "failure"
         ) && child.is_object()

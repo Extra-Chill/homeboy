@@ -137,6 +137,8 @@ pub struct RunsResourcesCleanupOutput {
     pub applied_count: usize,
     pub skipped_count: usize,
     pub deferred_count: usize,
+    #[serde(skip)]
+    estimated_bytes: u64,
     /// Logical file bytes in successfully deleted local resources.
     pub reclaimed_bytes: u64,
     pub planned: Vec<RunsResourcesCleanupPlanItem>,
@@ -255,7 +257,7 @@ pub(crate) fn runs_resources_in_store(
         .filter(|record| resource_matches_filters(record, &args))
         .collect::<Vec<_>>();
     let cleanup = if args.cleanup_plan || args.apply {
-        Some(build_cleanup_output(store, &resources, &args)?)
+        Some(build_cleanup_output(store, &resources, &args, false)?)
     } else {
         None
     };
@@ -331,6 +333,7 @@ fn build_cleanup_output(
     store: &ObservationStore,
     resources: &[ResourceLifecycleRecord],
     args: &RunsResourcesArgs,
+    estimate_plan_bytes: bool,
 ) -> Result<RunsResourcesCleanupOutput> {
     let root = match &args.cleanup_root {
         Some(path) => Some(canonical_cleanup_root(path)?),
@@ -340,6 +343,7 @@ fn build_cleanup_output(
     let limit = args.limit;
     let mut candidate_count = 0;
     let mut deferred_count = 0;
+    let mut estimated_bytes = 0u64;
     let mut reclaimed_bytes = 0u64;
     let mut planned = Vec::new();
     let mut applied = Vec::new();
@@ -370,11 +374,13 @@ fn build_cleanup_output(
             continue;
         };
 
-        match cleanup_dispatch(store, record, root, args)? {
-            CleanupDispatch::Plan => {
-                planned.push(cleanup_plan_item(record, args.cleanup_operation))
+        match cleanup_dispatch(store, record, root, args, estimate_plan_bytes)? {
+            CleanupDispatch::Plan { bytes } => {
+                estimated_bytes = estimated_bytes.saturating_add(bytes);
+                planned.push(cleanup_plan_item(record, args.cleanup_operation));
             }
             CleanupDispatch::Applied { bytes } => {
+                estimated_bytes = estimated_bytes.saturating_add(bytes);
                 reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
                 applied.push(cleanup_applied_item(record, args.cleanup_operation));
             }
@@ -391,6 +397,7 @@ fn build_cleanup_output(
         applied_count: applied.len(),
         skipped_count: skipped.len(),
         deferred_count,
+        estimated_bytes,
         reclaimed_bytes,
         planned,
         applied,
@@ -399,7 +406,7 @@ fn build_cleanup_output(
 }
 
 enum CleanupDispatch {
-    Plan,
+    Plan { bytes: u64 },
     Applied { bytes: u64 },
     Skipped(String),
 }
@@ -409,10 +416,11 @@ fn cleanup_dispatch(
     record: &ResourceLifecycleRecord,
     root: &Path,
     args: &RunsResourcesArgs,
+    estimate_plan_bytes: bool,
 ) -> Result<CleanupDispatch> {
     if record.is_runner_workspace() && record.runner_id.is_some() {
         if !args.apply {
-            return Ok(CleanupDispatch::Plan);
+            return Ok(CleanupDispatch::Plan { bytes: 0 });
         }
         let runner_id = record.runner_id.as_deref().expect("checked runner_id");
         homeboy::runner::reap_run_workspace(runner_id, &record.path, None)?;
@@ -428,33 +436,33 @@ fn cleanup_dispatch(
 
     match ResourceLifecycle::cleanup_path(root, record) {
         Ok(path) => {
-            if args.apply {
-                if record.owner == EXECUTOR_EVIDENCE_OWNER {
-                    // Recheck the run and TTL at delete time, including when
-                    // the resource came from a saved index.
-                    let evidence_root = executor_evidence_root(store)?;
-                    if path.parent() != Some(evidence_root.as_path())
-                        || path.file_name().and_then(|name| name.to_str())
-                            != Some(record.run_id.as_str())
-                        || !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir())
-                    {
-                        return Ok(CleanupDispatch::Skipped(
-                            "path is not the executor evidence directory for this run".to_string(),
-                        ));
-                    }
-                    let current = executor_evidence_resource(
-                        store,
-                        &evidence_root,
-                        &path,
-                        record.run_id.clone(),
-                    )?;
-                    if !cleanup_eligible(&current) {
-                        return Ok(CleanupDispatch::Skipped(
-                            "executor evidence is no longer cleanup eligible".to_string(),
-                        ));
-                    }
+            if args.apply && record.owner == EXECUTOR_EVIDENCE_OWNER {
+                // Recheck the run and TTL at delete time, including when
+                // the resource came from a saved index.
+                let evidence_root = executor_evidence_root(store)?;
+                if path.parent() != Some(evidence_root.as_path())
+                    || path.file_name().and_then(|name| name.to_str())
+                        != Some(record.run_id.as_str())
+                    || !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir())
+                {
+                    return Ok(CleanupDispatch::Skipped(
+                        "path is not the executor evidence directory for this run".to_string(),
+                    ));
                 }
-                let bytes = measure_path(
+                let current = executor_evidence_resource(
+                    store,
+                    &evidence_root,
+                    &path,
+                    record.run_id.clone(),
+                )?;
+                if !cleanup_eligible(&current) {
+                    return Ok(CleanupDispatch::Skipped(
+                        "executor evidence is no longer cleanup eligible".to_string(),
+                    ));
+                }
+            }
+            let bytes = if args.apply || estimate_plan_bytes {
+                measure_path(
                     &path,
                     PathUsageOptions {
                         skip_symlinks: true,
@@ -462,11 +470,15 @@ fn cleanup_dispatch(
                     },
                 )?
                 .usage
-                .logical_bytes;
+                .logical_bytes
+            } else {
+                0
+            };
+            if args.apply {
                 ResourceLifecycle::delete_path(&path)?;
                 Ok(CleanupDispatch::Applied { bytes })
             } else {
-                Ok(CleanupDispatch::Plan)
+                Ok(CleanupDispatch::Plan { bytes })
             }
         }
         Err(reason) => Ok(CleanupDispatch::Skipped(reason)),
@@ -770,18 +782,19 @@ pub(crate) struct ExecutorEvidenceCleanup {
     pub cleanup_candidate_count: usize,
     pub applied_count: usize,
     pub skipped_count: usize,
+    pub estimated_bytes: u64,
     pub reclaimed_bytes: u64,
     deferred_count: usize,
     detail_command: &'static str,
 }
 
 pub(crate) fn cleanup_executor_evidence(
+    store: &ObservationStore,
     apply: bool,
     limit: usize,
 ) -> Result<ExecutorEvidenceCleanup> {
-    let store = ObservationStore::open_initialized()?;
-    let root = executor_evidence_root(&store)?;
-    let mut resources = executor_evidence_resources(&store, &root, None)?;
+    let root = executor_evidence_root(store)?;
+    let mut resources = executor_evidence_resources(store, &root, None)?;
     let mut summary = ExecutorEvidenceCleanup {
         resource_count: resources.len(),
         actionable_count: resources
@@ -793,6 +806,7 @@ pub(crate) fn cleanup_executor_evidence(
         cleanup_candidate_count: 0,
         applied_count: 0,
         skipped_count: 0,
+        estimated_bytes: 0,
         reclaimed_bytes: 0,
         deferred_count: 0,
     };
@@ -800,7 +814,7 @@ pub(crate) fn cleanup_executor_evidence(
     summary.cleanup_eligible_count = resources.len();
     if !resources.is_empty() {
         let cleanup = build_cleanup_output(
-            &store,
+            store,
             &resources,
             &RunsResourcesArgs {
                 apply,
@@ -808,10 +822,12 @@ pub(crate) fn cleanup_executor_evidence(
                 limit,
                 ..Default::default()
             },
+            true,
         )?;
         summary.cleanup_candidate_count = cleanup.candidate_count;
         summary.applied_count = cleanup.applied_count;
         summary.skipped_count = cleanup.skipped_count;
+        summary.estimated_bytes = cleanup.estimated_bytes;
         summary.reclaimed_bytes = cleanup.reclaimed_bytes;
         summary.deferred_count = cleanup.deferred_count;
     }
@@ -1029,7 +1045,7 @@ mod tests {
         args: &RunsResourcesArgs,
     ) -> Result<RunsResourcesCleanupOutput> {
         let tempdir = tempfile::tempdir().expect("tempdir");
-        build_cleanup_output(&temp_store(&tempdir), resources, args)
+        build_cleanup_output(&temp_store(&tempdir), resources, args, false)
     }
 
     /// The isolated home each test below installs, named as a config root.
@@ -1447,6 +1463,7 @@ mod tests {
                     cleanup_eligible: true,
                     ..Default::default()
                 },
+                false,
             )
             .expect("cleanup plan");
 

@@ -36,7 +36,7 @@ pub use homeboy_command_contract::cleanup::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::runs::{cleanup_executor_evidence, ExecutorEvidenceCleanup};
+use super::runs::cleanup_executor_evidence;
 use super::utils::response::{CommandActionableMetadata, CommandNextAction, CommandNextActionKind};
 use super::CmdResult;
 
@@ -1162,7 +1162,7 @@ fn retained_storage_filesystem_inventory_for(
             artifact_root,
             "artifacts",
             "managed/external",
-            "homeboy cleanup --include persisted-run-artifacts",
+            "homeboy cleanup --include terminal-runs",
             &mut budget,
         )?);
     }
@@ -1260,7 +1260,7 @@ fn filesystem_entry_with_budget(
         "artifacts" => (
             "artifacts",
             "managed",
-            "homeboy cleanup --include persisted-run-artifacts",
+            "homeboy cleanup --include terminal-runs",
         ),
         homeboy::core::paths::CARGO_TARGETS_STORE => (
             "shared_cargo_targets",
@@ -1653,7 +1653,7 @@ fn build_retained_storage_report(
             "homeboy cleanup --include runtime-tmp".to_string(),
             "homeboy cleanup --include controller-scratch".to_string(),
             "homeboy cleanup --include shared-cargo-targets".to_string(),
-            "homeboy cleanup --include persisted-run-artifacts".to_string(),
+            "homeboy cleanup --include terminal-runs".to_string(),
             "homeboy cleanup --include runner-downloads".to_string(),
             "homeboy cleanup --include orphaned-artifact-bytes".to_string(),
         ],
@@ -1870,8 +1870,8 @@ const PERSISTED_RUN_ARTIFACTS_METADATA: CleanupInventoryCategoryMetadata =
     CleanupInventoryCategoryMetadata {
         category: "persisted_run_artifacts",
         include_arg: "persisted-run-artifacts",
-        dry_run_command: "homeboy runs artifact cleanup-persisted",
-        apply_command: "homeboy runs artifact cleanup-persisted --apply",
+        dry_run_command: "homeboy cleanup --include persisted-run-artifacts",
+        apply_command: "homeboy cleanup --include persisted-run-artifacts --apply",
     };
 
 /// `homeboy runs retention` was deleted in #10316. It was the one specialist
@@ -2752,26 +2752,7 @@ fn run_cleanup_category(
                 &args,
                 deadline,
                 &store,
-                || {
-                    let persisted = runs_service::cleanup_persisted_artifacts(
-                        PersistedArtifactCleanupOptions {
-                            apply,
-                            age_policy: TerminalRunAgePolicy::resolve(
-                                terminal_run_days,
-                                args.older_than_days,
-                            ),
-                            run_id: None,
-                            kind: None,
-                            artifact_type: None,
-                            run_kind: None,
-                            component_id: None,
-                            limit,
-                        },
-                    )?;
-                    let resources = cleanup_executor_evidence(apply, policy.scan_limit())?;
-                    persisted_artifacts_category(persisted, resources, apply)
-                        .map(|category| vec![category])
-                },
+                || persisted_artifacts_category(apply, policy.scan_limit()).map(|row| vec![row]),
             );
         }
 
@@ -4930,34 +4911,37 @@ fn task_worktrees_category(
 }
 
 fn persisted_artifacts_category(
-    persisted: runs_service::PersistedArtifactCleanupOutcome,
-    resources: ExecutorEvidenceCleanup,
     apply: bool,
+    limit: usize,
 ) -> homeboy::core::Result<CleanupInventoryCategory> {
-    // The full index grows with every run (thousands of records); the sweep
-    // carries counts and the command that lists them, keeping category
-    // evidence bounded.
-    let metrics = CleanupCategoryMetrics {
-        candidate_count: persisted.planned_record_count + resources.cleanup_candidate_count,
-        applied_count: persisted.removed_record_count + resources.applied_count,
-        skipped_count: persisted.skipped_count + resources.skipped_count,
-        estimated_bytes: persisted.totals.planned_size_bytes,
-        reclaimed_bytes: persisted
-            .totals
-            .removed_size_bytes
-            .saturating_add(resources.reclaimed_bytes),
+    let store = homeboy::core::observation::ObservationStore::open_initialized()?;
+    let (payload_count, payload_bytes) = store.sweep_metadata_payloads(apply)?;
+    let (removed_count, removed_bytes) = if apply {
+        (payload_count, payload_bytes)
+    } else {
+        (0, 0)
     };
-    let mut category = category_from_output(
+    let resources = cleanup_executor_evidence(&store, apply, limit)?;
+    category_from_output(
         PERSISTED_RUN_ARTIFACTS_METADATA,
         apply,
-        metrics,
+        CleanupCategoryMetrics {
+            candidate_count: payload_count + resources.cleanup_candidate_count,
+            applied_count: removed_count + resources.applied_count,
+            skipped_count: resources.skipped_count,
+            estimated_bytes: payload_bytes.saturating_add(resources.estimated_bytes),
+            reclaimed_bytes: removed_bytes.saturating_add(resources.reclaimed_bytes),
+        },
         serde_json::json!({
-            "persisted_artifacts": persisted,
+            "metadata_payloads": {
+                "planned_file_count": payload_count,
+                "removed_file_count": removed_count,
+                "planned_size_bytes": payload_bytes,
+                "removed_size_bytes": removed_bytes,
+            },
             "resource_lifecycle": resources,
         }),
-    )?;
-    category.continuation_command = category.canonical_cleanup_command.clone();
-    Ok(category)
+    )
 }
 
 fn save_remote_workspace_cursors(
@@ -5815,13 +5799,16 @@ mod tests {
                     if apply { 2 } else { 0 },
                     "{category:#}"
                 );
-                let expected_bytes = if apply { 2 * payload.len() as u64 } else { 0 };
-                assert_eq!(category["reclaimed_bytes"], expected_bytes);
-                assert_eq!(result.output["reclaimed_bytes"], expected_bytes);
+                let estimated_bytes = 2 * payload.len() as u64;
+                let reclaimed_bytes = if apply { estimated_bytes } else { 0 };
+                assert_eq!(category["estimated_bytes"], estimated_bytes);
+                assert_eq!(category["reclaimed_bytes"], reclaimed_bytes);
+                assert_eq!(result.output["reclaimed_bytes"], reclaimed_bytes);
                 // The resource lifecycle report carries a summary, not the full index.
                 let lifecycle = &category["output"]["resource_lifecycle"];
                 assert_eq!(lifecycle["resource_count"], 4);
-                assert_eq!(lifecycle["reclaimed_bytes"], expected_bytes);
+                assert_eq!(lifecycle["estimated_bytes"], estimated_bytes);
+                assert_eq!(lifecycle["reclaimed_bytes"], reclaimed_bytes);
                 assert!(!lifecycle
                     .as_object()
                     .expect("resource lifecycle")
@@ -5832,6 +5819,86 @@ mod tests {
                 assert!(active.join("task/executor-result.json").is_file());
                 assert!(fresh.join("task/executor-result.json").is_file());
             }
+        });
+    }
+
+    #[test]
+    fn persisted_run_artifacts_category_leaves_run_rows_to_terminal_runs() {
+        use homeboy::core::observation::{NewRunRecordBuilder, ObservationStore, RunStatus};
+
+        with_isolated_home(|_| {
+            let store = ObservationStore::open_initialized().expect("observation store");
+            let run = store
+                .start_run(NewRunRecordBuilder::new("test").build())
+                .expect("start run");
+            let root = store.artifact_root().expect("artifact root");
+            let artifact_path = root.join("report.txt");
+            std::fs::create_dir_all(&root).expect("create artifact root");
+            std::fs::write(&artifact_path, "report").expect("write artifact");
+            let artifact = store
+                .record_artifact(&run.id, "report", &artifact_path)
+                .expect("record artifact");
+            let artifact_path = root.join(&artifact.path);
+
+            store
+                .update_run_metadata(
+                    &run.id,
+                    json!({"gate_feedback_baseline": {"current_diff": "x".repeat(32 * 1024)}}),
+                )
+                .expect("write metadata payload");
+            let mut payloads = std::fs::read_dir(root.join("metadata-payloads"))
+                .expect("metadata payload directory");
+            let payload = payloads.next().expect("one payload").unwrap().path();
+            assert!(payloads.next().is_none());
+            let payload_bytes = std::fs::metadata(&payload).unwrap().len();
+            store
+                .update_run_metadata(&run.id, json!({}))
+                .expect("drop payload reference");
+            store
+                .finish_run(&run.id, RunStatus::Pass, None)
+                .expect("finish run");
+            rusqlite::Connection::open(store.status().unwrap().path)
+                .unwrap()
+                .execute(
+                    "UPDATE runs SET finished_at = '2000-01-01T00:00:00Z' WHERE id = ?1",
+                    [&run.id],
+                )
+                .expect("age terminal run");
+
+            let cleanup = |category| {
+                let result = cleanup_inventory(CleanupArgs {
+                    apply: true,
+                    include: vec![category],
+                    exclude: Vec::new(),
+                    include_untagged: false,
+                    older_than_days: None,
+                    runtime_tmp_managed_older_than_days: None,
+                    limit: None,
+                    full: false,
+                    cursor: None,
+                    command: None,
+                })
+                .expect("cleanup inventory");
+                assert_eq!(result.exit_code, 0, "{:#}", result.output);
+                result.output
+            };
+
+            let output = cleanup(CleanupCategoryArg::PersistedRunArtifacts);
+            assert!(!payload.exists());
+            assert!(artifact_path.is_file());
+            assert!(store.get_run(&run.id).unwrap().is_some());
+            assert_eq!(store.list_artifacts(&run.id).unwrap()[0].id, artifact.id);
+            let category = &output["categories"][0];
+            assert_eq!(category["candidate_count"], 1);
+            assert_eq!(category["applied_count"], 1);
+            assert_eq!(category["estimated_bytes"], payload_bytes);
+            assert_eq!(category["reclaimed_bytes"], payload_bytes);
+            assert!(category["output"].get("persisted_artifacts").is_none());
+
+            cleanup(CleanupCategoryArg::TerminalRuns);
+            assert!(!artifact_path.exists());
+            assert!(store.get_run(&run.id).unwrap().is_none());
+            assert!(store.list_artifacts(&run.id).unwrap().is_empty());
         });
     }
 
@@ -6649,7 +6716,7 @@ mod tests {
         // for (#10316). Controller scratch and Cargo targets keep their owning
         // commands too, so retained-storage never claims a store it does not own.
         for category in [
-            "persisted-run-artifacts",
+            "terminal-runs",
             "runner-downloads",
             "orphaned-artifact-bytes",
             "controller-scratch",
@@ -8018,8 +8085,8 @@ mod tests {
                 PERSISTED_RUN_ARTIFACTS_METADATA,
                 "persisted_run_artifacts",
                 "persisted-run-artifacts",
-                "homeboy runs artifact cleanup-persisted",
-                "homeboy runs artifact cleanup-persisted --apply",
+                "homeboy cleanup --include persisted-run-artifacts",
+                "homeboy cleanup --include persisted-run-artifacts --apply",
             ),
             (
                 ORPHANED_ARTIFACT_BYTES_METADATA,

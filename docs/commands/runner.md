@@ -414,9 +414,9 @@ both successful and failed execution; planning or execution errors persist their
 redacted error record. The default projection returns the run id and artifact
 URIs. Retrieve them with `homeboy runs artifacts <run-id>` or inspect the run
 with `homeboy runs evidence <run-id> --full`. Persisted artifacts follow the
-standard terminal-run retention window and can be inspected or cleaned through
-`homeboy runs artifact cleanup-persisted` and `homeboy cleanup --include
-persisted-run-artifacts`.
+standard terminal-run retention window. `homeboy cleanup --include terminal-runs`
+removes them with their runs; `homeboy runs artifact cleanup-persisted` is the
+operator command for planning or removing just the artifacts.
 
 ### `dev-sync`
 
