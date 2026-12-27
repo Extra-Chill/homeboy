@@ -1151,14 +1151,18 @@ fn queued_for_runner_capacity(
 /// place a Cook's recipe and its lifecycle records wherever it owns them
 /// instead of wherever the process environment happens to point (#7505).
 pub(super) fn run_cook_spine(
-    store: &CookRecipeStore,
-    lifecycle_store: &AgentTaskLifecycleStore,
+    stores: CookStores<'_>,
     options: CookRequest,
     executor: SharedAgentTaskExecutor,
     side_effects: &mut CookSideEffects<'_>,
     durable_observer: Option<&CookProgressObserver<'_>>,
     replay_keeps_recorded_transport: bool,
+    workflow_step: bool,
 ) -> Result<AgentTaskRunResult<AgentTaskCookReport>> {
+    let CookStores {
+        recipe: store,
+        lifecycle: lifecycle_store,
+    } = stores;
     // Admission runs in its own stack frame, so its temporaries are released
     // before the attempt loop dispatches a provider through the deep
     // scheduler and lifecycle call chain below.
@@ -1184,10 +1188,6 @@ pub(super) fn run_cook_spine(
         ControlFlow::Break(report) => return Ok(report),
         ControlFlow::Continue(admission) => admission,
     };
-    let stores = CookStores {
-        recipe: store,
-        lifecycle: lifecycle_store,
-    };
     let max_attempts = options.retry_policy.max_attempts.max(1);
     let mut attempts = Vec::new();
     // A retry may already be durably dispatched when this controller resumes.
@@ -1199,14 +1199,20 @@ pub(super) fn run_cook_spine(
         .find(|attempt| attempt.run_id == options.identity.initial_run_id)
         .map(|attempt| attempt.attempt)
         .unwrap_or(1);
-    let resumed_run_id = resumable_cook_run_id_in_store(
-        lifecycle_store,
-        &recipe,
-        &options.identity.cook_id,
-        &options.identity.initial_run_id,
-        requested_attempt,
-        verification_pending_continuation,
-    );
+    // Workflow drivers have already selected the current attempt under the
+    // driver lock. Candidate selection is only for the non-workflow route.
+    let resumed_run_id = if workflow_step {
+        None
+    } else {
+        resumable_cook_run_id_in_store(
+            lifecycle_store,
+            &recipe,
+            &options.identity.cook_id,
+            &options.identity.initial_run_id,
+            requested_attempt,
+            verification_pending_continuation,
+        )
+    };
     let mut run_id = resumed_run_id
         .clone()
         .unwrap_or_else(|| options.identity.initial_run_id.clone());

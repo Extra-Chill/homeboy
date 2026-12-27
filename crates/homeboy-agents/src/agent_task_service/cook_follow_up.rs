@@ -285,6 +285,38 @@ pub(super) fn validate_cook_follow_up_stores(
     Ok(())
 }
 
+/// The newest attempt that continues `source_run_id` and has not ended,
+/// whatever its lineage kind.
+pub(super) fn unsettled_successor(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    recipe: &super::AgentTaskCookRecipe,
+    source_run_id: &str,
+) -> Result<Option<String>> {
+    for attempt in recipe.attempts.iter().rev() {
+        // A replacement continues both the attempt it replaced and the source
+        // of that attempt's repair.
+        let continues_source = [
+            super::cook_lineage::recipe_attempt_lineage(attempt),
+            super::cook_lineage::execution_lineage(attempt, &recipe.attempts),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|edge| edge.source_run_id == source_run_id);
+        if !continues_source {
+            continue;
+        }
+        if !lifecycle_store.record_exists(&attempt.run_id)?
+            || !lifecycle_store
+                .read_record_bounded(&attempt.run_id)?
+                .state()
+                .is_terminal()
+        {
+            return Ok(Some(attempt.run_id.clone()));
+        }
+    }
+    Ok(None)
+}
+
 /// Append and dispatch one remediation attempt from an authenticated promoted
 /// candidate. Both ordinary Cook feedback and external candidate adoption use
 /// this boundary so their budget, provenance, and baseline authority match.
@@ -456,6 +488,14 @@ pub(crate) fn dispatch_cook_follow_up(
                 remediation_category_usage,
                 ExecutionBudgetUsage::default(),
             );
+        }
+    }
+    // Another automatic repair of this source is still unsettled: follow it
+    // instead of admitting a second one. An operator's adoption keeps its own
+    // scope and a settled successor does not block a later follow-up.
+    if budget_scope == CookFollowUpBudgetScope::Cook {
+        if let Some(run_id) = unsettled_successor(lifecycle_store, &recipe, source_run_id)? {
+            return Ok(CookFollowUpDispatch::Dispatched { run_id });
         }
     }
     let related_attempts = recipe.attempts.iter().filter(|recipe_attempt| {
