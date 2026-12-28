@@ -16,3 +16,7 @@ path = "src/lib.rs"
 homeboy-error = { version = "0.1.0", path = "../homeboy-error" }
 homeboy-product-identity = { version = "0.1.0", path = "../homeboy-product-identity" }
 shellexpand = "3.1"
+
+[dev-dependencies]
+proc-macro2 = { version = "1.0", features = ["span-locations"] }
+syn = "2.0"
