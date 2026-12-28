@@ -1243,7 +1243,10 @@ fn a_cleaner_without_a_free_inode_and_an_ordinary_one_exclude_each_other() {
     drop(exhausted);
     assert!(!entry.exists());
     let blocked = acquire("test.ordinary").expect_err("the starved cleaner holds the lock");
-    assert!(blocked.message.contains("test.starved"));
+    assert_eq!(
+        blocked.details["runtime_cleanup_lock"]["owner"]["operation"],
+        "test.starved"
+    );
     drop(starved);
     acquire("test.ordinary").expect("released");
 }
