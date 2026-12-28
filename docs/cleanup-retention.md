@@ -289,6 +289,13 @@ the pin before deleting the contents, keeping the owner record until those
 contents are gone. The existing runtime-temp sweep can reclaim leftovers from
 interrupted removal.
 
+Bounded applying passes reclaim expired managed entries and old unmanaged
+entries before measuring failed-run evidence for byte retention. They do not
+measure protected trees; dry runs still report sizes. A pass can stop inside a
+large tree and resume it on the next pass. It leaves the owner record until
+last and rechecks protections before resuming. The daemon retries promptly only
+if the pass unlinked entries and more work remains.
+
 The invocation runtime root also holds each invocation's state and artifact
 directories. Teardown removes them. If the process was killed first, the
 daemon's maintenance pass removes them once they expire and the invocation has

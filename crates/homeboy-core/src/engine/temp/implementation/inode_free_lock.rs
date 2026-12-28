@@ -8,10 +8,10 @@
 //! replace anything, so exactly one cleaner can win it, and it happens before
 //! the first byte is removed.
 //!
-//! As soon as removing that entry frees an inode, the owner record is written
-//! and the lock is an ordinary one. If no inode can be had, the entry is removed
-//! whole and the next one becomes the lock in turn. A crash leaves a lock with no
-//! readable owner, which every build reclaims once its mtime passes the lease.
+//! On pause, the remaining tree goes back to its original name and age. On
+//! completion, the cleaner keeps the directory as an ordinary lock if it can
+//! publish the lock owner. A crash can leave a lock with no readable owner,
+//! which every build reclaims once its mtime passes the lease.
 
 use super::*;
 use std::io;
@@ -25,6 +25,8 @@ pub(super) fn remove_entry_as_lock(
     entry: &Path,
     metadata: &fs::Metadata,
     owner: &RuntimeTempCleanupLockOwner,
+    deadline: Option<Instant>,
+    progress: &mut TreeRemoval,
 ) -> io::Result<bool> {
     if metadata.is_dir() {
         // An abandoned, quarantined lock is itself an entry. Its dead owner
@@ -49,58 +51,46 @@ pub(super) fn remove_entry_as_lock(
         }
         return Err(error);
     }
-    let removed = if metadata.is_dir() {
-        empty_into_lock(lock, owner)
-    } else {
-        fs::remove_file(lock).map(|()| false)
-    };
-    if removed.is_err() {
-        let _ = fs::remove_file(lock.join(CLEANUP_LOCK_OWNER_FILE));
-        let _ = rename_noreplace(lock, entry);
-    }
-    removed
-}
-
-fn empty_into_lock(lock: &Path, owner: &RuntimeTempCleanupLockOwner) -> io::Result<bool> {
-    loop {
-        match write_cleanup_lock_owner(&lock.join(CLEANUP_LOCK_OWNER_FILE), owner) {
-            Ok(()) => break,
-            Err(error) if error.is_storage_exhausted() => {}
-            Err(error) => return Err(io::Error::other(error.to_string())),
-        }
-        if !remove_one_leaf(lock)? {
-            remove_runtime_tmp_contents(lock, false)?;
-            fs::remove_dir(lock)?;
+    let record = lock.join(CLEANUP_LOCK_OWNER_FILE);
+    let removed = (|| {
+        if !metadata.is_dir() {
+            remove_runtime_tmp_tree(lock, deadline, progress)?;
             return Ok(false);
         }
-        set_modified(lock, SystemTime::now())?;
-    }
-    remove_runtime_tmp_contents(lock, true)?;
-    Ok(true)
-}
-
-/// Remove one file or empty directory below `root`, other than the root owner record.
-fn remove_one_leaf(root: &Path) -> io::Result<bool> {
-    let mut dir = root.to_path_buf();
-    loop {
-        let child = fs::read_dir(&dir)?.find(|entry| {
-            dir != root
-                || !entry
-                    .as_ref()
-                    .is_ok_and(|child| child.file_name() == RUN_OWNER_FILE)
-        });
-        let Some(child) = child.transpose()? else {
-            return if dir == root {
-                Ok(false)
-            } else {
-                fs::remove_dir(&dir).map(|()| true)
-            };
+        let published = match write_cleanup_lock_owner(&record, owner) {
+            Ok(()) => true,
+            Err(error) if error.is_storage_exhausted() => false,
+            Err(error) => return Err(io::Error::other(error.to_string())),
         };
-        if !child.file_type()?.is_dir() {
-            return fs::remove_file(child.path()).map(|()| true);
+        super::remove_tree(
+            lock,
+            RemovalPolicy {
+                keep: Some(std::ffi::OsStr::new(CLEANUP_LOCK_OWNER_FILE)),
+                ..runtime_removal_policy(deadline)
+            },
+            progress,
+        )?;
+        if !progress.complete {
+            return Ok(false);
         }
-        dir = child.path();
+        if published || write_cleanup_lock_owner(&record, owner).is_ok() {
+            // The entry name is gone; its directory now belongs to the lock.
+            progress.unlinked += 1;
+            return Ok(true);
+        }
+        fs::remove_dir(lock)?;
+        progress.unlinked += 1;
+        Ok(false)
+    })();
+    if removed.is_err() || !progress.complete {
+        progress.complete = false;
+        let _ = fs::remove_file(record);
+        rename_noreplace(lock, entry)?;
+        if let Ok(modified) = metadata.modified() {
+            set_modified(entry, modified)?;
+        }
     }
+    removed
 }
 
 fn remove_tree(path: &Path) -> io::Result<()> {

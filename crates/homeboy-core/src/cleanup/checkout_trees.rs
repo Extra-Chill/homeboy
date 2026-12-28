@@ -7,7 +7,6 @@
 
 use std::cell::Cell;
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -252,9 +251,6 @@ pub struct CheckoutTreeRemoval {
     pub complete: bool,
     /// Why the rest of the tree stayed, unless the deadline stopped it.
     pub retained: Option<RetainedCheckoutTree>,
-    /// Directory entries unlinked. A hard link elsewhere keeps its inode, so
-    /// this can exceed `inodes`.
-    unlinked: u64,
 }
 
 /// Recheck the tree against Git and the filesystem, then remove it until
@@ -285,57 +281,20 @@ pub fn remove_checkout_tree(
         return Ok(removal);
     }
     let deadline = deadline.map(|end| end.max(Instant::now() + minimum_work));
-    match remove_entries(&checkout.join(&tree.relative_path), deadline, &mut removal) {
-        Ok(complete) => removal.complete = complete,
-        Err(error) => {
-            removal.retained = retained(format!("tree could not be removed: {error}"), true);
-        }
+    let mut progress = super::tree_removal::TreeRemoval::default();
+    if let Err(error) = super::tree_removal::remove_tree(
+        &checkout.join(&tree.relative_path),
+        super::tree_removal::RemovalPolicy {
+            deadline,
+            reject_git: Some(NESTED_CHECKOUT),
+            ..Default::default()
+        },
+        &mut progress,
+    ) {
+        removal.retained = retained(format!("tree could not be removed: {error}"), true);
     }
+    removal.complete = progress.complete;
+    removal.bytes = progress.bytes;
+    removal.inodes = progress.inodes;
     Ok(removal)
-}
-
-/// Returns whether `path` is gone. Always removes at least one entry.
-fn remove_entries(
-    path: &Path,
-    deadline: Option<Instant>,
-    removal: &mut CheckoutTreeRemoval,
-) -> io::Result<bool> {
-    if removal.unlinked > 0 && deadline.is_some_and(|end| Instant::now() >= end) {
-        return Ok(false);
-    }
-    let metadata = match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
-        metadata => metadata?,
-    };
-    if metadata.is_dir() {
-        let entries = fs::read_dir(path)?.collect::<io::Result<Vec<_>>>()?;
-        if entries.iter().any(|entry| is_git(&entry.file_name())) {
-            return Err(io::Error::other(NESTED_CHECKOUT));
-        }
-        for entry in entries {
-            if !remove_entries(&entry.path(), deadline, removal)? {
-                return Ok(false);
-            }
-        }
-        fs::remove_dir(path)?;
-        removal.inodes += 1;
-    } else {
-        fs::remove_file(path)?;
-        if is_last_link(&metadata) {
-            removal.bytes += metadata.len();
-            removal.inodes += 1;
-        }
-    }
-    removal.unlinked += 1;
-    Ok(true)
-}
-
-#[cfg(unix)]
-fn is_last_link(metadata: &fs::Metadata) -> bool {
-    std::os::unix::fs::MetadataExt::nlink(metadata) <= 1
-}
-
-#[cfg(not(unix))]
-fn is_last_link(_metadata: &fs::Metadata) -> bool {
-    true
 }
