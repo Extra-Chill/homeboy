@@ -93,19 +93,6 @@ pub fn evaluate_core_compatibility_for_version(
     })
 }
 
-pub fn validate_core_compatibility(
-    subject_kind: &str,
-    subject_id: &str,
-    requires_homeboy: Option<&str>,
-    source_revision: Option<String>,
-) -> Result<()> {
-    let report = evaluate_core_compatibility(requires_homeboy, source_revision)?;
-    if report.status == "incompatible" {
-        return Err(core_incompatible_error(subject_kind, subject_id, report));
-    }
-    Ok(())
-}
-
 pub fn core_incompatible_error(
     subject_kind: &str,
     subject_id: &str,
@@ -175,13 +162,9 @@ mod tests {
 
     #[test]
     fn unsatisfied_constraint_returns_typed_error_with_remediation() {
-        let err = validate_core_compatibility(
-            "extension",
-            "example",
-            Some(">=999.0.0"),
-            Some("abc123".to_string()),
-        )
-        .expect_err("incompatible core should fail");
+        let report = evaluate_core_compatibility(Some(">=999.0.0"), Some("abc123".to_string()))
+            .expect("compat report");
+        let err = core_incompatible_error("extension", "example", report);
 
         assert_eq!(err.code, ErrorCode::ValidationInvalidArgument);
         assert_eq!(

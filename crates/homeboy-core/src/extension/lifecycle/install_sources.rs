@@ -7,8 +7,9 @@
 
 use std::path::{Path, PathBuf};
 
-use homeboy_core::config::{self, from_str};
+use homeboy_core::config;
 use homeboy_core::error::{Error, Result};
+use homeboy_core::extension::catalog::load_extension_at;
 use homeboy_core::extension::root_manifest::{ExtensionRootManifest, SharedAssetDeclaration};
 use homeboy_core::extension::shared_asset_integrity;
 use homeboy_core::git;
@@ -20,7 +21,6 @@ use super::{
     derive_id_from_url, manifest_path_for_extension, slugify_id, write_source_metadata,
     InstallResult,
 };
-use homeboy_extension_contract::ExtensionManifest;
 
 pub(super) const ROOT_MANIFEST: &str = "homeboy-extension-root.json";
 const INSTALLED_ROOT_MANIFEST: &str = ".homeboy-extension-root.json";
@@ -175,6 +175,7 @@ pub(crate) fn resolve_cloned_extension(
 
     // Case 1: Single-extension repo — manifest at clone root.
     if manifest_at_root.exists() {
+        load_extension_at(extension_id, temp_dir)?;
         std::fs::rename(temp_dir, extension_dir).map_err(|e| {
             Error::internal_io(e.to_string(), Some("move cloned extension".to_string()))
         })?;
@@ -183,10 +184,7 @@ pub(crate) fn resolve_cloned_extension(
 
     if let Some(source_root) = extension_parent_root(temp_dir, extension_id) {
         let subdir = source_root.join(extension_id);
-        let manifest_in_subdir = manifest_path_for_extension(&subdir, extension_id);
-        // Validate the manifest is parseable before moving.
-        let content = local_files::LocalFs::new().read(&manifest_in_subdir)?;
-        let _manifest: ExtensionManifest = from_str(&content)?;
+        load_extension_at(extension_id, &subdir)?;
 
         // Cloned installs copy: the clone temp dir is discarded after install,
         // so the shared trees must be materialized as standalone copies.
@@ -719,9 +717,7 @@ pub(super) fn install_from_path(
     config::check_id_collision(&extension_id, "extension")?;
 
     let source = resolve_local_extension(&source, &extension_id)?;
-    let manifest_content =
-        local_files::LocalFs::new().read(&manifest_path_for_extension(&source, &extension_id))?;
-    let _manifest: ExtensionManifest = from_str(&manifest_content)?;
+    load_extension_at(&extension_id, &source)?;
 
     let extension_dir = paths::extension(&extension_id)?;
     if extension_dir.exists() {

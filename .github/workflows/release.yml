@@ -1386,7 +1386,7 @@ jobs:
       # `write` so an incomplete release can be returned to draft. Detecting a
       # broken published release and leaving it published is not a guard (#8687).
       contents: write
-      # Dispatch the tag recovery below.
+      # Dispatch the tag recovery and held extension release retries below.
       actions: write
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -1466,6 +1466,28 @@ jobs:
             exit 1
           fi
           echo "::notice::Release ${RELEASE_TAG} contains every planned asset."
+
+      # GITHUB_TOKEN publishing does not emit a release workflow trigger.
+      - name: Check out extension release retry script
+        uses: actions/checkout@v6
+        continue-on-error: true
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: extension-retry
+          sparse-checkout: /.github/extension-release-compatibility.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Retry held extension releases
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          script=extension-retry/.github/extension-release-compatibility.sh
+          if [ -f "$script" ]; then
+            bash "$script" retry "$DEFAULT_BRANCH"
+          else
+            echo "::warning::Could not load the extension release retry script."
+          fi
 
       # A push run dispatches one recovery without classifying the failure.
       # This run stays red even if the dispatch succeeds.

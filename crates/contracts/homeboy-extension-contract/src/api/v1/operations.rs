@@ -91,7 +91,6 @@ pub enum ExtensionApiOperationFailureCode {
     UnsupportedApiVersion,
     ExtensionNotFound,
     ExtensionInvalid,
-    ExtensionIncompatible,
     CapabilityNotProvided,
     CapabilityExecutionFailed,
     CapabilityOutputInvalid,

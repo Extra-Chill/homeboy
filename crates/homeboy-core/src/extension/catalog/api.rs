@@ -33,8 +33,8 @@ use homeboy_extension_contract::api::v1::{
     RECIPE_RUN_PROVIDER_CAPABILITY_PREFIX,
 };
 use homeboy_extension_contract::{
-    evaluate_core_compatibility, ExtensionCapability, ExtensionManifest,
-    EXTERNAL_CHECK_DETAIL_REQUEST_SCHEMA, EXTERNAL_CHECK_DETAIL_RESPONSE_SCHEMA,
+    ExtensionCapability, ExtensionManifest, EXTERNAL_CHECK_DETAIL_REQUEST_SCHEMA,
+    EXTERNAL_CHECK_DETAIL_RESPONSE_SCHEMA,
 };
 
 #[cfg(test)]
@@ -266,24 +266,6 @@ fn negotiate_descriptor(
         });
     }
 
-    match evaluate_core_compatibility(descriptor.requires_homeboy.as_deref(), None) {
-        Ok(report) if report.status == "incompatible" => {
-            failures.push(ExtensionApiCompatibilityFailure {
-                code: ExtensionApiCompatibilityFailureCode::HomeboyVersionIncompatible,
-                message: format!(
-                    "Extension requires Homeboy {}, but {} is installed",
-                    report.requires_homeboy.as_deref().unwrap_or("<undeclared>"),
-                    report.installed_homeboy
-                ),
-            });
-        }
-        Err(error) => failures.push(ExtensionApiCompatibilityFailure {
-            code: ExtensionApiCompatibilityFailureCode::InvalidHomeboyVersionConstraint,
-            message: error.message,
-        }),
-        _ => {}
-    }
-
     let status = if failures.is_empty() {
         ExtensionApiCompatibilityStatus::Compatible
     } else {
@@ -334,24 +316,17 @@ pub(crate) fn snapshot_api(request: &ExtensionApiCatalogRequest) -> ExtensionCat
                         supported_versions: vec![request.api_version],
                     },
                 );
-                let status = if handshake.compatibility.status
-                    == ExtensionApiCompatibilityStatus::Compatible
-                {
-                    ExtensionApiCatalogEntryStatus::Available
-                } else {
-                    ExtensionApiCatalogEntryStatus::Incompatible
-                };
                 manifests.insert(id.clone(), extension);
                 ExtensionApiCatalogEntry {
                     id,
-                    status,
+                    status: ExtensionApiCatalogEntryStatus::Available,
                     descriptor: handshake.descriptor,
                     compatibility: Some(handshake.compatibility),
                     diagnostic: None,
                 }
             }
             DiscoveredExtension::Invalid(failure) => {
-                invalid_catalog_entry(failure.id, failure.category, failure.diagnostic.to_string())
+                invalid_catalog_entry(failure.id, &failure.category, failure.diagnostic)
             }
         })
         .collect();
@@ -465,19 +440,6 @@ pub(crate) fn resolve_api(request: &ExtensionApiResolveRequest) -> ExtensionApiR
             ),
         );
     };
-    if entry.status == ExtensionApiCatalogEntryStatus::Incompatible {
-        return resolve_failure(
-            Some(descriptor),
-            Some(compatibility),
-            operation_failure(
-                ExtensionApiOperationFailureCode::ExtensionIncompatible,
-                format!(
-                    "Extension '{}' is incompatible with this Homeboy runtime",
-                    request.extension_id
-                ),
-            ),
-        );
-    }
 
     let Some(capability) = descriptor
         .capabilities
@@ -952,31 +914,21 @@ mod tests {
                 EXTENSION_API_HANDSHAKE_REQUEST_SCHEMA,
                 vec![ExtensionApiVersion { major: 99 }],
                 None,
-                None,
                 ExtensionApiCompatibilityFailureCode::NoSharedApiVersion,
-            ),
-            (
-                EXTENSION_API_HANDSHAKE_REQUEST_SCHEMA,
-                vec![EXTENSION_API_V1],
-                Some(">=999.0.0"),
-                Some(EXTENSION_API_V1),
-                ExtensionApiCompatibilityFailureCode::HomeboyVersionIncompatible,
             ),
             (
                 "homeboy/extension-api-handshake-request/v2",
                 vec![EXTENSION_API_V1],
                 None,
-                None,
                 ExtensionApiCompatibilityFailureCode::InvalidHandshakeSchema,
             ),
         ];
-        for (schema, supported_versions, requires, selected, failure) in cases {
+        for (schema, supported_versions, selected, failure) in cases {
             crate::test_support::with_isolated_home(|_| {
-                let mut manifest = serde_json::json!({ "name": "Fixture", "version": "1.0.0" });
-                if let Some(requires) = requires {
-                    manifest["requires"] = serde_json::json!({ "homeboy": requires });
-                }
-                write_extension("fixture", manifest);
+                write_extension(
+                    "fixture",
+                    serde_json::json!({ "name": "Fixture", "version": "1.0.0" }),
+                );
                 let response = negotiate_api(
                     "fixture",
                     &ExtensionApiHandshakeRequest {
@@ -1115,33 +1067,6 @@ mod tests {
                 ExtensionApiOperationFailureCode::CapabilityNotProvided
             );
             assert!(response.descriptor.is_some());
-        });
-    }
-
-    #[test]
-    fn resolve_reports_incompatible_extension_before_capability_selection() {
-        crate::test_support::with_isolated_home(|_| {
-            write_extension(
-                "fixture",
-                serde_json::json!({
-                    "name": "Fixture",
-                    "version": "1.0.0",
-                    "test": { "extension_script": "test.sh" },
-                    "requires": { "homeboy": ">=999.0.0" }
-                }),
-            );
-
-            let response = resolve_api(&resolve_request("fixture", "test"));
-
-            assert_eq!(
-                response.failure.expect("failure").code,
-                ExtensionApiOperationFailureCode::ExtensionIncompatible
-            );
-            assert_eq!(
-                response.compatibility.expect("compatibility").status,
-                ExtensionApiCompatibilityStatus::Incompatible
-            );
-            assert!(response.capability.is_none());
         });
     }
 

@@ -1,6 +1,8 @@
 use homeboy_core::defaults;
 use homeboy_core::error::{Error, Result};
-use homeboy_core::extension::catalog::{discover_extensions, DiscoveredExtension};
+use homeboy_core::extension::catalog::{
+    discover_extensions, discover_extensions_for_version, DiscoveredExtension,
+};
 use homeboy_core::extension::lifecycle;
 use homeboy_core::extension::lifecycle::is_git_url;
 use homeboy_core::{build_identity, git};
@@ -1206,63 +1208,45 @@ fn extension_preflight_failure_result(
 /// Network refresh, setup, and runner convergence remain in their established
 /// phases; this gate only rejects failures that cannot be repaired by a retry.
 fn preflight_extensions_for_upgrade(candidate_version: &str) -> Vec<ExtensionPreflightBlocker> {
-    discover_extensions()
+    discover_extensions_for_version(candidate_version)
         .into_iter()
-        .filter_map(|discovered| match discovered {
-            DiscoveredExtension::Invalid(failure) => {
-                let extension_id = failure.id;
-                // A dangling link or a directory without a manifest is no
-                // extension the upgrade could refresh; it is reported as a
-                // warning after the swap instead of blocking it (#17835).
-                if is_orphan_extension_entry(failure.category) {
-                    return None;
+        .filter_map(|discovered| {
+            let (extension_id, source_path) = match discovered {
+                DiscoveredExtension::Valid(manifest) => {
+                    (manifest.id, PathBuf::from(manifest.extension_path?))
                 }
-                Some(ExtensionPreflightBlocker {
-                    extension_id: extension_id.clone(),
-                    classification: failure.category.to_string(),
-                    detail: failure.diagnostic.to_string(),
-                    recovery_command: format!("homeboy extension show {extension_id}"),
-                })
-            }
-            DiscoveredExtension::Valid(manifest) => {
-                let extension_id = manifest.id.clone();
-                let source_path = manifest.extension_path.as_deref().map(Path::new)?;
-                if homeboy_core::extension::catalog::is_extension_linked(&extension_id) {
-                    if let Some(blocker) =
-                        linked_extension_source_blocker(&extension_id, source_path)
-                    {
-                        return Some(blocker);
+                // The candidate satisfies the manifest's requirement. Defer
+                // schema judgment, but still check the linked source below.
+                DiscoveredExtension::Invalid(failure)
+                    if failure.category == "manifest_schema_deferred" =>
+                {
+                    (failure.id, failure.path)
+                }
+                DiscoveredExtension::Invalid(failure) => {
+                    // Missing manifests and dangling links are reported as
+                    // warnings after the swap instead of blocking it (#17835).
+                    if is_orphan_extension_entry(&failure.category) {
+                        return None;
                     }
-                }
-                let requires = manifest
-                    .requires
-                    .as_ref()
-                    .and_then(|requirements| requirements.homeboy.as_deref());
-                match homeboy_extension_contract::evaluate_core_compatibility_for_version(
-                    requires,
-                    homeboy_core::extension::lifecycle::read_source_revision(&extension_id),
-                    candidate_version,
-                ) {
-                    Ok(report) if report.status != "incompatible" => None,
-                    Ok(report) => Some(ExtensionPreflightBlocker {
+                    let extension_id = failure.id;
+                    let recovery_command = if failure.category == "controller_version_incompatible"
+                    {
+                        "homeboy upgrade --skip-extensions".to_string()
+                    } else {
+                        format!("homeboy extension show {extension_id}")
+                    };
+                    return Some(ExtensionPreflightBlocker {
                         extension_id,
-                        classification: "controller_version_incompatible".to_string(),
-                        detail: format!(
-                            "requires homeboy {} but selected controller is {}",
-                            report
-                                .requires_homeboy
-                                .unwrap_or_else(|| "<undeclared>".to_string()),
-                            candidate_version
-                        ),
-                        recovery_command: "homeboy upgrade --skip-extensions".to_string(),
-                    }),
-                    Err(error) => Some(ExtensionPreflightBlocker {
-                        extension_id,
-                        classification: "manifest_compatibility_invalid".to_string(),
-                        detail: error.message,
-                        recovery_command: "homeboy extension show <extension-id>".to_string(),
-                    }),
+                        classification: failure.category,
+                        detail: failure.diagnostic,
+                        recovery_command,
+                    });
                 }
+            };
+            if homeboy_core::extension::catalog::is_extension_linked(&extension_id) {
+                linked_extension_source_blocker(&extension_id, &source_path)
+            } else {
+                None
             }
         })
         .collect()
@@ -3923,11 +3907,49 @@ mod runner_source_upgrade_tests {
                 blockers[0].classification,
                 "controller_version_incompatible"
             );
-            assert!(blockers[0].detail.contains("selected controller is 2.0.0"));
+            assert_eq!(
+                blockers[0].detail,
+                "requires homeboy >=999.0.0 but selected controller is 2.0.0"
+            );
+            assert!(preflight_extensions_for_upgrade("999.0.0").is_empty());
             assert_eq!(
                 blockers[0].recovery_command,
                 "homeboy upgrade --skip-extensions"
             );
+        });
+    }
+
+    #[test]
+    fn extension_preflight_defers_unknown_fields_only_when_the_requirement_is_met_by_the_candidate()
+    {
+        homeboy_core::test_support::with_isolated_home(|home| {
+            let extension = home.path().join(".config/homeboy/extensions/future");
+            for (manifest, expected_blocker) in [
+                (
+                    r#"{"name":"future","version":"1.0.0","notification_transports":[{"future_field":true,"id":"fixture","command":["true"]}],"requires":{"homeboy":">=999.0.0"}}"#,
+                    None,
+                ),
+                (
+                    r#"{"name":"future","version":"1.0.0","notification_transports":[{"future_field":true,"id":"fixture","command":["true"]}]}"#,
+                    Some("manifest_deserialize_incompatible"),
+                ),
+                (
+                    r#"{"name":"future","version":false,"requires":{"homeboy":">=999.0.0"}}"#,
+                    Some("manifest_deserialize_incompatible"),
+                ),
+            ] {
+                write_extension(&extension, "future", manifest);
+                let blockers = preflight_extensions_for_upgrade("999.0.0");
+                let classifications: Vec<_> = blockers
+                    .iter()
+                    .map(|blocker| blocker.classification.as_str())
+                    .collect();
+                assert_eq!(
+                    classifications,
+                    expected_blocker.into_iter().collect::<Vec<_>>(),
+                    "{manifest}"
+                );
+            }
         });
     }
 

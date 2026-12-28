@@ -1728,13 +1728,6 @@ fn converge_extensions() -> CmdResult<ExtensionOutput> {
                     .and_then(|requires| requires.homeboy.as_deref()),
                 source_revision,
             )?;
-            if report.status == "incompatible" {
-                return Err(extension_contract::core_compat::core_incompatible_error(
-                    "extension",
-                    id,
-                    report,
-                ));
-            }
             Ok(ExtensionConvergenceCompatibility {
                 extension_id: id.clone(),
                 core_compatibility: report,

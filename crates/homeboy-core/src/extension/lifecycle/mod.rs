@@ -136,7 +136,8 @@ pub fn install_for_component(
     let mut skipped = Vec::new();
 
     for extension_id in extension_ids {
-        if load_extension(&extension_id).is_ok() {
+        if paths::extension(&extension_id)?.symlink_metadata().is_ok() {
+            load_extension(&extension_id)?;
             skipped.push(extension_id);
             continue;
         }
@@ -171,19 +172,16 @@ pub fn install_for_component_release(
     let mut ids: Vec<_> = extensions.keys().collect();
     ids.sort();
     for id in ids {
-        match load_extension(id) {
-            Ok(_)
-                if update::read_source_requested_ref(&homeboy_core::paths::extension(id)?)
-                    .as_deref()
-                    .is_some_and(|installed| {
-                        installed == revision || Some(installed) == provisioned_ref
-                    }) => {}
-            Ok(_) => {
-                refresh(source, Some(id), Some(revision))?;
-            }
-            Err(_) => {
-                install_with_revision(source, Some(id), Some(revision))?;
-            }
+        let extension_dir = paths::extension(id)?;
+        if extension_dir.symlink_metadata().is_err() {
+            install_with_revision(source, Some(id), Some(revision))?;
+        } else if update::read_source_requested_ref(&extension_dir)
+            .as_deref()
+            .is_some_and(|installed| installed == revision || Some(installed) == provisioned_ref)
+        {
+            load_extension(id)?;
+        } else {
+            refresh(source, Some(id), Some(revision))?;
         }
     }
     Ok(())
@@ -554,7 +552,22 @@ exec '{}' "$@"
                 super::update::read_source_requested_ref(&installed).as_deref(),
                 Some("v1")
             );
-            install_for_component_release(&component, &source, "v2", None).unwrap();
+            fs::write(
+                installed.join("alpha.json"),
+                r#"{"name":"alpha","version":"1.0.0","requires":{"homeboy":">=999.0.0"}}"#,
+            )
+            .unwrap();
+            let error = install_for_component(&component, &source, None)
+                .expect_err("an existing incompatible install must report its requirement");
+            assert!(error.message.contains("requires homeboy >=999.0.0"));
+
+            let replacement = home.join("replacement");
+            write_extension_fixture_with_version(&replacement, "alpha", "2.0.0");
+            install_for_component_release(&component, &replacement.to_string_lossy(), "v2", None)
+                .unwrap();
+            let refreshed =
+                load_extension("alpha").expect("release refresh replaced the incompatible tree");
+            assert_eq!(refreshed.version, "2.0.0");
             assert_eq!(
                 super::update::read_source_requested_ref(&installed).as_deref(),
                 Some("v2")
@@ -1985,27 +1998,46 @@ exec '{}' "$@"
     }
 
     #[test]
-    fn extracted_monorepo_update_reclones_from_stored_source_url() {
+    fn extracted_monorepo_update_replaces_an_incompatible_install() {
         with_isolated_home(|home| {
             let home = home.path();
             let source = home.join("source-repo");
             fs::create_dir_all(&source).expect("source repo");
-            let remote = match prepare_git_extension_repo(&source, "wordpress") {
-                Some(remote) => remote,
-                None => return,
-            };
+            let remote = prepare_git_extension_repo(&source, "wordpress").expect("git fixture");
             let remote_url = remote.path().join("extension.git");
 
             let result = install(&remote_url.to_string_lossy(), Some("wordpress"))
                 .expect("install extracted extension");
             assert!(!result.path.join(".git").exists());
+            fs::write(
+                result.manifest_path,
+                serde_json::to_vec(&serde_json::json!({
+                    "name": "wordpress",
+                    "version": "1.0.0",
+                    "requires": {"homeboy": ">=999.0.0"},
+                    "notification_transports": [{"future_field": true}],
+                    "source_url": remote_url,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            fs::remove_file(result.path.join(".source-url")).unwrap();
+            assert!(load_extension("wordpress")
+                .unwrap_err()
+                .message
+                .contains("requires homeboy >=999.0.0"));
+            assert_eq!(
+                source_metadata::resolve_source_url_read_only("wordpress").unwrap(),
+                remote_url.to_string_lossy()
+            );
+            assert!(!result.path.join(".source-url").exists());
 
             write_extension_fixture_with_version(&source, "wordpress", "2.0.0");
             assert!(commit_all(&source, "update extension"));
             assert!(homeboy_test_support::git::GitFixture::new(&source)
                 .succeeds(&["push", "origin", "HEAD"]));
 
-            update("wordpress", false, None).expect("update extracted extension");
+            update("wordpress", false, None).expect("update incompatible extracted extension");
 
             let updated = load_extension("wordpress").expect("updated extension");
             assert_eq!(updated.version, "2.0.0");

@@ -79,32 +79,28 @@ services.
 
 ## Handshake
 
-`extension::catalog::negotiate_api` evaluates two independent compatibility
-dimensions:
+Homeboy checks the extension's declared `requires.homeboy` constraint before
+it deserializes the manifest. No descriptor is built for a manifest that the
+running controller cannot load.
 
-1. The client and Homeboy must share an Extension API major.
-2. The installed extension's declared Homeboy version constraint must accept the
-   running controller.
-
-Failures are typed as `invalid_handshake_schema`, `no_shared_api_version`,
-`invalid_homeboy_version_constraint`, or `homeboy_version_incompatible`.
-Responses always advertise Homeboy's supported versions. A descriptor is
-returned only when an API major was selected.
+For a loadable manifest, the handshake negotiates a shared Extension API
+major. Failures are typed as `invalid_handshake_schema` or
+`no_shared_api_version`. Responses always advertise Homeboy's supported
+versions. A descriptor is returned only when an API major was selected.
 
 ## Catalog And Resolve
 
 `extension::catalog::list_api` lists every installed extension in ascending ID
 order. Valid entries carry their v1 descriptor and compatibility result.
-Malformed manifests and broken installations remain in the catalog as `invalid`
-entries with safe typed diagnostics; catalog projection never silently drops
-them.
+Unreadable or incompatible manifests and broken installations remain in the
+catalog as `invalid` entries with safe typed diagnostics; catalog projection
+never silently drops them.
 
 `extension::catalog::resolve_api` resolves one explicit extension ID and open
 capability ID. It returns the same descriptor and compatibility values exposed
 by catalog, plus the selected capability descriptor. Failure codes distinguish
 invalid request schemas, unsupported API majors, missing or invalid extensions,
-incompatible extensions, and capabilities the selected extension does not
-provide.
+and capabilities the selected extension does not provide.
 
 Component-aware owner election remains application policy over this primitive.
 The v1 wire contract does not serialize Homeboy's internal `Component` or

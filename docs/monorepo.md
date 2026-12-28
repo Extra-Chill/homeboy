@@ -36,6 +36,15 @@ still uses changed scope for fast feedback. The separate Lint gate is unchanged.
 Recovery of an existing release tag resumes publication without rerunning the
 quality gates; it does not prepare a new release.
 
+## Extension release order
+
+Before tagging an extension, `extensions-release.yml` asks the latest published
+Homeboy binary to read its checkout manifest in an isolated config root. This
+runs no extension setup and does not apply to the desktop app. Each manifest
+that Homeboy refuses holds only its own component release. After a core release
+verifies, it dispatches the extension workflow if the latest completed run on
+the default branch failed.
+
 ## Installing extensions
 
 `homeboy extension install https://github.com/Extra-Chill/homeboy --id wordpress`
