@@ -2,6 +2,12 @@
 
 All notable changes to Homeboy Action will be documented in this file.
 
+## [2.32.1] - 2026-12-28
+
+### Fixed
+- stop on extension install errors without retrying the frozen repository
+- run the full suite when a changed file may affect tests
+
 ## [2.32.0] - 2026-12-23
 
 ### Added
