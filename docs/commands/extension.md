@@ -229,7 +229,7 @@ Updates an installed extension from its source.
 - For a monorepo extension installed at a stable `<extension_id>-vX.Y.Z` tag, update follows the newest stable tag in that extension's release line. Other refs, including branches and commit pins, do not switch to the release line.
 - Linked Git checkouts update in place. For an old Homeboy-managed snapshot, update reinstalls from the recoverable Git source or reports how to reinstall if the origin is unknown.
 - Update runs without an extra confirmation flag.
-- Homeboy reads typed `source_url` from the extension's manifest to report the extension URL in JSON output. The retired `sourceUrl` spelling in opaque manifest data does not supply update provenance.
+- Homeboy reads `source_url` from the installed manifest without requiring that manifest to load, so an update can replace an incompatible install. The refreshed tree must pass the normal manifest checks. The retired `sourceUrl` spelling does not supply update provenance.
 
 ### `converge`
 

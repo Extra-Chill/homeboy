@@ -122,8 +122,6 @@ pub enum ExtensionApiCompatibilityStatus {
 pub enum ExtensionApiCompatibilityFailureCode {
     InvalidHandshakeSchema,
     NoSharedApiVersion,
-    InvalidHomeboyVersionConstraint,
-    HomeboyVersionIncompatible,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

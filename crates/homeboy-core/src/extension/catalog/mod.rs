@@ -132,16 +132,20 @@ pub fn load_all_extensions() -> Result<Vec<ExtensionManifest>> {
 /// Discover every installed extension directory, including manifests that are
 /// malformed or incompatible with this Homeboy version.
 pub fn discover_extensions() -> Vec<DiscoveredExtension> {
-    discover_extensions_for_version(&installed_homeboy_version())
+    discover_extensions_for_upgrade(None)
 }
 
 /// Inspect manifests against the controller version selected for an upgrade.
 pub fn discover_extensions_for_version(version: &str) -> Vec<DiscoveredExtension> {
+    discover_extensions_for_upgrade(Some(version))
+}
+
+fn discover_extensions_for_upgrade(candidate_version: Option<&str>) -> Vec<DiscoveredExtension> {
     let Ok(extensions_dir) = paths::extensions() else {
         return Vec::new();
     };
 
-    discover_extensions_at(&extensions_dir, version).unwrap_or_default()
+    discover_extensions_at(&extensions_dir, candidate_version).unwrap_or_default()
 }
 
 /// The installed extensions notification admission and delivery match against.
@@ -195,7 +199,7 @@ pub(crate) fn load_notification_catalog() -> Result<NotificationCatalog> {
             &format!("cannot resolve catalog root: {}", error.message),
         )
     })?;
-    let discovered = discover_extensions_at(&root, &installed_homeboy_version())
+    let discovered = discover_extensions_at(&root, None)
         .map_err(|error| notification_catalog_error(Some(&root), &error.to_string()))?;
     let mut manifests = Vec::new();
     let mut invalid = Vec::new();
@@ -231,7 +235,7 @@ pub(crate) fn notification_catalog_error(root: Option<&Path>, diagnostic: &str) 
 
 fn discover_extensions_at(
     extensions_dir: &Path,
-    version: &str,
+    candidate_version: Option<&str>,
 ) -> std::io::Result<Vec<DiscoveredExtension>> {
     let entries = match std::fs::read_dir(extensions_dir) {
         Ok(entries) => entries,
@@ -250,7 +254,7 @@ fn discover_extensions_at(
                 .file_name()
                 .is_some_and(|name| shared_asset_roots.contains(name))
         })
-        .filter_map(|path| discover_extension_entry(path, version))
+        .filter_map(|path| discover_extension_entry(path, candidate_version))
         .collect::<Vec<_>>();
     extensions
         .sort_by(|left, right| discovered_extension_id(left).cmp(discovered_extension_id(right)));
@@ -299,7 +303,10 @@ fn shared_asset_roots_from_manifest(manifest: &Path) -> Vec<std::ffi::OsString> 
         .collect()
 }
 
-fn discover_extension_entry(path: PathBuf, version: &str) -> Option<DiscoveredExtension> {
+fn discover_extension_entry(
+    path: PathBuf,
+    candidate_version: Option<&str>,
+) -> Option<DiscoveredExtension> {
     let id = path.file_name()?.to_string_lossy().to_string();
     // Dot-prefixed entries are metadata or updater scratch dirs, never extensions.
     if id.starts_with('.') {
@@ -321,7 +328,7 @@ fn discover_extension_entry(path: PathBuf, version: &str) -> Option<DiscoveredEx
         return None;
     }
 
-    Some(match read_manifest(&id, &path, version) {
+    Some(match read_manifest(&id, &path, candidate_version) {
         Ok(manifest) => DiscoveredExtension::Valid(Box::new(manifest)),
         Err(error) => DiscoveredExtension::Invalid(ExtensionManifestFailure {
             manifest_path: path.join(format!("{id}.json")),
@@ -348,71 +355,126 @@ fn discovered_extension_id(extension: &DiscoveredExtension) -> &str {
 }
 
 pub(crate) fn load_extension_at(id: &str, extension_dir: &Path) -> Result<ExtensionManifest> {
-    read_manifest(id, extension_dir, &installed_homeboy_version())
+    read_manifest(id, extension_dir, None)
 }
 
-fn read_manifest(id: &str, extension_dir: &Path, version: &str) -> Result<ExtensionManifest> {
+fn manifest_error(id: &str, extension_dir: &Path, category: &str, diagnostic: &str) -> Error {
     let manifest_path = extension_dir.join(format!("{id}.json"));
-    let failure = |category, diagnostic: &str| {
-        Error::new(
-            ErrorCode::ConfigInvalidValue,
-            format!("Extension '{id}' has an invalid manifest: {diagnostic}"),
-            serde_json::json!({
-                "id": id,
-                "path": extension_dir,
-                "manifest_path": manifest_path,
-                "category": category,
-                "diagnostic": diagnostic,
-            }),
-        )
-        .with_hint(format!(
-            "Repair the manifest at {} and run homeboy extension show {id} again.",
-            manifest_path.display()
-        ))
-    };
-    // Discovery uses the safe diagnostic; direct load errors include the parser's reason.
-    let parse_failure = |category, diagnostic, reason: serde_json::Error| {
-        let mut error = failure(category, diagnostic);
-        error.message = format!(
-            "Homeboy {version} could not read the manifest for extension '{id}': {reason}. The extension may need a newer Homeboy."
-        );
-        error
-    };
+    Error::new(
+        ErrorCode::ConfigInvalidValue,
+        format!("Extension '{id}' has an invalid manifest: {diagnostic}"),
+        serde_json::json!({
+            "id": id,
+            "path": extension_dir,
+            "manifest_path": manifest_path,
+            "category": category,
+            "diagnostic": diagnostic,
+        }),
+    )
+    .with_hint(format!(
+        "Repair the manifest at {} and run homeboy extension show {id} again.",
+        manifest_path.display()
+    ))
+}
+
+// Discovery uses the safe diagnostic; direct load errors include the parser's reason.
+fn manifest_parse_error(
+    id: &str,
+    extension_dir: &Path,
+    category: &str,
+    diagnostic: &str,
+    reason: serde_json::Error,
+) -> Error {
+    let mut error = manifest_error(id, extension_dir, category, diagnostic);
+    error.message = format!(
+        "Homeboy {} could not read the manifest for extension '{id}': {reason}. The extension may need a newer Homeboy.",
+        installed_homeboy_version()
+    );
+    error
+}
+
+pub(crate) fn read_manifest_json(id: &str, extension_dir: &Path) -> Result<serde_json::Value> {
+    let manifest_path = extension_dir.join(format!("{id}.json"));
     let content = std::fs::read_to_string(&manifest_path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
-            failure("manifest_missing", "The extension manifest is missing.")
+            manifest_error(
+                id,
+                extension_dir,
+                "manifest_missing",
+                "The extension manifest is missing.",
+            )
         } else {
-            failure(
+            manifest_error(
+                id,
+                extension_dir,
                 "manifest_unreadable",
                 "The extension manifest could not be read.",
             )
         }
     })?;
-    let value: serde_json::Value = serde_json::from_str(&content).map_err(|reason| {
-        parse_failure(
+    serde_json::from_str(&content).map_err(|reason| {
+        manifest_parse_error(
+            id,
+            extension_dir,
             "manifest_json_malformed",
             "The extension manifest contains malformed JSON.",
             reason,
         )
-    })?;
+    })
+}
+
+/// The declaration is checked before the running schema is asked to parse the manifest.
+fn read_manifest(
+    id: &str,
+    extension_dir: &Path,
+    candidate_version: Option<&str>,
+) -> Result<ExtensionManifest> {
+    let value = read_manifest_json(id, extension_dir)?;
+    let running_version = installed_homeboy_version();
+    let version = candidate_version.unwrap_or(&running_version);
     let constraint = value["requires"]["homeboy"].as_str();
     let mut report = evaluate_core_compatibility_for_version(constraint, None, version)?;
     if report.status == "incompatible" {
+        let category = "controller_version_incompatible";
+        if let Some(candidate) = candidate_version {
+            let requirement = report.requires_homeboy.as_deref().unwrap_or_default();
+            return Err(manifest_error(
+                id,
+                extension_dir,
+                category,
+                &format!("requires homeboy {requirement} but selected controller is {candidate}"),
+            ));
+        }
         report.source_revision = super::lifecycle::read_source_revision_at(extension_dir);
         let mut error = core_incompatible_error("extension", id, report);
-        error.details["category"] = "controller_version_incompatible".into();
+        error.details["category"] = category.into();
         return Err(error);
     }
+    // A satisfied declaration can vouch for new fields only if the running
+    // binary is outside its supported range. Other parse errors still block.
+    let schema_may_be_newer = candidate_version.is_some()
+        && report.status == "compatible"
+        && evaluate_core_compatibility_for_version(constraint, None, &running_version)?.status
+            == "incompatible";
     let mut manifest: ExtensionManifest = serde_json::from_value(value).map_err(|reason| {
-        parse_failure(
-            "manifest_deserialize_incompatible",
+        let category = if schema_may_be_newer && reason.to_string().starts_with("unknown field ") {
+            "manifest_schema_deferred"
+        } else {
+            "manifest_deserialize_incompatible"
+        };
+        manifest_parse_error(
+            id,
+            extension_dir,
+            category,
             "The extension manifest does not match the supported schema.",
             reason,
         )
     })?;
     manifest.id = id.to_string();
     manifest.validate_notification_transports().map_err(|_| {
-        failure(
+        manifest_error(
+            id,
+            extension_dir,
             "manifest_validation_incompatible",
             "The extension manifest contains unsupported configuration.",
         )
