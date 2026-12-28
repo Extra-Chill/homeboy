@@ -4,6 +4,13 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.571.3] - 2026-12-28
+
+### Fixed
+- treat extension update as maintenance of this host
+- defer a category whose lock another cleanup holds
+- refresh extensions with the newly installed controller
+
 ## [0.571.2] - 2026-12-28
 
 ### Fixed
