@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.573.0] - 2026-12-28
+
+### Added
+- let a gate name tests the change will add
+
 ## [0.572.2] - 2026-12-28
 
 ### Fixed
