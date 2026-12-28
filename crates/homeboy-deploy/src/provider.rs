@@ -117,6 +117,14 @@ pub(super) fn prepare_if_configured(
         ));
     }
     if provider_count == components.len() {
+        if config.package_only {
+            return Err(Error::validation_invalid_argument(
+                "package_only",
+                "--package-only requires a server package, not a deployment provider preview",
+                Some(project_id.to_string()),
+                None,
+            ));
+        }
         let provider_api = homeboy_core::extension::deployment_api::DeploymentProviderApi::discover(
             &ExtensionApiDeploymentProviderInventoryRequest {
                 schema: EXTENSION_API_DEPLOYMENT_PROVIDER_INVENTORY_REQUEST_SCHEMA.to_string(),

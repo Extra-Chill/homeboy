@@ -350,7 +350,9 @@ pub(super) fn run_release_package_preview(
                 .results
                 .into_iter()
                 .map(|mut row| {
-                    check_dry_run_install(&mut row, component, project, base_path, client);
+                    complete_install_preview(
+                        &mut row, component, project, base_path, client, config,
+                    );
                     row
                 }),
             );
@@ -411,7 +413,7 @@ pub(super) fn run_release_package_preview(
         } else {
             row = row.with_deployment_log(component, remote.cloned(), Some(&path));
         }
-        check_dry_run_install(&mut row, component, project, base_path, client);
+        complete_install_preview(&mut row, component, project, base_path, client, config);
         results.push(row);
     }
     Ok(DeployOrchestrationResult {
@@ -541,20 +543,26 @@ pub(super) fn run_dry_run_mode(
     })
 }
 
-/// Check the runtime route without staging an archive. An unresolved remote
-/// path is left to the existing path validation, outside this runtime check.
-pub(super) fn check_dry_run_install(
+/// Disclose an unchecked install route or check it without staging an archive.
+/// An unresolved remote path is left to the existing path validation.
+pub(super) fn complete_install_preview(
     row: &mut ComponentDeployResult,
     component: &Component,
     project: &Project,
     base_path: &str,
     client: &SshClient,
+    config: &DeployConfig,
 ) {
     use crate::version_overrides::{install_runtime_vars, resolve_install_override};
     use homeboy_core::engine::template::{render_map, TemplateVars};
     use homeboy_core::error::posix_quote_arg;
 
     if row.status != "planned" {
+        return;
+    }
+    if config.package_only {
+        row.warnings
+            .push("package-only preview: install route was not checked".into());
         return;
     }
     let Some(target) = row.remote_path.as_deref() else {

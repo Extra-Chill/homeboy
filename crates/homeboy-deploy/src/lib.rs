@@ -184,6 +184,7 @@ pub fn verify_deployed(project_id: &str, result: &mut DeployOrchestrationResult)
 
 /// Run deployment for a project, resolving project and SSH context once.
 pub fn run(project_id: &str, config: &DeployConfig) -> Result<DeployOrchestrationResult> {
+    validate_preview_mode(config)?;
     // One deploy reuses one SSH connection per server (#16806).
     let _ssh_mux = homeboy_core::server::ssh_mux::scope();
     let mut artifacts = preparation::DeploymentArtifactStore::default();
@@ -192,6 +193,20 @@ pub fn run(project_id: &str, config: &DeployConfig) -> Result<DeployOrchestratio
     let roots = homeboy_core::paths::PathRoots::from_environment()?;
     let prepared = prepare_project_deployment(roots.data(), project_id, config, &mut artifacts)?;
     apply_project_deployment(roots.data(), prepared)
+}
+
+fn validate_preview_mode(config: &DeployConfig) -> Result<()> {
+    if config.package_only
+        && (!config.dry_run || !config.outdated || config.requested_ref.is_none() || config.check)
+    {
+        return Err(Error::validation_invalid_argument(
+            "package_only",
+            "--package-only requires --dry-run --outdated --ref and cannot be combined with --check",
+            None,
+            None,
+        ));
+    }
+    Ok(())
 }
 
 enum PreparedProjectKind {
@@ -599,6 +614,7 @@ pub fn run_multi(
     component_ids: &[String],
     config: &DeployConfig,
 ) -> Result<MultiDeployResult> {
+    validate_preview_mode(config)?;
     let _ssh_mux = homeboy_core::server::ssh_mux::scope();
     if component_ids.is_empty() {
         return Err(Error::validation_invalid_argument(

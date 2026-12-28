@@ -556,7 +556,14 @@ pub(super) fn prepare_components(
             &command_targets,
         )?;
         for (row, component) in result.results.iter_mut().zip(&components) {
-            modes::check_dry_run_install(row, component, &project, base_path, &ctx.client);
+            modes::complete_install_preview(
+                row,
+                component,
+                &project,
+                base_path,
+                &ctx.client,
+                config,
+            );
         }
         result.summary.failed = result
             .results
@@ -807,12 +814,13 @@ pub(super) fn prepare_components(
                     changed.then_some(reason),
                 )?
                 .with_phase_timings(report);
-                modes::check_dry_run_install(
+                modes::complete_install_preview(
                     &mut entry,
                     &prepared.component,
                     &project,
                     base_path,
                     &ctx.client,
+                    config,
                 );
                 preview_results.push(entry);
             } else if changed {
