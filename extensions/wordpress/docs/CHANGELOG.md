@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [4.5.0] - 2026-12-28
+
+### Added
+- let self-pinning themes opt in to the release layout
+
 ## [4.4.7] - 2026-12-28
 
 ### Fixed
