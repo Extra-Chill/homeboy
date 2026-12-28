@@ -116,6 +116,28 @@ impl CookContinuationStage {
     }
 }
 
+impl super::AgentTaskLifecycleStore {
+    /// Explicit recovery has started or adopted delivery work outside the
+    /// continuation. Retire the cancellation without making the old work
+    /// claimable again, even if the recovery itself goes on to fail.
+    pub(crate) fn supersede_continuation_cancellation(
+        &self,
+        run_id: &str,
+    ) -> homeboy_core::Result<()> {
+        self.advance_cook_continuation(run_id, |_, continuation, _| {
+            let Some(work) = continuation.work.as_mut() else {
+                return false;
+            };
+            if !matches!(work.stage, CookContinuationStage::Cancelled { .. }) {
+                return false;
+            }
+            work.stage = CookContinuationStage::Completed;
+            true
+        })?;
+        Ok(())
+    }
+}
+
 impl CookContinuationWork {
     /// The claiming process, while the work is claimed.
     pub fn owner_pid(&self) -> Option<u32> {

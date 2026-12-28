@@ -1235,6 +1235,105 @@ fn applied_candidate_gate_verdicts_select_a_completing_recovery_step() {
     });
 }
 
+fn cancel_candidate_continuation(cook: &str, run: &str) {
+    let recipes = CookRecipeStore::from_current_data_root().unwrap();
+    recipes.enqueue_terminal_continuation(cook, run).unwrap();
+    let store = test_lifecycle_store();
+    agent_task_lifecycle::cancel_run_in_store(&store, cook, None).unwrap();
+    let status = crate::orchestration::run_exact_from_current_environment(run).unwrap();
+    assert_eq!(
+        status.blocker.unwrap().code.as_deref(),
+        Some("cook_continuation_cancelled")
+    );
+}
+
+#[test]
+fn a_recovered_cancelled_cook_reports_its_new_result() {
+    use crate::agent_task_service::{recover_cook, CookRecoveryStep};
+
+    with_own_green_gates(|options, target| {
+        let (cook, run) = (&options.identity.cook_id, &options.identity.initial_run_id);
+        let _origin = publication_origin(&target);
+        cancel_candidate_continuation(cook, run);
+        let performer = PublishCandidate(std::sync::Mutex::new(CaptureBackend {
+            hydrate_run_id: Some(run.clone()),
+            commit_real: true,
+            push_real: true,
+            ..Default::default()
+        }));
+        let (report, exit) = recover_cook(cook, Default::default(), &performer).unwrap();
+        assert_eq!(report.step, CookRecoveryStep::Publish);
+        assert_eq!(exit, 0, "{report:#?}");
+        assert_eq!(report.result.unwrap()["status"], "draft_published");
+        let status = crate::orchestration::run_exact_from_current_environment(run).unwrap();
+        assert_eq!(status.publication.unwrap().state, "draft_published");
+        assert!(status.blocker.is_none(), "{:?}", status.blocker);
+        let store = test_lifecycle_store();
+        super::super::finish_cook_terminal(&store, cook).unwrap();
+        // The normal terminal path attempts delivery even without a transport.
+        assert!(
+            agent_task_lifecycle::cook_terminal_notification_outcome(cook)
+                .unwrap()
+                .is_some()
+        );
+    });
+
+    with_corrected_gate_failure(false, |options, _| {
+        use crate::agent_task_service::{CookRecoveryRequest, CookRegateInputs};
+
+        let (cook, run) = (&options.identity.cook_id, &options.identity.initial_run_id);
+        cancel_candidate_continuation(cook, run);
+        let request = CookRecoveryRequest {
+            regate: true,
+            regate_inputs: CookRegateInputs {
+                gates: Some(VerifyGateOptions {
+                    verify: vec!["test \"$(cat tracked.txt)\" = base".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let store = test_lifecycle_store();
+        let operation =
+            crate::agent_task_service::cook_promotion::replacement_gate_operation_key(run);
+        let agent_task_lifecycle::ClaimOutcome::Acquired(lease) = store
+            .claim_cook_operation(run, &operation, std::time::Duration::from_secs(60))
+            .unwrap()
+        else {
+            panic!("fixture must hold the replacement gate lease");
+        };
+        let (report, exit) =
+            recover_cook(cook, request.clone(), &ReplacementOnlyRecoveryPerformer).unwrap();
+        assert_eq!(exit, 1, "{report:#?}");
+        assert!(store
+            .read_record(run)
+            .unwrap()
+            .cook_continuation_cancellation()
+            .is_some());
+
+        lease
+            .fail(serde_json::json!({"code": "fixture_lease_released"}))
+            .unwrap();
+        let (report, exit) =
+            recover_cook(cook, request, &ReplacementOnlyRecoveryPerformer).unwrap();
+        assert_eq!(report.step, CookRecoveryStep::Regate);
+        assert_eq!(exit, 1, "{report:#?}");
+        assert_eq!(
+            report.failure.unwrap()["code"],
+            "agent_task.regate_gates_not_passing"
+        );
+        let status = crate::orchestration::run_exact_from_current_environment(run).unwrap();
+        let blocker = status.blocker.unwrap();
+        assert_ne!(blocker.code.as_deref(), Some("cook_continuation_cancelled"));
+        assert!(blocker.message.contains("gate"), "{blocker:?}");
+        let recipes = CookRecipeStore::from_current_data_root().unwrap();
+        assert!(!recipes
+            .rearm_verified_terminal_continuation(cook, run)
+            .unwrap());
+    });
+}
+
 /// Retries the way the retry handler does when nothing can be reserved: it
 /// reports `retry_not_scheduled` and leaves durable state unchanged.
 struct UnscheduledRetry(std::sync::atomic::AtomicUsize);

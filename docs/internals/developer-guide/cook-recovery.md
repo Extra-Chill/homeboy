@@ -64,6 +64,11 @@ abandoned admission before removing its reservation.
 | `Blocked` | The previous `recover` performed this same step from this same state with no change. | Nothing; names the blocker so recovery cannot loop. |
 | `None` | Nothing is legal (in flight, live driver, settled, incomplete review form, ...). | Nothing; `reason` says what is required. |
 
+Explicit delivery recovery supersedes a cancelled continuation once it starts
+work or adopts a gate result. A refusal before work starts leaves the
+cancellation in place. The old continuation stays settled, and the mission
+fence still prevents automatic work from restarting the Cook.
+
 ## Pruned Lab jobs
 
 A Lab daemon can prune its transport job before the controller sees the result.
