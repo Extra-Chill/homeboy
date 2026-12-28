@@ -146,6 +146,9 @@ for CMD in "${BASELINE_RUN_COMMANDS[@]}"; do
     STATUS="timeout"
   elif [ "${CMD_EXIT}" -ne 0 ]; then
     STATUS="fail"
+    if [ "${CMD_EXIT}" -eq 125 ]; then
+      echo "::error::$(containment_failure_diagnostic "baseline homeboy ${CMD}")"
+    fi
   fi
 
   tmp_status="$(mktemp)"

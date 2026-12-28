@@ -27,6 +27,7 @@ case "${FAKE_OPERATION_MODE:-valid}" in
   missing) : ;;
   malformed) printf '%s\n' '{}' > "${output}" ;;
   wrong-command) printf '%s\n' '{"schema":"homeboy/command-result/v3","command":"deploy","success":true,"status":"succeeded","exit_code":0,"data":{}}' > "${output}" ;;
+  containment) exit 125 ;;
   timeout)
     trap '' TERM
     (trap '' TERM; while :; do sleep 1; done) &
@@ -70,3 +71,13 @@ if [ "$(run_operation 'release fixture' timeout "${output_file}")" -ne 1 ] || ! 
   exit 1
 fi
 printf 'PASS: timed out operation preserves retained logs and timeout classification\n'
+
+output_file="${TMP_DIR}/containment"
+if [ "$(run_operation 'release fixture' containment "${output_file}")" -ne 1 ] \
+  || ! grep -Fq '"release fixture":"fail"' "${output_file}" \
+  || ! grep -Fq 'homeboy release fixture: containment failed (exit code 125)' "${output_file}.log" \
+  || grep -qi 'timed out' "${output_file}.log"; then
+  printf 'FAIL: operation did not record exit 125 as a containment failure\n'
+  exit 1
+fi
+printf 'PASS: operation records containment failure without reporting a timeout\n'

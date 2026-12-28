@@ -119,13 +119,23 @@ if kill -0 "$(cat "${leaked_pid_file}")" 2>/dev/null; then
 fi
 # The command exited 0 while leaking a descendant we had to kill. Strict mode
 # exists to prove containment, so that is a containment failure, not a pass.
-if [ "${leaked_exit}" -ne 124 ]; then
-  fail "portable backend laundered a leaked descendant into exit ${leaked_exit}" "${TMP_DIR}/leaked.log"
+if [ "${leaked_exit}" -ne 125 ]; then
+  fail "portable backend reported ${leaked_exit} instead of 125 for a leaked descendant" "${TMP_DIR}/leaked.log"
+fi
+if ! grep -Fq "pid=$(<"${leaked_pid_file}") state=" "${TMP_DIR}/leaked.log" || ! grep -Fq "command='sleep 30'" "${TMP_DIR}/leaked.log"; then
+  fail 'portable backend did not name the leftover process' "${TMP_DIR}/leaked.log"
 fi
 if [ "$(cat "${leaked_command_log}")" != "retained" ]; then
   fail 'portable backend discarded command output while cleaning a leaked descendant' "${TMP_DIR}/leaked.log"
 fi
 printf 'PASS: portable backend contains a leaked descendant and refuses to certify its success\n'
+
+portable_runner 30 2 --log-file "${TMP_DIR}/failed-command.log" 'portable failing with leaked child' bash -c 'sleep 30 & exit 3' >"${TMP_DIR}/failed-leak.log" 2>&1
+failing_leak_exit=$?
+if [ "${failing_leak_exit}" -ne 3 ]; then
+  fail "portable backend masked the command failure with exit ${failing_leak_exit}" "${TMP_DIR}/failed-leak.log"
+fi
+printf 'PASS: portable backend preserves the command failure after descendant cleanup\n'
 
 # A double fork with no setsid is reparented away from the supervisor, so the
 # parent chain no longer names it. Its inherited process group still does, which
@@ -208,12 +218,12 @@ assert module.resolve_backend("linux") == "linux"
 assert module.resolve_backend("cgroups") is None
 
 table = {
-    10: module.PosixProcess(ppid=1, pgid=10, state="S", start="Sat Aug 16 00:00:01 2026"),
-    11: module.PosixProcess(ppid=10, pgid=10, state="S", start="Sat Aug 16 00:00:02 2026"),
-    12: module.PosixProcess(ppid=1, pgid=10, state="S", start="Sat Aug 16 00:00:03 2026"),
-    13: module.PosixProcess(ppid=11, pgid=99, state="S", start="Sat Aug 16 00:00:04 2026"),
-    14: module.PosixProcess(ppid=1, pgid=99, state="S", start="Sat Aug 16 00:00:05 2026"),
-    15: module.PosixProcess(ppid=1, pgid=10, state="Z", start="Sat Aug 16 00:00:06 2026"),
+    10: module.PosixProcess(ppid=1, pgid=10, state="S", start="Sat Aug 16 00:00:01 2026", command="bash"),
+    11: module.PosixProcess(ppid=10, pgid=10, state="S", start="Sat Aug 16 00:00:02 2026", command="bash"),
+    12: module.PosixProcess(ppid=1, pgid=10, state="S", start="Sat Aug 16 00:00:03 2026", command="sleep 30"),
+    13: module.PosixProcess(ppid=11, pgid=99, state="S", start="Sat Aug 16 00:00:04 2026", command="sleep 30"),
+    14: module.PosixProcess(ppid=1, pgid=99, state="S", start="Sat Aug 16 00:00:05 2026", command="bash"),
+    15: module.PosixProcess(ppid=1, pgid=10, state="Z", start="Sat Aug 16 00:00:06 2026", command="sleep"),
 }
 # 12 is a reparented descendant still carrying the command process group, 13 left
 # the group but is still reachable through the parent chain, 14 is unrelated, and
@@ -221,7 +231,7 @@ table = {
 assert set(module.contained_processes(table, 10, 10)) == {10, 11, 12, 13}
 
 # The `ps` keyword set has to parse identically under procps and BSD ps, and
-# `lstart` is the one field containing spaces, so assert the split against the
+# the start time and command contain spaces, so assert the split against the
 # real process table rather than a fixture.
 live_table = module.process_table()
 assert live_table is not None

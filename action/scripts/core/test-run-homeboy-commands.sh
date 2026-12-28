@@ -204,6 +204,7 @@ printf 'PASS: CI results stay outside the checkout\n'
 
 cat > "${TMP_DIR}/bin/homeboy" <<'SH'
 #!/usr/bin/env bash
+[ "${FAKE_HOMEBOY_MODE:-}" != containment ] || exit 125
 trap '' TERM
 (trap '' TERM; while :; do sleep 1; done) &
 while :; do sleep 1; done
@@ -240,6 +241,26 @@ if [ -e "${TMP_DIR}/workspace-runner-temp/homeboy-ci-results/review-test.test-in
   exit 1
 fi
 printf 'PASS: timed out review test preserves actionable timeout classification\n'
+
+exit_code=0
+PATH="${TMP_DIR}/bin:${PATH}" \
+GITHUB_ACTION_PATH="${ROOT_DIR}" \
+GITHUB_WORKSPACE="${TMP_DIR}/workspace" RUNNER_TEMP="${TMP_DIR}/workspace-runner-temp" \
+GITHUB_OUTPUT="${TMP_DIR}/containment-output" GITHUB_ENV="${TMP_DIR}/containment-env" \
+RESOLVED_COMMANDS='review test' COMPONENT_NAME='homeboy-action' FAKE_HOMEBOY_MODE=containment \
+bash "${ROOT_DIR}/scripts/core/run-homeboy-commands.sh" >"${TMP_DIR}/containment.log" 2>&1 || exit_code=$?
+if [ "${exit_code}" -ne 1 ] || ! grep -Fxq 'results={"review test":"fail"}' "${TMP_DIR}/containment-output" \
+  || ! grep -Fq 'homeboy review test: containment failed (exit code 125)' "${TMP_DIR}/containment.log" \
+  || grep -qi 'timed out' "${TMP_DIR}/containment.log"; then
+  printf 'FAIL: review test did not record exit 125 as a containment failure\n'
+  exit 1
+fi
+candidate_log_dir="$(awk -F= '$1 == "HOMEBOY_OUTPUT_DIR" { print $2 }' "${TMP_DIR}/containment-env")"
+if ! grep -Fq 'homeboy review test: containment failed (exit code 125)' "${candidate_log_dir}/review-test.log"; then
+  printf 'FAIL: review test did not retain its containment diagnostic for differential gating\n'
+  exit 1
+fi
+printf 'PASS: review test records containment failure without reporting a timeout\n'
 
 cat > "${TMP_DIR}/bin/homeboy" <<'SH'
 #!/usr/bin/env bash

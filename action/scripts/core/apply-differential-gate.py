@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from collections import deque
 from hashlib import sha256
@@ -88,7 +89,7 @@ def changed_scope_introduced_count(payload: dict[str, Any] | None) -> int | None
 
 
 def output_stem(command: str) -> str:
-    return "".join(ch if ch.isalnum() or ch in "._-" else "-" for ch in command).strip("-") or "homeboy-output"
+    return re.sub(r"[^\w.-]+", "-", command).strip("-") or "homeboy-output"
 
 
 def test_evidence_command_identity(command: str) -> str:
@@ -491,9 +492,9 @@ def main() -> int:
     if len(sys.argv) == 5 and sys.argv[1] == "--emit-introduced":
         return emit_introduced(sys.argv[2], sys.argv[3], sys.argv[4])
 
-    if len(sys.argv) != 4:
+    if len(sys.argv) not in {4, 5}:
         print(
-            "usage: apply-differential-gate.py RESULTS_JSON CURRENT_DIR BASE_DIR\n"
+            "usage: apply-differential-gate.py RESULTS_JSON CURRENT_DIR BASE_DIR [CANDIDATE_LOG_DIR]\n"
             "       apply-differential-gate.py --emit-introduced COMMAND CURRENT_DIR BASE_DIR",
             file=sys.stderr,
         )
@@ -502,6 +503,7 @@ def main() -> int:
     results = json.loads(sys.argv[1] or "{}")
     current_dir = sys.argv[2]
     base_dir = sys.argv[3]
+    log_dir = sys.argv[4] if len(sys.argv) == 5 else current_dir
 
     if not isinstance(results, dict):
         print(sys.argv[1])
@@ -535,6 +537,20 @@ def main() -> int:
             continue
 
         timed_out = status == "timeout"
+        diagnostic = ""
+        if status == "fail":
+            try:
+                with open(os.path.join(log_dir, f"{output_stem(command)}.log"),
+                          encoding="utf-8", errors="replace") as handle:
+                    diagnostic = "".join(deque(handle, maxlen=10)).rstrip()
+            except OSError:
+                pass
+            # The wrapper appends this verdict after the producer's output.
+            # Findings describe the producer, not whether its cleanup passed.
+            last_line = diagnostic.rsplit("\n", 1)[-1]
+            if last_line.startswith(f"homeboy {command}: containment failed (exit code 125):"):
+                comment_verdicts[command]["diagnostic"] = last_line
+                continue
 
         current, current_kind = metric_for(command, current_dir)
         base, _base_kind = metric_for(command, base_dir)
@@ -559,12 +575,8 @@ def main() -> int:
             unattributed = test_outcomes(command, current_dir)[0] == "missing"
         if status == "fail" and baseline_passed and unattributed:
             comment_verdicts[command]["introduced_failure"] = True
-            try:
-                with open(os.path.join(current_dir, f"{output_stem(command)}.log"),
-                          encoding="utf-8", errors="replace") as handle:
-                    comment_verdicts[command]["diagnostic"] = "".join(deque(handle, maxlen=10)).rstrip()
-            except OSError:
-                pass
+            if diagnostic:
+                comment_verdicts[command]["diagnostic"] = diagnostic
             continue
 
         if base_command not in {"lint", "test"}:

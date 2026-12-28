@@ -10,7 +10,6 @@ OPERATIONS_RESULTS="${OPERATIONS_RESULTS:-}"
 RESULTS_DIR="${HOMEBOY_CI_RESULTS_DIR:-${HOMEBOY_OUTPUT_DIR:-}}"
 SETUP_RESULT_FILE="${HOMEBOY_SETUP_RESULT_FILE:-${RESULTS_DIR:+${RESULTS_DIR}/setup.json}}"
 HAS_QUALITY_COMMANDS=true
-HAS_OPERATIONS_COMMANDS=true
 
 validate_results_json() {
   local label="$1"
@@ -83,13 +82,15 @@ fi
 
 # Check quality command results
 if [ "${HAS_QUALITY_COMMANDS}" = true ]; then
-  if printf '%s\n' "${RESULTS}" | jq -e 'to_entries | any(.key != "setup" and (.value == "fail" or .value == "invalid_evidence" or .value == "no_comparable_evidence"))' > /dev/null; then
+  quality_failures="$(jq -r '[to_entries[] | select(.key != "setup" and (.value == "fail" or .value == "invalid_evidence" or .value == "no_comparable_evidence")) | .key] | join(", ")' <<< "${RESULTS}")"
+  quality_timeouts="$(jq -r '[to_entries[] | select(.value == "timeout") | .key] | join(", ")' <<< "${RESULTS}")"
+  if [ -n "${quality_failures}" ]; then
     emit_terminal_diagnostics
-    echo "::error::One or more quality commands failed"
+    echo "::error::Quality commands failed: ${quality_failures}"
     FAILED=true
   fi
-  if printf '%s\n' "${RESULTS}" | jq -e 'to_entries | any(.value == "timeout")' > /dev/null; then
-    echo "::error::One or more quality commands timed out; inspect the retained command logs above."
+  if [ -n "${quality_timeouts}" ]; then
+    echo "::error::One or more quality commands timed out; inspect the retained command logs above. Commands: ${quality_timeouts}"
     FAILED=true
   fi
   if printf '%s\n' "${RESULTS}" | jq -e 'to_entries | any(.value == "baseline_red")' > /dev/null; then
@@ -112,12 +113,14 @@ fi
 
 # Check operations command results
 if [ -n "${OPERATIONS_RESULTS}" ] && [ "${OPERATIONS_RESULTS}" != "{}" ]; then
-  if printf '%s\n' "${OPERATIONS_RESULTS}" | jq -e 'to_entries | any(.value == "fail")' > /dev/null; then
-    echo "::error::One or more operations commands failed"
+  operations_failures="$(jq -r '[to_entries[] | select(.value == "fail") | .key] | join(", ")' <<< "${OPERATIONS_RESULTS}")"
+  operations_timeouts="$(jq -r '[to_entries[] | select(.value == "timeout") | .key] | join(", ")' <<< "${OPERATIONS_RESULTS}")"
+  if [ -n "${operations_failures}" ]; then
+    echo "::error::Operations commands failed: ${operations_failures}"
     FAILED=true
   fi
-  if printf '%s\n' "${OPERATIONS_RESULTS}" | jq -e 'to_entries | any(.value == "timeout")' > /dev/null; then
-    echo "::error::One or more operations commands timed out; inspect the retained command logs above."
+  if [ -n "${operations_timeouts}" ]; then
+    echo "::error::One or more operations commands timed out; inspect the retained command logs above. Commands: ${operations_timeouts}"
     FAILED=true
   fi
 fi

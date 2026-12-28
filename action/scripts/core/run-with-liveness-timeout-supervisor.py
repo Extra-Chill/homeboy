@@ -153,13 +153,22 @@ def live_member_details(known):
     return members
 
 
-def report_live_members(label, known):
-    for pid, entry, ancestry in live_member_details(known):
+def report_live_members(label, members):
+    for pid, entry, ancestry in members:
         command = entry.command.replace("\r", " ").replace("\n", " ")[:500]
         print(
-            f"::warning::{label} live containment member: pid={pid} state={entry.state} "
+            f"::warning::{label} process outlived the command: pid={pid} state={entry.state} "
             f"command={command!r} ancestry={ancestry}."
         )
+
+
+def final_exit_code(label, exit_code, timed_out, leaked_containment):
+    if timed_out:
+        return 124
+    if leaked_containment and exit_code == 0:
+        print(f"::error::{label} left processes running after exit; reporting containment failure.")
+        return 125
+    return exit_code
 
 
 def reap_children():
@@ -180,36 +189,41 @@ def close_pidfds(known):
             pass
 
 
-PosixProcess = collections.namedtuple("PosixProcess", ("ppid", "pgid", "state", "start"))
+PosixProcess = collections.namedtuple("PosixProcess", ("ppid", "pgid", "state", "start", "command"))
 
-PS_ARGUMENTS = ("ps", "-axo", "pid=,ppid=,pgid=,state=,lstart=")
+PS_ARGUMENTS = ("ps", "-ww", "-axo", "pid=,ppid=,pgid=,state=,lstart=,command=")
 
 
 def process_table():
     """Snapshot every visible process, or `None` when `ps` cannot be trusted.
 
-    `lstart` is last because it is the only field containing spaces, so a
-    bounded split keeps the parse unambiguous. It is the closest portable stand
-    in for the Linux start-ticks identity: pairing it with the PID means a
-    recycled PID has to be reused inside the same wall-clock second to be
-    mistaken for the process it replaced.
+    The five C-locale `lstart` tokens form the start identity; the remainder
+    is the command line used only for diagnostics. Pairing `lstart` with the
+    PID means a recycled PID has to be reused inside the same wall-clock second
+    to be mistaken for the process it replaced.
     """
     try:
-        completed = subprocess.run(list(PS_ARGUMENTS), capture_output=True, text=True, check=False)
+        completed = subprocess.run(
+            PS_ARGUMENTS, capture_output=True, text=True, errors="replace", check=False,
+            env={**os.environ, "LC_ALL": "C"},
+        )
     except OSError:
         return None
     if completed.returncode != 0:
         return None
     table = {}
     for line in completed.stdout.splitlines():
-        fields = line.split(None, 4)
-        if len(fields) < 5:
+        fields = line.split(None, 9)
+        if len(fields) < 9:
             continue
         try:
             pid, ppid, pgid = int(fields[0]), int(fields[1]), int(fields[2])
         except ValueError:
             continue
-        table[pid] = PosixProcess(ppid=ppid, pgid=pgid, state=fields[3], start=fields[4].strip())
+        table[pid] = PosixProcess(
+            ppid=ppid, pgid=pgid, state=fields[3], start=" ".join(fields[4:9]),
+            command=fields[9] if len(fields) == 10 else "",
+        )
     return table
 
 
@@ -363,9 +377,8 @@ def run_posix(args):
     if table is None:
         print(f"::error::{args.label} could not read the process table to prove containment; refusing to certify this strict command.")
         return 125
-    leaked_containment = False
     if tracked:
-        leaked_containment = True
+        report_live_members(args.label, ((pid, entry, f"{pid}<-{entry.ppid}") for pid, entry in tracked.items()))
         if not terminate("finalization found live command containment"):
             return 125
     reap_children()
@@ -389,12 +402,7 @@ def run_posix(args):
             f"Retained command output: {args.log_file or 'standard output'}."
         )
         return 125
-    if timed_out:
-        return 124
-    if leaked_containment and exit_code == 0:
-        print(f"::error::{args.label} leaked descendants that outlived the command; reporting containment failure.")
-        return 124
-    return exit_code
+    return final_exit_code(args.label, exit_code, timed_out, bool(tracked))
 
 
 def resolve_backend(requested):
@@ -506,10 +514,8 @@ def run_linux(args):
         if not live or time.monotonic() >= drain_deadline:
             break
         time.sleep(0.05)
-    leaked_containment = False
     if live:
-        leaked_containment = True
-        report_live_members(args.label, known)
+        report_live_members(args.label, live_member_details(known))
         if not terminate("finalization found live command containment"):
             close_pidfds(known)
             return 125
@@ -517,16 +523,7 @@ def run_linux(args):
     close_pidfds(known)
     if output:
         output.close()
-    if timed_out:
-        return 124
-    # A command that outlived its own exit by leaking descendants we had to
-    # force-terminate did not finish cleanly, whatever it reported. Strict mode
-    # exists to prove containment, so refuse to launder that into a pass. A real
-    # non-zero exit still wins: it is more actionable than a synthetic timeout.
-    if leaked_containment and exit_code == 0:
-        print(f"::error::{args.label} leaked descendants that outlived the command; reporting containment failure.")
-        return 124
-    return exit_code
+    return final_exit_code(args.label, exit_code, timed_out, live)
 
 
 def main():

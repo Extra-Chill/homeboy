@@ -1257,6 +1257,10 @@ Every command runs under a supervisor that bounds it with `execution-timeout-sec
 and refuses to report a pass for a command whose descendants outlived it. The
 kernel primitives that make containment provable are not portable, so the
 supervisor selects a backend from the runner platform and names it in the job log.
+A real execution timeout with successful cleanup returns **124**. A command that
+exits successfully but leaves a live descendant for the supervisor to terminate
+returns **125** (containment failure); the log names each identifiable leftover
+process by command and PID. Exit **125** also means cleanup could not be proven.
 
 **Linux runners** get `subreaper-reparented pidfd containment`. `PR_SET_CHILD_SUBREAPER`
 reparents every orphaned descendant onto the supervisor, so the process tree
