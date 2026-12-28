@@ -1815,13 +1815,14 @@ mod admission_tests {
             "Lab handoff",
             Duration::from_secs(15),
             || false,
-            |error, _| {
+            |error, _, _| {
                 assert_eq!(error.code, ErrorCode::RunnerLabTransportFailure);
                 assert_eq!(error.retryable, Some(true));
                 assert_eq!(
                     error.details["daemon_transport_error"]["path"],
                     "/admissions"
                 );
+                Ok(())
             },
             || {
                 attempts += 1;

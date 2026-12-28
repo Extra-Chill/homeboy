@@ -83,6 +83,7 @@ type GatePlacementOverrideCallback = Arc<
     dyn Fn() -> Option<homeboy_control_plane_contract::ControlPlaneGatePlacement> + Send + Sync,
 >;
 
+#[derive(Clone)]
 pub struct GateSupervision {
     pub timeout: Duration,
     pub no_progress_timeout: Duration,
@@ -98,6 +99,22 @@ pub struct GateSupervision {
 }
 
 impl GateSupervision {
+    /// Stop before submitting untracked work when its heartbeat cannot be recorded.
+    pub fn before_submission_heartbeat(
+        &self,
+        status: &AgentTaskGateLiveStatus,
+        stage: &str,
+    ) -> Result<()> {
+        (self.on_heartbeat)(status).map_err(|mut error| {
+            if !error.details.is_object() {
+                error.details = serde_json::json!({});
+            }
+            error.details["gate_disposition"] = serde_json::json!("cancelled");
+            error.details["stage"] = serde_json::json!(stage);
+            error.with_retryable(false)
+        })
+    }
+
     /// Whether an operator re-placed these gates off Lab runner `runner_id`,
     /// so a job still queued there is withdrawn rather than waited on.
     pub fn replaces_lab_runner(&self, runner_id: &str) -> bool {
@@ -1626,6 +1643,9 @@ pub struct AgentTaskGateLiveStatus {
     pub command_started: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admission_wait: Option<GateAdmissionWait>,
+    /// Controller-side preparation before submission, not an admission hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preparation_step: Option<String>,
     pub visibility: AgentTaskGateVisibility,
     pub reveal_policy: AgentTaskGateRevealPolicy,
     pub elapsed_ms: u128,
@@ -1655,6 +1675,9 @@ impl AgentTaskGateLiveStatus {
     pub fn progress_detail(&self) -> String {
         if let Some(wait) = &self.admission_wait {
             return wait.status_line(chrono::Utc::now());
+        }
+        if let Some(step) = &self.preparation_step {
+            return format!("gate {step}");
         }
         let queued = self
             .queued_ms

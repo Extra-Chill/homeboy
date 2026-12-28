@@ -134,7 +134,7 @@ fn successful_auto_connect_reprobes_count_skew_and_admits_queued_work() {
         "Lab handoff",
         std::time::Duration::from_secs(10),
         || false,
-        |error, _| {
+        |error, _, _| {
             observations += 1;
             assert_eq!(error.retryable, Some(true));
             let expected = if observations == 1 {
@@ -143,6 +143,7 @@ fn successful_auto_connect_reprobes_count_skew_and_admits_queued_work() {
                 "count and job identities disagree"
             };
             assert!(error.message.contains(expected), "{error:?}");
+            Ok(())
         },
         || {
             let LabRunnerPreparation::Ready { connect_authority } =

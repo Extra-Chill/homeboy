@@ -229,8 +229,9 @@ pub fn admission_wait_guard(
 
 /// Run `attempt` until it succeeds, fails with a refusal that
 /// [`AdmissionVerdict::for_error`] does not wait on, `cancelled` reports true, or `deadline` passes. Backoff starts
-/// at 2s and is capped at 30s; `on_wait` runs before each sleep (progress,
-/// heartbeats). The final error records how long it waited and whether the
+/// at 2s and is capped at 30s; `on_wait` receives the elapsed wait and next
+/// backoff before each sleep, and can stop the operation with an error.
+/// The final refusal records how long it waited and whether the
 /// wait reached its deadline.
 ///
 /// Inside a [`crate::foreground_wait`] scope each refusal is reported as what
@@ -240,7 +241,7 @@ pub fn wait_through<T>(
     label: &str,
     deadline: Duration,
     cancelled: impl Fn() -> bool,
-    mut on_wait: impl FnMut(&Error, Duration),
+    mut on_wait: impl FnMut(&Error, Duration, Duration) -> Result<()>,
     mut attempt: impl FnMut() -> Result<T>,
 ) -> Result<T> {
     let cancelled = || cancelled() || crate::foreground_wait::stop_requested().is_some();
@@ -267,16 +268,17 @@ pub fn wait_through<T>(
         if cancelled() {
             return Err(record_wait(error, started.elapsed()));
         }
-        on_wait(&error, started.elapsed());
+        let delay = backoff.min(remaining);
+        on_wait(&error, started.elapsed(), delay)?;
         crate::log_status!(
             "wait",
             "{label}: {} — retrying in {}s (waited {}s)",
             error.message,
-            backoff.min(remaining).as_secs(),
+            delay.as_secs(),
             started.elapsed().as_secs()
         );
         let _wait = admission_wait_guard(&error);
-        let wake = Instant::now() + backoff.min(remaining);
+        let wake = Instant::now() + delay;
         while Instant::now() < wake && !cancelled() {
             std::thread::sleep(
                 wake.saturating_duration_since(Instant::now())
@@ -402,7 +404,7 @@ mod tests {
             "fixture",
             Duration::from_secs(1),
             || false,
-            |_, _| {},
+            |_, _, _| Ok(()),
             || {
                 if refused.replace(true) {
                     return Ok(());
@@ -551,7 +553,7 @@ mod tests {
                 "test",
                 Duration::from_secs(5),
                 || false,
-                |_, _| {},
+                |_, _, _| Ok(()),
                 || {
                     calls.set(calls.get() + 1);
                     if calls.get() < 3 {

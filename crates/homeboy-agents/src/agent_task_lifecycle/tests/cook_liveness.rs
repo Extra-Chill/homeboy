@@ -108,10 +108,20 @@ fn chatty_long_gate_heartbeat_tracks_its_last_output_and_is_not_stalled() {
 }
 
 #[test]
-fn silent_live_owner_past_the_no_progress_window_is_a_stall_recover_takes_over() {
+fn an_owner_that_stops_before_admission_still_stalls() {
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let store = AgentTaskLifecycleStore::new(context.path_roots());
-    let record = gating_record(&store, "cook-stalled-gate");
+    let run_id = "cook-stalled-gate";
+    gating_record(&store, run_id);
+    let status = crate::agent_task_gate::AgentTaskGateLiveStatus {
+        preparation_step: Some("transferring the candidate".into()),
+        ..Default::default()
+    };
+    super::super::durable_progress::record_promotion_gate_heartbeat_in_store(
+        &store, run_id, &status,
+    )
+    .unwrap();
+    let record = store.read_record(run_id).unwrap();
     let now = progress_at(&record)
         + chrono::Duration::seconds(COOK_CONTINUATION_STALL_SECONDS as i64 + 60);
 
@@ -134,6 +144,78 @@ fn silent_live_owner_past_the_no_progress_window_is_a_stall_recover_takes_over()
         "{}",
         stall.message
     );
+}
+
+#[test]
+fn a_slow_step_before_admission_is_not_a_stall() {
+    use crate::agent_task_gate::{AgentTaskGateLiveStatus, GateAdmissionWait, VerifyGateOptions};
+
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    let run_id = "cook-slow-preparation";
+    gating_record(&store, run_id);
+    let supervision = super::super::durable_progress_gate_supervision(
+        &store,
+        &VerifyGateOptions::default(),
+        run_id,
+    );
+    let started =
+        chrono::Utc::now() - chrono::Duration::seconds(COOK_CONTINUATION_STALL_SECONDS as i64 + 60);
+    (supervision.on_heartbeat)(&AgentTaskGateLiveStatus {
+        runner_job_id: Some("already-recorded".into()),
+        lab_run_id: Some("lab-gate-original".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    (supervision.on_heartbeat)(&AgentTaskGateLiveStatus {
+        admission_wait: Some(GateAdmissionWait {
+            waiting_for: "not_connected".into(),
+            waiting_since: Some(started),
+            next_check_at: chrono::Utc::now(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+    store
+        .advance_when(
+            run_id,
+            AgentTaskAdvance::PromotionProgress,
+            |record, write| {
+                let progress = record.promotion_progress_mut(write).unwrap();
+                progress.started_at = Some(started.to_rfc3339());
+                progress.updated_at = Some(started.to_rfc3339());
+                true
+            },
+        )
+        .unwrap();
+    let before = store.read_record(run_id).unwrap();
+    assert_eq!(
+        cook_continuation_stall(&before).unwrap().reason,
+        CookStallReason::NoProgress
+    );
+
+    (supervision.on_heartbeat)(&AgentTaskGateLiveStatus {
+        preparation_step: Some("transferring the candidate".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let record = store.read_record(run_id).unwrap();
+    let now = progress_at(&record);
+    let live = cook_live_phase_at(&record, now).unwrap();
+    assert_eq!(
+        live.last_progress.as_deref(),
+        Some("gate transferring the candidate")
+    );
+    assert!(live.admission_wait.is_none());
+    assert!(live.continuation_elapsed_seconds.unwrap() >= COOK_CONTINUATION_STALL_SECONDS);
+    // Diagnose gets its stall/recover recommendation from this shared verdict.
+    assert!(cook_continuation_stall_at(&record, now).is_none());
+    let progress = record.promotion_progress().unwrap();
+    let previous = before.promotion_progress().unwrap();
+    assert_eq!(progress.runner_job_id.as_deref(), Some("already-recorded"));
+    assert_eq!(progress.gate_runner_job, previous.gate_runner_job);
+    assert_eq!(progress.gate_restarts.count, 0);
 }
 
 /// #20091: a gate whose owner died with the host never reached a verdict. Its
