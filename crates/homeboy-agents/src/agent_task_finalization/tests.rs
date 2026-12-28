@@ -529,12 +529,10 @@ fn published_body_warns_only_for_added_evidence_notes() {
             ..Default::default()
         };
         let mut request = options();
-        request.review_dossier.evidence.push(
-            crate::agent_task_review_dossier::AgentTaskReviewEvidence {
-                summary: evidence.into(),
-                url: None,
-            },
-        );
+        request
+            .review_dossier
+            .evidence
+            .push(crate::agent_task_review_dossier::AgentTaskReviewEvidence::new(evidence, None));
         finalize_pr_with_backend(request, &mut backend).expect("candidate remains publishable");
         assert_eq!(
             backend
@@ -1941,10 +1939,10 @@ fn finalization_keeps_internal_durable_refs_for_operators_but_not_reviewers() {
     durable_options.evidence.artifact_refs =
         vec![internal_ref.to_string(), reviewer_ref.to_string()];
     durable_options.review_dossier.evidence.push(
-        crate::agent_task_review_dossier::AgentTaskReviewEvidence {
-            summary: "Hydrated durable artifact".to_string(),
-            url: Some(internal_ref.to_string()),
-        },
+        crate::agent_task_review_dossier::AgentTaskReviewEvidence::new(
+            "Hydrated durable artifact",
+            Some(internal_ref.to_string()),
+        ),
     );
     let mut durable_gate_proof = successful_gate_proof();
     durable_gate_proof.promotion.changed_files = vec!["src/lib.rs".to_string()];
@@ -1961,16 +1959,16 @@ fn finalization_keeps_internal_durable_refs_for_operators_but_not_reviewers() {
     manual_options.evidence.source_refs = vec![reviewer_ref.to_string()];
     manual_options.evidence.artifact_refs.clear();
     manual_options.review_dossier.evidence.push(
-        crate::agent_task_review_dossier::AgentTaskReviewEvidence {
-            summary: "Operator-supplied reviewer evidence".to_string(),
-            url: Some(reviewer_ref.to_string()),
-        },
+        crate::agent_task_review_dossier::AgentTaskReviewEvidence::new(
+            "Operator-supplied reviewer evidence",
+            Some(reviewer_ref.to_string()),
+        ),
     );
     manual_options.review_dossier.evidence.push(
-        crate::agent_task_review_dossier::AgentTaskReviewEvidence {
-            summary: "Hydrated source-run artifact".to_string(),
-            url: Some(internal_ref.to_string()),
-        },
+        crate::agent_task_review_dossier::AgentTaskReviewEvidence::new(
+            "Hydrated source-run artifact",
+            Some(internal_ref.to_string()),
+        ),
     );
     let mut manual_backend = MockBackend {
         changed_files: vec!["src/lib.rs".to_string()],

@@ -442,8 +442,8 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
         );
     }
     options.review_dossier.evidence.sort_by(|left, right| {
-        left.summary
-            .cmp(&right.summary)
+        left.summary()
+            .cmp(right.summary())
             .then(left.url.cmp(&right.url))
     });
     options.review_dossier.evidence.dedup();
@@ -1000,13 +1000,13 @@ fn flag_committed_evidence(
     paths.sort();
     paths.dedup();
     if !paths.is_empty() {
-        dossier.evidence.push(crate::agent_task_review_dossier::AgentTaskReviewEvidence {
-            summary: format!(
+        dossier.evidence.push(crate::agent_task_review_dossier::AgentTaskReviewEvidence::new(
+            format!(
                 "Warning: candidate adds repository evidence notes: {}. Move verification evidence to the review form and PR body; remove these files before merge. Durable documentation belongs in the relevant docs page.",
                 paths.join(", ")
             ),
-            url: None,
-        });
+            None,
+        ));
     }
 }
 
@@ -1273,14 +1273,14 @@ fn inherit_promotion_gates(
         .collect();
     options.review_dossier.verified_commands = verified_commands;
     options.review_dossier.evidence.push(
-        crate::agent_task_review_dossier::AgentTaskReviewEvidence {
-            summary: format!(
+        crate::agent_task_review_dossier::AgentTaskReviewEvidence::new(
+            format!(
                 "Verified inherited promotion evidence: {} exact candidate-bound gate(s) from {}.",
                 gate_ids.len(),
                 gate_proof.run_id
             ),
-            url: None,
-        },
+            None,
+        ),
     );
     options.gate_results = promotion
         .gate_results

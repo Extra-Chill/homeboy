@@ -1,4 +1,4 @@
-use homeboy_engine_primitives::text::short_sha;
+use homeboy_engine_primitives::text::{short_sha, truncate_chars_including_suffix};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -54,12 +54,23 @@ pub struct AgentTaskReviewTestStep {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentTaskReviewEvidence {
     #[serde(deserialize_with = "prose_field")]
-    pub summary: String,
+    summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
 }
 
 impl AgentTaskReviewEvidence {
+    pub fn new(summary: impl AsRef<str>, url: Option<String>) -> Self {
+        Self {
+            summary: single_line_prose(summary.as_ref()),
+            url,
+        }
+    }
+
+    pub fn summary(&self) -> &str {
+        &self.summary
+    }
+
     /// Agent-reported evidence as reviewers can use it: a URL a reviewer
     /// cannot open (a local file, a loopback host) is dropped and the summary
     /// stays as text.
@@ -1175,34 +1186,24 @@ impl AgentTaskReviewDossier {
     }
 }
 
-/// Upper bound on the reviewer-facing gate description, in characters.
+/// Upper bound on a reviewer-facing gate description or amendment reason.
 const GATE_EVIDENCE_SUMMARY_MAX_CHARS: usize = 240;
 
-/// Reviewer-facing, single-line projection of a gate that has no
-/// candidate-bound verified command (manual finalization). Gate `name` is a
-/// positional id (`gate-1`) that is meaningless to a reviewer, so the
-/// reveal-policy-safe `summary` is preferred. The durable gate record keeps the
-/// exact executable bytes; this label must satisfy the dossier's scalar
-/// contract, so a multi-line `--verify-file` program is flattened and bounded
-/// here rather than rejected at finalization. (#15312)
+pub(crate) fn gate_evidence_excerpt(text: &str) -> String {
+    truncate_chars_including_suffix(
+        &single_line_prose(text),
+        GATE_EVIDENCE_SUMMARY_MAX_CHARS,
+        "…",
+    )
+}
+
+/// Prefer the reveal-policy-safe summary over the positional gate id for
+/// manual finalization. The durable record keeps the exact executable bytes.
 fn gate_evidence_summary(gate: &HomeboyGateResult) -> String {
-    // Shell gates routinely contain `</dev/null`; break markup openers so the
-    // label cannot close or open reviewer-body markup, without dropping text.
-    let summary = single_line_prose(&gate.summary)
-        .replace("<!--", "<! --")
-        .replace("</", "< /");
+    let summary = gate_evidence_excerpt(&gate.summary);
     if summary.is_empty() {
-        return format!("{}: {:?}", single_line_prose(&gate.name), gate.status);
+        return format!("{}: {:?}", gate.name, gate.status);
     }
-    let summary = if summary.chars().count() > GATE_EVIDENCE_SUMMARY_MAX_CHARS {
-        let truncated: String = summary
-            .chars()
-            .take(GATE_EVIDENCE_SUMMARY_MAX_CHARS - 1)
-            .collect();
-        format!("{}…", truncated.trim_end())
-    } else {
-        summary
-    };
     if gate.status == homeboy_core::gate::HomeboyGateStatus::Passed
         && gate.evidence.get("test_execution_outcome").is_some()
     {
@@ -1225,15 +1226,15 @@ pub fn enrich_dossier(
         .retain(|evidence| !evidence.url.as_deref().is_some_and(operator_only_reference));
     if dossier.verified_commands.is_empty() {
         for gate in gates {
-            dossier.evidence.push(AgentTaskReviewEvidence {
-                // A failed gate's summary can quote its output.
-                summary: if dossier.gate_output_withheld_by.is_some() {
-                    format!("{}: {:?}", single_line_prose(&gate.name), gate.status)
-                } else {
-                    gate_evidence_summary(gate)
-                },
-                url: None,
-            });
+            // A failed gate's summary can quote its output.
+            let summary = if dossier.gate_output_withheld_by.is_some() {
+                format!("{}: {:?}", gate.name, gate.status)
+            } else {
+                gate_evidence_summary(gate)
+            };
+            dossier
+                .evidence
+                .push(AgentTaskReviewEvidence::new(summary, None));
         }
     }
     for command in &mut dossier.verified_commands {
@@ -1247,10 +1248,10 @@ pub fn enrich_dossier(
     }
     for reference in artifact_refs {
         if is_reviewer_url(reference) {
-            dossier.evidence.push(AgentTaskReviewEvidence {
-                summary: "Supporting evidence".to_string(),
-                url: Some(reference.clone()),
-            });
+            dossier.evidence.push(AgentTaskReviewEvidence::new(
+                "Supporting evidence",
+                Some(reference.clone()),
+            ));
         }
     }
     dossier
@@ -3713,9 +3714,29 @@ mod tests {
         assert_eq!(gate_evidence_summary(&bare), "gate-2: Passed");
     }
 
-    // Gate evidence must fit the dossier's single-line summary field.
     #[test]
-    fn gate_evidence_summary_flattens_and_bounds_multi_line_programs() {
+    fn every_evidence_summary_is_one_line() {
+        let url = Some("https://example.com/evidence".to_string());
+        for (input, expected) in [
+            ("Already one line", "Already one line"),
+            (
+                "  First\r\n\n1.\tSecond\u{2028}part\0end  ",
+                "First 1. Second part end",
+            ),
+            (
+                "`<!-- note -->` and `</div>`",
+                "`&lt;!-- note -->` and `&lt;/div>`",
+            ),
+        ] {
+            let evidence = AgentTaskReviewEvidence::new(input, url.clone());
+            assert_eq!(evidence.summary(), expected);
+            assert_eq!(evidence.url, url);
+            scalar("evidence.summary", evidence.summary()).expect("valid evidence scalar");
+        }
+    }
+
+    #[test]
+    fn gate_evidence_summary_bounds_multi_line_programs() {
         let program = format!(
             "deterministic gate passed: set -e\nfor d in inc tests; do\n  php -l \"$d\" </dev/null <!-- x\ndone\n{}",
             "echo ok; ".repeat(60)
@@ -3728,13 +3749,11 @@ mod tests {
         )
         .summary(program);
         let label = gate_evidence_summary(&gate);
-        assert!(
-            label.starts_with("deterministic gate passed: set -e for d in inc tests; do php -l")
-        );
         assert!(label.ends_with("… (Passed)"), "got: {label}");
-        assert!(label.chars().count() <= GATE_EVIDENCE_SUMMARY_MAX_CHARS + " (Passed)".len());
-        scalar("evidence.summary", &label)
-            .expect("gate evidence passes the dossier scalar contract");
+        assert_eq!(
+            label.chars().count(),
+            GATE_EVIDENCE_SUMMARY_MAX_CHARS + " (Passed)".len()
+        );
     }
 
     /// Cook PR bodies retain evidence and disclosure without dumping shell programs.
