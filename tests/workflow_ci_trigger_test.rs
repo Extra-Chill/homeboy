@@ -58,6 +58,49 @@ fn ci_pull_request_trigger_includes_edited_activity_type() {
     );
 }
 
+#[test]
+fn ci_lets_candidate_test_build_its_own_binary() {
+    let workflow = ci_workflow();
+    let job = &workflow["jobs"]["homeboy"];
+    let inputs = &job["with"];
+    assert_eq!(
+        inputs["test-build-command"].as_str(),
+        Some("cargo nextest run --workspace --no-run")
+    );
+    assert_eq!(inputs["test-shards"].as_str(), Some("1"));
+    assert!(
+        inputs
+            .get("differential-gating")
+            .is_none_or(|value| value.as_str() == Some("false")),
+        "Candidate Test must build without differential gating"
+    );
+
+    let revision = job["uses"]
+        .as_str()
+        .and_then(|uses| uses.strip_prefix("Extra-Chill/homeboy-action/.github/workflows/ci.yml@"))
+        .expect("CI uses the reusable Homeboy Action workflow");
+    assert!(
+        revision.len() == 40 && revision.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "CI must pin a full commit SHA, got `{revision}`"
+    );
+    assert_eq!(inputs["action-ref"].as_str(), Some(revision));
+
+    let source_cache: Value =
+        serde_yaml_ng::from_str(include_str!("../.github/workflows/source-cache.yml"))
+            .expect("source-cache.yml is valid YAML");
+    let action_checkout = source_cache["jobs"]["seed"]["steps"]
+        .as_sequence()
+        .expect("source cache declares steps")
+        .iter()
+        .find(|step| step["with"]["repository"].as_str() == Some("Extra-Chill/homeboy-action"))
+        .expect("source cache checks out the Homeboy Action");
+    assert_eq!(
+        action_checkout["with"]["ref"].as_str(),
+        Some(revision),
+        "the source cache must be seeded with the action revision CI uses"
+    );
+}
+
 fn gate_action_step<'a>(workflow: &'a Value, job: &str) -> &'a Value {
     workflow["jobs"][job]["steps"]
         .as_sequence()
