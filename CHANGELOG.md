@@ -4,6 +4,13 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.574.1] - 2026-12-28
+
+### Fixed
+- report attempt failures before promotion
+- report unreadable runner inventory as an unknown transfer
+- release the shared size record before walking roots
+
 ## [0.574.0] - 2026-12-28
 
 ### Added
