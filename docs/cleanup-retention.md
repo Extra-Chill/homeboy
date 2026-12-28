@@ -278,10 +278,16 @@ operator who moves storage to a large volume also moves the bytes that grow.
 The real path of an exported `TMPDIR` must leave room for a Unix socket name.
 When the runtime temp root is too deep for that, as it is inside an isolated
 gate home, the entry goes to the host's runtime temp root, which the isolating
-process passes in `HOMEBOY_HOST_RUNTIME_TMPDIR`. The host's normal runtime-temp
-sweep reclaims it. Only when no such root fits does the entry go under the
-short invocation runtime root (`/tmp/hb-<uid>` by default), which is often
-memory-backed. The entry's owner record names either fallback in `placement`.
+process passes in `HOMEBOY_HOST_RUNTIME_TMPDIR`. Only when no such root fits
+does the entry go under the short invocation runtime root (`/tmp/hb-<uid>` by
+default), which is often memory-backed. The entry's owner record names either
+fallback in `placement`.
+
+Normal teardown removes the temp tree for local invocations and process-scoped
+workload owners, regardless of placement. It records completion and releases
+the pin before deleting the contents, keeping the owner record until those
+contents are gone. The existing runtime-temp sweep can reclaim leftovers from
+interrupted removal.
 
 The invocation runtime root also holds each invocation's state and artifact
 directories. Teardown removes them. If the process was killed first, the

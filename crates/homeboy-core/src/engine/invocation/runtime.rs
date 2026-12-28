@@ -30,8 +30,8 @@
 //! - `<root>/<short-id>.a`   → `HOMEBOY_INVOCATION_ARTIFACT_DIR`
 //! - `<root>/<short-id>.t` → Unix-only socket-safe alias exported as
 //!   `HOMEBOY_INVOCATION_TMP_DIR` and `TMPDIR`. It resolves to a
-//!   metadata-backed durable runtime-temp owner so cleanup can classify
-//!   child-created bytes after the invocation exits.
+//!   metadata-backed runtime-temp owner. Teardown removes the tree; the
+//!   owner record lets cleanup classify any leftovers if teardown is interrupted.
 //!
 //!   The alias keeps the *handed-out* string short; it cannot make the target
 //!   short. Workloads routinely `realpath()` `$TMPDIR` before binding a socket

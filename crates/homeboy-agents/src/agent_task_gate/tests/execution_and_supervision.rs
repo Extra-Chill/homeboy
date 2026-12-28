@@ -55,6 +55,8 @@ fn declared_test_executor_reports_its_suite_deadline() {
 /// keeps its environment classification instead of a candidate rerun.
 #[test]
 fn a_failed_gate_is_rerun_once_and_a_recovered_failure_is_recorded_as_flaky() {
+    // Keep another test's HomeGuard from redirecting scratch into a temporary root.
+    let _env = env_mutex();
     let timeout = GateSupervision {
         timeout: Duration::from_millis(200),
         no_progress_timeout: Duration::from_secs(5),
@@ -333,6 +335,7 @@ fn explicit_login_shell_argv_is_executed_and_recorded_verbatim() {
 #[cfg(unix)]
 #[test]
 fn legacy_gate_preserves_declared_path_at_readiness_candidate_and_baseline() {
+    let _env = env_mutex();
     let workspace = tempfile::tempdir().expect("workspace");
     let runtime = tempfile::tempdir().expect("runtime");
     let bin = workspace.path().join("bin");
@@ -1187,6 +1190,7 @@ fn supervised_gate_heartbeats_with_a_bounded_live_output_tail() {
 #[cfg(unix)]
 #[test]
 fn gate_failure_evidence_retains_last_phase_and_exit_reason() {
+    let _env = env_mutex();
     let worktree = tempfile::tempdir().expect("worktree");
     for command in [
             "yes first-phase | head -c 100000; printf '\\n'; printf '%6000s' x; printf '\\n%s\\n' second-phase-marker; exit 3",
@@ -1307,6 +1311,7 @@ pub(super) fn chatty_gate_supervision() -> GateSupervision {
 #[cfg(unix)]
 #[test]
 fn gate_liveness_follows_progress_markers_and_output_handoffs() {
+    let _env = env_mutex();
     const SILENT: Option<&str> = Some("no output for 250 ms");
     const UNMARKED: Option<&str> = Some("no HOMEBOY_PROGRESS marker for 250 ms");
     for (command, stall) in [
