@@ -33,6 +33,8 @@ pub struct LintBaselineMetadata {
 #[serde(rename_all = "snake_case")]
 pub enum LintBaselineResolution {
     Unavailable,
+    /// The changed-since candidate passed without findings or a ratchet request.
+    NotNeeded,
     Scoped,
     GitBase,
     /// The changed-since base could not be measured; see
