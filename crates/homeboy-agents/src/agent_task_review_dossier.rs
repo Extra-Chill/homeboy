@@ -1680,6 +1680,9 @@ fn render_verification(dossier: &AgentTaskReviewDossier) -> Option<String> {
                 _ => String::new(),
             };
             let verdict = match command.status.as_str() {
+                "succeeded" | "passed" if command.cook_test_delta.as_ref().is_some_and(|delta| delta.base_no_tests_matched) => {
+                    "passed (no matching tests on base)".to_string()
+                }
                 "succeeded" | "passed" if command.cook_test_delta.is_some() => {
                     "passed (no new test failures)".to_string()
                 }

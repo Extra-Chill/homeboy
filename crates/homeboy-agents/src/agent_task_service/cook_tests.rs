@@ -19695,6 +19695,7 @@ fn withheld_gate_output_reaches_the_agent_but_nothing_published() {
                                 flaky: vec![MARKER.to_string()],
                                 base_sha: "base".into(),
                                 runner_exit_code: 1,
+                                base_no_tests_matched: false,
                             });
                     }
                     promotion.normalize_gate_outcome();
@@ -20302,37 +20303,8 @@ fn a_base_that_could_not_be_measured_is_not_red() {
     }
 }
 
-#[test]
-fn cook_test_delta_names_the_command_whose_filter_matched_no_tests() {
-    let cargo = "echo 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.00s'";
-    for (setup, command) in [
-        (
-            format!("cargo() {{ {cargo}; }}"),
-            "cargo test -p fixture missing_filter",
-        ),
-        (
-            "vitest() { echo 'No test files found, exiting with code 1'; return 1; }".to_string(),
-            "vitest run missing_filter",
-        ),
-    ] {
-        homeboy_core::test_support::with_isolated_home(|_| {
-            let (_repo, mut options, dispatches) =
-                repro_cook_fixture("cook-test-delta-zero", "exit 1");
-            options.gates.repro.clear();
-            options.gates.hydrate_dependencies = false;
-            options.gates.verify = vec![format!("{setup}\n{command}")];
-            let report = run_cook(CookContext::new(options, Arc::new(UnusedExecutor))).unwrap();
-            assert_eq!(report.value.status, CookStatus::BaselineRed, "{report:#?}");
-            let reason = report.value.stop_reason.unwrap();
-            assert!(
-                reason.contains("the test filter matched no tests"),
-                "{reason}"
-            );
-            assert!(reason.contains(command), "{reason}");
-            assert_eq!(dispatches.load(Ordering::SeqCst), 0);
-        });
-    }
-}
+#[path = "cook_tests/cook_test_delta_new_tests.rs"]
+mod cook_test_delta_new_tests;
 
 /// #17653: a repro that already passes on the base does not reproduce the
 /// issue, so Cook stops before dispatch with `repro_passes_on_base`.

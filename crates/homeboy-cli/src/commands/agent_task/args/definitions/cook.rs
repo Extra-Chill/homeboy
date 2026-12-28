@@ -415,6 +415,8 @@ pub struct VerifyGateArgs {
     ///
     /// Repeat `--verify` to require multiple gates before promotion. Cook can
     /// infer a test gate when omitted. Gate output is included in review evidence.
+    /// A direct Cargo, Vitest, or Jest gate may name tests absent from the base;
+    /// the candidate must run at least one matching test and pass them all.
     #[arg(long = "verify", value_name = "COMMAND")]
     pub verify: Vec<String>,
     /// Defer full verification to the PR's required CI checks. Cheap --verify
@@ -1888,6 +1890,10 @@ mod tests {
         );
         assert!(
             help.contains("Deterministic verification command"),
+            "{help}"
+        );
+        assert!(
+            help.contains("may name tests absent from the base"),
             "{help}"
         );
         assert!(help.contains("--verify-file"), "{help}");
