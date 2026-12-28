@@ -813,7 +813,7 @@ pub(super) fn provider_config_extra_workspaces(
 }
 
 /// Read validated Cook pins with their task roots using the same plan input
-/// contract as extra-workspace discovery. Gate-feedback candidates are also
+/// contract as extra-workspace discovery. Recorded continuation candidates are
 /// required source objects: validate them before admitting any runner work.
 pub(crate) fn agent_task_plan_workspace_base_pins(
     args: &[String],
@@ -828,19 +828,16 @@ pub(crate) fn agent_task_plan_workspace_base_pins(
     else {
         return Ok(Vec::new());
     };
+    use homeboy_agents::agent_task_candidate_tree::{
+        continues_from_recorded_candidate, cook_loop_candidate_value,
+    };
     let mut pins = Vec::new();
     for task in value["tasks"].as_array().into_iter().flatten() {
-        if task
-            .pointer("/metadata/cook_loop/kind")
-            .and_then(serde_json::Value::as_str)
-            != Some("deterministic-gate-feedback")
-        {
+        let inputs = &task["inputs"];
+        if !continues_from_recorded_candidate(&task["metadata"], inputs) {
             continue;
         }
-        let Some(candidate) = task
-            .pointer("/inputs/cook_loop/candidate_commit")
-            .filter(|v| !v.is_null())
-        else {
+        let Some(candidate) = cook_loop_candidate_value(inputs) else {
             continue;
         };
         let unavailable = |message: String| {
@@ -857,14 +854,14 @@ pub(crate) fn agent_task_plan_workspace_base_pins(
             .pointer("/workspace/root")
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| {
-                unavailable("gate-feedback candidate has no source repository".into())
+                unavailable("Cook continuation candidate has no source repository".into())
             })?;
         let root = PathBuf::from(root);
         let root = root.canonicalize().unwrap_or(root);
         let sha = candidate["candidate_sha"]
             .as_str()
             .filter(|sha| sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
-            .ok_or_else(|| unavailable("gate-feedback candidate has no valid commit".into()))?;
+            .ok_or_else(|| unavailable("Cook continuation candidate has no valid commit".into()))?;
         let control = crate::workspace::WorkspaceControl::default();
         control
             .read_git_evidence(
@@ -876,7 +873,7 @@ pub(crate) fn agent_task_plan_workspace_base_pins(
             })
             .map_err(|error| {
                 unavailable(format!(
-                    "cannot ship gate-feedback candidate {sha}: {error}"
+                    "cannot ship Cook continuation candidate {sha}: {error}"
                 ))
             })?;
         // Git bundle ignores bare object IDs as advertised tips. Give the
@@ -884,7 +881,9 @@ pub(crate) fn agent_task_plan_workspace_base_pins(
         let reference = format!("refs/homeboy/source-pins/{sha}");
         control
             .read_git_evidence(&root, &["update-ref", &reference, sha])
-            .map_err(|error| unavailable(format!("cannot pin gate-feedback candidate: {error}")))?;
+            .map_err(|error| {
+                unavailable(format!("cannot pin Cook continuation candidate: {error}"))
+            })?;
         pins.push((root, reference));
     }
     pins.extend(
