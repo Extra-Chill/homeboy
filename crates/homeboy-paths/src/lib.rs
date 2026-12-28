@@ -1386,6 +1386,71 @@ mod formatter_visibility {
             .collect()
     }
 
+    /// Walk token trees rather than matching text, so comments and strings
+    /// containing examples do not count, and multiline macro calls do.
+    fn host_env_reads(tokens: proc_macro2::TokenStream, offenders: &mut Vec<(usize, String)>) {
+        use proc_macro2::TokenTree;
+
+        let mut tokens = tokens.into_iter().peekable();
+        while let Some(token) = tokens.next() {
+            match token {
+                TokenTree::Group(group) => host_env_reads(group.stream(), offenders),
+                TokenTree::Ident(name) if name == "env" || name == "option_env" => {
+                    if !matches!(tokens.peek(), Some(TokenTree::Punct(p)) if p.as_char() == '!') {
+                        continue;
+                    }
+                    tokens.next();
+                    let Some(TokenTree::Group(args)) = tokens.peek() else {
+                        continue;
+                    };
+                    let Some(TokenTree::Literal(literal)) = args.stream().into_iter().next() else {
+                        continue;
+                    };
+                    let Ok(var) = syn::parse2::<syn::LitStr>(TokenTree::Literal(literal).into())
+                    else {
+                        continue;
+                    };
+                    let var = var.value();
+                    if matches!(
+                        var.as_str(),
+                        "HOME" | "USERPROFILE" | "PATH" | "TMPDIR" | "USER"
+                    ) || var.starts_with("XDG_")
+                    {
+                        offenders.push((name.span().start().line, format!("{name}! reads {var}")));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn host_environment_is_not_read_at_compile_time() {
+        let root = workspace_root();
+        let mut offenders = Vec::new();
+        for file in universe(&root) {
+            let source = std::fs::read_to_string(&file)
+                .unwrap_or_else(|error| panic!("read {}: {error}", file.display()));
+            let tokens = source
+                .parse()
+                .unwrap_or_else(|error| panic!("tokenize {}: {error}", file.display()));
+            let mut reads = Vec::new();
+            host_env_reads(tokens, &mut reads);
+            let path = file.strip_prefix(&root).unwrap_or(&file).display();
+            offenders.extend(
+                reads
+                    .into_iter()
+                    .map(|(line, read)| format!("{path}:{line}: {read}")),
+            );
+        }
+        assert!(
+            offenders.is_empty(),
+            "host-dependent environment read at compile time:\n  {}\n\n\
+             Read these variables at runtime so changing them does not invalidate Cargo builds.",
+            offenders.join("\n  ")
+        );
+    }
+
     /// rustfmt does not expand macros, so a `mod` declared inside a
     /// `macro_rules!` body is a module it never learns exists.
     #[test]

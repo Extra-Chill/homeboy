@@ -1612,26 +1612,36 @@ fn gate_inherits_its_environment_from_current_component_metadata() {
 
 #[test]
 fn cook_cargo_gates_skip_fmt_and_reuse_check_without_seeding() {
-    homeboy_core::test_support::with_isolated_home(|_| {
+    use homeboy_core::test_support::{env_lock, with_isolated_home, EnvVarGuard};
+
+    // The wrapper normally exports these. For direct test runs, resolve only
+    // missing tool homes before HOME is isolated, under the same environment lock.
+    let tool_homes = {
+        let _env = env_lock();
+        let missing: Vec<_> = [("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")]
+            .into_iter()
+            .filter(|(name, _)| std::env::var_os(name).is_none())
+            .collect();
+        if missing.is_empty() {
+            Vec::new()
+        } else {
+            let home = PathBuf::from(
+                std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
+                    .expect("home directory for Cargo and rustup"),
+            );
+            missing
+                .into_iter()
+                .map(|(name, subdir)| (name, home.join(subdir)))
+                .collect()
+        }
+    };
+    with_isolated_home(|_| {
         verdict::with_data_root(None, || {
-            // Cargo fetched itoa while building this test. Keep that cache
-            // reachable when the test helper and gate isolate HOME.
-            let _cargo_home = std::env::var_os("CARGO_HOME").is_none().then(|| {
-                let home = option_env!("HOME").or(option_env!("USERPROFILE")).unwrap();
-                homeboy_core::test_support::EnvVarGuard::set(
-                    "CARGO_HOME",
-                    Path::new(home).join(".cargo"),
-                )
-            });
-            // The fmt gate runs the host rustup proxy directly; keep its
-            // toolchain selection reachable after HOME is isolated.
-            let _rustup_home = std::env::var_os("RUSTUP_HOME").is_none().then(|| {
-                let home = option_env!("HOME").or(option_env!("USERPROFILE")).unwrap();
-                homeboy_core::test_support::EnvVarGuard::set(
-                    "RUSTUP_HOME",
-                    Path::new(home).join(".rustup"),
-                )
-            });
+            let _tool_homes: Vec<_> = tool_homes
+                .into_iter()
+                .map(|(name, path)| EnvVarGuard::set(name, path))
+                .collect();
             // The fixture workspace has no rust-toolchain.toml, so the rustup
             // proxy needs this repository's pinned channel when no default is
             // configured on the host.
