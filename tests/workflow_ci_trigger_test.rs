@@ -107,6 +107,50 @@ fn release_quality_gates_share_one_pinned_action_revision() {
     );
 }
 
+#[test]
+fn release_publishes_the_homebrew_formula_after_verification() {
+    let workflow = release_workflow();
+    let jobs = &workflow["jobs"];
+    let job = &jobs["publish-homebrew"];
+    assert_eq!(
+        job["needs"].as_sequence().expect("tap job declares needs"),
+        &[Value::from("prepare"), Value::from("verify-published")]
+    );
+    assert_eq!(
+        job["if"].as_str(),
+        Some("${{ always() && needs.verify-published.result == 'success' }}")
+    );
+    assert!(jobs["host"]["env"]["HOMEBREW_TAP_TOKEN"].is_null());
+
+    let steps = job["steps"].as_sequence().expect("tap job declares steps");
+    let mint = steps
+        .iter()
+        .find(|step| step["uses"].as_str() == Some("actions/create-github-app-token@v3"))
+        .expect("tap job mints an App token");
+    let inputs = &mint["with"];
+    for (key, value) in [
+        ("client-id", "${{ secrets.HOMEBOY_APP_ID }}"),
+        ("private-key", "${{ secrets.HOMEBOY_APP_PRIVATE_KEY }}"),
+        ("owner", "Extra-Chill"),
+        ("repositories", "homebrew-tap"),
+    ] {
+        assert_eq!(inputs[key].as_str(), Some(value));
+    }
+    let publish = steps
+        .iter()
+        .find(|step| {
+            step["run"]
+                .as_str()
+                .is_some_and(|run| run.contains("/publish-homebrew-formula.sh"))
+        })
+        .expect("tap job runs the formula publisher");
+    let token_id = mint["id"].as_str().expect("App token step has an ID");
+    assert_eq!(
+        publish["env"]["HOMEBREW_TAP_TOKEN"].as_str(),
+        Some(format!("${{{{ steps.{token_id}.outputs.token }}}}").as_str())
+    );
+}
+
 fn prepare_step(name: &str) -> Value {
     release_workflow()["jobs"]["prepare"]["steps"]
         .as_sequence()

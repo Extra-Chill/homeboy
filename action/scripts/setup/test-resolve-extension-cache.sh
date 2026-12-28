@@ -16,9 +16,10 @@ chmod +x "${tmp}/bin/homeboy"
 output="${tmp}/output"
 PATH="${tmp}/bin:${PATH}" \
   HOME="${tmp}/home" \
-  XDG_DATA_HOME="${tmp}/data" \
+  HOMEBOY_DATA_DIR="${tmp}/data/homeboy" \
   COMPONENT_DIR="${tmp}/component" \
   PORTABLE_EXTENSION=rust \
+  CARGO_TARGET_DIR='' \
   GITHUB_ENV="${tmp}/env" \
   GITHUB_OUTPUT="${output}" \
   bash "${SCRIPT_DIR}/resolve-extension-cache.sh"
@@ -30,6 +31,13 @@ grep -qx "${tmp}/data/homeboy/cargo-targets" "${output}"
 grep -qx "${tmp}/component/target" "${output}"
 grep -q '^fingerprint=[0-9a-f]\{64\}$' "${output}"
 grep -qx "CARGO_TARGET_DIR=${tmp}/component/target" "${tmp}/env"
+
+# The resolver must not redirect a build already made in an explicit target.
+PATH="${tmp}/bin:${PATH}" HOME="${tmp}/home" COMPONENT_DIR="${tmp}/component" \
+  PORTABLE_EXTENSION=rust CARGO_TARGET_DIR="${tmp}/prebuilt-target" \
+  GITHUB_ENV="${tmp}/prebuilt-env" GITHUB_OUTPUT="${tmp}/prebuilt-output" \
+  bash "${SCRIPT_DIR}/resolve-extension-cache.sh"
+[ ! -s "${tmp}/prebuilt-env" ]
 
 cat > "${tmp}/bin/homeboy" <<'SH'
 #!/usr/bin/env bash

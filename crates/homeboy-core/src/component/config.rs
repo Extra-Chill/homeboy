@@ -239,7 +239,7 @@ pub enum DependencyStackLockKind {
 pub struct DependencyStackPolicy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max: Option<DependencyStackPolicyMax>,
-    /// GitHub release breaking detection; absent means semver boundaries apply.
+    /// Breaking detection for Git and GitHub sources; absent means semver boundaries apply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub breaking: Option<DependencyStackBreakingPolicy>,
 }
@@ -261,8 +261,8 @@ pub enum DependencyStackPolicyMax {
 /// Remote release source declared on a [`DependencyStackEdge`].
 ///
 /// Declare exactly one of `repo` (with its existing `prefix` namespace),
-/// `github_release` (`owner/repo`), or `npm` (registry package name).
-/// Git sources retain the `refs/tags/<prefix>-v<semver>` convention.
+/// `github_release` (`owner/repo`, with an optional `prefix`), or `npm`
+/// (registry package name). Namespaced releases use `<prefix>-v<semver>` tags.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct DependencyStackEdgeSource {
     #[serde(default, skip_serializing_if = "String::is_empty")]

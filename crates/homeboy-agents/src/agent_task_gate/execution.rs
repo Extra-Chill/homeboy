@@ -951,8 +951,7 @@ pub(super) fn run_gate_argv_local(
     let timeout = declared_plan
         .map(|plan| plan.suite_timeout())
         .or(execution.timeout);
-    // Phase markers are read from the whole stdout stream, not the bounded
-    // tail the report retains (#17893).
+    // Read markers from both streams before bounded capture drops old output.
     let phase_collector = Arc::new(std::sync::Mutex::new(
         super::phases::GatePhaseCollector::default(),
     ));
@@ -967,10 +966,8 @@ pub(super) fn run_gate_argv_local(
             if let Ok(mut heads) = output_heads.lock() {
                 heads.observe(chunk, is_stderr);
             }
-            if !is_stderr {
-                if let Ok(mut collector) = phase_collector.lock() {
-                    collector.push(chunk);
-                }
+            if let Ok(mut collector) = phase_collector.lock() {
+                collector.push(chunk, is_stderr);
             }
         })
     };
@@ -1248,7 +1245,7 @@ pub(super) fn run_gate_argv_local(
                 evidence.agent_feedback = "The test harness did not execute tests. Repair the environment and re-gate the preserved candidate.".into();
             }
         }
-        report.phases = std::mem::take(&mut *collector).finish();
+        report.phases = collector.finish();
     }
     if let (Some(timeout), Some(evidence)) = (&report.timeout, &mut report.failure_evidence) {
         let diagnosis = timeout.diagnosis();

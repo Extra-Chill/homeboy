@@ -845,43 +845,37 @@ fn isolated_gate_download_cache_uses_injected_data_root() {
 
 #[cfg(unix)]
 #[test]
-fn isolated_gate_npm_cache_shares_only_downloads() {
+fn isolated_gate_caches_share_only_downloads() {
     let _home = homeboy_core::test_support::HomeGuard::new();
     let policy = AgentTaskGateEnvironmentPolicy::default();
     let first = selected_gate_environment(&policy, None).expect("first gate environment");
     let second = selected_gate_environment(&policy, None).expect("second gate environment");
-    let cache_setting = "npm_config_cache";
-    assert_eq!(first.values[cache_setting], second.values[cache_setting]);
     let first_home = Path::new(&first.values["HOME"]);
     let second_home = Path::new(&second.values["HOME"]);
     assert_ne!(first_home, second_home);
-    let resolved = |home: &Path| home.join(".npm/_cacache").canonicalize().unwrap();
-    let store = homeboy_core::engine::temp::runtime_tmp_root()
-        .unwrap()
-        .join("cache-gate-npm");
-    assert_eq!(resolved(first_home), store.canonicalize().unwrap());
-    assert_eq!(resolved(first_home), resolved(second_home));
-    for (selected, home) in [(&first, first_home), (&second, second_home)] {
-        let mut command = Command::new("/bin/sh");
-        command.args(["-c", "printf '%s\\n' \"$HOME\" \"$npm_config_cache\""]);
-        selected.apply(&mut command);
-        let output = command.output().unwrap();
-        assert!(output.status.success());
-        assert_eq!(
-            String::from_utf8(output.stdout).unwrap(),
-            format!("{}\n~/.npm\n", home.display())
-        );
-    }
-    fs::create_dir(first_home.join(".npm/_npx")).unwrap();
-    assert!(!second_home.join(".npm/_npx").exists());
 
-    let cleanup = || {
+    let cases = [
+        (
+            "npm_config_cache",
+            "~/.npm",
+            ".npm/_cacache",
+            "cache-gate-npm",
+        ),
+        (
+            "COMPOSER_CACHE_DIR",
+            "~/.composer-cache",
+            ".composer-cache",
+            "cache-gate-composer",
+        ),
+    ];
+    let runtime_root = homeboy_core::engine::temp::runtime_tmp_root().unwrap();
+    let cleanup = |store_name: &str| {
         homeboy_core::engine::temp::cleanup_runtime_tmp_bounded(
             homeboy_core::engine::temp::RuntimeTempCleanupOptions {
                 apply: true,
                 older_than_days: 0,
                 managed_older_than_days: None,
-                prefix: Some("cache-gate-npm"),
+                prefix: Some(store_name),
                 limit: 10,
                 run_max_bytes: u64::MAX,
                 run_max_count: usize::MAX,
@@ -891,20 +885,56 @@ fn isolated_gate_npm_cache_shares_only_downloads() {
         )
         .expect("runtime-temp cleanup")
     };
-    assert_eq!(cleanup().removed_count, 0, "live gates protect the cache");
+    for (name, setting, link, store_name) in cases {
+        let store = runtime_root.join(store_name).canonicalize().unwrap();
+        for (selected, home) in [(&first, first_home), (&second, second_home)] {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", &format!("printf '%s\\n' \"$HOME\" \"${name}\"")]);
+            selected.apply(&mut command);
+            let output = command.output().unwrap();
+            assert!(output.status.success());
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap(),
+                format!("{}\n{setting}\n", home.display())
+            );
+            assert_eq!(home.join(link).canonicalize().unwrap(), store);
+        }
+        let mut explicit_policy = policy.clone();
+        explicit_policy
+            .preserve
+            .insert(name.into(), "HOME/custom-cache".into());
+        let explicit = selected_gate_environment(&explicit_policy, None).expect("explicit mapping");
+        assert_eq!(
+            Path::new(&explicit.values[name]),
+            PathBuf::from(std::env::var_os("HOME").unwrap()).join("custom-cache")
+        );
+        assert!(!Path::new(&explicit.values["HOME"]).join(link).exists());
+        assert_eq!(
+            cleanup(store_name).removed_count,
+            0,
+            "live gates protect the cache"
+        );
+    }
+    fs::create_dir(first_home.join(".npm/_npx")).unwrap();
+    assert!(!second_home.join(".npm/_npx").exists());
+
     drop(first);
-    assert_eq!(
-        cleanup().removed_count,
-        0,
-        "the second gate still holds a lease"
-    );
+    for (_, _, _, store_name) in cases {
+        assert_eq!(
+            cleanup(store_name).removed_count,
+            0,
+            "the second gate still holds a lease"
+        );
+    }
     drop(second);
-    assert_eq!(
-        cleanup().removed_count,
-        1,
-        "retention can reclaim the idle cache"
-    );
-    assert!(!store.exists());
+    for (_, _, _, store_name) in cases {
+        assert_eq!(
+            cleanup(store_name).removed_count,
+            1,
+            "retention can reclaim the idle cache"
+        );
+        assert!(!runtime_root.join(store_name).exists());
+    }
 }
 
 #[test]

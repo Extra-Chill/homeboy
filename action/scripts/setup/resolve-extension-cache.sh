@@ -81,7 +81,10 @@ while IFS=$'\t' read -r root relative env_name; do
       echo "::error::Extension '${extension_id}' declared invalid CI cache environment name '${env_name}'."
       exit 1
     fi
-    printf '%s=%s\n' "${env_name}" "${resolved}" >> "${GITHUB_ENV}"
+    # A caller that prebuilt the tests has already selected the Cargo target.
+    if [ "${env_name}" != CARGO_TARGET_DIR ] || [ -z "${CARGO_TARGET_DIR:-}" ]; then
+      printf '%s=%s\n' "${env_name}" "${resolved}" >> "${GITHUB_ENV}"
+    fi
   fi
 done < <(jq -r '.paths[]? | [.root, .path, (.env // "")] | @tsv' <<< "${cache_json}")
 [ -n "${paths}" ] || disable_cache

@@ -911,6 +911,54 @@ fn candidate_finding_still_lints_the_base() {
 }
 
 #[test]
+fn lint_reports_candidate_and_base_passes() {
+    use std::process::Command;
+
+    const FIXTURE: &str = "HOMEBOY_TEST_LINT_PHASE_FIXTURE";
+    if let Ok(scenario) = std::env::var(FIXTURE) {
+        let finding = (scenario != "clean").then_some("phpcs");
+        run_lint_against_base("ok", "ok", [finding; 2]);
+        return;
+    }
+
+    let test = crate::test_support::harness_test_name(
+        module_path!(),
+        "lint_reports_candidate_and_base_passes",
+    );
+    for (scenario, expected) in [
+        ("finding", &["lint.candidate", "lint.base"][..]),
+        ("clean", &["lint.candidate"][..]),
+        ("outside-gate", &[][..]),
+    ] {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", &test, "--nocapture"])
+            .env(FIXTURE, scenario);
+        if scenario == "outside-gate" {
+            command.env_remove("HOMEBOY_GATE_ARTIFACT_HANDOFF");
+        } else {
+            command.env("HOMEBOY_GATE_ARTIFACT_HANDOFF", "1");
+        }
+        let output = crate::test_support::run_child_test(&mut command, &test);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{scenario}: {stderr}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("homeboy-gate-phase"));
+        let phases: Vec<_> = stderr
+            .lines()
+            .filter_map(|line| line.strip_prefix("homeboy-gate-phase name="))
+            .map(|marker| {
+                let (name, seconds) = marker.split_once(" seconds=").unwrap();
+                assert!(seconds
+                    .parse::<f64>()
+                    .is_ok_and(|s| s.is_finite() && s >= 0.0));
+                name
+            })
+            .collect();
+        assert_eq!(phases, expected, "{scenario}: {stderr}");
+    }
+}
+
+#[test]
 fn findings_an_invalid_base_cannot_judge_are_baseline_invalid() {
     let (output, _) = run_lint_against_base("broken", "ok", [None, Some("phpstan")]);
 

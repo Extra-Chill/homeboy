@@ -1026,7 +1026,6 @@ jobs:
     if: ${{ always() && needs.prepare.result == 'success' && needs.prepare.outputs.prepared == 'true' && needs.prepare.outputs['release-tag'] != '' && needs.plan.result == 'success' && (needs.plan.outputs.draft-complete == 'true' || (needs.build-global-artifacts.result == 'success' && (fromJson(needs.plan.outputs.val).ci.github.artifacts_matrix.include == null || needs.build-local-artifacts.result == 'success'))) }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
     runs-on: ubuntu-22.04
     outputs:
       val: ${{ steps.host.outputs.manifest }}
@@ -1516,6 +1515,53 @@ jobs:
       - name: Retry a recovery that got no runner
         if: ${{ failure() && !cancelled() && steps.recovery-script.outcome == 'success' }}
         run: bash release-recovery/.github/release-tag-recovery.sh "${GITHUB_RUN_ID}"
+
+  publish-homebrew:
+    name: Publish Homebrew formula
+    needs:
+      - prepare
+      - verify-published
+    if: ${{ always() && needs.verify-published.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      RELEASE_TAG: ${{ needs.prepare.outputs['release-tag'] }}
+      HOMEBREW_TAP_REPOSITORY: Extra-Chill/homebrew-tap
+    steps:
+      - name: Check out formula publisher from the default branch
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: /extensions/rust/scripts/publish-homebrew-formula.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Generate Homebrew tap GitHub App token
+        id: tap-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.HOMEBOY_APP_ID }}
+          private-key: ${{ secrets.HOMEBOY_APP_PRIVATE_KEY }}
+          owner: Extra-Chill
+          repositories: homebrew-tap
+
+      - name: Download the published formula
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release download "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --pattern homeboy.rb --dir "${RUNNER_TEMP}"
+
+      - name: Publish the formula to the tap
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ steps.tap-token.outputs.token }}
+          HOMEBOY_HOMEBREW_SKIP_STYLE: 'true'
+        run: |
+          : "${HOMEBREW_TAP_TOKEN:?Missing Homebrew tap GitHub App token}"
+          extensions/rust/scripts/publish-homebrew-formula.sh "${HOMEBREW_TAP_REPOSITORY}" "${RELEASE_TAG#v}" "${RUNNER_TEMP}/homeboy.rb"
+
+      - name: Report Homebrew publish failure
+        if: ${{ failure() }}
+        run: echo "::error::Failed to publish ${RELEASE_TAG} to Homebrew tap ${HOMEBREW_TAP_REPOSITORY}. The GitHub Release remains published."
 
   # A complete remote inventory proves that every archive was uploaded. It does
   # not prove that the consumer resolver selects this release rather than

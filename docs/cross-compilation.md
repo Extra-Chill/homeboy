@@ -29,12 +29,7 @@ Native binaries require platform-specific system libraries. For example, Rust cr
 
 ### Option 1: Hybrid (Recommended)
 
-Use homeboy for orchestration, GitHub Actions for cross-platform builds:
-
-```
-homeboy release → triggers GitHub Actions → builds all platforms → uploads release
-homeboy extension run homebrew → publishes formula to tap
-```
+Use Homeboy for orchestration and GitHub Actions for cross-platform builds. In Homeboy's own release pipeline, GitHub Actions builds and uploads the release, verifies it, and then publishes its formula to the tap.
 
 cargo-dist handles the cross-platform builds and generates the Homebrew formula with correct sha256 hashes.
 
@@ -81,17 +76,9 @@ cargo zigbuild --release --target x86_64-apple-darwin
 # Fails for crates needing Security.framework, etc.
 ```
 
-## Homebrew Extension
+## Publishing Homeboy's Formula
 
-The `homebrew` extension publishes formulas to your tap. It does **not** build binaries or generate formulas — it assumes:
-
-1. Binaries are already built and uploaded (to GitHub Releases, etc.)
-2. A formula file exists with correct download URLs and sha256 hashes
-
-For full automation with cargo-dist:
-1. cargo-dist builds binaries and generates `homeboy.rb`
-2. Formula is uploaded as a release asset
-3. `homeboy extension run homebrew` or post-release hook publishes to tap
+After verifying the published GitHub Release, the `publish-homebrew` job downloads its `homeboy.rb` asset and publishes it to `Extra-Chill/homebrew-tap`. If an overlapping or recovered release is older than the formula already in the tap, it leaves the newer formula in place.
 
 ## Recommended Setup
 
@@ -99,7 +86,7 @@ For Rust CLI projects distributing via Homebrew:
 
 1. **cargo-dist** in GitHub Actions for cross-platform builds
 2. **homeboy** for release orchestration (bump, changelog, deploy)
-3. **homebrew extension** for tap publishing
+3. A **tap publishing step** after verifying the release
 
 This separates concerns:
 - GitHub provides free macOS/Windows runners

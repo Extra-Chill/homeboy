@@ -1978,11 +1978,15 @@ fn carry_setup_download_caches(
     environment: &mut AgentTaskGateEnvironmentPolicy,
     setup: &[AgentTaskGateSetupEvidence],
 ) {
+    use super::environment_setup::{
+        COMPOSER_CACHE_ENV, NPM_CACHE_ENV, PRIVATE_COMPOSER_CACHE, PRIVATE_NPM_CACHE,
+    };
+
     for (name, directory) in setup.iter().flat_map(|outcome| &outcome.download_cache) {
-        // This npm mapping refers to hydration's private HOME envelope. Let
-        // the gate build its own envelope around the same download store.
-        if name.eq_ignore_ascii_case("npm_config_cache")
-            && directory == super::environment_setup::PRIVATE_NPM_CACHE
+        // These mappings refer to hydration's private HOME. Let the gate
+        // create its own links to the same download stores.
+        if (name.eq_ignore_ascii_case(NPM_CACHE_ENV) && directory == PRIVATE_NPM_CACHE)
+            || (name == COMPOSER_CACHE_ENV && directory == PRIVATE_COMPOSER_CACHE)
         {
             continue;
         }

@@ -30,121 +30,6 @@ homebrew_formula_artifacts() {
   '
 }
 
-configure_git_push_auth() {
-  local token="${HOMEBREW_TAP_TOKEN:-${GH_TOKEN:-}}"
-  if [[ -z "${token}" ]] && command -v gh &>/dev/null; then
-    token="$(gh auth token 2>/dev/null || true)"
-  fi
-
-  if [[ -z "${token}" ]]; then
-    echo "Homebrew tap publishing requires HOMEBREW_TAP_TOKEN, GH_TOKEN, or an authenticated gh CLI." >&2
-    return 1
-  fi
-
-  export HOMEBREW_TAP_AUTH_TOKEN="${token}"
-
-  local askpass
-  askpass="$(mktemp)"
-  chmod 700 "${askpass}"
-  cat > "${askpass}" <<'SH'
-#!/usr/bin/env bash
-case "$1" in
-  *Username*) printf '%s\n' 'x-access-token' ;;
-  *Password*) printf '%s\n' "${HOMEBREW_TAP_AUTH_TOKEN}" ;;
-  *) printf '\n' ;;
-esac
-SH
-
-  export GIT_ASKPASS="${askpass}"
-  export GIT_TERMINAL_PROMPT=0
-  trap 'rm -f "${GIT_ASKPASS:-}"' EXIT
-}
-
-publish_homebrew_formulae() {
-  if ! command -v jq &>/dev/null; then
-    echo "Error: jq is required for Homebrew formula publishing." >&2
-    exit 1
-  fi
-
-  local tap formulae
-  tap="${HOMEBREW_TAP_REPOSITORY:-$(dist_homebrew_tap)}"
-  if [[ -z "${tap}" ]]; then
-    echo "No Homebrew tap configured, skipping formula publish."
-    return 0
-  fi
-
-  formulae="$(homebrew_formula_artifacts)"
-  if [[ -z "${formulae}" ]]; then
-    echo "No Homebrew formula artifacts found, skipping formula publish."
-    return 0
-  fi
-
-  local tap_dir cleanup_tap
-  cleanup_tap="false"
-  if [[ -n "${HOMEBOY_HOMEBREW_TAP_DIR:-}" ]]; then
-    tap_dir="${HOMEBOY_HOMEBREW_TAP_DIR}"
-  else
-    configure_git_push_auth
-    tap_dir="$(mktemp -d)"
-    cleanup_tap="true"
-    git clone "https://github.com/${tap}.git" "${tap_dir}"
-  fi
-
-  mkdir -p "${tap_dir}/Formula"
-
-  local formula copied=0
-  while IFS= read -r formula; do
-    [[ -z "${formula}" ]] && continue
-    if [[ ! -f "${formula}" ]]; then
-      echo "Expected Homebrew formula artifact not found: ${formula}" >&2
-      exit 1
-    fi
-
-    cp "${formula}" "${tap_dir}/Formula/$(basename "${formula}")"
-    copied=$((copied + 1))
-  done <<< "${formulae}"
-
-  if [[ "${copied}" -eq 0 ]]; then
-    echo "No Homebrew formula artifacts copied, skipping formula publish."
-    return 0
-  fi
-
-  if [[ "${HOMEBOY_HOMEBREW_SKIP_STYLE:-false}" != "true" ]] && command -v brew &>/dev/null; then
-    while IFS= read -r formula; do
-      [[ -z "${formula}" ]] && continue
-      brew style --except-cops FormulaAudit/Homepage,FormulaAudit/Desc,FormulaAuditStrict --fix "${tap_dir}/Formula/$(basename "${formula}")" || true
-    done <<< "${formulae}"
-  fi
-
-  git -C "${tap_dir}" add Formula
-  if git -C "${tap_dir}" diff --cached --quiet; then
-    echo "Homebrew tap is already up to date."
-    [[ "${cleanup_tap}" == "true" ]] && rm -rf "${tap_dir}"
-    return 0
-  fi
-
-  git -C "${tap_dir}" config user.name "${HOMEBREW_GIT_USER:-Extra Chill Bot}"
-  git -C "${tap_dir}" config user.email "${HOMEBREW_GIT_EMAIL:-bot@extrachill.com}"
-
-  local version first_formula name
-  version="$(release_version)"
-  first_formula="$(printf '%s\n' "${formulae}" | awk 'NF { print; exit }')"
-  name="$(basename "${first_formula}" .rb)"
-  git -C "${tap_dir}" commit -m "${name} ${version}"
-
-  if [[ "${HOMEBOY_HOMEBREW_SKIP_PUSH:-false}" == "true" ]]; then
-    echo "Homebrew tap push skipped by HOMEBOY_HOMEBREW_SKIP_PUSH."
-  else
-    git -C "${tap_dir}" push
-  fi
-
-  if [[ "${cleanup_tap}" == "true" ]]; then
-    rm -rf "${tap_dir}"
-  fi
-
-  return 0
-}
-
 workspace_packages() {
   cargo metadata --format-version 1 --locked | jq -r '
     (.workspace_members // [.packages[].id]) as $members
@@ -314,4 +199,22 @@ while IFS=$'\t' read -r package_name package_version; do
   wait_for_registry_visibility "${package_name}" "${package_version}"
 done < <(workspace_packages)
 
-publish_homebrew_formulae
+tap="${HOMEBREW_TAP_REPOSITORY:-$(dist_homebrew_tap)}"
+if [[ -z "${tap}" ]]; then
+  echo "No Homebrew tap configured, skipping formula publish."
+  exit 0
+fi
+
+formulae="$(homebrew_formula_artifacts)"
+if [[ -z "${formulae}" ]]; then
+  echo "No Homebrew formula artifacts found, skipping formula publish."
+  exit 0
+fi
+
+formulas=()
+while IFS= read -r formula; do
+  if [[ -n "${formula}" ]]; then
+    formulas+=("${formula}")
+  fi
+done <<< "${formulae}"
+"$(dirname "${BASH_SOURCE[0]}")/publish-homebrew-formula.sh" "${tap}" "$(release_version)" "${formulas[@]}"

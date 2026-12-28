@@ -384,14 +384,15 @@ runs:
       id: install-prebuilt
       if: steps.provisioning.outputs.reuse != 'true' && inputs.binary-path != ''
       shell: bash
+      env:
+        BINARY: ${{ inputs.binary-path }}
       run: |
-        BINARY="${{ inputs.binary-path }}"
         if [ ! -f "${BINARY}" ]; then
           echo "::error::Homeboy binary not found at '${BINARY}'. This is a CI build-artifact handoff problem, not a code finding — the upstream Build job may have failed, been skipped, or not uploaded the binary. Verify the Build job succeeded, the artifact was uploaded, and this workflow grants the 'actions: read' permission needed to download it."
           exit 1
         fi
-        chmod +x "${BINARY}"
-        sudo cp "${BINARY}" /usr/local/bin/homeboy
+        chmod +x -- "${BINARY}"
+        sudo cp -- "${BINARY}" /usr/local/bin/homeboy
         echo "Installed pre-built binary: $(homeboy --version)"
 
     - name: Install Rust toolchain (source build)

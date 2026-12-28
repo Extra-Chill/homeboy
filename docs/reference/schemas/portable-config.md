@@ -72,21 +72,22 @@ and:
 
 | Field | Shape / meaning |
 |-------|-----------------|
-| `source` | Exactly one of `{ "repo": "git-url", "prefix": "tag-namespace" }`, `{ "github_release": "owner/repo" }`, or `{ "npm": "package-name" }` |
+| `source` | Exactly one of `{ "repo": "git-url", "prefix": "tag-namespace" }`, `{ "github_release": "owner/repo" }` (with optional `prefix`), or `{ "npm": "package-name" }` |
 | `lock` | `{ "kind": "version-file", "path": "relative/path" }`; trimmed contents supply the locked semver; refresh writes the version and newline without running providers, installs, or edge commands |
-| `policy` | Optional `max: "same-major"` holds newer majors untouched (unresolvable for exit status). Optional `breaking: "semver"` (default) or `"commit-markers"` controls GitHub release breaking detection; unknown values are config errors. |
+| `policy` | Optional `max: "same-major"` holds newer majors untouched (unresolvable for exit status). Optional `breaking: "semver"` (default) or `"commit-markers"` controls breaking detection for `repo` and `github_release`; unknown values are config errors. |
 
-With `policy: { "breaking": "commit-markers" }` on a `github_release` edge,
-0.x minor changes alone are non-breaking: a complete commit scan determines
-whether conventional `!` subjects or `BREAKING CHANGE` / `BREAKING-CHANGE`
-footers declare a breaking change. Major changes remain breaking. Invalid,
-unavailable, or incomplete comparisons remain unknown (`null`, treated as
-breaking). npm ignores `policy.breaking`; its existing semver behavior stays
-unchanged. `max` and `breaking` may be declared independently or together.
+With `policy: { "breaking": "commit-markers" }` on a `repo` or `github_release`
+edge, a 0.x minor bump alone is not breaking. Refresh checks for conventional
+breaking markers in range commits and, for `repo`, the target annotated tag's
+notes. Major changes remain breaking. If a required scan is unavailable,
+invalid, or incomplete, the verdict is unknown (`null`, treated as breaking).
+npm ignores `policy.breaking`. `max` and `breaking` are independent.
 
 Without `lock`, existing provider-backed locked-version lookup and refresh
-behavior are unchanged. GitHub sources accept stable `v?<semver>` release
-tags, excluding drafts and prereleases. npm sources use `dist-tags.latest`.
+behavior are unchanged. `github_release` selects the highest stable semver
+across the available release pages, excluding drafts and prereleases. With a
+`prefix`, tags must match `<prefix>-v<semver>`; without it, tags may be
+`<semver>` or `v<semver>`. npm sources use `dist-tags.latest`.
 Source failures are unresolvable, never current. Version-file paths must
 resolve within the checkout. See [deps commands](../../commands/component-deps.md#plain-version-pins)
 for complete examples and breaking-verdict behavior.

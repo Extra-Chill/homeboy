@@ -1,9 +1,10 @@
 //! Gate phase spans (#17893).
 //!
 //! A gate command may print `homeboy-gate-phase name=<id> seconds=<n>` lines
-//! on stdout. Each well-formed line becomes one `{name, elapsed_ms}` entry on
-//! the gate report, in the order printed. Malformed lines are ordinary output.
+//! on stdout or stderr. Each well-formed line becomes one phase entry on
+//! the gate report, in the order read. Malformed lines are ordinary output.
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 /// Line prefix a gate prints to report one of its phases.
@@ -77,9 +78,12 @@ impl GateTestArtifact {
 pub struct AgentTaskGatePhase {
     pub name: String,
     pub elapsed_ms: u64,
+    /// Time the runner read the marker. Absent on older reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_at: Option<DateTime<Utc>>,
 }
 
-/// Parse one stdout line. `None` unless the whole line is a well-formed marker.
+/// Parse one line. `None` unless the whole line is a well-formed marker.
 pub fn parse_gate_phase_line(line: &str) -> Option<AgentTaskGatePhase> {
     let mut tokens = line.split_whitespace();
     if tokens.next()? != GATE_PHASE_MARKER {
@@ -93,6 +97,7 @@ pub fn parse_gate_phase_line(line: &str) -> Option<AgentTaskGatePhase> {
     Some(AgentTaskGatePhase {
         name: name.to_string(),
         elapsed_ms: seconds_to_ms(seconds)?,
+        read_at: None,
     })
 }
 
@@ -129,84 +134,103 @@ pub(super) fn take_final_verdict(output: &mut String) -> bool {
     true
 }
 
-/// All phases in `stdout`, in order, capped at [`MAX_GATE_PHASES`].
-pub fn gate_phases(stdout: &str) -> Vec<AgentTaskGatePhase> {
-    stdout
-        .lines()
-        .filter_map(parse_gate_phase_line)
-        .take(MAX_GATE_PHASES)
-        .collect()
-}
-
-/// Incremental [`gate_phases`] over a byte stream, so markers survive output
-/// the bounded capture later drops from its tail.
 #[derive(Debug, Default)]
-pub(crate) struct GatePhaseCollector {
+struct MarkerStream {
     pending: Vec<u8>,
     discarding: bool,
+    read_at: Option<DateTime<Utc>>,
+}
+
+/// Parse markers before output is dropped from the bounded capture. Partial
+/// lines belong to their own pipe, but the report limits apply to both pipes.
+#[derive(Debug, Default)]
+pub(crate) struct GatePhaseCollector {
+    stdout: MarkerStream,
+    stderr: MarkerStream,
     phases: Vec<AgentTaskGatePhase>,
     pub(crate) artifacts: Vec<GateTestArtifact>,
 }
 
 impl GatePhaseCollector {
-    pub(crate) fn push(&mut self, bytes: &[u8]) {
+    pub(crate) fn push(&mut self, bytes: &[u8], is_stderr: bool) {
+        let stream = if is_stderr {
+            &mut self.stderr
+        } else {
+            &mut self.stdout
+        };
+        let mut artifacts = (!is_stderr).then_some(&mut self.artifacts);
+        let read_at = Utc::now();
+        stream.read_at = Some(read_at);
         for &byte in bytes {
             if byte == b'\n' {
-                if !self.discarding {
-                    self.take_line();
+                if !stream.discarding {
+                    Self::take_line(
+                        &stream.pending,
+                        read_at,
+                        &mut self.phases,
+                        artifacts.as_deref_mut(),
+                    );
                 }
-                self.pending.clear();
-                self.discarding = false;
-            } else if !self.discarding {
-                let limit = if self.pending.starts_with(ARTIFACT_MARKER_PREFIX.as_bytes()) {
+                stream.pending.clear();
+                stream.discarding = false;
+            } else if !stream.discarding {
+                let limit = if !is_stderr
+                    && stream
+                        .pending
+                        .starts_with(ARTIFACT_MARKER_PREFIX.as_bytes())
+                {
                     MAX_ARTIFACT_LINE_BYTES
                 } else {
                     MAX_MARKER_LINE_BYTES
                 };
-                if self.pending.len() < limit {
-                    self.pending.push(byte);
+                if stream.pending.len() < limit {
+                    stream.pending.push(byte);
                 } else {
-                    self.pending.clear();
-                    self.discarding = true;
+                    stream.pending.clear();
+                    stream.discarding = true;
                 }
             }
         }
     }
 
-    fn take_line(&mut self) {
-        if let Ok(line) = std::str::from_utf8(&self.pending) {
-            if let Some(json) = line.strip_prefix(ARTIFACT_MARKER_PREFIX) {
-                if self.artifacts.len() < 32
-                    && self
-                        .artifacts
-                        .iter()
-                        .map(|a| a.contents.len())
-                        .sum::<usize>()
-                        + json.len()
-                        <= 8 * 1024 * 1024
-                {
-                    if let Ok(artifact) = serde_json::from_str::<GateTestArtifact>(json) {
-                        self.artifacts.push(artifact);
-                    }
-                }
-            }
-        }
-        if self.phases.len() >= MAX_GATE_PHASES {
+    fn take_line(
+        bytes: &[u8],
+        read_at: DateTime<Utc>,
+        phases: &mut Vec<AgentTaskGatePhase>,
+        artifacts: Option<&mut Vec<GateTestArtifact>>,
+    ) {
+        let Ok(line) = std::str::from_utf8(bytes) else {
             return;
-        }
-        if let Some(phase) = std::str::from_utf8(&self.pending)
-            .ok()
-            .and_then(parse_gate_phase_line)
-        {
-            self.phases.push(phase);
+        };
+        if let Some((artifacts, json)) = artifacts.zip(line.strip_prefix(ARTIFACT_MARKER_PREFIX)) {
+            if artifacts.len() < 32
+                && artifacts.iter().map(|a| a.contents.len()).sum::<usize>() + json.len()
+                    <= 8 * 1024 * 1024
+            {
+                if let Ok(artifact) = serde_json::from_str::<GateTestArtifact>(json) {
+                    artifacts.push(artifact);
+                }
+            }
+        } else if phases.len() < MAX_GATE_PHASES {
+            if let Some(mut phase) = parse_gate_phase_line(line) {
+                phase.read_at = Some(read_at);
+                phases.push(phase);
+            }
         }
     }
 
-    pub(crate) fn finish(mut self) -> Vec<AgentTaskGatePhase> {
-        if !self.discarding {
-            self.take_line();
+    pub(crate) fn finish(&mut self) -> Vec<AgentTaskGatePhase> {
+        let mut streams = [
+            std::mem::take(&mut self.stdout),
+            std::mem::take(&mut self.stderr),
+        ];
+        streams.sort_by_key(|stream| stream.read_at);
+        for stream in streams {
+            if let Some(read_at) = stream.read_at.filter(|_| !stream.discarding) {
+                Self::take_line(&stream.pending, read_at, &mut self.phases, None);
+            }
         }
-        self.phases
+        std::mem::take(&mut self.phases)
     }
 }
 
@@ -300,6 +324,7 @@ mod tests {
             Some(AgentTaskGatePhase {
                 name: name.to_string(),
                 elapsed_ms,
+                read_at: None,
             })
         };
         assert_eq!(
@@ -330,15 +355,15 @@ mod tests {
     #[test]
     fn oversized_non_artifact_marker_stays_capped_at_256_bytes() {
         let mut collector = GatePhaseCollector::default();
-        collector.push(b"homeboy-gate-phase name=tests seconds=");
-        collector.push(&vec![b'1'; 256 - collector.pending.len()]);
-        assert_eq!(collector.pending.len(), 256);
-        collector.push(b"1");
-        assert!(collector.discarding);
-        assert!(collector.pending.is_empty());
-        collector.push(&vec![b'x'; 1024 * 1024]);
-        assert!(collector.pending.is_empty());
-        collector.push(b"\nhomeboy-gate-phase name=recovered seconds=1\n");
+        collector.push(b"homeboy-gate-phase name=tests seconds=", true);
+        collector.push(&vec![b'1'; 256 - collector.stderr.pending.len()], true);
+        assert_eq!(collector.stderr.pending.len(), 256);
+        collector.push(b"1", true);
+        assert!(collector.stderr.discarding);
+        assert!(collector.stderr.pending.is_empty());
+        collector.push(&vec![b'x'; 1024 * 1024], true);
+        assert!(collector.stderr.pending.is_empty());
+        collector.push(b"\nhomeboy-gate-phase name=recovered seconds=1\n", true);
         assert_eq!(collector.finish()[0].name, "recovered");
     }
 
@@ -353,29 +378,40 @@ mod tests {
             serde_json::to_string(&artifact).unwrap()
         );
         let mut collector = GatePhaseCollector::default();
+        collector.push(line.as_bytes(), true);
+        assert!(collector.artifacts.is_empty());
         for chunk in line.as_bytes().chunks(7) {
-            collector.push(chunk);
+            collector.push(chunk, false);
         }
         assert_eq!(collector.artifacts, vec![artifact]);
-        collector.push(ARTIFACT_MARKER_PREFIX.as_bytes());
-        collector.push(&vec![b'x'; MAX_ARTIFACT_LINE_BYTES]);
-        assert!(collector.discarding);
-        assert!(collector.pending.is_empty());
+        collector.push(ARTIFACT_MARKER_PREFIX.as_bytes(), false);
+        collector.push(&vec![b'x'; MAX_ARTIFACT_LINE_BYTES], false);
+        assert!(collector.stdout.discarding);
+        assert!(collector.stdout.pending.is_empty());
     }
 
     #[test]
-    fn gate_phase_collector_matches_the_string_parser_and_caps() {
-        let stdout = (0..70)
-            .map(|index| format!("noise\nhomeboy-gate-phase name=p{index} seconds={index}\n"))
-            .collect::<String>();
+    fn gate_phase_collector_keeps_partial_lines_separate_and_shares_the_cap() {
         let mut collector = GatePhaseCollector::default();
-        for chunk in stdout.as_bytes().chunks(7) {
-            collector.push(chunk);
+        for index in (0..70).step_by(2) {
+            collector.push(
+                format!("homeboy-gate-phase name=p{index} seconds=").as_bytes(),
+                false,
+            );
+            collector.push(
+                format!("homeboy-gate-phase name=p{} seconds=", index + 1).as_bytes(),
+                true,
+            );
+            collector.push(format!("{index}\n").as_bytes(), false);
+            collector.push(format!("{}\n", index + 1).as_bytes(), true);
         }
         let streamed = collector.finish();
-        assert_eq!(streamed, gate_phases(&stdout));
         assert_eq!(streamed.len(), MAX_GATE_PHASES);
-        assert_eq!(streamed[3].name, "p3");
+        for (index, phase) in streamed.iter().enumerate() {
+            assert_eq!(phase.name, format!("p{index}"));
+            assert_eq!(phase.elapsed_ms, index as u64 * 1000);
+            assert!(phase.read_at.is_some());
+        }
         assert_eq!(slowest_gate_phase(&streamed).unwrap().name, "p63");
     }
 }

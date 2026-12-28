@@ -1218,13 +1218,19 @@ the wall-clock gate timeout. A nonzero command exit remains
 termination values.
 
 A gate that chains several stages may report how long each took by printing
-`homeboy-gate-phase name=<id> seconds=<n>` lines on stdout (`<id>` is
-`[A-Za-z0-9_.-]{1,64}`, `<n>` may be fractional). Homeboy reads them from the
-gate's whole stdout stream, not only the retained tail, and records them on the
-gate report as `phases: [{name, elapsed_ms}]` in printed order, capped at 64.
-Malformed lines stay ordinary output; a gate without markers has no `phases`
-field. `agent-task diagnose` lists them under `gate_phases` and names the
-slowest phase in its summary.
+`homeboy-gate-phase name=<id> seconds=<n>` lines on stdout or stderr (`<id>` is
+`[A-Za-z0-9_.-]{1,64}`, `<n>` may be fractional). Homeboy reads both full
+streams, not only their retained tails, and records `phases: [{name,
+elapsed_ms, read_at}]` in read order, capped at 64 total. Malformed lines stay
+ordinary output; a gate without markers has no `phases` field. `agent-task
+diagnose` lists them under `gate_phases` and names the slowest phase in its
+summary. `homeboy runs hotspots --kind agent-task` can list these as
+`<gate phase name>.<id>` spans. Private gates and older reports without
+`read_at` do not produce these spans.
+
+Inside a gate, `homeboy review lint --changed-since` reports `lint.candidate`
+on stderr, keeping stdout available for JSON. When it lints the base, it also
+reports `lint.base`, including the base checkout and dependency setup.
 
 A gate command that completes and fails is run once more in the same workspace,
 because one failure under load may be a lost race. If the second run passes, the
