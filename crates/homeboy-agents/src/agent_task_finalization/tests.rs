@@ -43,6 +43,49 @@ fn preflight_pr_with_backend<B: AgentTaskPrFinalizationBackend>(
     })
 }
 
+pub(crate) use super::backend::remote_base_tests::moved_target_fixture;
+
+pub(crate) fn finalize_moved_target_fixture(
+    store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
+    run_id: &str,
+    path: &std::path::Path,
+    candidate: &crate::agent_task::AgentTaskCandidate,
+    verify: &[String],
+) -> Result<AgentTaskPrFinalizationReport> {
+    let mut options = options();
+    options.run_id = run_id.into();
+    options.path = path.display().to_string();
+    options.head = Some("feature".into());
+    options.manual_finalization = false;
+    options.verified_base_sha = Some(candidate.base_sha.clone());
+    options.candidate = Some(candidate.clone());
+    options.changed_files = vec!["feature.txt".into(), "shared.txt".into()];
+    let mut proof = successful_gate_proof();
+    proof.run_id = run_id.into();
+    proof.promotion.source.run_id = Some(run_id.into());
+    proof.promotion.target.path = Some(options.path.clone());
+    proof.promotion.candidate = Some(candidate.clone());
+    proof
+        .promotion
+        .changed_files
+        .clone_from(&options.changed_files);
+    proof.promotion.provenance["resume_contract"] = json!({"gates": {
+        "verify": verify, "hydrate_dependencies": false,
+    }});
+    let mut backend = MockBackend {
+        real_git: true,
+        lifecycle: Some(successful_lifecycle("openai/gpt-5.6-terra")),
+        gate_proof: Some(proof),
+        ..Default::default()
+    };
+    let result = super::finalize_pr_with_backend(options, &mut backend, store);
+    assert!(
+        !backend.created && !backend.updated,
+        "feedback must prevent PR writes"
+    );
+    result
+}
+
 fn ambient_store() -> Result<crate::agent_task_lifecycle::AgentTaskLifecycleStore> {
     crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
 }

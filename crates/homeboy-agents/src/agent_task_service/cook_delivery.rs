@@ -505,6 +505,7 @@ impl CookDeliveryBlockerCode {
         match self {
             Self::Gate(verdict) => CookStatus::Gate(verdict),
             Self::Environment => CookStatus::BlockedEnvironment,
+            Self::FeedbackUnconsumed => CookStatus::CandidateRecoverable,
             Self::ResolvedExternally => CookStatus::Superseded,
             _ => CookStatus::Blocked,
         }
@@ -1490,7 +1491,7 @@ impl<'a> CookDeliveryContext<'a, '_> {
                 .map(ControlFlow::Break);
             }
             if let Some(code) = code {
-                return self.blocked(code, error);
+                return self.blocked(code, error).map(ControlFlow::Break);
             }
         }
         // A refusal is decided from durable facts the next pass reads
@@ -1501,30 +1502,39 @@ impl<'a> CookDeliveryContext<'a, '_> {
                 "{}; repair the environment ({repair})",
                 super::cook_gate_setup::redact_diagnostic_text(&error.message)
             );
-            return self.blocked(CookDeliveryBlockerCode::Environment, error);
+            return self
+                .blocked(CookDeliveryBlockerCode::Environment, error)
+                .map(ControlFlow::Break);
         }
         match CookDeliveryBlockerCode::of_error(&error) {
-            Some(code) => self.blocked(code, error),
+            Some(code) => self.blocked(code, error).map(ControlFlow::Break),
             None => Err(error),
         }
     }
 
     /// Keep the delivery verdict and hand repairable blockers to the feedback queue.
-    fn blocked<T>(
+    fn blocked(
         &mut self,
         code: CookDeliveryBlockerCode,
         error: Error,
-    ) -> Result<CookDeliveryStep<T>> {
+    ) -> Result<AgentTaskRunResult<AgentTaskCookReport>> {
         // A red-gate refusal keeps its gates' output on the blocker (#20461).
         let output = crate::agent_task_finalization::red_gate_output_of(&error);
-        let next_action = matches!(
-            code,
-            CookDeliveryBlockerCode::ReviewMissing | CookDeliveryBlockerCode::Environment
-        )
-        .then(|| match error.details["next_action"].as_str() {
-            Some(action) => action.to_string(),
-            None => format!("homeboy agent-task recover {}", self.cook_id),
-        });
+        let next_action = match code {
+            CookDeliveryBlockerCode::FeedbackUnconsumed => {
+                Some(super::cook_recovery::unconsumed_feedback_next_action(
+                    self.lifecycle_store,
+                    self.cook_id,
+                ))
+            }
+            CookDeliveryBlockerCode::ReviewMissing | CookDeliveryBlockerCode::Environment => Some(
+                error.details["next_action"]
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("homeboy agent-task recover {}", self.cook_id)),
+            ),
+            _ => None,
+        };
         let blocker =
             CookDeliveryBlocker::from_target_move(&error).unwrap_or_else(|| CookDeliveryBlocker {
                 code,
@@ -1555,12 +1565,12 @@ impl<'a> CookDeliveryContext<'a, '_> {
                 false,
             ) {
                 Ok(receipt) if receipt["state"] == "queued" => {
-                    return Ok(ControlFlow::Break(target_repair_pending(
+                    return Ok(target_repair_pending(
                         self.stores(),
                         self.cook_id,
                         self.run_id,
                         std::mem::take(self.attempts),
-                    )));
+                    ));
                 }
                 Ok(_) => {}
                 Err(error) => homeboy_core::log_status!(
@@ -1570,12 +1580,7 @@ impl<'a> CookDeliveryContext<'a, '_> {
                 ),
             }
         }
-        Ok(ControlFlow::Break(self.report(
-            code.cook_status(),
-            None,
-            Some(&stop_reason),
-            1,
-        )))
+        Ok(self.report(code.cook_status(), None, Some(&stop_reason), 1))
     }
 }
 
@@ -1738,57 +1743,6 @@ pub(super) fn ensure_verified(
     Ok(ControlFlow::Continue(promotion))
 }
 
-/// Publish a green candidate (commit, push, PR) on the base its gates
-/// verified. `--no-finalize` stops before any effect. A base that moved since
-/// is the PR's mergeability question, judged by the forge and its CI (#17675).
-/// A candidate settles as the Cook's result only once every operator finding
-/// reached a provider attempt. Feedback recorded after this attempt was
-/// dispatched is still pending here; publishing would present a candidate
-/// that never saw it as the feedback result (#19591).
-fn refuse_unconsumed_feedback(
-    ctx: &mut CookDeliveryContext<'_, '_>,
-) -> Result<Option<AgentTaskRunResult<AgentTaskCookReport>>> {
-    let pending =
-        crate::agent_task_feedback::unconsumed(ctx.lifecycle_store, ctx.cook_id, Some(ctx.run_id));
-    if pending.is_empty() {
-        return Ok(None);
-    }
-    let keys = pending
-        .iter()
-        .map(|feedback| format!("`{}`", feedback.idempotency_key))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let message = format!(
-        "feedback {keys} not consumed by any attempt; the green candidate was kept and not published as the feedback result"
-    );
-    (ctx.lifecycle_store).record_cook_delivery_blocker(
-        ctx.run_id,
-        CookDeliveryBlocker {
-            code: CookDeliveryBlockerCode::FeedbackUnconsumed,
-            message: message.clone(),
-            paths: Vec::new(),
-            next_action: Some(super::cook_recovery::unconsumed_feedback_next_action(
-                ctx.lifecycle_store,
-                ctx.cook_id,
-            )),
-            cause: None,
-            evidence: RECORDED_BLOCKER_EVIDENCE.to_string(),
-            target_move: None,
-            output: None,
-        },
-    )?;
-    let stop_reason = format!(
-        "{}: {message}",
-        CookDeliveryBlockerCode::FeedbackUnconsumed.as_str()
-    );
-    Ok(Some(ctx.report(
-        CookStatus::CandidateRecoverable,
-        None,
-        Some(&stop_reason),
-        1,
-    )))
-}
-
 /// Deliver the already-gated commit without entering PR finalization.
 pub(super) fn deliver_local_candidate(
     store: &AgentTaskLifecycleStore,
@@ -1837,17 +1791,28 @@ pub(super) fn ensure_published(
 ) -> Result<AgentTaskRunResult<AgentTaskCookReport>> {
     let (lifecycle_store, options) = (ctx.lifecycle_store, ctx.options);
     let run_id = ctx.run_id;
-    if let Some(report) = refuse_unconsumed_feedback(ctx)? {
-        return Ok(report);
-    }
     if options.finalization.no_finalize {
+        use crate::agent_task_feedback::refuse_unconsumed_feedback;
         let latest = superseding_green_promotion(lifecycle_store, run_id, &promotion)?;
-        let reason = deliver_local_candidate(
-            lifecycle_store,
-            ctx.cook_id,
-            run_id,
-            latest.as_ref().unwrap_or(&promotion),
-        )?;
+        let reason =
+            refuse_unconsumed_feedback(lifecycle_store, ctx.cook_id, run_id).and_then(|()| {
+                deliver_local_candidate(
+                    lifecycle_store,
+                    ctx.cook_id,
+                    run_id,
+                    latest.as_ref().unwrap_or(&promotion),
+                )
+            });
+        let reason = match reason {
+            Ok(reason) => reason,
+            Err(error)
+                if CookDeliveryBlockerCode::of_error(&error)
+                    == Some(CookDeliveryBlockerCode::FeedbackUnconsumed) =>
+            {
+                return ctx.blocked(CookDeliveryBlockerCode::FeedbackUnconsumed, error);
+            }
+            Err(error) => return Err(error),
+        };
         return Ok(ctx.report(CookStatus::GreenNoFinalize, None, Some(reason), 0));
     }
     ctx.progress("finalization", None)?;
@@ -2042,87 +2007,146 @@ mod step_tests {
     /// provider, so its green candidate must not publish as the result (#19591).
     #[test]
     fn ensure_published_refuses_while_operator_feedback_is_pending() {
-        homeboy_core::test_support::with_isolated_home(|_| {
-            let store = CookRecipeStore::from_current_data_root().expect("recipe store");
-            let lifecycle_store =
-                AgentTaskLifecycleStore::from_environment().expect("lifecycle store");
-            let mut options = compile_options("delivery-pending-feedback");
-            options.finalization.no_finalize = false;
-            let cook_id = options.identity.cook_id.clone();
-            let run_id = options.identity.initial_run_id.clone();
-            let mut record = crate::agent_task_lifecycle::AgentTaskRunRecord::new_queued(
-                run_id.clone(),
-                "plan".to_string(),
+        use crate::agent_task_finalization::tests::{
+            finalize_moved_target_fixture, moved_target_fixture,
+        };
+
+        for during_reverification in [false, true] {
+            homeboy_core::test_support::with_isolated_home(|home| {
+                let store = CookRecipeStore::from_current_data_root().expect("recipe store");
+                let lifecycle_store =
+                    AgentTaskLifecycleStore::from_environment().expect("lifecycle store");
+                let mut options = compile_options("delivery-pending-feedback");
+                let (repo, origin, candidate) = moved_target_fixture();
+                let mut promotion = promotion(&options.identity.initial_run_id);
+                promotion.candidate = Some(candidate.clone());
+                options.finalization.no_finalize = false;
+                let cook_id = options.identity.cook_id.clone();
+                let run_id = options.identity.initial_run_id.clone();
+                let mut record = crate::agent_task_lifecycle::AgentTaskRunRecord::new_queued(
+                    run_id.clone(),
+                    "plan".to_string(),
+                    lifecycle_store
+                        .controller_plan_path(&run_id)
+                        .display()
+                        .to_string(),
+                    "2026-11-30T00:00:00Z".to_string(),
+                );
+                *record.metadata_for_test() = serde_json::json!({});
+                record.set_cook_id_for_test(&cook_id);
+                crate::agent_task_service::set_cook_delivery_artifact_for_test(
+                    record.cook_delivery_for_test(),
+                    "/promotion",
+                    serde_json::to_value(&promotion).expect("promotion"),
+                );
                 lifecycle_store
-                    .controller_plan_path(&run_id)
-                    .display()
-                    .to_string(),
-                "2026-11-30T00:00:00Z".to_string(),
-            );
-            *record.metadata_for_test() = serde_json::json!({});
-            record.set_cook_id_for_test(&cook_id);
-            crate::agent_task_service::set_cook_delivery_artifact_for_test(
-                record.cook_delivery_for_test(),
-                "/promotion",
-                serde_json::to_value(promotion(&run_id)).expect("promotion"),
-            );
-            lifecycle_store
-                .write_record(&record)
-                .expect("attempt record");
-            crate::agent_task_feedback::CookFeedbackStore::new(lifecycle_store.data_root())
-                .submit(
-                    &cook_id,
-                    "candidate-a",
-                    "reviewer",
-                    "cli",
-                    "Merge origin/main into this branch",
-                    "feedback-merge-main",
-                )
-                .expect("feedback");
-            let mut side_effects = CookSideEffects::for_test(
-                |_, _, _| unreachable!("publication does not promote"),
-                |_, _, _, _| unreachable!("pending feedback must not finalize"),
-            );
-            let mut attempts = Vec::new();
+                    .write_record(&record)
+                    .expect("attempt record");
+                let submit_feedback = || {
+                    crate::agent_task_feedback::CookFeedbackStore::new(lifecycle_store.data_root())
+                        .submit(
+                            &cook_id,
+                            &candidate.candidate_sha,
+                            "reviewer",
+                            "cli",
+                            "Merge origin/main into this branch",
+                            "feedback-merge-main",
+                        )
+                        .expect("feedback");
+                };
+                let first = home.path().join("first-gate-started");
+                let second = home.path().join("second-gate-started");
+                let release = home.path().join("feedback-submitted");
+                let quote = |path: &std::path::Path| {
+                    homeboy_core::error::posix_quote_arg(&path.to_string_lossy())
+                };
+                let gates = [
+                format!("sh -c {}", homeboy_core::error::posix_quote_arg(&format!(
+                    "touch {}; i=0; until test -f {}; do i=$((i+1)); test $i -lt 300 || exit 1; sleep 0.1; done",
+                    quote(&first), quote(&release),
+                ))),
+                format!("touch {}", quote(&second)),
+            ];
+                let mut side_effects = CookSideEffects::for_test(
+                    |_, _, _| unreachable!("publication does not promote"),
+                    |store, _, run_id, _| {
+                        finalize_moved_target_fixture(
+                            store,
+                            run_id,
+                            repo.path(),
+                            &candidate,
+                            &gates,
+                        )
+                        .map(|report| serde_json::to_value(report).unwrap())
+                    },
+                );
+                let mut attempts = Vec::new();
 
-            let report = ensure_published(
-                &mut CookDeliveryContext {
-                    store: &store,
-                    lifecycle_store: &lifecycle_store,
-                    options: &options,
-                    side_effects: &mut side_effects,
-                    observer: None,
-                    cook_id: &cook_id,
-                    run_id: &run_id,
-                    attempt: 1,
-                    attempts: &mut attempts,
-                },
-                promotion(&run_id),
-            )
-            .expect("refused publication");
+                let report = std::thread::scope(|scope| {
+                    if during_reverification {
+                        scope.spawn(|| {
+                            let deadline =
+                                std::time::Instant::now() + std::time::Duration::from_secs(30);
+                            while !first.exists() {
+                                assert!(
+                                    std::time::Instant::now() < deadline,
+                                    "reverification did not start"
+                                );
+                                std::thread::sleep(std::time::Duration::from_millis(20));
+                            }
+                            submit_feedback();
+                            std::fs::write(&release, "").unwrap();
+                        });
+                    } else {
+                        submit_feedback();
+                    }
+                    ensure_published(
+                        &mut CookDeliveryContext {
+                            store: &store,
+                            lifecycle_store: &lifecycle_store,
+                            options: &options,
+                            side_effects: &mut side_effects,
+                            observer: None,
+                            cook_id: &cook_id,
+                            run_id: &run_id,
+                            attempt: 1,
+                            attempts: &mut attempts,
+                        },
+                        promotion,
+                    )
+                    .expect("refused publication")
+                });
 
-            assert_eq!(report.value.status, CookStatus::CandidateRecoverable);
-            assert_eq!(report.exit_code, 1);
-            assert!(report.value.finalization.is_none());
-            let delivery = lifecycle_store
-                .read_record(&run_id)
-                .expect("record")
-                .cook_delivery()
-                .delivery()
-                .expect("delivery");
-            let blocker = delivery.blocker.expect("blocker");
-            assert_eq!(blocker.code, CookDeliveryBlockerCode::FeedbackUnconsumed);
-            assert!(
-                blocker
-                    .message
-                    .contains("feedback `feedback-merge-main` not consumed by any attempt"),
-                "{}",
-                blocker.message
-            );
-            assert!(blocker
-                .next_action
-                .as_deref()
-                .is_some_and(|action| action.starts_with("homeboy agent-task")));
-        });
+                assert_eq!(first.exists(), during_reverification);
+                assert!(!second.exists(), "feedback must stop later gates");
+                assert!(!homeboy_test_support::git::GitFixture::new(origin.path())
+                    .execute(&["show-ref", "--verify", "refs/heads/feature"])
+                    .status
+                    .success());
+
+                assert_eq!(report.value.status, CookStatus::CandidateRecoverable);
+                assert_eq!(report.exit_code, 1);
+                assert!(report.value.finalization.is_none());
+                let delivery = lifecycle_store
+                    .read_record(&run_id)
+                    .expect("record")
+                    .cook_delivery()
+                    .delivery()
+                    .expect("delivery");
+                let blocker = delivery.blocker.expect("blocker");
+                assert_eq!(blocker.code, CookDeliveryBlockerCode::FeedbackUnconsumed);
+                assert!(
+                    blocker
+                        .message
+                        .contains("feedback `feedback-merge-main` not consumed by any attempt"),
+                    "{}",
+                    blocker.message
+                );
+                assert!(blocker
+                    .next_action
+                    .as_deref()
+                    .is_some_and(|action| action.starts_with("homeboy agent-task")));
+            });
+        }
     }
 }

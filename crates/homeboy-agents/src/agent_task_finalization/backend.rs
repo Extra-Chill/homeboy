@@ -1292,7 +1292,7 @@ mod pr_head_repository_tests {
 }
 
 #[cfg(test)]
-mod remote_base_tests {
+pub(super) mod remote_base_tests {
     use super::*;
     use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -1592,12 +1592,11 @@ mod remote_base_tests {
             .success());
     }
 
-    #[test]
-    fn cook_reverifies_a_moved_target_before_pushing() {
-        use super::super::tests::{
-            options, successful_gate_proof, successful_lifecycle, MockBackend,
-        };
-
+    pub(crate) fn moved_target_fixture() -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        crate::agent_task::AgentTaskCandidate,
+    ) {
         let (repo, origin) = publication_repo();
         let root = repo.path();
         let read = |args: &[&str]| homeboy_test_support::git::output(root, args);
@@ -1624,7 +1623,6 @@ mod remote_base_tests {
             candidate_sha: read(&["rev-parse", "HEAD"]),
             tree_sha: read(&["rev-parse", "HEAD^{tree}"]),
         };
-        let gate = "test -f old.txt && test -f feature.txt";
         assert!(root.join("old.txt").is_file() && root.join("feature.txt").is_file());
         git(root, &["checkout", "main"]);
         git(root, &["rm", "old.txt"]);
@@ -1640,11 +1638,23 @@ mod remote_base_tests {
         );
         git(root, &["push", "origin", "main"]);
         git(root, &["checkout", "feature"]);
+        (repo, origin, candidate)
+    }
 
+    #[test]
+    fn cook_reverifies_a_moved_target_before_pushing() {
+        use super::super::tests::{
+            options, successful_gate_proof, successful_lifecycle, MockBackend,
+        };
+        let (repo, origin, candidate) = moved_target_fixture();
+        let root = repo.path();
+        let read = |args: &[&str]| homeboy_test_support::git::output(root, args);
+        let gate = "test -f old.txt && test -f feature.txt";
         let mut options = options();
         options.path = root.display().to_string();
         options.head = Some("feature".into());
         options.manual_finalization = false;
+        let base = candidate.base_sha.clone();
         options.verified_base_sha = Some(base.clone());
         options.candidate = Some(candidate.clone());
         options.changed_files = vec!["feature.txt".into(), "shared.txt".into()];
