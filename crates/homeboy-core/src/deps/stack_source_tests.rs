@@ -2,19 +2,39 @@ use super::dependency_graph::stack_outdated_for_component;
 use super::stack_refresh::{stack_refresh_for_component, DependencyStackEdgeRefreshState};
 use super::stack_source::TEST_BASE;
 use crate::component::Component;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Write};
+use std::time::{Duration, Instant};
 
-fn fixture(responses: Vec<(&'static str, &'static str)>) -> std::thread::JoinHandle<()> {
+fn fixture(responses: Vec<(&str, &str)>) -> std::thread::JoinHandle<Vec<String>> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
     TEST_BASE.with(|base| {
         *base.borrow_mut() = Some(format!("http://{}", listener.local_addr().unwrap()))
     });
+    let responses: Vec<_> = responses
+        .into_iter()
+        .map(|(status, body)| (status.to_owned(), body.to_owned()))
+        .collect();
     std::thread::spawn(move || {
+        let mut requests = Vec::new();
         for (status, body) in responses {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0; 4096];
-            let read = stream.read(&mut request).unwrap();
-            assert!(read > 0, "expected an HTTP request");
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "expected another HTTP request");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("HTTP fixture could not accept connection: {error}"),
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+            let mut request = String::new();
+            BufReader::new(&mut stream).read_line(&mut request).unwrap();
+            requests.push(request.split_whitespace().nth(1).unwrap().to_owned());
             write!(
                 stream,
                 "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -22,6 +42,7 @@ fn fixture(responses: Vec<(&'static str, &'static str)>) -> std::thread::JoinHan
             )
             .unwrap();
         }
+        requests
     })
 }
 
@@ -290,34 +311,177 @@ fn version_file_invalid_registry_response_is_unresolvable() {
 
 #[test]
 fn version_file_github_clean_and_incomplete_comparisons() {
-    for (comparison, verdict) in [
+    let crowded_page = serde_json::json!(vec![
+        serde_json::json!({"tag_name":"other-v99.0.0","draft":false,"prerelease":false});
+        100
+    ])
+    .to_string();
+    for (prefix, comparison, verdict) in [
         (
+            Some("data-machine"),
             r#"{"total_commits":1,"commits":[{"commit":{"message":"fix: compatible"}}]}"#,
             Some(false),
         ),
         (
+            None,
             r#"{"total_commits":2,"commits":[{"commit":{"message":"fix: compatible"}}]}"#,
             None,
         ),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("pin"), "1.0.0\n").unwrap();
-        let component = consumer(
+        let pin = dir.path().join("pin");
+        let mut source = serde_json::json!({"github_release":"org/tool"});
+        let (locked, newest_tag, mut releases) = if let Some(prefix) = prefix {
+            source["prefix"] = serde_json::json!(prefix);
+            let releases = r#"[
+                {"tag_name":"data-machine-v0.280.0","draft":false,"prerelease":false},
+                {"tag_name":"data-machine-v0.283.0","draft":false,"prerelease":false},
+                {"tag_name":"data-machine-v0.282.0","draft":false,"prerelease":false},
+                {"tag_name":"v9.0.0","draft":false,"prerelease":false},
+                {"tag_name":"data-machine-business-v9.0.0","draft":false,"prerelease":false},
+                {"tag_name":"data-machine-9.0.0","draft":false,"prerelease":false},
+                {"tag_name":"data-machine-v8.0.0","draft":true,"prerelease":false},
+                {"tag_name":"data-machine-v7.0.0","draft":false,"prerelease":true},
+                {"tag_name":"data-machine-v6.0.0-beta.1","draft":false,"prerelease":false}
+            ]"#;
+            (
+                "0.274.1",
+                "data-machine-v0.283.0",
+                vec![("200 OK", crowded_page.as_str()), ("200 OK", releases)],
+            )
+        } else {
+            (
+                "1.0.0",
+                "1.0.1",
+                vec![(
+                    "200 OK",
+                    r#"[{"tag_name":"1.0.1","draft":false,"prerelease":false}]"#,
+                )],
+            )
+        };
+        std::fs::write(&pin, locked).unwrap();
+        let mut component = consumer(dir.path(), source, false);
+        if prefix.is_some() {
+            component.dependency_stack[0].policy = Some(
+                serde_json::from_value(serde_json::json!({"breaking":"commit-markers"})).unwrap(),
+            );
+        }
+        releases.push(("200 OK", comparison));
+        let server = fixture(releases);
+        let result = stack_refresh_for_component(&component, dir.path(), true, true).unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(result.updated_count, 1, "{result:?}");
+        assert_eq!(result.edges[0].newest_tag.as_deref(), Some(newest_tag));
+        assert_eq!(result.edges[0].breaking, verdict);
+        let releases_url = "/repos/org/tool/releases?per_page=100";
+        let mut expected = vec![releases_url.to_owned()];
+        if prefix.is_some() {
+            expected.push(format!("{releases_url}&page=2"));
+        }
+        let from_tag =
+            prefix.map_or_else(|| locked.to_owned(), |prefix| format!("{prefix}-v{locked}"));
+        expected.push(format!("/repos/org/tool/compare/{from_tag}...{newest_tag}"));
+        assert_eq!(requests, expected);
+        assert_eq!(std::fs::read_to_string(&pin).unwrap(), locked);
+    }
+}
+
+#[test]
+fn version_file_git_commit_markers() {
+    for (locked, newest, message, notes, reason) in [
+        ("0.274.1", "0.283.0", "feat: compatible", None, None),
+        (
+            "0.274.1",
+            "0.283.0",
+            "feat!: drop API",
+            None,
+            Some("feat!: drop API"),
+        ),
+        (
+            "0.274.1",
+            "0.283.0",
+            "fix: adjust API\n\nBREAKING-CHANGE: drop API",
+            None,
+            Some("BREAKING-CHANGE: drop API"),
+        ),
+        (
+            "0.274.1",
+            "0.283.0",
+            "fix: compatible",
+            Some("BREAKING CHANGE: drop API"),
+            Some("release notes for data-machine-v0.283.0"),
+        ),
+        (
+            "1.9.0",
+            "2.0.0",
+            "fix: compatible",
+            None,
+            Some("major version changes"),
+        ),
+    ] {
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            crate::git::run_git(repo.path(), args, "prepare release range fixture").unwrap()
+        };
+        let commit = |message| {
+            git(&[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.com",
+                "commit",
+                "--allow-empty",
+                "-m",
+                message,
+            ]);
+        };
+        git(&["init", "-q"]);
+        commit("initial commit");
+        git(&["tag", &format!("data-machine-v{locked}")]);
+        commit(message);
+        let newest_tag = format!("data-machine-v{newest}");
+        if let Some(notes) = notes {
+            git(&[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.com",
+                "tag",
+                "-a",
+                &newest_tag,
+                "-m",
+                notes,
+            ]);
+        } else {
+            git(&["tag", &newest_tag]);
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let pin = dir.path().join("pin");
+        std::fs::write(&pin, locked).unwrap();
+        let mut component = consumer(
             dir.path(),
-            serde_json::json!({"github_release":"org/tool"}),
+            serde_json::json!({"repo":repo.path(), "prefix":"data-machine"}),
             false,
         );
-        let server = fixture(vec![
-            (
-                "200 OK",
-                r#"[{"tag_name":"1.0.1","draft":false,"prerelease":false}]"#,
+        component.dependency_stack[0].policy =
+            Some(serde_json::from_value(serde_json::json!({"breaking":"commit-markers"})).unwrap());
+        let result = stack_refresh_for_component(&component, dir.path(), true, true).unwrap();
+        assert_eq!(result.updated_count, 1, "{result:?}");
+        let edge = &result.edges[0];
+        assert_eq!(edge.newest_tag.as_deref(), Some(newest_tag.as_str()));
+        assert_eq!(edge.breaking, Some(reason.is_some()), "{edge:?}");
+        assert_eq!(result.breaking, reason.is_some());
+        match reason {
+            Some(reason) => assert!(
+                edge.breaking_reasons
+                    .iter()
+                    .any(|actual| actual.contains(reason)),
+                "{edge:?}"
             ),
-            ("200 OK", comparison),
-        ]);
-        let result = stack_refresh_for_component(&component, dir.path(), false, true).unwrap();
-        server.join().unwrap();
-        assert_eq!(result.updated_count, 1);
-        assert_eq!(result.edges[0].breaking, verdict);
+            None => assert!(edge.breaking_reasons.is_empty(), "{edge:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&pin).unwrap(), locked);
     }
 }
 

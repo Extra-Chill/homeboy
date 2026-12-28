@@ -141,11 +141,14 @@ post-update commands, installs, and package-manager steps for these edges.
 Paths must stay inside the downstream checkout. Dry runs do not write.
 
 Declare exactly one source: existing `{ "repo": "...", "prefix": "..." }`
-Git tag sources remain unchanged; `github_release` selects the newest stable
-semver (`v` optional) from non-draft, non-prerelease GitHub releases; `npm`
-reads the package registry's `dist-tags.latest`. Resolution uses the existing
-30-second timeout. HTTP failures or invalid responses are `unresolvable`, not
-`current`.
+Git tag sources remain unchanged. `github_release` selects the newest stable
+semver from non-draft, non-prerelease GitHub releases. Without `prefix`, the
+release tag is `<semver>` or `v<semver>`. To track a component in a monorepo,
+use `{ "github_release": "Extra-Chill/data-machine", "prefix": "data-machine" }`:
+only tags of the form `data-machine-v<semver>` are eligible, and Homeboy scans
+past the first page within GitHub's 1,000-release listing window. `npm` reads the
+package registry's `dist-tags.latest`. Resolution uses the existing 30-second
+timeout. HTTP failures or invalid responses are `unresolvable`, not `current`.
 
 `policy.max: "same-major"` reports a newer major as `held`, with a reason,
 rather than silently upgrading or hiding it behind an older allowed release.
@@ -156,15 +159,12 @@ tags; incomplete or unavailable comparisons yield `null` (treated as breaking).
 For npm, major and 0.x minor changes are breaking; otherwise the verdict is
 `null` because a registry version alone does not establish a commit range.
 
-For `github_release` edges, opt in to commit-marker detection with
-`"policy": { "breaking": "commit-markers" }` (independent of optional `max`).
-A 0.x minor boundary alone then does not make the range breaking: a complete
-commit scan with no markers is non-breaking, while any conventional `!`
-subject or `BREAKING CHANGE` / `BREAKING-CHANGE` footer makes it breaking.
-Major version changes remain breaking; incomplete, invalid, or unavailable
-comparisons remain `null`. Omit `breaking` or set it to `"semver"` to keep the
-default boundary rules. Unknown values are config errors. npm ignores
-`policy.breaking` because it has no commit range; its behavior is unchanged.
+For `repo` and `github_release` edges, set
+`"policy": { "breaking": "commit-markers" }` to opt out of treating a 0.x minor
+bump alone as breaking. Omit `breaking` or set it to `"semver"` to keep the
+default boundary rules. `max` and `breaking` are independent; unknown breaking
+policies are config errors. npm ignores `policy.breaking` because it has no
+commit range.
 
 ### Rolling edges forward (`stack refresh`)
 
@@ -182,11 +182,12 @@ Each edge reports `from`, `to`, a `state` (`updated`, `current`,
 `null`) with `breaking_reasons`. A range is breaking when:
 
 - the major version changes;
-- the major is 0 and the minor changes (except for `github_release` edges
-  with `policy.breaking: "commit-markers"`);
+- the major is 0 and the minor changes (unless a `repo` or `github_release`
+  edge uses `policy.breaking: "commit-markers"`);
 - a commit in the release range carries a conventional breaking marker
   (`type!:` / `type(scope)!:` subject, or a `BREAKING CHANGE` /
-  `BREAKING-CHANGE` footer), or the target release tag's notes do.
+  `BREAKING-CHANGE` footer), or, for a `repo` source, the target annotated
+  tag's notes carry such a marker.
 
 When the range cannot be inspected (for example the locked version was never
 released under the source's tag namespace), the verdict is `null` with a

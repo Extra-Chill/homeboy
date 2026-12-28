@@ -13,7 +13,9 @@ use super::dependency_graph::{
     DependencyStackEdgeOutdatedState, DependencyStackEdgeOutdatedStatus, DependencyStackPlanStep,
     STACK_OUTDATED_RESOLVE_TIMEOUT,
 };
-use crate::component::{self, Component, DependencyStackBreakingPolicy, DependencyStackEdge};
+use crate::component::{
+    self, Component, DependencyStackBreakingPolicy, DependencyStackEdge, DependencyStackEdgeSource,
+};
 use crate::{Error, Result};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -344,38 +346,19 @@ fn refresh_edge(
             .newest_version
             .as_deref()
             .and_then(parse_dependency_version),
-        status.source_repo.as_deref(),
+        edge.and_then(|edge| edge.source.as_ref()),
         status.newest_tag.as_deref(),
     ) {
-        (Some(locked), Some(newest), Some(repo), Some(newest_tag)) => {
-            if let Some(github) = edge
-                .and_then(|edge| edge.source.as_ref())
-                .and_then(|source| source.github_release.as_deref())
-            {
-                let breaking_policy = edge
-                    .and_then(|edge| edge.policy.as_ref())
+        (Some(locked), Some(newest), Some(source), Some(newest_tag)) => {
+            release_range_breaking_verdict(
+                source,
+                &locked,
+                &newest,
+                newest_tag,
+                edge.and_then(|edge| edge.policy.as_ref())
                     .and_then(|policy| policy.breaking)
-                    .unwrap_or_default();
-                github_range_breaking_verdict(github, &locked, &newest, newest_tag, breaking_policy)
-            } else if edge
-                .and_then(|edge| edge.source.as_ref())
-                .and_then(|source| source.npm.as_ref())
-                .is_some()
-            {
-                if newest.major != locked.major
-                    || (newest.major == 0 && newest.minor != locked.minor)
-                {
-                    DependencyStackBreakingVerdict::breaking(vec![format!(
-                        "version boundary changes: {locked} -> {newest}"
-                    )])
-                } else {
-                    DependencyStackBreakingVerdict::unknown(
-                        "npm source does not declare an inspectable commit range".into(),
-                    )
-                }
-            } else {
-                release_range_breaking_verdict(repo, &locked, &newest, newest_tag)
-            }
+                    .unwrap_or_default(),
+            )
         }
         _ => DependencyStackBreakingVerdict::unknown(
             "behind edge is missing a comparable version range".to_string(),
@@ -493,106 +476,96 @@ fn run_refresh_step(
     Ok(())
 }
 
-/// Breaking verdict for the release range `locked -> newest` from `repo`.
-///
-/// A range is breaking when the major version changes, when the major is 0
-/// and the minor changes (0.x minors carry behavior changes), or when a
-/// commit in the release range carries a conventional breaking marker
-/// (`type!:` / `type(scope)!:` subject, or a `BREAKING CHANGE` /
-/// `BREAKING-CHANGE` footer), or the target release tag's notes do. If the
-/// range can't be inspected, the verdict is `null` with a reason, and callers
-/// must treat `null` as breaking.
-pub fn release_range_breaking_verdict(
-    repo: &str,
+/// Apply one breaking rule to a resolved range, independently of how its
+/// commit messages are retrieved. An uninspectable range is unknown (`null`).
+fn release_range_breaking_verdict(
+    source: &DependencyStackEdgeSource,
     locked: &semver::Version,
     newest: &semver::Version,
     newest_tag: &str,
+    policy: DependencyStackBreakingPolicy,
 ) -> DependencyStackBreakingVerdict {
-    if newest.major != locked.major {
-        return DependencyStackBreakingVerdict::breaking(vec![format!(
-            "major version changes: {locked} -> {newest}"
-        )]);
-    }
-    if newest.major == 0 && newest.minor != locked.minor {
-        return DependencyStackBreakingVerdict::breaking(vec![format!(
-            "0.x minor changes: {locked} -> {newest} (0.x minors carry behavior changes)"
-        )]);
-    }
-
-    // Derive the locked release's tag from the newest tag's shape, so the
-    // range inspection follows the same tag namespace the source resolves.
-    let Some(tag_base) = newest_tag.strip_suffix(&newest.to_string()) else {
-        return DependencyStackBreakingVerdict::unknown(format!(
-            "cannot derive the locked release tag: tag '{newest_tag}' does not end with version '{newest}'"
-        ));
-    };
-    let from_tag = format!("{tag_base}{locked}");
-
-    match inspect_release_range(repo, &from_tag, newest_tag) {
-        Ok(reasons) if reasons.is_empty() => DependencyStackBreakingVerdict::not_breaking(),
-        Ok(reasons) => DependencyStackBreakingVerdict::breaking(reasons),
-        Err(reason) => DependencyStackBreakingVerdict::unknown(reason),
-    }
-}
-
-fn github_range_breaking_verdict(
-    repo: &str,
-    locked: &semver::Version,
-    newest: &semver::Version,
-    newest_tag: &str,
-    breaking_policy: DependencyStackBreakingPolicy,
-) -> DependencyStackBreakingVerdict {
-    let base = newest_tag.strip_suffix(&newest.to_string()).unwrap_or("");
-    let url = format!("https://api.github.com/repos/{repo}/compare/{base}{locked}...{newest_tag}");
-    let value = match super::stack_source::http_json(&url) {
-        Ok(value) => value,
-        Err(error) => return DependencyStackBreakingVerdict::unknown(error.message),
-    };
-    github_comparison_breaking_verdict(&value, locked, newest, breaking_policy)
-}
-
-fn github_comparison_breaking_verdict(
-    value: &serde_json::Value,
-    locked: &semver::Version,
-    newest: &semver::Version,
-    breaking_policy: DependencyStackBreakingPolicy,
-) -> DependencyStackBreakingVerdict {
-    let Some(commits) = value["commits"].as_array() else {
-        return DependencyStackBreakingVerdict::unknown(
-            "invalid GitHub comparison response".into(),
-        );
-    };
-    // GitHub truncates comparison commit lists; never call a partial scan clean.
-    if value["total_commits"].as_u64() != Some(commits.len() as u64) {
-        return DependencyStackBreakingVerdict::unknown(
-            "incomplete GitHub comparison commit range".into(),
-        );
-    }
     let mut reasons = Vec::new();
-    if newest.major != locked.major
-        || (breaking_policy == DependencyStackBreakingPolicy::Semver
-            && newest.major == 0
-            && newest.minor != locked.minor)
+    let git_boundary = if newest.major != locked.major {
+        Some(format!("major version changes: {locked} -> {newest}"))
+    } else if (policy == DependencyStackBreakingPolicy::Semver || source.npm.is_some())
+        && newest.major == 0
+        && newest.minor != locked.minor
     {
-        reasons.push(format!("version boundary changes: {locked} -> {newest}"));
-    }
-    for commit in commits {
-        let Some(message) = commit["commit"]["message"].as_str() else {
-            return DependencyStackBreakingVerdict::unknown(
-                "comparison commit has no message".into(),
-            );
-        };
-        if subject_has_breaking_marker(message.lines().next().unwrap_or_default())
-            || breaking_footer_line(message).is_some()
-        {
-            reasons.push(format!("commit declares breaking change: {message}"));
+        Some(format!(
+            "0.x minor changes: {locked} -> {newest} (0.x minors carry behavior changes)"
+        ))
+    } else {
+        None
+    };
+    if let Some(reason) = git_boundary {
+        reasons.push(if source.repo.is_empty() {
+            format!("version boundary changes: {locked} -> {newest}")
+        } else {
+            reason
+        });
+        // Git and npm can report a version boundary without inspecting a range.
+        // GitHub comparisons still require a complete scan, as before.
+        if source.github_release.is_none() {
+            return DependencyStackBreakingVerdict::breaking(reasons);
         }
+    }
+
+    match inspect_source_range(source, locked, newest, newest_tag) {
+        Ok(markers) => reasons.extend(markers),
+        Err(reason) => return DependencyStackBreakingVerdict::unknown(reason),
     }
     if reasons.is_empty() {
         DependencyStackBreakingVerdict::not_breaking()
     } else {
         DependencyStackBreakingVerdict::breaking(reasons)
     }
+}
+
+fn inspect_source_range(
+    source: &DependencyStackEdgeSource,
+    locked: &semver::Version,
+    newest: &semver::Version,
+    newest_tag: &str,
+) -> std::result::Result<Vec<String>, String> {
+    if source.npm.is_some() {
+        return Err("npm source does not declare an inspectable commit range".into());
+    }
+    // Keep the locked tag in the same namespace (and v-prefix convention)
+    // as the tag selected by the resolver.
+    let tag_base = newest_tag.strip_suffix(&newest.to_string()).ok_or_else(|| {
+        format!("cannot derive the locked release tag: tag '{newest_tag}' does not end with version '{newest}'")
+    })?;
+    let from_tag = format!("{tag_base}{locked}");
+    if let Some(repo) = &source.github_release {
+        let url = format!("https://api.github.com/repos/{repo}/compare/{from_tag}...{newest_tag}");
+        let value = super::stack_source::http_json(&url).map_err(|error| error.message)?;
+        github_comparison_markers(&value)
+    } else {
+        inspect_release_range(&source.repo, &from_tag, newest_tag)
+    }
+}
+
+fn github_comparison_markers(
+    value: &serde_json::Value,
+) -> std::result::Result<Vec<String>, String> {
+    let commits = value["commits"]
+        .as_array()
+        .ok_or("invalid GitHub comparison response")?;
+    // GitHub truncates comparison commit lists; never call a partial scan clean.
+    if value["total_commits"].as_u64() != Some(commits.len() as u64) {
+        return Err("incomplete GitHub comparison commit range".into());
+    }
+    let mut reasons = Vec::new();
+    for commit in commits {
+        let message = commit["commit"]["message"]
+            .as_str()
+            .ok_or("comparison commit has no message")?;
+        if commit_breaking_marker(message).is_some() {
+            reasons.push(format!("commit declares breaking change: {message}"));
+        }
+    }
+    Ok(reasons)
 }
 
 /// Fetch both release tags into a scratch repository and scan the commit
@@ -654,20 +627,9 @@ fn inspect_release_range(
 
     let mut reasons = Vec::new();
     for message in log.split('\u{1e}') {
-        let message = message.trim();
-        if message.is_empty() {
-            continue;
-        }
-        let subject = message.lines().next().unwrap_or_default();
-        if subject_has_breaking_marker(subject) {
+        if let Some(marker) = commit_breaking_marker(message.trim()) {
             reasons.push(format!(
-                "commit in {from_tag}..{to_tag} declares a breaking change: {subject}"
-            ));
-            continue;
-        }
-        if let Some(footer) = breaking_footer_line(message) {
-            reasons.push(format!(
-                "commit in {from_tag}..{to_tag} carries a breaking footer: {footer}"
+                "commit in {from_tag}..{to_tag} declares a breaking change: {marker}"
             ));
         }
     }
@@ -727,7 +689,11 @@ fn is_breaking_footer(line: &str) -> bool {
     matches!(rest.map(str::trim_start), Some(rest) if rest.starts_with(':') || rest.starts_with('#'))
 }
 
-fn breaking_footer_line(message: &str) -> Option<&str> {
+fn commit_breaking_marker(message: &str) -> Option<&str> {
+    let subject = message.lines().next()?;
+    if subject_has_breaking_marker(subject) {
+        return Some(subject);
+    }
     message
         .lines()
         .map(str::trim)
@@ -739,62 +705,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn github_comparison_breaking_policies() {
-        use DependencyStackBreakingPolicy::{CommitMarkers, Semver};
-        let cases = [
-            (
-                "0.17.0",
-                "0.18.0",
-                CommitMarkers,
-                "feat: add API",
-                Some(false),
-            ),
-            (
-                "0.17.0",
-                "0.18.0",
-                CommitMarkers,
-                "feat!: drop API",
-                Some(true),
-            ),
-            ("0.17.0", "0.18.0", Semver, "feat: add API", Some(true)),
-            ("1.2.3", "2.0.0", CommitMarkers, "feat: add API", Some(true)),
-            (
-                "0.17.0",
-                "0.18.0",
-                CommitMarkers,
-                "feat: add API\n\nBREAKING CHANGE: drop API",
-                Some(true),
-            ),
-            (
-                "0.17.0",
-                "0.18.0",
-                CommitMarkers,
-                "fix: change API\n\nBREAKING-CHANGE: drop API",
-                Some(true),
-            ),
-        ];
-        for (from, to, policy, message, expected) in cases {
-            let response = serde_json::json!({
-                "total_commits": 1,
-                "commits": [{"commit": {"message": message}}]
-            });
-            let verdict = github_comparison_breaking_verdict(
-                &response,
-                &semver::Version::parse(from).unwrap(),
-                &semver::Version::parse(to).unwrap(),
-                policy,
-            );
-            assert_eq!(verdict.breaking, expected, "{from} -> {to}: {message}");
-            if policy == Semver {
-                assert_eq!(
-                    verdict.breaking_reasons,
-                    vec![format!("version boundary changes: {from} -> {to}")]
-                );
-            }
-        }
-    }
-
-    #[test]
     fn github_comparison_incomplete_or_invalid_stays_unknown() {
         for response in [
             serde_json::json!({"total_commits": 2, "commits": [{"commit": {"message": "feat!: drop API"}}]}),
@@ -802,18 +712,7 @@ mod tests {
             serde_json::json!({"commits": []}),
             serde_json::json!({}),
         ] {
-            for policy in [
-                DependencyStackBreakingPolicy::Semver,
-                DependencyStackBreakingPolicy::CommitMarkers,
-            ] {
-                let verdict = github_comparison_breaking_verdict(
-                    &response,
-                    &semver::Version::parse("0.17.0").unwrap(),
-                    &semver::Version::parse("0.18.0").unwrap(),
-                    policy,
-                );
-                assert_eq!(verdict.breaking, None);
-            }
+            assert!(github_comparison_markers(&response).is_err(), "{response}");
         }
     }
 
@@ -837,26 +736,5 @@ mod tests {
         ] {
             assert_eq!(is_breaking_footer(footer), expected, "{footer}");
         }
-    }
-
-    #[test]
-    fn version_shape_verdicts_do_not_touch_the_repository() {
-        let major = release_range_breaking_verdict(
-            "file:///nonexistent",
-            &semver::Version::parse("1.2.3").unwrap(),
-            &semver::Version::parse("2.0.0").unwrap(),
-            "component-v2.0.0",
-        );
-        assert_eq!(major.breaking, Some(true));
-        assert!(major.breaking_reasons[0].contains("major version changes"));
-
-        let zero_minor = release_range_breaking_verdict(
-            "file:///nonexistent",
-            &semver::Version::parse("0.17.0").unwrap(),
-            &semver::Version::parse("0.18.0").unwrap(),
-            "component-v0.18.0",
-        );
-        assert_eq!(zero_minor.breaking, Some(true));
-        assert!(zero_minor.breaking_reasons[0].contains("0.x minor changes"));
     }
 }
