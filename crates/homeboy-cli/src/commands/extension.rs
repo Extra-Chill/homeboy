@@ -529,6 +529,7 @@ pub enum ExtensionOutput {
     UpdateAll {
         updated: Vec<UpdateEntry>,
         skipped: Vec<String>,
+        skipped_details: Vec<extension_contract::update_output::UpdateSkippedEntry>,
     },
     #[serde(rename = "extension.converge")]
     Converge {
@@ -1718,6 +1719,7 @@ fn update_all_extensions(force: bool) -> CmdResult<ExtensionOutput> {
         ExtensionOutput::UpdateAll {
             updated: result.updated,
             skipped: result.skipped,
+            skipped_details: result.skipped_details,
         },
         0,
     ))
@@ -1998,6 +2000,34 @@ mod tests {
 
             assert_eq!(value["command"], "extension.list");
             assert_eq!(value["entities"][0]["id"], "listed");
+        });
+    }
+
+    #[test]
+    fn extension_update_all_reports_skip_details_even_when_empty() {
+        with_isolated_home(|home| {
+            let output = || {
+                let (output, code) = update_extension(None, true, false).unwrap();
+                assert_eq!(code, 0);
+                serde_json::to_value(output).unwrap()
+            };
+            let empty = output();
+            assert_eq!(empty["command"], "extension.update_all");
+            assert_eq!(empty["skipped"], serde_json::json!([]));
+            assert_eq!(empty["skipped_details"], serde_json::json!([]));
+
+            write_manifest(
+                home.path(),
+                "no-source",
+                r#"{"name":"No source","version":"1.0.0"}"#,
+            );
+            let skipped = output();
+            assert_eq!(skipped["skipped"], serde_json::json!(["no-source"]));
+            assert_eq!(skipped["skipped_details"][0]["extension_id"], "no-source");
+            assert!(!skipped["skipped_details"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .is_empty());
         });
     }
 
