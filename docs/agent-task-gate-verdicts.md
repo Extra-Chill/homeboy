@@ -18,9 +18,10 @@ match on the measured base, Cook caches the empty measurement and records
 Cook rejects the gate even if the runner exits successfully.
 
 Without evidence that the base is broken, a refused check is unmeasured:
-Cook stops as `blocked_environment` with a retryable `environment`
-classification. This includes gates that never ran or finished, dependency
-setup failures, storage exhaustion, and inconclusive output.
+Cook stops as `gate_environment_unavailable`. This includes gates that never
+ran or finished, dependency setup failures, storage exhaustion, and
+inconclusive output. Both this verdict and `baseline_red` retain the applied
+candidate so `agent-task recover` can judge it without restarting the agent.
 
 The error and `agent-task diagnose` report the reason, exit code, and failing
 test names or a short redacted output tail when none were named. They include

@@ -3184,11 +3184,7 @@ fn gate_dispatch_outcome(
     reveal_policy: AgentTaskGateRevealPolicy,
 ) -> Result<crate::agent_task_gate::AgentTaskGateReport> {
     match result {
-        Err(error)
-            if crate::agent_task_service::cook_test_baseline::stop_status(&error.details)
-                .is_none()
-                && gate_error_did_not_execute(&error) =>
-        {
+        Err(error) if gate_error_did_not_execute(&error) => {
             homeboy_core::log_status!(
                 "warn",
                 "gate-{} did not execute ({}); preserving the applied candidate with the gate unavailable",

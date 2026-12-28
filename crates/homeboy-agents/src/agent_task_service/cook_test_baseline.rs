@@ -15,25 +15,22 @@ use std::path::Path;
 
 const RECORDS: &str = "cook-test-base-v1";
 const BASELINE_RED: &str = "baseline_red";
-const ENVIRONMENT: &str = "environment";
 
-pub(crate) fn stop_status(details: &serde_json::Value) -> Option<CookStatus> {
-    match details["classification"].as_str()? {
-        BASELINE_RED => Some(CookStatus::BaselineRed),
-        ENVIRONMENT => Some(CookStatus::BlockedEnvironment),
-        _ => None,
-    }
+pub(super) fn stop_status(details: &serde_json::Value) -> Option<CookStatus> {
+    (details["classification"] == BASELINE_RED).then_some(CookStatus::BaselineRed)
 }
 
-fn unmeasured(index: usize, base: &str, cause: &str, mut error: Error) -> Error {
+fn unmeasured(index: usize, base: &str, mut error: Error) -> Error {
     let message = error.attributed_message();
     error.message = homeboy_core::redaction::redact_string(&format!(
-        "gate-{index} could not be measured on {base}: {cause}: {message}"
+        "gate-{index} could not be measured on {base}: {message}"
     ));
     if !error.details.is_object() {
         error.details = serde_json::json!({});
     }
-    error.details["classification"] = serde_json::json!(ENVIRONMENT);
+    error.details["gate_disposition"] = serde_json::json!("unavailable");
+    // The non-execution summary shows the typed problem, not raw gate output.
+    error.details["problem"] = serde_json::json!(error.message);
     error.with_retryable(true)
 }
 
@@ -163,7 +160,7 @@ fn checked_failures(
             serde_json::json!({}),
         )
     };
-    Err(unmeasured(index, base, "test gate unavailable", error))
+    Err(error)
 }
 
 pub(crate) fn measure(
@@ -228,8 +225,7 @@ pub(crate) fn measure(
             &environment,
             &[command.to_owned()],
             gates.gate_timeout(),
-        )
-        .map_err(|error| unmeasured(index, base, "dependency setup failed", error))?;
+        )?;
         let run_dir = homeboy_core::engine::run_dir::RunDir::create()?;
         let observed = (|| {
             let runtime = homeboy_core::engine::invocation::InvocationGuard::acquire(
@@ -256,7 +252,7 @@ pub(crate) fn measure(
         if stop_status(&error.details).is_some() {
             error
         } else {
-            unmeasured(index, base, "base execution failed", error)
+            unmeasured(index, base, error)
         }
     })?;
     let payload = serde_json::to_value(&failures)

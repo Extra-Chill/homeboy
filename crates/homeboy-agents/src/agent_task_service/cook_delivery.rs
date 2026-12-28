@@ -1691,10 +1691,7 @@ pub(super) fn ensure_verified(
             ctx.push_attempt(record, None);
             let selection_required = error.details["selection_required"] == Value::Bool(true);
             let base_stop = super::cook_test_baseline::stop_status(&error.details);
-            let mut diagnostic = bounded_error_diagnostic(&error);
-            if base_stop.is_some() {
-                diagnostic["retryable"] = serde_json::json!(error.retryable.unwrap_or(false));
-            }
+            let diagnostic = bounded_error_diagnostic(&error);
             let stop_reason = if selection_required {
                 "Cook found distinct canonical patch candidates. Select one of the exact commands in failure_context before promotion.".to_string()
             } else {
