@@ -704,6 +704,8 @@ mod tests {
 
     #[test]
     fn cook_attempt_timeline_attributes_only_this_attempts_work() {
+        // Both the reused verdict and its copied measurement retain the old ID.
+        const OLD_LINT_PHASE: &str = "gate.homeboy-lint-base-dd6cf0b48c818abf195614";
         homeboy_core::test_support::with_isolated_home(|_| {
             let store = AgentTaskLifecycleStore::from_environment().expect("store");
             for (cook, spans, expected) in [
@@ -712,7 +714,7 @@ mod tests {
                     &[
                         ("admit.runner.wait", 0, 1_000),
                         ("stage.repro_base_check", 1_000, 19_000),
-                        ("gate.bash-repro", 2_000, 997_456),
+                        (OLD_LINT_PHASE, 2_000, 997_456),
                         ("provider.command", 20_000, 380_000),
                     ][..],
                     &[
@@ -744,12 +746,12 @@ mod tests {
                             "schema": "homeboy/agent-task-cook-repro-base/v1",
                             "base_sha": "base",
                             "results": [{
-                                "command": "bash repro", "exit_code": 0,
+                                "command": "HOMEBOY_LINT_BASE=dd6cf0b48c818abf1956143a1e96befe63c39fa4 homeboy review lint fixture", "exit_code": 0,
                                 "status": "succeeded", "failed_on_base": false,
                                 "gate": {
-                                    "id": "gate-1", "command": ["bash", "repro"],
+                                    "id": "gate-1", "command": ["homeboy", "review", "lint", "fixture"],
                                     "status": "succeeded", "exit_code": 0,
-                                    "environment": {"phase_name": "gate.bash-repro"},
+                                    "environment": {"phase_name": OLD_LINT_PHASE},
                                     "verdict": {"key": "repro", "original_run": "original",
                                         "reused": true, "elapsed_ms": 997_456, "saved_ms": 997_456}
                                 }

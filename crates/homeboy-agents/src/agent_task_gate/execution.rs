@@ -4,6 +4,8 @@ use homeboy_engine_primitives::command::{CaptureMetadata, SupervisedCommandTermi
 use homeboy_engine_primitives::test_execution::{
     TestExecutionPlan, REVIEW_TEST_DEADLINE_ENV, SUITE_TIMEOUT_ENV,
 };
+use regex::Regex;
+use std::{borrow::Cow, sync::LazyLock};
 
 fn apply_gate_timeouts(
     process: &mut Command,
@@ -205,13 +207,17 @@ pub fn run_declared_test_with_supervision(
 }
 
 pub(super) fn gate_phase_name(label: Option<&str>, command: &str, index: usize) -> String {
-    let source = label.unwrap_or_else(|| {
-        command
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty() && !line.starts_with("set "))
-            .unwrap_or_default()
-    });
+    let source = label.map_or_else(
+        || {
+            let line = command
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty() && !line.starts_with("set "))
+                .unwrap_or_default();
+            gate_command_phase_source(line)
+        },
+        Cow::Borrowed,
+    );
     let mut slug = String::new();
     for ch in source.chars() {
         if ch.is_ascii_alphanumeric() {
@@ -229,6 +235,24 @@ pub(super) fn gate_phase_name(label: Option<&str>, command: &str, index: usize) 
     } else {
         format!("gate.{slug}")
     }
+}
+
+fn gate_command_phase_source(line: &str) -> Cow<'_, str> {
+    // Keep the raw spelling for the slug, including quotes and escapes.
+    static LEADING_ASSIGNMENTS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"(?:[^"\\]|\\.)*"|\\.|[^\s'"\\;|&()<>])*(?:[ \t]+|$))+"#)
+            .expect("leading shell assignments")
+    });
+    static COMMIT_ID: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b(?:[[:xdigit:]]{40}|[[:xdigit:]]{64})\b").expect("full commit ID")
+    });
+    // An assignment-only line still needs a source for its phase name.
+    let source = LEADING_ASSIGNMENTS
+        .find(line)
+        .map(|prefix| &line[prefix.end()..])
+        .filter(|rest| !rest.is_empty() && !rest.starts_with([';', '|', '&', '#']))
+        .unwrap_or(line);
+    COMMIT_ID.replace_all(source, "")
 }
 
 #[expect(
