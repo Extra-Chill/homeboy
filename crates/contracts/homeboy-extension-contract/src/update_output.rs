@@ -14,7 +14,7 @@ pub struct UpdateAllResult {
 }
 
 /// A single extension update entry with before/after versions.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct UpdateEntry {
     pub extension_id: String,
     pub old_version: String,
@@ -53,11 +53,11 @@ pub struct SourceMetadataRepairEntry {
     pub repair: SourceMetadataRepair,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct UpdateSkippedEntry {
     pub extension_id: String,
     pub reason: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hints: Vec<String>,
 }
 

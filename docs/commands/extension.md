@@ -337,7 +337,7 @@ Top-level variants (`data.command`):
 - `extension.replace`: `{ extension_id, old_path, new_path, source, linked, source_revision? }`
 - `extension.install_batch`: `{ source, extensions: { extension_id, path, manifest_path, replaced, linked, source_revision? }[] }`
 - `extension.update`: `{ extension_id, url, path }`
-- `extension.update_all`: `{ updated: UpdateEntry[], skipped: string[] }`
+- `extension.update_all`: `{ updated: UpdateEntry[], skipped: string[], skipped_details: UpdateSkippedEntry[] }`. `skipped` lists extension IDs; `skipped_details` includes each skipped extension's `extension_id`, `reason`, and optional `hints`, and is `[]` when none were skipped.
 - `extension.uninstall`: `{ extension_id, path, was_linked }`
 - `extension.action`: `{ extension_id, action_id, project_id?, response }`
 - `extension.exec`: `{ extension_id, exit_code?, stdout?, stderr? }`

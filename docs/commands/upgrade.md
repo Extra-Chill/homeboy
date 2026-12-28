@@ -28,6 +28,16 @@ use `GH_TOKEN= homeboy upgrade` (also unset `GITHUB_TOKEN` if set), or reinstall
 with the install script. This historical escape hatch does not disable the
 `gh` fallback in current binaries.
 
+### Extension refresh
+
+After promotion, the newly installed controller refreshes extensions with
+`extension update --all --placement local`, so the refresh uses the installed
+build's manifest support. Upgrade reports that refresh's skip reasons and
+recovery commands without repeating it. If the installed controller cannot
+return a result with skip details, upgrade logs why and refreshes in the
+invoking process. When the controller is already current, the refresh runs in
+process as usual.
+
 ### Runner convergence
 
 Each selected SSH runner goes through the same runner-binary convergence as `homeboy runner connect` (see [runner connection](../architecture/runner-connection.md#binary-convergence)). The target is the controller identity the upgrade just installed, not the build of the process running the upgrade. Convergence compares the runner's configured `homeboy_path` (its `self identity`) with that target and installs the target's exact release tag through `refresh-homeboy`'s verified release path only when the runner is older. It never downgrades. SSH maintenance runs outside the workload queue, so workload admission, reservations, and pressure holds do not block it. Busy and idle runners use the same in-place refresh; the restarted daemon re-adopts active jobs. The upgrade reports the version transition and the number of jobs observed across the handoff.

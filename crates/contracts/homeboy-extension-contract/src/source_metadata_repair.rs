@@ -6,7 +6,7 @@
 //! serializable result shape lives here so it can travel through update/report
 //! contract types without dragging that behavior into the leaf crate.
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SourceMetadataRepair {
     pub source_url: String,
     pub reason: String,

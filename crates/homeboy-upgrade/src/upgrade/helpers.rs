@@ -5,6 +5,7 @@ use homeboy_core::extension::lifecycle;
 use homeboy_core::extension::lifecycle::is_git_url;
 use homeboy_core::{build_identity, git};
 use homeboy_engine_primitives::text::short_sha;
+use homeboy_extension_contract::update_output::{UpdateEntry, UpdateSkippedEntry};
 use semver::Version;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -249,7 +250,7 @@ fn complete_without_controller_replacement(
             (vec![], vec![])
         } else {
             operation.set_phase_durable("refreshing installed extensions")?;
-            let (updated, skipped) = refresh_installed_extensions(operation.id())?;
+            let (updated, skipped) = refresh_installed_extensions(operation.id(), None)?;
             let status = extension_component_status(true, false, &updated, &skipped);
             operation.mark_extensions_durable(&status.status, &status.summary)?;
             (updated, skipped)
@@ -831,7 +832,10 @@ fn run_controller_upgrade_with_operation(
                     (vec![], vec![])
                 } else if upgrade_completed && !skip_extensions {
                     operation.set_phase_durable("refreshing installed extensions")?;
-                    let (updated, skipped) = refresh_installed_extensions(operation.id())?;
+                    let (updated, skipped) = refresh_installed_extensions(
+                        operation.id(),
+                        initial_completion.build_identity.as_deref(),
+                    )?;
                     let status = extension_component_status(true, false, &updated, &skipped);
                     operation.mark_extensions_durable(&status.status, &status.summary)?;
                     (updated, skipped)
@@ -1685,7 +1689,7 @@ fn upgrade_configured_runners_as_installed_controller(
     runner_targets: &[String],
     extension_updates: &[ExtensionUpgradeEntry],
 ) -> Result<(Vec<RunnerUpgradeEntry>, Vec<RunnerUpgradeEntry>)> {
-    if installed_identity.is_some_and(|identity| identity != build_identity::current().display) {
+    if installed_controller_differs(installed_identity) {
         match active_binary_path()
             .map_err(|error| error.message)
             .and_then(|binary| installed_controller_runner_phase(&binary, runner_targets))
@@ -1707,10 +1711,6 @@ fn installed_controller_runner_phase(
     runner_targets: &[String],
 ) -> std::result::Result<(Vec<RunnerUpgradeEntry>, Vec<RunnerUpgradeEntry>), String> {
     #[derive(serde::Deserialize)]
-    struct Envelope {
-        data: RunnerPhase,
-    }
-    #[derive(serde::Deserialize)]
     struct RunnerPhase {
         outcome: Option<String>,
         #[serde(default)]
@@ -1723,22 +1723,45 @@ fn installed_controller_runner_phase(
     for runner in runner_targets {
         command.args(["--upgrade-runner", runner]);
     }
-    // Runner progress streams to the operator; stdout carries the result.
+    installed_controller_phase_result(command, "runner-phase", |data: RunnerPhase| {
+        if data.outcome.as_deref() != Some("runner_only") {
+            return Err("expected runner_only outcome");
+        }
+        Ok((data.runners_updated, data.runners_skipped))
+    })
+}
+
+fn installed_controller_differs(installed_identity: Option<&str>) -> bool {
+    installed_identity
+        .is_some_and(|identity| !build_identity::same_build(identity, &current_build_version()))
+}
+
+fn installed_controller_phase_result<D: serde::de::DeserializeOwned, T>(
+    mut command: Command,
+    phase: &str,
+    adopt: impl FnOnce(D) -> std::result::Result<T, &'static str>,
+) -> std::result::Result<T, String> {
+    #[derive(serde::Deserialize)]
+    struct Envelope<D> {
+        data: D,
+    }
+
+    // Progress streams to the operator; stdout carries the result. A valid
+    // result can describe partial success, independent of the exit status.
     let output = command
         .stdin(Stdio::null())
         .stderr(Stdio::inherit())
         .output()
-        .map_err(|error| format!("could not start {}: {error}", binary.display()))?;
-    match serde_json::from_slice::<Envelope>(&output.stdout) {
-        Ok(Envelope { data }) if data.outcome.as_deref() == Some("runner_only") => {
-            Ok((data.runners_updated, data.runners_skipped))
-        }
-        _ => Err(format!(
-            "{} upgrade --runner-only exited {} without a runner-phase result",
-            binary.display(),
-            output.status
-        )),
-    }
+        .map_err(|error| format!("could not start {command:?}: {error}"))?;
+    serde_json::from_slice::<Envelope<D>>(&output.stdout)
+        .map_err(|error| error.to_string())
+        .and_then(|envelope| adopt(envelope.data).map_err(str::to_owned))
+        .map_err(|reason| {
+            format!(
+                "{command:?} exited {} without a valid {phase} result: {reason}",
+                output.status
+            )
+        })
 }
 
 fn refresh_configured_runners_with_progress<T>(
@@ -2540,29 +2563,71 @@ fn acquire_controller_upgrade_lease(
     Ok(lease)
 }
 
-/// Refresh through the shared grouped sweep while retaining durable upgrade progress.
+fn installed_controller_extension_phase(
+    binary: &Path,
+) -> std::result::Result<(Vec<UpdateEntry>, Vec<UpdateSkippedEntry>), String> {
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "command")]
+    enum ExtensionPhase {
+        #[serde(rename = "extension.update_all")]
+        UpdateAll {
+            updated: Vec<UpdateEntry>,
+            skipped_details: Vec<UpdateSkippedEntry>,
+        },
+    }
+
+    let mut command = Command::new(binary);
+    command.args(["extension", "update", "--all", "--placement", "local"]);
+    installed_controller_phase_result(command, "extension-phase", |data| {
+        let ExtensionPhase::UpdateAll {
+            updated,
+            skipped_details,
+        } = data;
+        Ok((updated, skipped_details))
+    })
+}
+
+/// Refresh under the installed controller's policy while retaining durable upgrade progress.
 fn refresh_installed_extensions(
     operation_id: Option<&str>,
+    installed_identity: Option<&str>,
 ) -> Result<(Vec<ExtensionUpgradeEntry>, Vec<ExtensionUpgradeSkip>)> {
     let active = std::sync::Mutex::new(None::<(String, usize, usize, std::time::Instant)>);
     let progress_failure = std::sync::Mutex::new(None);
     let result = run_with_upgrade_heartbeats(
         UPGRADE_PROGRESS_HEARTBEAT_INTERVAL,
-        |_| {
+        |elapsed| {
             let active = active.lock().expect("extension progress is not poisoned");
-            if let Some((id, current, total, started)) = active.as_ref() {
-                if let Err(error) =
-                    report_extension_progress(operation_id, id, *current, *total, started.elapsed())
-                {
-                    let mut failure = progress_failure.lock().expect("extension progress failure");
-                    if failure.is_none() {
-                        *failure = Some(error);
-                    }
+            let progress = if let Some((id, current, total, started)) = active.as_ref() {
+                report_extension_progress(operation_id, id, *current, *total, started.elapsed())
+            } else {
+                upgrade_phase(&format!(
+                    "phase=refreshing_installed_extensions elapsed={}s",
+                    elapsed.as_secs()
+                ));
+                operation_id.map_or(Ok(()), |id| persist_upgrade_heartbeat(id, elapsed))
+            };
+            if let Err(error) = progress {
+                let mut failure = progress_failure.lock().expect("extension progress failure");
+                if failure.is_none() {
+                    *failure = Some(error);
                 }
             }
         },
-        || {
-            lifecycle::update_all(false, |id, current, total| {
+        || -> Result<_> {
+            if installed_controller_differs(installed_identity) {
+                match active_binary_path()
+                    .map_err(|error| error.message)
+                    .and_then(|binary| installed_controller_extension_phase(&binary))
+                {
+                    Ok(entries) => return Ok(entries),
+                    Err(reason) => homeboy_core::log_status!(
+                        "upgrade",
+                        "Installed controller did not run the extension phase ({reason}); refreshing extensions from this process"
+                    ),
+                }
+            }
+            let result = lifecycle::update_all(false, |id, current, total| {
                 if let Some(error) = progress_failure
                     .lock()
                     .expect("extension progress failure")
@@ -2574,7 +2639,8 @@ fn refresh_installed_extensions(
                 report_extension_progress(operation_id, id, current, total, Duration::ZERO)?;
                 *active = Some((id.to_owned(), current, total, std::time::Instant::now()));
                 Ok(())
-            })
+            })?;
+            Ok((result.updated, result.skipped_details))
         },
     );
     if let Some(error) = progress_failure
@@ -2583,9 +2649,8 @@ fn refresh_installed_extensions(
     {
         return Err(error);
     }
-    let result = result?;
-    let updated = result
-        .updated
+    let (updated, skipped) = result?;
+    let updated = updated
         .into_iter()
         .map(|entry| ExtensionUpgradeEntry {
             source_revision: lifecycle::read_source_revision(&entry.extension_id),
@@ -2599,11 +2664,7 @@ fn refresh_installed_extensions(
             source_update: entry.source_update,
         })
         .collect();
-    let skipped: Vec<_> = result
-        .skipped_details
-        .into_iter()
-        .map(extension_upgrade_skip)
-        .collect();
+    let skipped: Vec<_> = skipped.into_iter().map(extension_upgrade_skip).collect();
     let dirty = skipped
         .iter()
         .filter(|skip| is_dirty_linked_skip(skip))
@@ -2614,9 +2675,7 @@ fn refresh_installed_extensions(
     Ok((updated, skipped))
 }
 
-fn extension_upgrade_skip(
-    entry: homeboy_extension_contract::update_output::UpdateSkippedEntry,
-) -> ExtensionUpgradeSkip {
+fn extension_upgrade_skip(entry: UpdateSkippedEntry) -> ExtensionUpgradeSkip {
     let force = if entry.reason.starts_with(DIRTY_LINKED_PREFIX) {
         " --force"
     } else {
@@ -3807,7 +3866,7 @@ mod runner_source_upgrade_tests {
                     probe.to_str().unwrap(),
                 ],
             );
-            let result = refresh_installed_extensions(None);
+            let result = refresh_installed_extensions(None, None);
             let (updated, skipped) = result.expect("upgrade extension sweep");
             assert!(skipped.is_empty(), "{skipped:?}");
             assert_eq!(updated.len(), 2);
@@ -4845,9 +4904,7 @@ mod convergence_tests {
         let revalidation = body.find("let runner_revalidation =").unwrap();
         let acquisition = body.find("let mut runner_acquisition =").unwrap();
         // The no-op path has its own extension refresh; use the last occurrence.
-        let extension_refresh = body
-            .rfind("refresh_installed_extensions(operation.id())?;")
-            .unwrap();
+        let extension_refresh = body.rfind("refresh_installed_extensions(").unwrap();
         let join = body.find("join_acquisition(operation);").unwrap();
         let runner_refresh = body
             .rfind("set_phase_durable(\"refreshing configured runners\")")
@@ -4923,7 +4980,7 @@ mod convergence_tests {
                     !job.is_finished(),
                     "install runs while acquisition is in flight"
                 );
-                refresh_installed_extensions(None).unwrap();
+                refresh_installed_extensions(None, None).unwrap();
                 assert!(
                     !job.is_finished(),
                     "extension refresh precedes acquisition completion"
@@ -5374,10 +5431,227 @@ mod promoted_daemon_tests {
 }
 
 #[cfg(all(test, unix))]
-mod installed_controller_runner_phase_tests {
+mod installed_controller_phase_tests {
     use super::convergence_tests::runner;
-    use super::installed_controller_runner_phase;
-    use std::os::unix::fs::PermissionsExt;
+    use super::*;
+    use homeboy_test_support::write_executable;
+    use serde_json::json;
+
+    fn extension_result(skipped_details: serde_json::Value) -> serde_json::Value {
+        json!({"data": {
+            "command": "extension.update_all",
+            "updated": [{"extension_id": "fixture", "old_version": "1.0.0",
+                         "new_version": "2.0.0", "linked": false}],
+            "skipped": [],
+            "skipped_details": skipped_details,
+        }})
+    }
+
+    #[test]
+    fn extension_phase_adopts_the_installed_controllers_result() {
+        use homeboy_core::test_support::{with_isolated_home, EnvVarGuard};
+
+        with_isolated_home(|home| {
+            let _path = EnvVarGuard::set(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    home.path().display(),
+                    std::env::var("PATH").unwrap()
+                ),
+            );
+            let binary = home.path().join("homeboy");
+            let reason = format!("{DIRTY_LINKED_PREFIX}: fixture checkout");
+            let mut result =
+                extension_result(json!([{"extension_id": "linked", "reason": reason}]));
+            result["data"]["skipped"] = json!(["linked"]);
+            for exit in [0, 1] {
+                write_executable(
+                    &binary,
+                    &format!("#!/bin/sh\n[ \"$#\" = 5 ] && [ \"$*\" = 'extension update --all --placement local' ] || exit 2\nprintf '%s\\n' '{result}'\nexit {exit}\n"),
+                    0o755,
+                )
+                .unwrap();
+                let (updated, skipped) =
+                    refresh_installed_extensions(None, Some("99.0.0")).unwrap();
+                assert_eq!(updated.len(), 1);
+                assert_eq!(updated[0].extension_id, "fixture");
+                assert_eq!(updated[0].new_version, "2.0.0");
+                assert_eq!(skipped.len(), 1);
+                assert_eq!(skipped[0].extension_id, "linked");
+                assert_eq!(skipped[0].reason, reason);
+                assert_eq!(
+                    skipped[0].recovery_commands,
+                    ["homeboy extension update linked --force"]
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn extension_phase_refuses_a_result_without_skip_details() {
+        use homeboy_core::test_support::{with_isolated_home, EnvVarGuard};
+
+        with_isolated_home(|home| {
+            let _path = EnvVarGuard::set(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    home.path().display(),
+                    std::env::var("PATH").unwrap()
+                ),
+            );
+            let binary = home.path().join("homeboy");
+            let dir = homeboy_core::paths::extension("no-source").unwrap();
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("no-source.json"),
+                r#"{"name":"No source","version":"1.0.0"}"#,
+            )
+            .unwrap();
+            let mut other = extension_result(json!([]));
+            other["data"]["command"] = json!("extension.list");
+            let mut old = extension_result(json!([]));
+            old["data"]
+                .as_object_mut()
+                .unwrap()
+                .remove("skipped_details");
+            for (stdout, expected) in [
+                (String::new(), "EOF"),
+                (other.to_string(), "extension.list"),
+                (old.to_string(), "skipped_details"),
+            ] {
+                write_executable(
+                    &binary,
+                    &format!("#!/bin/sh\nprintf '%s' '{stdout}'\n"),
+                    0o755,
+                )
+                .unwrap();
+                let reason = installed_controller_extension_phase(&binary).unwrap_err();
+                assert!(reason.contains(expected), "{reason}");
+                let (updated, skipped) =
+                    refresh_installed_extensions(None, Some("99.0.0")).unwrap();
+                assert!(updated.is_empty());
+                assert_eq!(skipped.len(), 1);
+                assert_eq!(skipped[0].extension_id, "no-source");
+            }
+        });
+    }
+
+    #[test]
+    fn controller_upgrade_refreshes_an_extension_with_a_new_manifest_field() {
+        use homeboy_core::test_support::{with_isolated_home, EnvVarGuard};
+        use homeboy_engine_primitives::content_hash::sha256_file;
+
+        // Model the old controller's strict archive policy without the new field.
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct OldArchivePolicy {
+            #[serde(rename = "path_pattern")]
+            _path_pattern: String,
+        }
+
+        with_isolated_home(|home| {
+            let extension_dir = homeboy_core::paths::extension("fixture").unwrap();
+            std::fs::create_dir_all(&extension_dir).unwrap();
+            let installed_manifest = extension_dir.join("fixture.json");
+            let old_manifest = json!({"name": "Fixture", "version": "1.0.0"});
+            std::fs::write(&installed_manifest, old_manifest.to_string()).unwrap();
+            let policy = json!({"path_pattern": "*", "direct_install_probe_command": "true"});
+            let Err(error) = serde_json::from_value::<OldArchivePolicy>(policy.clone()) else {
+                panic!("old controller must reject the new field");
+            };
+            assert!(error
+                .to_string()
+                .contains("unknown field `direct_install_probe_command`"));
+            let new_manifest = json!({"name": "Fixture", "version": "2.0.0",
+                                      "deploy": {"archive_install": [policy]}});
+            let available_manifest = home.path().join("available.json");
+            std::fs::write(&available_manifest, new_manifest.to_string()).unwrap();
+
+            let tools = home.path().join("tools");
+            std::fs::create_dir(&tools).unwrap();
+            write_executable(
+                &tools.join("homeboy"),
+                "#!/bin/sh\necho 'homeboy 1.0.0'\n",
+                0o755,
+            )
+            .unwrap();
+            let _path = EnvVarGuard::set(
+                "PATH",
+                format!("{}:{}", tools.display(), std::env::var("PATH").unwrap()),
+            );
+            let candidate = tools.join("candidate");
+            let payload = extension_result(json!([]));
+            let schema = homeboy_core::observation::store::CURRENT_SCHEMA_VERSION;
+            write_executable(
+                &candidate,
+                &format!(
+                    r#"#!/bin/sh
+set -e
+case "$*" in
+  '--version') echo 'homeboy 99.0.0' ;;
+  '--observation-schema-version') echo '{schema}' ;;
+  'self identity') echo '{{"version":"99.0.0"}}' ;;
+  'extension update --all --placement local')
+    cp '{}' '{}'
+    printf '%s\n' '{payload}' ;;
+  'upgrade --runner-only') echo '{{"data":{{"outcome":"runner_only"}}}}' ;;
+  *) exit 2 ;;
+esac
+"#,
+                    available_manifest.display(),
+                    installed_manifest.display()
+                ),
+                0o755,
+            )
+            .unwrap();
+            let binaries = super::super::release_slot::binaries_dir().unwrap();
+            let sha = sha256_file(&candidate).unwrap();
+            let slot = binaries.join(format!("homeboy-{sha}"));
+            std::fs::create_dir_all(&slot).unwrap();
+            std::fs::rename(&candidate, slot.join("homeboy")).unwrap();
+            std::fs::write(binaries.join(".release-v99.0.0.sha256"), sha).unwrap();
+
+            let catalog = json!([{"tag_name": "v99.0.0", "assets": [
+                {"name": "homeboy-x86_64-unknown-linux-gnu.tar.xz"},
+                {"name": "homeboy-x86_64-unknown-linux-gnu.tar.xz.sha256"},
+                {"name": "homeboy-aarch64-unknown-linux-gnu.tar.xz"},
+                {"name": "homeboy-aarch64-unknown-linux-gnu.tar.xz.sha256"},
+                {"name": "homeboy-aarch64-apple-darwin.tar.xz"},
+                {"name": "homeboy-aarch64-apple-darwin.tar.xz.sha256"}
+            ]}]);
+            release_catalog::tests::with_catalog_server("200 OK", &catalog.to_string(), |_| {
+                TEST_SKIP_DAEMON_CONVERGENCE.set(true);
+                let result = run_upgrade_with_operation(
+                    false,
+                    Some(InstallMethod::Binary),
+                    false,
+                    true,
+                    false,
+                    &[],
+                    None,
+                    Some("v99.0.0"),
+                );
+                TEST_SKIP_DAEMON_CONVERGENCE.set(false);
+                let result = result.unwrap();
+                assert!(result.upgraded);
+                assert_eq!(result.exit_code(), 0);
+                assert!(result.extension_skips.is_empty());
+                assert_eq!(result.extensions_updated.len(), 1);
+                assert_eq!(result.extensions_updated[0].new_version, "2.0.0");
+                let installed =
+                    homeboy_core::extension::catalog::load_extension("fixture").unwrap();
+                assert_eq!(installed.version, "2.0.0");
+                assert_eq!(
+                    installed.deploy_archive_installs()[0]
+                        .direct_install_probe_command
+                        .as_deref(),
+                    Some("true")
+                );
+            });
+        });
+    }
 
     /// The runner phase runs under the installed controller's policy (#20126):
     /// its `upgrade --runner-only` result is adopted, and a binary that cannot
@@ -5402,15 +5676,15 @@ mod installed_controller_runner_phase_tests {
             ),
         ] {
             let binary = dir.path().join("homeboy");
-            std::fs::write(
+            write_executable(
                 &binary,
-                format!(
+                &format!(
                     "#!/bin/sh\necho \"$@\" > '{}'\ncat <<'JSON'\n{stdout}\nJSON\nexit {exit}\n",
                     args_file.display()
                 ),
+                0o755,
             )
             .unwrap();
-            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
 
             let result = installed_controller_runner_phase(&binary, &["lab".to_string()]);
 
@@ -5426,7 +5700,7 @@ mod installed_controller_runner_phase_tests {
                 }
                 Err(reason) => {
                     assert!(!adopted, "refused a runner-only result: {reason}");
-                    assert!(reason.contains("without a runner-phase result"));
+                    assert!(reason.contains("without a valid runner-phase result"));
                 }
             }
         }
