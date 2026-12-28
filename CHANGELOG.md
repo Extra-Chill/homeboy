@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.574.0] - 2026-12-28
+
+### Added
+- add package-only exact-ref previews
+
+### Fixed
+- let doctor find the runner daemon's store
+
 ## [0.573.1] - 2026-12-28
 
 ### Fixed
