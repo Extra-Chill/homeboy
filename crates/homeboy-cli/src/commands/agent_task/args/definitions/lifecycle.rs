@@ -327,11 +327,7 @@ pub struct RecoverArgs {
     /// Explicitly increase the provider timeout for a new retry attempt of a
     /// terminal provider timeout. The override and its operator authority are
     /// retained in the Cook recipe.
-    #[arg(
-        long = "timeout-ms",
-        value_name = "MS",
-        conflicts_with_all = ["preflight"]
-    )]
+    #[arg(long = "timeout-ms", value_name = "MS")]
     pub timeout_ms: Option<u64>,
     /// Backend for a rearmed retry of a terminal attempt. The original Cook
     /// recipe remains authoritative for prompt, gates, worktree, notification

@@ -4849,7 +4849,9 @@ fn projected_cook_recovery(
         }
         step if step.is_none() => (
             None,
-            format!("homeboy agent-task diagnose {}", quote(&plan.cook_id)),
+            step.explicit_timeout_command()
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("homeboy agent-task diagnose {}", quote(&plan.cook_id))),
         ),
         _ => (
             None,

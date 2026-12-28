@@ -55,23 +55,60 @@ pub(super) fn provider_timeout_ms(
         .outcomes
         .iter()
         .find(|outcome| outcome_is_timeout(outcome))?;
-    timeout
-        .diagnostics
+    Some(
+        timeout
+            .diagnostics
+            .iter()
+            .filter_map(|diagnostic| diagnostic.data["timeout_ms"].as_u64())
+            .max()
+            .unwrap_or_else(|| effective_plan_timeout_ms(plan)),
+    )
+}
+
+pub(super) fn effective_plan_timeout_ms(plan: &AgentTaskPlan) -> u64 {
+    plan.tasks
         .iter()
-        .filter_map(|diagnostic| diagnostic.data["timeout_ms"].as_u64())
-        .max()
-        .or_else(|| {
-            plan.tasks
-                .iter()
-                .map(|task| {
-                    crate::agent_task_timeout::effective_provider_timeout_ms(
-                        task.limits.timeout_ms.or(plan.options.timeout_ms),
-                        task.limits.max_runtime_ms,
-                    )
-                })
-                .max()
+        .map(|task| {
+            crate::agent_task_timeout::effective_provider_timeout_ms(
+                task.limits.timeout_ms.or(plan.options.timeout_ms),
+                task.limits.max_runtime_ms,
+            )
         })
-        .or(Some(crate::agent_task_timeout::DEFAULT_PROVIDER_TIMEOUT_MS))
+        .max()
+        .unwrap_or(crate::agent_task_timeout::DEFAULT_PROVIDER_TIMEOUT_MS)
+}
+
+/// The explicit override that the existing retry admission and timeout validator accept.
+fn provider_timeout_retry_command(
+    store: &AgentTaskLifecycleStore,
+    record: &agent_task_lifecycle::AgentTaskRunRecord,
+    timeout_ms: u64,
+) -> Result<String> {
+    let next = timeout_ms.saturating_mul(2).max(1);
+    super::execution::preflight_cook_timeout_override(store, record, next)?;
+    Ok(format!(
+        "{} --timeout-ms {next}",
+        super::cook_recover_command_for_record(record, &record.run_id)
+    ))
+}
+
+const EXPLICIT_TIMEOUT_RETRY: &str = "Retry with an explicit timeout increase: `";
+
+pub(super) fn explicit_timeout_command(reason: &str) -> Option<&str> {
+    reason
+        .strip_prefix(EXPLICIT_TIMEOUT_RETRY)?
+        .strip_suffix("`.")
+}
+
+pub(super) fn provider_timeout_retry_reason(
+    store: &AgentTaskLifecycleStore,
+    record: &agent_task_lifecycle::AgentTaskRunRecord,
+    timeout_ms: u64,
+) -> String {
+    match provider_timeout_retry_command(store, record, timeout_ms) {
+        Ok(command) => format!("{EXPLICIT_TIMEOUT_RETRY}{command}`."),
+        Err(error) => format!("Provider timeout retry refused: {}", error.message),
+    }
 }
 
 /// The runner records this only after every observable progress channel stayed
@@ -196,7 +233,8 @@ pub(super) fn make_provider_timeout_actionable(
         .as_ref()
         .map(|budget| budget.max_provider_rotations)
         .unwrap_or(0);
-    let next_timeout_ms = timeout_ms.saturating_add(timeout_ms.max(1));
+    let prior_limit = timeout_ms.max(effective_plan_timeout_ms(plan));
+    let next_timeout_ms = prior_limit.saturating_mul(2).max(1);
     let remaining_deadline_ms = remaining_budget
         .as_ref()
         .and_then(|budget| budget.remaining_deadline_ms(crate::agent_task_timeout::now_unix_ms()));
@@ -205,14 +243,25 @@ pub(super) fn make_provider_timeout_actionable(
         && remaining_retries > 0
         && next_timeout_ms > timeout_ms
         && !deadline_expired;
-    let command = can_retry.then(|| {
-        let continuation = lifecycle_store.map_or_else(
-            || cook_recover_command(None, run_id),
-            |store| cook_recovery_command_in_store(store, run_id, &["recover", run_id]),
-        );
-        format!("{} --timeout-ms {next_timeout_ms}", continuation)
+    let admitted = lifecycle_store.and_then(|store| {
+        let record = store.read_record_bounded(run_id).ok()?;
+        Some(provider_timeout_retry_command(store, &record, prior_limit))
     });
-    let recovery_guidance = if deadline_expired {
+    let command = match &admitted {
+        Some(result) => result.as_ref().ok().cloned(),
+        None if can_retry && !provider_execution_active => Some(format!(
+            "{} --timeout-ms {next_timeout_ms}",
+            cook_recover_command(None, run_id)
+        )),
+        None => None,
+    };
+    let refusal = admitted
+        .as_ref()
+        .and_then(|result| result.as_ref().err())
+        .map(|error| format!("Provider timeout retry refused: {}", error.message));
+    let recovery_guidance = if let Some(reason) = &refusal {
+        reason.clone()
+    } else if deadline_expired {
         "The durable provider execution deadline is exhausted.".to_string()
     } else {
         command
@@ -243,8 +292,10 @@ pub(super) fn make_provider_timeout_actionable(
                 "provider_execution_active": provider_execution_active,
             }
         }));
-        context.recovery_legal = can_retry && !provider_execution_active;
-        context.recovery_reason = if deadline_expired {
+        context.recovery_legal = command.is_some() && !provider_execution_active;
+        context.recovery_reason = if let Some(reason) = refusal {
+            reason
+        } else if deadline_expired {
             "the durable provider execution deadline is exhausted".to_string()
         } else if !can_retry {
             "provider timeout retry budget is exhausted".to_string()
@@ -262,7 +313,7 @@ pub(super) fn make_provider_timeout_actionable(
             command
                 .as_deref()
                 .filter(|_| !provider_execution_active)
-                .map(|command| format!("Retry with an explicit timeout increase: `{command}`."))
+                .map(|command| format!("{EXPLICIT_TIMEOUT_RETRY}{command}`."))
                 .unwrap_or_else(|| context.recovery_reason.clone()),
         ));
         if provider_execution_active {

@@ -2879,9 +2879,14 @@ fn decide_cook_attempt(
         .as_ref()
         .and_then(|promotion| promotion["status"].as_str())
         == Some("verification_pending");
-    let review_form_unavailable = !verification_pending
-        && persisted_promotion_for_attempt_in_store(lifecycle_store, &run_id)?
-            .is_some_and(|promotion| promotion.applied_with_passing_verdict())
+    let persisted_promotion = if verification_pending {
+        None
+    } else {
+        persisted_promotion_for_attempt_in_store(lifecycle_store, &run_id)?
+    };
+    let review_form_unavailable = persisted_promotion
+        .as_ref()
+        .is_some_and(|promotion| promotion.applied_with_passing_verdict())
         && !matches!(review_form_from_aggregate(&aggregate), Ok(Some(form)) if form.validate(crate::agent_task_review_dossier::PrTitlePolicy::from_plan(&options.identity.initial_plan)).is_ok());
     let recorded_outcome = record.cook_delivery().outcome().cloned();
     let recorded_status = recorded_outcome.as_ref().and_then(|outcome| outcome.status);
@@ -2931,7 +2936,15 @@ fn decide_cook_attempt(
     // terminal state; a failed form-only continuation of it does not.
     use agent_task_lifecycle::CookRunPhase::{Continuing, Succeeded};
     let state = agent_task_lifecycle::CookRunState::of(&record);
-    if !(state.recoverable || matches!(state.phase, Succeeded | Continuing))
+    let continuing_promotion = state.phase == Continuing
+        && (verification_pending
+            || persisted_promotion.is_some()
+            || super::cook_promotion::continuation_outcome(&run_id, Some(&aggregate)).is_ok_and(
+                |(_, outcome)| {
+                    crate::agent_task_promotion::promotion_accepts_outcome_status(outcome.status)
+                },
+            ));
+    if !(state.recoverable || state.phase == Succeeded || continuing_promotion)
         && (adopted_continuation.is_none() || record.candidate_adoption().is_none())
         && !review_form_unavailable
     {

@@ -523,6 +523,108 @@ pub(super) fn continue_terminal(
     )
 }
 
+#[test]
+fn a_timed_out_attempt_finished_by_the_continuation_worker_reports_the_timeout() {
+    assert_claimed_attempt_failure(
+        crate::agent_task::AgentTaskOutcomeStatus::Timeout,
+        "provider exceeded timeout_ms=50",
+    );
+}
+
+#[test]
+fn a_failed_attempt_finished_by_the_continuation_worker_reports_its_own_failure() {
+    assert_claimed_attempt_failure(
+        crate::agent_task::AgentTaskOutcomeStatus::Failed,
+        "provider exited without a result",
+    );
+}
+
+fn assert_claimed_attempt_failure(status: crate::agent_task::AgentTaskOutcomeStatus, cause: &str) {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let cook = "cook-continuation-provider-failure";
+        let mut options = batch_cook_options(cook, Arc::new(AcceptedDetachedAttemptDispatcher));
+        options.identity.initial_run_id = format!("{cook}-attempt-1");
+        options.retry_policy.max_attempts = 2;
+        let plan = &mut options.identity.initial_plan;
+        plan.options.timeout_ms = Some(50);
+        plan.tasks[0].limits.timeout_ms = Some(50);
+        plan.options.execution_budget = AgentTaskExecutionBudget::new(2, 1, 0);
+        let run = &options.identity.initial_run_id;
+        persist_initial_recipe(&options).unwrap();
+        crate::agent_task_service::materialize_initial_cook_attempt(&options).unwrap();
+        let plan = &options.identity.initial_plan;
+        let mut aggregate = review_form_aggregate(plan);
+        let outcome = &mut aggregate.outcomes[0];
+        outcome.status = status;
+        outcome.summary = Some(cause.into());
+        agent_task_lifecycle::record_run_aggregate(run, plan, &aggregate).unwrap();
+        let recipes = CookRecipeStore::from_current_data_root().unwrap();
+        recipes.enqueue_terminal_continuation(cook, run).unwrap();
+        let claim = recipes.claim_continuation_for(cook, run).unwrap().unwrap();
+        let store = test_lifecycle_store();
+        assert_eq!(
+            agent_task_lifecycle::CookRunState::of(&store.read_record(run).unwrap()).phase,
+            agent_task_lifecycle::CookRunPhase::Continuing
+        );
+        let mut report = None;
+        let exit = recipes
+            .consume_claimed_with_dispatcher(claim, &accepted_detached_dispatcher, |cook, run| {
+                let result = continue_terminal(cook, run, &mut CaptureBackend::default())?;
+                let exit = (result.exit_code, result.value.disposition);
+                report = Some(result.value);
+                Ok(exit)
+            })
+            .unwrap();
+        assert_eq!(exit, 1);
+        let report = report.unwrap();
+        assert_eq!(report.status, CookStatus::ProviderFailure, "{report:?}");
+        let reason = report.stop_reason.as_deref().unwrap();
+        assert!(reason.contains(cause), "{reason}");
+        assert!(store
+            .read_record(run)
+            .unwrap()
+            .controller_failure()
+            .is_none());
+        let planned = crate::agent_task_service::plan_cook_recovery(cook)
+            .unwrap()
+            .step;
+        if status == crate::agent_task::AgentTaskOutcomeStatus::Timeout {
+            assert_eq!(
+                report.terminal_failure_classification.as_deref(),
+                Some("provider_timeout")
+            );
+            assert!(planned.is_none(), "{planned:?}");
+            assert_eq!(
+                report.failure_context.unwrap().recovery_step,
+                Some(planned.clone())
+            );
+            assert!(
+                planned
+                    .next_action("homeboy", run)
+                    .command
+                    .ends_with("--timeout-ms 100"),
+                "{planned:?}"
+            );
+            let performer = PublishCandidate(Default::default());
+            let (preflight, exit) = crate::agent_task_service::recover_cook(
+                run,
+                crate::agent_task_service::CookRecoveryRequest {
+                    preflight: true,
+                    overrides: crate::agent_task_service::CookRecoveryOverrides {
+                        timeout_ms: Some(100),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                &performer,
+            )
+            .unwrap();
+            assert_eq!(exit, 0, "{preflight:?}");
+            assert_eq!(recipes.load_recipe(cook).unwrap().attempts.len(), 1);
+        }
+    });
+}
+
 pub(super) fn accepted_detached_dispatcher(
     _: &Value,
 ) -> Result<Option<Arc<dyn AgentTaskCookAttemptDispatcher>>> {
