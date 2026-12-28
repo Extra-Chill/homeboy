@@ -95,7 +95,7 @@ jobs:
       scope: auto
       # No differential gating: main is expected green, so a failing test or
       # lint finding fails the PR directly, with no base rerun (#13755).
-      test-shards: '1'
+      test-shards: '3'
       execution-timeout-seconds: '2100'
       test-timeout-seconds: '1800'
       setup-timeout-seconds: '2400'
