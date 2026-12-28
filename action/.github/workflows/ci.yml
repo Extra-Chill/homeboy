@@ -145,6 +145,14 @@ on:
         description: 'Nextest profile for unsharded candidate, baseline, and retry Test runs (exported as NEXTEST_PROFILE). Empty keeps nextest''s default profile. Shard jobs keep their own ci profile.'
         type: string
         default: ''
+      test-build-command:
+        description: 'Optional command to build tests and the Homeboy binary in Candidate Test without waiting for the prepared binary.'
+        type: string
+        default: ''
+      test-build-binary-path:
+        description: 'Path to the Homeboy binary produced by test-build-command, relative to the checkout or absolute.'
+        type: string
+        default: 'target/debug/homeboy'
       test-shards:
         description: 'Optional number of deterministic Test shards. Values above one require the Homeboy test inventory contract.'
         type: string
@@ -476,6 +484,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
+      candidate-matrix: ${{ steps.plan.outputs.candidate-matrix }}
+      test-build-matrix: ${{ steps.plan.outputs.test-build-matrix }}
       non-test-commands-enabled: ${{ steps.plan.outputs.non-test-commands-enabled }}
       test-shards-enabled: ${{ steps.plan.outputs.test-shards-enabled }}
       test-command: ${{ steps.plan.outputs.test-command }}
@@ -532,7 +542,21 @@ jobs:
           COMMANDS: ${{ inputs.components == '' && inputs.commands || '' }}
           BASELINE_COMMANDS: ${{ inputs.baseline-commands }}
           TEST_SHARDS: ${{ inputs.components == '' && inputs.test-shards || '1' }}
+          TEST_BUILD_COMMAND: ${{ inputs.test-build-command }}
+          DIFFERENTIAL_GATING: ${{ inputs.differential-gating }}
+          COMPONENTS: ${{ inputs.components }}
         run: |
+          if [ -n "${TEST_BUILD_COMMAND:-}" ]; then
+            if [ -n "${COMPONENTS}" ]; then
+              echo '::error::test-build-command cannot be combined with components.'
+              exit 1
+            fi
+            if [ "${DIFFERENTIAL_GATING}" = true ]; then
+              echo '::error::test-build-command cannot be combined with differential-gating: baseline and candidate must share one binary digest.'
+              exit 1
+            fi
+          fi
+
           declare -A selected_commands=()
           unknown_commands=()
 
@@ -628,6 +652,10 @@ jobs:
               echo '::error::test-shards must be a positive integer.'
               exit 1
             fi
+            if [ -n "${TEST_BUILD_COMMAND:-}" ]; then
+              echo '::error::test-build-command cannot be combined with test-shards above 1.'
+              exit 1
+            fi
             # The inventory is materialized by the candidate binary in the step below.
             test_row="$(printf '%s' "${matrix}" | jq -c '.include[] | select(.section_key == "test")')"
             if [ -n "${test_row}" ]; then
@@ -637,9 +665,23 @@ jobs:
             fi
           fi
 
-          non_test_commands_enabled="$(printf '%s' "${matrix}" | jq -r '.include | length > 0')"
+          # Only route the selected Test command away from the prepared binary.
+          # Keep it in the verdict matrix so missing Test evidence still fails Test.
+          candidate_matrix="${matrix}"
+          test_build_matrix=''
+          if [ -n "${TEST_BUILD_COMMAND:-}" ] && [ -n "${selected_commands[test]:-}" ]; then
+            test_command="${selected_commands[test]}"
+            test_build_matrix="$(jq -c --arg command "${test_command}" '{include:[.include[] | select(.command == $command)]}' <<< "${matrix}")"
+            candidate_matrix="$(jq -c --arg command "${test_command}" '{include:[.include[] | select(.command != $command)]}' <<< "${matrix}")"
+          fi
+          non_test_commands_enabled="$(jq -r '.include | length > 0' <<< "${matrix}")"
+          if ! jq -e '.include | length > 0' <<< "${candidate_matrix}" >/dev/null; then
+            candidate_matrix=''
+          fi
           {
             echo "matrix=${matrix}"
+            echo "candidate-matrix=${candidate_matrix}"
+            echo "test-build-matrix=${test_build_matrix}"
             echo "non-test-commands-enabled=${non_test_commands_enabled}"
             echo "test-shards-enabled=${test_shards_enabled}"
             echo "test-command=${test_command}"
@@ -648,23 +690,25 @@ jobs:
   candidate:
     name: Candidate ${{ matrix.title }}
     needs: [binary, plan]
-    if: ${{ !inputs.contract-probe && !cancelled() && needs.binary.result == 'success' && needs.plan.outputs.non-test-commands-enabled == 'true' }}
+    if: ${{ !inputs.contract-probe && !cancelled() && needs.binary.result == 'success' && needs.plan.outputs.candidate-matrix != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+      matrix: ${{ fromJson(needs.plan.outputs.candidate-matrix) }}
     env:
       # Callers select e.g. a PR profile with a default-filter; unset means
       # nextest's built-in default profile. Shard steps still pin ci.
       NEXTEST_PROFILE: ${{ inputs.nextest-profile || 'default' }}
     steps:
-      - uses: actions/checkout@v6
+      - &checkout_candidate
+        uses: actions/checkout@v6
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
 
-      - name: Check out Homeboy Action
+      - &checkout_candidate_action
+        name: Check out Homeboy Action
         uses: actions/checkout@v6
         with:
           repository: Extra-Chill/homeboy-action
@@ -678,7 +722,8 @@ jobs:
           HOMEBOY_ACTION_SETUP_TIMEOUT_SECONDS: ${{ inputs.setup-timeout-seconds }}
         run: bash .homeboy-action/scripts/core/run-setup-with-timeout.sh 'download candidate Homeboy binary' -- bash .homeboy-action/scripts/core/download-candidate-binary.sh
 
-      - name: Generate GitHub App token
+      - &candidate_app_token
+        name: Generate GitHub App token
         id: app-token
         uses: actions/create-github-app-token@v3
         continue-on-error: true
@@ -686,7 +731,8 @@ jobs:
           client-id: ${{ secrets.HOMEBOY_APP_ID }}
           private-key: ${{ secrets.HOMEBOY_APP_PRIVATE_KEY }}
 
-      - name: Run candidate ${{ matrix.title }}
+      - &run_candidate_phase
+        name: Run candidate ${{ matrix.title }}
         id: phase
         continue-on-error: true
         env:
@@ -729,7 +775,8 @@ jobs:
           pr-open-policy: ''
           pr-policy-merge: 'false'
 
-      - name: Write candidate phase provenance
+      - &write_candidate_provenance
+        name: Write candidate phase provenance
         id: provenance
         if: always()
         shell: bash
@@ -757,7 +804,8 @@ jobs:
           cp -R "${RUNNER_TEMP}/homeboy-ci-results" differential-phase/candidate/homeboy-ci-results 2>/dev/null || mkdir -p differential-phase/candidate/homeboy-ci-results
           cp -R "${RUNNER_TEMP}/homeboy-observations" differential-phase/candidate/homeboy-observations 2>/dev/null || mkdir -p differential-phase/candidate/homeboy-observations
 
-      - name: Upload candidate phase evidence
+      - &upload_candidate_evidence
+        name: Upload candidate phase evidence
         if: always() && steps.provenance.outcome == 'success'
         uses: actions/upload-artifact@v7
         with:
@@ -767,7 +815,8 @@ jobs:
 
       # Publish before failing. Differential gating may forgive comparable
       # findings, but cannot make incomplete candidate execution successful.
-      - name: Fail candidate phase when terminal evidence is not pass
+      - &check_candidate_evidence
+        name: Fail candidate phase when terminal evidence is not pass
         if: ${{ !cancelled() && steps.provenance.outcome == 'success' }}
         env:
           PHASE_OUTCOME: ${{ steps.phase.outcome }}
@@ -786,6 +835,43 @@ jobs:
               ;;
             *) [ "${PHASE_OUTCOME}" != failure ] ;;
           esac
+
+  candidate-test-build:
+    name: Candidate ${{ matrix.title }}
+    needs: [plan]
+    if: ${{ !inputs.contract-probe && !cancelled() && needs.plan.outputs.test-build-matrix != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.test-build-matrix) }}
+    env:
+      NEXTEST_PROFILE: ${{ inputs.nextest-profile || 'default' }}
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - *checkout_candidate
+      - *checkout_candidate_action
+      - name: Install Rust toolchain for candidate Test build
+        if: inputs.rust-toolchain != ''
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ inputs.rust-toolchain }}
+      - name: Install cargo-nextest for candidate Test build
+        uses: taiki-e/install-action@nextest
+      - name: Build candidate Test and Homeboy binary
+        id: candidate-binary
+        shell: bash
+        env:
+          TEST_BUILD_COMMAND: ${{ inputs.test-build-command }}
+          TEST_BUILD_BINARY_PATH: ${{ inputs.test-build-binary-path }}
+        run: |
+          bash -e -o pipefail -c "${TEST_BUILD_COMMAND}"
+          bash .homeboy-action/scripts/core/write-candidate-binary-outputs.sh "${TEST_BUILD_BINARY_PATH}"
+      - *candidate_app_token
+      - *run_candidate_phase
+      - *write_candidate_provenance
+      - *upload_candidate_evidence
+      - *check_candidate_evidence
 
   baseline:
     name: Baseline ${{ matrix.title }}
@@ -1435,7 +1521,7 @@ jobs:
   reconcile:
     # This is the sole verdict and retains the established required-check name.
     name: ${{ matrix.title }}
-    needs: [candidate, baseline, plan]
+    needs: [candidate, candidate-test-build, baseline, plan]
     if: ${{ !inputs.contract-probe && !cancelled() && needs.plan.outputs.non-test-commands-enabled == 'true' }}
     runs-on: ubuntu-latest
     strategy:
@@ -1499,6 +1585,16 @@ jobs:
       - name: Install cargo-nextest for introduced-test retry
         if: steps.retry-checkout.outcome == 'success'
         uses: taiki-e/install-action@nextest
+
+      # Do not let evidence from an earlier attempt mask a failed or missing
+      # self-built phase. Other verdicts still reconcile their own evidence.
+      - name: Require successful self-built candidate Test
+        if: needs.plan.outputs.test-build-matrix != '' && matrix.command == needs.plan.outputs.test-command && needs.candidate-test-build.result != 'success'
+        env:
+          CANDIDATE_TEST_RESULT: ${{ needs.candidate-test-build.result }}
+        run: |
+          echo "::error::Self-built Candidate Test did not succeed (${CANDIDATE_TEST_RESULT:-missing})."
+          exit 1
 
       - name: Reconcile provenance-bound phase evidence
         id: reconcile
@@ -1590,7 +1686,7 @@ jobs:
 
   policy:
     name: PR Policy
-    needs: [reconcile, reconcile-test-shards, plan]
+    needs: [binary, candidate-test-build, reconcile, reconcile-test-shards, plan]
     if: ${{ !inputs.contract-probe && inputs.components == '' && !cancelled() && github.event_name == 'pull_request' && inputs.pr-policy != '' && needs.reconcile.result == 'success' && (needs.plan.outputs.test-shards-enabled != 'true' || needs.reconcile-test-shards.result == 'success') }}
     runs-on: ubuntu-latest
     steps:

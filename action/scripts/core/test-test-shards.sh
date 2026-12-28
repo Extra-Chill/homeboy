@@ -384,14 +384,17 @@ if TEST_SHARD_ARTIFACT_ROOT="${tmp}/artifacts" TEST_SHARD_PLAN_FILE="${tmp}/one.
 fi
 printf 'PASS: missing, mismatched, failed, and timed-out shards fail closed\n'
 
-grep -F 'needs: [reconcile, reconcile-test-shards, plan]' "${WORKFLOW}" >/dev/null || { printf 'FAIL: policy does not wait for the sharded Test verdict and pinned plan\n'; exit 1; }
+policy_needs="$(awk '/^  [a-z-]+:/{ policy = ($1 == "policy:") } policy && /^    needs:/{ print }' "${WORKFLOW}")"
+for dependency in reconcile reconcile-test-shards plan; do
+  grep -Eq "[\[,][[:space:]]*${dependency}[[:space:]]*[],]" <<< "${policy_needs}" || { printf 'FAIL: policy does not wait for %s\n' "${dependency}"; exit 1; }
+done
 grep -F "needs.reconcile-test-shards.result == 'success'" "${WORKFLOW}" >/dev/null || { printf 'FAIL: policy can bypass the inventory-routed Test verdict\n'; exit 1; }
 # Ordinary upstream failures still reach reconciliation, while cancellation
 # stops stale runs from admitting a new finalizer job.
 grep -F '!cancelled() && needs.plan.outputs.test-shards-enabled' "${WORKFLOW}" >/dev/null || { printf 'FAIL: sharded Test reconciliation remains cancellation-blind\n'; exit 1; }
-if [ "$(grep -c 'uses: taiki-e/install-action@nextest' "${WORKFLOW}")" -ne 3 ]; then
-  printf 'FAIL: Rust candidate plan/replay jobs, and the introduced-test-failure retry step, do not all install cargo-nextest\n'; exit 1
-fi
+for purpose in 'Rust shard planning' 'Rust shard replay' 'introduced-test retry'; do
+  grep -A2 -F "name: Install cargo-nextest for ${purpose}" "${WORKFLOW}" | grep -F 'uses: taiki-e/install-action@nextest' >/dev/null || { printf 'FAIL: %s does not install cargo-nextest\n' "${purpose}"; exit 1; }
+done
 if [ "$(grep -c "continue-on-error: true" "${WORKFLOW}")" -lt 6 ]; then
   printf 'FAIL: inventory planning transport is not isolated from normal Test verdict enforcement\n'; exit 1
 fi

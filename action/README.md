@@ -74,6 +74,17 @@ directly. Any other runner is announced as unsupported and falls back to
 today's behavior of blaming the PR outright. See
 [Extra-Chill/homeboy#14984](https://github.com/Extra-Chill/homeboy/issues/14984).
 
+Set `test-build-command` (for example, `cargo nextest run --workspace --no-run`)
+when the Test build also produces the Homeboy binary. `Candidate Test` runs that
+command from the candidate checkout root, then uses `test-build-binary-path`
+(default `target/debug/homeboy`) instead of waiting for the prepared binary.
+The job installs nextest and shares the checkout's `target` directory and
+`NEXTEST_PROFILE` between the build and the Test phase. Use matching build
+flags and profile to reuse the build. Other commands and PR policy still use
+the prepared binary. Leave the command empty to keep the existing path.
+This option cannot be combined with `test-shards` above `1`,
+`differential-gating: 'true'`, or `components`.
+
 Set `test-shards` above `1` to use the generic Homeboy test inventory contract.
 The candidate Test command is then invoked with `HOMEBOY_TEST_INVENTORY_ONLY=1`;
 the selected extension writes `homeboy-test-inventory.json` with schema
@@ -665,6 +676,8 @@ Test reconciliation consumes Homeboy's `homeboy/test-outcomes/v1` and `homeboy/t
 | `execution-timeout-seconds` | No | `1800` | Per-command wall-clock budget. The action writes liveness notices and returns timeout evidence when the budget expires. |
 | `test-timeout-seconds` | No | inherited / `1500` | Homeboy test-child budget. Direct action calls preserve `HOMEBOY_TEST_TIMEOUT_SECONDS` when omitted; the reusable workflow defaults to `1500`. Must leave cleanup margin below `execution-timeout-seconds`. |
 | `max-changed-test-files` | No | *(unset)* | Existing changed-scope file-selection cap, enforced by Homeboy. Generic Test inventory does not expose the file mapping needed to apply it per shard. |
+| `test-build-command` | No | `""` | Build the tests and Homeboy binary in Candidate Test without waiting for the prepared binary. Empty keeps the prepared-binary path. |
+| `test-build-binary-path` | No | `target/debug/homeboy` | Checkout-relative or absolute path to the binary produced by `test-build-command`. |
 | `test-shards` | No | `1` | Number of deterministic Test shards. Empty and `1` preserve the unsharded path; integers above `1` activate inventory planning and cap preflight. |
 | `nextest-profile` | No | `""` | Nextest profile exported as `NEXTEST_PROFILE` to unsharded candidate, baseline, and retry Test phases (for example, a PR profile with a `default-filter`). Empty uses nextest's `default` profile. Use this instead of `-- --profile`: the Rust runner rejects passthrough args under changed-scope selection and shard replay. Shard steps keep `ci`. |
 | `allow-oversized-test-scope` | No | `false` | Explicitly allow an opted-in sharded plan with complete duration evidence whose estimated process duration exceeds `test-timeout-seconds`. |
