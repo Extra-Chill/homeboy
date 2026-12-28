@@ -128,8 +128,13 @@ pub(super) fn apply_component_lint_gate(
     retained_gate_contract: bool,
     component: Option<&homeboy::core::component::Component>,
 ) -> homeboy::core::Result<()> {
+    use homeboy::agents::agent_task_gate::{
+        lint_scope::{is_lint_gate, scope_plain_lint_gates},
+        AgentTaskGateExecutionPolicy,
+    };
+
     let gates = &mut args.gates;
-    for (declared, scoped) in homeboy::agents::agent_task_gate::lint_scope::scope_plain_lint_gates(
+    for (declared, scoped) in scope_plain_lint_gates(
         &mut gates.verify,
         &mut gates.private_verify,
         &[], // Repro gates are not copied into `verify` until admission.
@@ -144,9 +149,35 @@ pub(super) fn apply_component_lint_gate(
             "cook: scoped lint gate `{declared}` to the Cook base, as CI lints a change: `{scoped}`"
         );
     }
-    let Some(component) = component else {
+    if retained_gate_contract {
         return Ok(());
-    };
+    }
+    if let Some(component) = component {
+        add_component_lint_gate(args, component)?;
+    }
+    let gates = &mut args.gates;
+    if gates.execution_policy() == AgentTaskGateExecutionPolicy::OrderedFailFast {
+        let mut changed = false;
+        for programs in [&mut gates.verify, &mut gates.private_verify] {
+            // A stable sort preserves the caller's order within both groups.
+            if !programs.is_sorted_by_key(|program| !is_lint_gate(program)) {
+                programs.sort_by_cached_key(|program| !is_lint_gate(program));
+                changed = true;
+            }
+        }
+        if changed {
+            eprintln!("cook: reordered verification gates to run lint first");
+        }
+    }
+    Ok(())
+}
+
+fn add_component_lint_gate(
+    args: &mut AgentTaskCookArgs,
+    component: &homeboy::core::component::Component,
+) -> homeboy::core::Result<()> {
+    use homeboy::agents::agent_task_gate::lint_scope::COOK_BASE_SHA_PLACEHOLDER;
+
     let siblings = lint_components_in_checkout(
         component,
         homeboy::core::component::inventory::registered_base()?,
@@ -157,14 +188,14 @@ pub(super) fn apply_component_lint_gate(
     );
     if repository_level && siblings.len() == 1 {
         eprintln!(
-            "cook: skipping default component lint gate for repository-level task '{}' (nested manifests, no root homeboy.json); explicit verification gates are unchanged",
+            "cook: skipping default component lint gate for repository-level task '{}' (nested manifests, no root homeboy.json)",
             component_id
         );
     }
     let declares_lint = (!repository_level || siblings.len() > 1)
-        && !retained_gate_contract
         && !args.gates.no_component_lint_gate
         && siblings.iter().any(component_declares_lint);
+    // Unlike scheduling, deduplication also recognizes lint inside shell scripts.
     let already_linted = args
         .gates
         .verify
@@ -175,7 +206,7 @@ pub(super) fn apply_component_lint_gate(
         return Ok(());
     }
     // Promotion binds this token to the harvested candidate's recorded base SHA.
-    let gate = changed_component_lint_gate(&siblings, "__HOMEBOY_COOK_BASE_SHA__")?;
+    let gate = changed_component_lint_gate(&siblings, COOK_BASE_SHA_PLACEHOLDER)?;
     let linted: Vec<_> = if let [component] = &siblings[..] {
         vec![component]
     } else {
@@ -185,8 +216,6 @@ pub(super) fn apply_component_lint_gate(
             .collect()
     };
     let label = changed_component_gate_label("lint", linted.iter().map(|c| c.id.as_str()));
-    // Lint takes seconds and is what CI most often rejects, so it runs first
-    // rather than waiting behind long test gates (#19718).
     args.gates.prepend_changed_component_lint(gate, Some(label));
     Ok(())
 }

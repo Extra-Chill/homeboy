@@ -39,8 +39,8 @@ const PROXY_ENV_KEYS: [&str; 6] = [
     "all_proxy",
 ];
 use crate::agent_task_gate::{
-    AgentTaskGateCandidateCheckout, AgentTaskGateReport, AgentTaskGateRevealPolicy,
-    AgentTaskGateStatus, AgentTaskGateVisibility,
+    lint_scope::is_lint_gate, AgentTaskGateCandidateCheckout, AgentTaskGateExecutionPolicy,
+    AgentTaskGateReport, AgentTaskGateRevealPolicy, AgentTaskGateStatus, AgentTaskGateVisibility,
 };
 use crate::agent_task_scheduler::{AgentTaskAggregate, AGENT_TASK_AGGREGATE_SCHEMA};
 use homeboy_core::gate::HomeboyGateResult;
@@ -2916,10 +2916,9 @@ fn run_promotion_gates_inner(
                 options.gates.private_gate_reveal,
             )
         }));
-    let ordered_fail_fast = options.gates.execution_policy
-        == crate::agent_task_gate::AgentTaskGateExecutionPolicy::OrderedFailFast;
+    let policy = options.gates.execution_policy;
     let blocks_successors = |gate: &mut crate::agent_task_gate::AgentTaskGateReport| {
-        if !ordered_fail_fast {
+        if policy == AgentTaskGateExecutionPolicy::ContinueAll {
             return false;
         }
         gate.reclassify_setup_stall();
@@ -2986,7 +2985,9 @@ fn run_promotion_gates_inner(
                 reveal_policy,
                 error,
             )
-        } else if let Some(blocking_gate_id) = blocking_gate_id.as_deref() {
+        } else if let Some(blocking_gate_id) = blocking_gate_id.as_deref().filter(|_| {
+            policy != AgentTaskGateExecutionPolicy::OrderedFailFast || !is_lint_gate(command)
+        }) {
             crate::agent_task_gate::AgentTaskGateReport::skipped(
                 format!("gate-{index}"),
                 crate::agent_task_gate::legacy_gate_argv(command),
@@ -3057,7 +3058,7 @@ fn run_promotion_gates_inner(
         if setup_error.is_some() {
             gate.setup = destination_gate_setup.clone();
         }
-        if blocks_successors(&mut gate) {
+        if blocks_successors(&mut gate) && blocking_gate_id.is_none() {
             blocking_gate_id = Some(gate.id.clone());
         }
         gate.cwd = Some(crate::agent_task_gate::AgentTaskGateCwdEvidence {
@@ -3269,6 +3270,60 @@ mod lab_gate_binding_tests {
             std::fs::rename(repo.join("legacy-link"), repo.join("renamed-link")).unwrap();
             let error = verify().err().expect("moved link is checked as a new path");
             assert!(error.message.contains("absolute symlink at `renamed-link`"));
+        });
+    }
+
+    #[test]
+    fn a_failed_gate_still_runs_later_lint_gates() {
+        with_git_candidate(|repo, store| {
+            let base = run_git_trimmed(repo, &["rev-parse", "HEAD"]).unwrap();
+            let candidate = hand_commit_candidate(repo);
+            let bin = tempfile::tempdir().unwrap();
+            homeboy_test_support::write_executable(
+                bin.path().join("homeboy"),
+                "#!/bin/sh\nprintf 'lint actually ran\\n'\nexit 1\n",
+                0o755,
+            )
+            .unwrap();
+            let path = format!(
+                "{}:{}",
+                bin.path().display(),
+                std::env::var("PATH").unwrap()
+            );
+            for (policy, lint_status) in [
+                ("ordered_fail_fast", AgentTaskGateStatus::Failed),
+                ("declared_order", AgentTaskGateStatus::Skipped),
+            ] {
+                let options: AgentTaskPromotionRequest = serde_json::from_value(json!({
+                    "source": "{}", "to_worktree": "fixture", "gates": {
+                        "verify": ["exit 1", "printf 'test must not run'", "HOMEBOY_LINT_BASE=__HOMEBOY_COOK_BASE_SHA__ homeboy review lint fixture --changed-since __HOMEBOY_COOK_BASE_SHA__", "printf 'another test must not run'"],
+                        "hydrate_dependencies": false,
+                        "gate_environment": {"variables": {"PATH": path}},
+                        "execution_policy": policy
+                    }
+                })).unwrap();
+                let round =
+                    run_promotion_gates(&options, repo, None, Some(&candidate), store).unwrap();
+                let gates = &round.deterministic_gates;
+                assert_eq!(gates[0].status, AgentTaskGateStatus::Failed);
+                for gate in [&gates[1], &gates[3]] {
+                    assert_eq!(gate.status, AgentTaskGateStatus::Skipped);
+                    assert_eq!(
+                        gate.skip_reason.as_ref().unwrap().blocking_gate_id,
+                        "gate-1"
+                    );
+                }
+                assert_eq!(gates[2].status, lint_status);
+                if lint_status == AgentTaskGateStatus::Failed {
+                    assert!(gates[2].stdout.contains("lint actually ran"));
+                    assert!(gates[2].command[2].contains(&base));
+                } else {
+                    assert_eq!(
+                        gates[2].skip_reason.as_ref().unwrap().blocking_gate_id,
+                        "gate-1"
+                    );
+                }
+            }
         });
     }
 

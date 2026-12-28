@@ -171,8 +171,7 @@ pub struct VerifyGateOptions {
     /// Who judges a green candidate replayed onto a target that moved.
     #[serde(default, skip_serializing_if = "MovedTargetPolicy::is_default")]
     pub moved_target: MovedTargetPolicy,
-    /// Ordered gates stop after the first failure unless exhaustive verification
-    /// is explicitly requested. Persist this policy with Cook recipes.
+    /// Gate scheduling policy, persisted with Cook recipes.
     #[serde(default)]
     pub execution_policy: AgentTaskGateExecutionPolicy,
     /// Maximum duration for each deterministic gate. Persisted in cook recipes
@@ -375,9 +374,11 @@ fn default_hydrate_dependencies() -> bool {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentTaskGateExecutionPolicy {
-    /// Each gate is a prerequisite for subsequent gates.
+    /// Cook admits lint gates first and still runs them after a failure.
     #[default]
     OrderedFailFast,
+    /// Keep the declared order and block subsequent gates on failure.
+    DeclaredOrder,
     /// Run every gate even after failures, for independent or exhaustive suites.
     ContinueAll,
 }
@@ -769,17 +770,10 @@ impl VerifyGateOptions {
     /// workspace selection may be stronger than the extension's clippy gate.
     /// Never disclose private gate commands in an admission warning.
     pub fn lint_overlap_warning(&self) -> Option<&'static str> {
-        let has_lint = self.verify.iter().any(|command| {
-            let words = command.split_whitespace().collect::<Vec<_>>();
-            words
-                .iter()
-                .position(|word| *word == "homeboy")
-                .is_some_and(|index| {
-                    words[index + 1..]
-                        .windows(2)
-                        .any(|words| words == ["review", "lint"])
-                })
-        });
+        let has_lint = self
+            .verify
+            .iter()
+            .any(|command| lint_scope::is_lint_gate(command));
         let has_cargo = self.verify.iter().any(|command| {
             let words = command.split_whitespace().collect::<Vec<_>>();
             words.starts_with(&["cargo", "fmt"]) || words.starts_with(&["cargo", "check"])
@@ -1082,7 +1076,7 @@ impl Default for VerifyGateOptions {
             private_gate_reveal: default_private_gate_reveal(),
             withhold_gate_output: false,
             moved_target: MovedTargetPolicy::default(),
-            execution_policy: AgentTaskGateExecutionPolicy::OrderedFailFast,
+            execution_policy: AgentTaskGateExecutionPolicy::default(),
             gate_timeout_seconds: default_gate_timeout_seconds(),
             gate_heartbeat_interval_seconds: default_gate_heartbeat_interval_seconds(),
             gate_no_progress_timeout_seconds: default_gate_no_progress_timeout_seconds(),

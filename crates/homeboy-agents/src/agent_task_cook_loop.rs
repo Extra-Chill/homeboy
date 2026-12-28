@@ -225,10 +225,13 @@ pub struct AgentTaskCookLoopFailureDiagnostic {
 }
 
 pub fn evaluate_cook_loop(options: AgentTaskCookLoopOptions) -> AgentTaskCookLoopReport {
-    let failed_gates: Vec<AgentTaskCookLoopGateFailure> = options
+    let failures: Vec<_> = options
         .promotion_report
         .finalization_blocking_gates()
         .filter(|gate| gate.status == AgentTaskGateStatus::Failed)
+        .collect();
+    let failed_gates: Vec<AgentTaskCookLoopGateFailure> = failures
+        .iter()
         .map(|gate| gate_failure(gate, options.source_run_id.as_deref()))
         .collect();
     let failed_gate_results: Vec<HomeboyGateResult> = options
@@ -341,11 +344,22 @@ pub fn evaluate_cook_loop(options: AgentTaskCookLoopOptions) -> AgentTaskCookLoo
         && retry_budget_remaining > 0;
 
     let follow_up_request = if should_retry {
+        // Repair the first failure and every lint failure together, but do
+        // not widen feedback to unrelated later failures.
+        let repair_failures: Vec<_> = failures
+            .into_iter()
+            .zip(&failed_gates)
+            .enumerate()
+            .filter(|(index, (gate, _))| {
+                *index == 0
+                    || matches!(gate.invocation(), Ok(crate::agent_task_gate::AgentTaskGateInvocation::LegacyShell { command, .. })
+                        if crate::agent_task_gate::lint_scope::is_lint_gate(&command))
+            })
+            .map(|(_, (_, failure))| failure.clone())
+            .collect();
         Some(build_follow_up_request(
             &options,
-            // Ordered fail-fast guarantees this is the only failure. Continue-all
-            // still repairs the first declared failure before broad follow-up work.
-            &failed_gates[..1],
+            &repair_failures,
             &failure_progression,
         ))
     } else if no_change_gap
@@ -2019,7 +2033,21 @@ mod tests {
     }
 
     #[test]
-    fn continue_all_feedback_uses_the_first_failing_gate() {
+    fn repair_feedback_includes_every_failed_lint_gate() {
+        let mut lint = failed_gate();
+        lint.id = "gate-3".to_string();
+        let command = "homeboy review lint c --changed-only";
+        lint.command = crate::agent_task_gate::legacy_gate_argv(command);
+        let evidence = lint.failure_evidence.as_mut().unwrap();
+        evidence.command = command.to_string();
+        evidence.stderr_tail = "visible lint finding".to_string();
+        lint.stderr = evidence.stderr_tail.clone();
+        let mut private_lint = lint.clone();
+        private_lint.id = "gate-4".to_string();
+        private_lint.visibility = AgentTaskGateVisibility::Private;
+        private_lint.reveal_policy = AgentTaskGateRevealPolicy::SummaryOnly;
+        private_lint.stderr = "withheld lint finding".to_string();
+        private_lint.failure_evidence.as_mut().unwrap().stderr_tail = private_lint.stderr.clone();
         let mut later_failure = failed_gate();
         later_failure.id = "gate-2".to_string();
         later_failure.command[2] = "broad-gate".to_string();
@@ -2032,7 +2060,7 @@ mod tests {
             source_request: source_request(),
             promotion_report: promotion_report(
                 AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed),
-                vec![failed_gate(), later_failure],
+                vec![failed_gate(), later_failure, lint, private_lint],
             ),
             attempt: 1,
             max_attempts: 3,
@@ -2043,19 +2071,23 @@ mod tests {
             previous_failure_set: None,
         });
 
-        assert_eq!(report.failed_gates.len(), 2);
+        assert_eq!(report.failed_gates.len(), 4);
         let request = report.follow_up_request.expect("follow-up request");
+        let failures = request.inputs["cook_loop"]["failed_gates"]
+            .as_array()
+            .unwrap();
         assert_eq!(
-            request.inputs["cook_loop"]["failed_gates"]
-                .as_array()
-                .map(Vec::len),
-            Some(1)
+            failures
+                .iter()
+                .map(|failure| failure["gate_id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["gate-1", "gate-3", "gate-4"]
         );
-        assert_eq!(
-            request.inputs["cook_loop"]["failed_gates"][0]["gate_id"],
-            "gate-1"
-        );
+        assert!(request.instructions.contains("boom"));
+        assert!(request.instructions.contains("visible lint finding"));
         assert!(!request.instructions.contains("broad-gate"));
+        assert!(!request.instructions.contains("withheld lint finding"));
+        assert!(!request.inputs.to_string().contains("withheld lint finding"));
     }
 
     #[test]
