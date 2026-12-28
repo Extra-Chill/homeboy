@@ -21,7 +21,7 @@ use homeboy_core::observation::{
 use super::runner_upgrade_provider::RunnerConvergenceProgress;
 #[cfg(test)]
 use super::types::RunnerConvergenceDisposition;
-use super::types::{UpgradeComponentStatus, UpgradeResult};
+use super::types::{UpgradeComponentStatus, UpgradeResult, RUNNER_PREFLIGHT_FAILED};
 
 pub const UPGRADE_OPERATION_KIND: &str = "upgrade";
 pub const UPGRADE_OPERATION_SCHEMA: &str = "homeboy/upgrade-operation/v1";
@@ -334,7 +334,7 @@ impl UpgradeOperation {
         }
         // The component summaries are intentionally compact. Keep the complete
         // result with the operation so a later status lookup can still explain
-        // a post-swap runner verification failure after the caller has exited.
+        // a runner failure after the caller has exited.
         self.transition_phase("completed");
         self.metadata["result"] = json!(result);
         if let Some(failure) = failure_from_result(result, self.started.elapsed().as_secs()) {
@@ -1155,63 +1155,43 @@ fn failure_from_result(
         .iter()
         .chain(&result.runners_skipped)
         .filter(|runner| !runner.success)
-        .map(|runner| json!(runner))
         .collect::<Vec<_>>();
     if runners.is_empty() {
         return None;
     }
+    let (predicate, default_reason) = match result.outcome.as_deref() {
+        Some(RUNNER_PREFLIGHT_FAILED) => (RUNNER_PREFLIGHT_FAILED, "preflight failed"),
+        _ => (
+            "runner_post_swap_verification",
+            "post-swap verification failed",
+        ),
+    };
     let diagnostic_references = runners
         .iter()
-        .flat_map(|runner| {
-            runner["recovery_commands"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-        })
+        .flat_map(|runner| runner.recovery_commands.iter().cloned())
         .collect();
     let observed_identity = runners.iter().find_map(|runner| {
-        runner["path_drift"]
-            .as_str()
+        runner
+            .path_drift
+            .as_ref()
             .filter(|detail| detail.contains("observed"))
-            .map(str::to_string)
+            .cloned()
     });
     let cause = runners
         .iter()
-        .map(|runner| {
-            let reason = runner["extensions_failed"]
-                .as_array()
-                .and_then(|failed| failed.first())
-                .map(|extension| {
-                    format!(
-                        "extension {} {}",
-                        extension["extension_id"].as_str().unwrap_or("?"),
-                        extension["detail"]
-                            .as_str()
-                            .and_then(|detail| detail.lines().next())
-                            .unwrap_or("failed")
-                    )
-                })
-                .or_else(|| runner["path_drift"].as_str().map(str::to_string))
-                .unwrap_or_else(|| "post-swap verification failed".to_string());
-            format!(
-                "runner {}: {reason}",
-                runner["runner_id"].as_str().unwrap_or("?")
-            )
-        })
+        .map(|runner| runner.failure_cause(default_reason))
         .collect::<Vec<_>>()
         .join("; ");
     Some(UpgradeOperationFailure {
         phase: "completed".to_string(),
-        predicate: "runner_post_swap_verification".to_string(),
+        predicate: predicate.to_string(),
         cause: Some(super::execution::bounded_upgrade_cause(&cause)),
         elapsed_seconds,
         budget_ms: None,
         expected_identity: result.new_build_identity.clone(),
         observed_identity,
         diagnostic_references,
-        runners,
+        runners: runners.into_iter().map(|runner| json!(runner)).collect(),
     })
 }
 
@@ -1897,6 +1877,47 @@ mod tests {
     }
 
     #[test]
+    fn runner_preflight_failure_reports_the_runners_own_reason() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let detail = "runner extension `webhook` manifest is invalid (target_missing)";
+            let mut op = UpgradeOperation::start("homeboy upgrade");
+            let id = op.id().expect("persisted operation").to_string();
+            let mut result = completed_upgrade_result();
+            result.upgraded = false;
+            result.outcome = Some("runner_preflight_failed".to_string());
+            result.controller = Some(UpgradeComponentStatus {
+                status: "runner_preflight_failed".to_string(),
+                summary: "controller was left unchanged".to_string(),
+            });
+            result.message = "upgrade stopped".to_string();
+            result.runners_skipped.push(
+                serde_json::from_value(json!({
+                    "runner_id": "lab",
+                    "homeboy_path": "/opt/homeboy",
+                    "success": false,
+                    "upgraded": false,
+                    "exit_code": 1,
+                    "detail": detail,
+                }))
+                .unwrap(),
+            );
+
+            let failure = failure_from_result(&result, 0).expect("runner failure");
+            assert_eq!(failure.predicate, "runner_preflight_failed");
+            let cause = format!("runner lab: {detail}");
+            assert_eq!(failure.cause.as_deref(), Some(cause.as_str()));
+
+            op.finish_completed_durable(&result)
+                .expect("persist terminal failure");
+            let status = load_upgrade_operation_status(Some(&id)).expect("reload operation");
+            assert!(status.failed);
+            let failure = status.failure.expect("persisted runner failure");
+            assert_eq!(failure.predicate, "runner_preflight_failed");
+            assert_eq!(failure.cause.as_deref(), Some(cause.as_str()));
+        });
+    }
+
+    #[test]
     fn post_swap_runner_verification_failure_survives_operation_reload() {
         homeboy_core::test_support::with_isolated_home(|_| {
             let id = {
@@ -1966,6 +1987,10 @@ mod tests {
             let failure = status.failure.expect("projected failure evidence");
             assert_eq!(failure.phase, "completed");
             assert_eq!(failure.predicate, "runner_post_swap_verification");
+            assert_eq!(
+                failure.cause.as_deref(),
+                Some("runner lab: configured runner executable did not converge to initiating controller identity `0.2.0+selected`; observed `0.2.0+stale`")
+            );
             assert_eq!(failure.expected_identity.as_deref(), Some("0.2.0+selected"));
             assert!(failure
                 .observed_identity

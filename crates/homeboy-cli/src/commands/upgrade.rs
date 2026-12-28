@@ -296,11 +296,33 @@ mod tests {
         let mut result = base_upgrade_result();
         result.partial = true;
         result.outcome = Some("runner_preflight_failed".into());
-        result.message = "runner homeboy-lab has live jobs; controller was not updated".into();
+        result.message = "Runner preflight failed: runner homeboy-lab: live jobs. The controller was left unchanged. Fix the reported problem on the runner, then run `homeboy upgrade` again.".into();
+        result.runners_skipped.push(upgrade::RunnerUpgradeEntry {
+            success: false,
+            upgraded: false,
+            detail: "live jobs".into(),
+            recovery_commands: vec!["homeboy upgrade".into()],
+            ..runner_entry()
+        });
         let (body, exit) = upgrade_response(&result).unwrap();
         assert_ne!(exit, 0);
         assert_eq!(body["outcome"], "runner_preflight_failed");
         assert_eq!(body["message"], result.message);
+        let envelope = crate::commands::utils::response::cli_response_for_json_result_for_command(
+            &Ok(body),
+            exit,
+            "upgrade",
+            None,
+        );
+        let envelope = serde_json::to_value(envelope).unwrap();
+        assert_eq!(envelope["status"], "failed");
+        assert_eq!(envelope["summary"], result.message);
+        assert_eq!(
+            envelope["diagnostics"]["failure_digest"]["summary"],
+            result.message
+        );
+        assert_eq!(envelope["next_actions"][0]["command"], "homeboy upgrade");
+        result.runners_skipped.clear();
         result.partial = false;
         result.outcome = None;
         assert_eq!(upgrade_response(&result).unwrap().1, 0);

@@ -59,6 +59,10 @@ Both outcomes report connected-daemon drift (`stale_daemon`) and the observed ru
 
 If runner binary convergence fails, there is no follow-up service restart. A zero exit from `refresh-homeboy` is not sufficient: the refresh must verify the daemon, and after service handoff the same unit must be observed active and running the target version. A selected runner that does not converge makes the command exit nonzero even if `upgraded: true` records a successful controller replacement.
 
+If runner preflight stops a controller upgrade, the summary and persisted
+failure name the runner and its reason. The controller is left unchanged. Fix
+the reported problem on the runner, then run `homeboy upgrade` again.
+
 Controller upgrades install the verified binary and replace a stale resident
 daemon under its exact lease in the same state directory. If a service manager
 owns that daemon, it starts the replacement. If no daemon is running in this
@@ -66,7 +70,6 @@ state directory after a binary swap, the upgrade starts the installed daemon
 unless a service-managed daemon already serves the store from another directory.
 In that case, it starts nothing and reports any stale host runner service as
 pending restart instead of restarting it.
-
 Startup recovery resumes in-flight work; upgrades do not drain, cancel, or
 block new Cook admission. A candidate with a different observation-store schema
 is refused while non-terminal work exists, naming that work and leaving all

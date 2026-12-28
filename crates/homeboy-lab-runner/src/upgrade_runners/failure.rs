@@ -10,6 +10,7 @@ pub(super) fn runner_upgrade_recovery_command(runner_id: &str) -> String {
 
 /// Builds a non-recoverable runner upgrade failure entry, preserving every
 /// `RunnerUpgradeEntry` field at its canonical "failed before completion" value.
+/// Recovery commands are assigned by the caller for the phase that failed.
 ///
 /// The caller is responsible for assigning `previous_version`, which is left as
 /// `None` here so the surrounding flow can move it in once.
@@ -20,7 +21,6 @@ pub fn runner_upgrade_failure_entry(
     exit_code: i32,
     detail: String,
 ) -> RunnerUpgradeEntry {
-    let recovery_commands = vec![runner_upgrade_recovery_command(runner_id)];
     RunnerUpgradeEntry {
         runner_id: runner_id.to_string(),
         homeboy_path,
@@ -30,7 +30,7 @@ pub fn runner_upgrade_failure_entry(
         new_version: None,
         bare_homeboy_version: None,
         path_drift: None,
-        recovery_commands,
+        recovery_commands: Vec::new(),
         extensions_synced: Vec::new(),
         extensions_skipped: Vec::new(),
         extensions_failed: Vec::new(),

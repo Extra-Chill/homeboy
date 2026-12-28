@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use super::constants::VERSION;
 use super::execution::{
-    active_binary_path, command_output_with_timeout, execute_upgrade,
+    active_binary_path, bounded_upgrade_cause, command_output_with_timeout, execute_upgrade,
     installed_target_build_identity, installed_target_build_identity_from_disk,
     prepare_source_workspace_for_upgrade, resolve_source_workspace, source_rebuild_notice,
 };
@@ -1103,8 +1103,22 @@ fn runner_preflight_failure_result(
     install_method: InstallMethod,
     previous_version: String,
     previous_build_identity: Option<String>,
-    runners_skipped: Vec<RunnerUpgradeEntry>,
+    mut runners_skipped: Vec<RunnerUpgradeEntry>,
 ) -> UpgradeResult {
+    const RETRY_COMMAND: &str = "homeboy upgrade";
+    let summary = bounded_upgrade_cause(
+        &runners_skipped
+            .iter_mut()
+            .map(|runner| {
+                runner.recovery_commands = vec![RETRY_COMMAND.to_string()];
+                runner.failure_cause("preflight failed")
+            })
+            .collect::<Vec<_>>()
+            .join("; "),
+    );
+    let message = format!(
+        "Runner preflight failed: {summary}. The controller was left unchanged. Fix the reported problem on the runner, then run `{RETRY_COMMAND}` again."
+    );
     UpgradeResult {
         command: "upgrade".to_string(),
         token_source: crate::upgrade::github_api::token_source(),
@@ -1115,23 +1129,20 @@ fn runner_preflight_failure_result(
         new_build_identity: None,
         source_revision: None,
         upgraded: false,
-        outcome: Some("runner_preflight_failed".to_string()),
+        outcome: Some(RUNNER_PREFLIGHT_FAILED.to_string()),
         preflight: None,
         controller: Some(component_status(
-            "runner_preflight_failed",
-            "controller was not updated because selected runner preflight failed",
+            RUNNER_PREFLIGHT_FAILED,
+            "controller was left unchanged because selected runner preflight failed",
         )),
         extensions: Some(component_status(
             "not_run",
             "extensions were not refreshed because runner preflight failed",
         )),
-        runners: Some(component_status(
-            "runner_preflight_failed",
-            "one or more selected runners could not prepare the source checkout",
-        )),
+        runners: Some(component_status(RUNNER_PREFLIGHT_FAILED, &summary)),
         partial: true,
         runner_convergence: Some(RunnerConvergenceDisposition::Partial),
-        message: "runner_preflight_failed: controller was not updated".to_string(),
+        message,
         restart_required: false,
         extensions_updated: Vec::new(),
         extensions_skipped: Vec::new(),
@@ -4792,6 +4803,36 @@ mod convergence_tests {
             exit_code: 0,
             detail: String::new(),
         }
+    }
+
+    #[test]
+    fn runner_preflight_failure_names_the_way_forward() {
+        let detail = "runner extension `webhook` manifest is invalid (target_missing)";
+        let result = runner_preflight_failure_result(
+            InstallMethod::Binary,
+            "0.1.0".to_string(),
+            None,
+            vec![RunnerUpgradeEntry {
+                success: false,
+                exit_code: 1,
+                detail: detail.to_string(),
+                ..runner("0.1.0", "0.1.0", false)
+            }],
+        );
+
+        assert!(!result.upgraded);
+        assert_eq!(result.exit_code(), 1);
+        let cause = format!("runner lab: {detail}");
+        assert_eq!(result.runners.unwrap().summary, cause);
+        assert!(result.message.contains(&cause));
+        assert!(result.message.contains("controller was left unchanged"));
+        assert!(result
+            .message
+            .contains("Fix the reported problem on the runner, then run `homeboy upgrade` again"));
+        assert_eq!(
+            result.runners_skipped[0].recovery_commands,
+            ["homeboy upgrade"]
+        );
     }
 
     #[test]
