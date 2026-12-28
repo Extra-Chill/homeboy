@@ -112,8 +112,12 @@ Homeboy detects how it was installed and uses the appropriate upgrade method:
 
 Source upgrades prefer the primary registered `homeboy` checkout. Keep that
 checkout on its default branch, or pass `--source-path <PATH>` to build an
-explicit checkout at its current revision. The source install's check notice
-prints `cargo install --locked --path <checkout>` for a manual rebuild.
+explicit checkout at its current revision. Homeboy refuses dirty Git checkouts
+and fast-forwards an implicitly selected checkout with an upstream before
+recording the revision to build. If Git cannot fast-forward, the build does not
+start. Detached checkouts and branches without an upstream are built as-is.
+The source install's check notice prints `cargo install --locked --path
+<checkout>` for a manual rebuild.
 
 If the installation method cannot be detected, an error is returned with manual upgrade instructions. You can also override detection:
 

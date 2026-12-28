@@ -7,7 +7,7 @@
     },
     "source": {
       "path_patterns": ["/target/release/", "/target/debug/"],
-      "upgrade_command": "set -e\n\nif git symbolic-ref -q HEAD >/dev/null && git rev-parse --abbrev-ref --symbolic-full-name @{upstream} >/dev/null 2>&1; then\n  git pull --ff-only\nelse\n  echo \"Skipping git pull for detached or upstream-less source checkout\"\nfi\n. \"$HOME/.cargo/env\"\ncargo build --release",
+      "upgrade_command": "set -e\n. \"$HOME/.cargo/env\"\ncargo build --release",
       "list_command": null
     },
     "binary": {

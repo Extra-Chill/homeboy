@@ -148,19 +148,17 @@ fn show(builtin: bool, pointer: Option<&str>) -> CmdResult<ConfigOutput> {
 /// Threshold, in characters, above which an `upgrade_command` install script
 /// is considered too large to usefully appear inline in an unscoped `config
 /// show`. Short one-liners (e.g. `brew update && brew upgrade homeboy`) stay
-/// inline; the multi-line source build script does not.
+/// inline; multi-line commands are elided regardless of length.
 const INSTALL_SCRIPT_ELISION_THRESHOLD: usize = 200;
 
 /// Replace long, embedded install/upgrade shell scripts with a short summary
 /// in an unscoped `config show` dump.
 ///
 /// `config show` (no pointer) is the natural first command an operator runs
-/// to inspect state, but `defaults.install_methods` carries a multi-line
-/// source-build script that otherwise dominates the
-/// output and buries the settings people actually came to read (#13635). A
-/// pointer read of a specific `upgrade_command` still returns the full
-/// script verbatim — nothing here changes what data exists, only what an
-/// unscoped dump shows by default.
+/// to inspect state. Elide long or multi-line scripts under
+/// `defaults.install_methods` so they don't bury the settings people came to
+/// read (#13635). A pointer read of a specific `upgrade_command` still
+/// returns the full script verbatim.
 fn elide_large_install_scripts(
     root: &mut Value,
     install_methods_pointer: &str,
@@ -890,8 +888,8 @@ mod tests {
         }
     }
 
-    /// #13635: an unscoped `config show` keeps the multi-line binary-upgrade
-    /// and source-build scripts out of the output, so settings like
+    /// #13635: an unscoped `config show` keeps multi-line upgrade scripts
+    /// out of the output, so settings like
     /// `agent_task`/`notifications`/`placement` stay readable.
     #[test]
     fn unscoped_show_elides_large_install_scripts_but_keeps_real_settings_readable() {
@@ -913,8 +911,7 @@ mod tests {
                 "placement settings must still be present: {config}"
             );
 
-            // The large embedded source-build script does not dominate the
-            // output.
+            // Multi-line source commands are elided even when short.
             let source_script = config
                 .pointer("/defaults/install_methods/source/upgrade_command")
                 .and_then(Value::as_str)
@@ -925,7 +922,7 @@ mod tests {
                 .pointer("/defaults/install_methods/binary/upgrade_command")
                 .is_none());
             assert!(
-                source_script.len() < INSTALL_SCRIPT_ELISION_THRESHOLD + 200,
+                source_script.starts_with('[') && source_script.contains("chars omitted"),
                 "source upgrade_command should be elided in an unscoped dump: {source_script}"
             );
             assert!(!source_script.contains('\n'));
@@ -941,7 +938,7 @@ mod tests {
                 .expect("homebrew upgrade_command present");
             assert_eq!(homebrew_script, "brew update && brew upgrade homeboy");
 
-            // Overall output shrinks dramatically now that the scripts are elided.
+            // The unscoped output stays readable.
             let serialized = serde_json::to_string(&config).expect("serialize config");
             assert!(
                 serialized.len() < 4000,
@@ -960,7 +957,7 @@ mod tests {
                 full_script.contains('\n'),
                 "full script must remain multi-line"
             );
-            assert!(full_script.len() > INSTALL_SCRIPT_ELISION_THRESHOLD);
+            assert!(full_script.ends_with("cargo build --release"));
         });
     }
 }

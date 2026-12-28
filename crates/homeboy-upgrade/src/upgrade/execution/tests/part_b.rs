@@ -363,34 +363,144 @@ fn seeded_remote() -> (tempfile::TempDir, tempfile::TempDir) {
 
 /// Pushes a new commit from `seed` so other clones fall behind origin.
 fn push_source_change(seed: &Path) {
-    std::fs::write(seed.join("src.txt"), "new source\n").expect("write source change");
-    git(seed, &["add", "."]);
-    git(seed, &["commit", "-m", "update source"]);
+    git(seed, &["commit", "--allow-empty", "-m", "update source"]);
     git(seed, &["push", "origin", "main"]);
+}
+
+fn clone_source_checkout(remote: &Path) -> tempfile::TempDir {
+    let checkout = tempfile::tempdir().expect("checkout tempdir");
+    git(checkout.path(), &["clone", remote.to_str().unwrap(), "."]);
+    checkout
+}
+
+#[test]
+fn source_upgrade_records_the_revision_it_updated_to() {
+    let (remote, seed) = seeded_remote();
+    let checkout = clone_source_checkout(remote.path());
+    let before = git_stdout(checkout.path(), &["rev-parse", "HEAD"]);
+    push_source_change(seed.path());
+    let upstream = git_stdout(seed.path(), &["rev-parse", "HEAD"]);
+    assert_ne!(before, upstream);
+
+    let revision = prepare_source_workspace_for_upgrade(checkout.path(), false)
+        .expect("prepare implicit checkout");
+    assert_eq!(revision.as_deref(), Some(upstream.as_str()));
+
+    // The legacy command must not move the checkout, even if there is now
+    // another commit for its pull to pick up.
+    push_source_change(seed.path());
+    let marker = tempfile::tempdir().unwrap();
+    let build_marker = marker.path().join("built");
+    let raw = format!(
+        "set -e\ngit pull --ff-only\nprintf built > {}",
+        quote_path(&build_marker.display().to_string())
+    );
+    let command = source_upgrade_command_for_prepared_workspace(&raw, revision.is_some());
+    run_source_upgrade_command(&command, checkout.path(), Duration::from_secs(5), None)
+        .expect("legacy command reaches the build");
+    assert_eq!(std::fs::read_to_string(build_marker).unwrap(), "built");
+    assert_eq!(
+        git_stdout(checkout.path(), &["rev-parse", "HEAD"]),
+        upstream
+    );
+}
+
+#[test]
+fn source_update_that_cannot_fast_forward_stops_before_the_build() {
+    homeboy_core::test_support::with_isolated_home(|home| {
+        let (remote, seed) = seeded_remote();
+        let checkout = clone_source_checkout(remote.path());
+        git(
+            checkout.path(),
+            &["config", "user.email", "test@example.com"],
+        );
+        git(checkout.path(), &["config", "user.name", "Homeboy Test"]);
+        git(
+            checkout.path(),
+            &["commit", "--allow-empty", "-m", "local change"],
+        );
+        push_source_change(seed.path());
+
+        let build_marker = home.path().join("built");
+        let mut config = defaults::load_config();
+        // If the update were still owned by the configured command, it
+        // would run this build rather than refusing the diverged checkout.
+        config.defaults.install_methods.source.upgrade_command = format!(
+            "printf built > {}",
+            quote_path(&build_marker.display().to_string())
+        );
+        defaults::save_config(&config).expect("configure test build");
+        let mut phases = Vec::new();
+        let error = execute_upgrade(
+            InstallMethod::Source,
+            Some(checkout.path()),
+            false,
+            true,
+            true,
+            None,
+            None,
+            None,
+            &mut |phase| {
+                phases.push(phase.to_string());
+                Ok(())
+            },
+            &mut |_| panic!("diverged checkout must not be installed"),
+        )
+        .expect_err("cannot fast-forward diverged checkout");
+        assert!(
+            error.message.contains("Not possible to fast-forward"),
+            "{error:?}"
+        );
+        assert!(phases.is_empty());
+        assert!(!build_marker.exists());
+    });
+}
+
+#[test]
+fn source_candidate_refuses_checkout_moved_after_preparation() {
+    let (remote, seed) = seeded_remote();
+    let checkout = clone_source_checkout(remote.path());
+    let revision = prepare_source_workspace_for_upgrade(checkout.path(), false)
+        .expect("prepare source checkout");
+    push_source_change(seed.path());
+    git(checkout.path(), &["pull", "--ff-only"]);
+
+    let error = verify_source_candidate_target_admission(
+        checkout.path(),
+        &checkout.path().join("candidate"),
+        revision.as_deref(),
+    )
+    .expect_err("externally moved checkout is rejected before candidate inspection");
+    assert!(error
+        .message
+        .contains("Source checkout revision changed while building the staged candidate"));
+}
+
+#[test]
+fn source_upgrade_preparation_preserves_explicit_checkout_even_with_upstream() {
+    let (remote, seed) = seeded_remote();
+    let checkout = clone_source_checkout(remote.path());
+    let before = git_stdout(checkout.path(), &["rev-parse", "HEAD"]);
+    push_source_change(seed.path());
+
+    let revision = prepare_source_workspace_for_upgrade(checkout.path(), true)
+        .expect("prepare explicit checkout");
+    assert_eq!(revision.as_deref(), Some(before.as_str()));
+    assert_eq!(git_stdout(checkout.path(), &["rev-parse", "HEAD"]), before);
 }
 
 #[test]
 fn source_upgrade_preparation_preserves_detached_checkout_identity() {
     let (remote, seed) = seeded_remote();
-
-    let checkout = tempfile::tempdir().expect("checkout tempdir");
-    std::fs::remove_dir(checkout.path()).expect("remove placeholder checkout dir");
-    git(
-        remote.path(),
-        &[
-            "clone",
-            &remote.path().display().to_string(),
-            &checkout.path().display().to_string(),
-        ],
-    );
+    let checkout = clone_source_checkout(remote.path());
 
     push_source_change(seed.path());
 
     git(checkout.path(), &["switch", "--detach", "HEAD"]);
     let stale_head = git_stdout(checkout.path(), &["rev-parse", "HEAD"]);
 
-    let source_revision =
-        prepare_source_workspace_for_upgrade(checkout.path()).expect("prepare detached checkout");
+    let source_revision = prepare_source_workspace_for_upgrade(checkout.path(), false)
+        .expect("prepare detached checkout");
 
     let prepared_head = git_stdout(checkout.path(), &["rev-parse", "HEAD"]);
     assert_eq!(prepared_head, stale_head);
@@ -439,8 +549,8 @@ fn source_upgrade_preparation_preserves_local_only_worktree_branch() {
     );
 
     let source_head = git_stdout(&source_worktree, &["rev-parse", "HEAD"]);
-    let source_revision =
-        prepare_source_workspace_for_upgrade(&source_worktree).expect("prepare source worktree");
+    let source_revision = prepare_source_workspace_for_upgrade(&source_worktree, false)
+        .expect("prepare source worktree");
 
     assert_eq!(
         git_stdout(&source_worktree, &["branch", "--show-current"]),
@@ -454,13 +564,9 @@ fn source_upgrade_preparation_preserves_local_only_worktree_branch() {
 
     let command = source_upgrade_command_for_prepared_workspace(
         "git pull --ff-only\ncargo build --release",
-        &source_worktree,
-        true,
-    )
-    .expect("explicit source command");
-    assert!(
-        command.contains("Skipping git $homeboy_git_arg for explicitly selected source checkout")
+        source_revision.is_some(),
     );
+    assert!(command.contains("Skipping git $homeboy_git_arg for prepared source checkout"));
 }
 
 #[test]
@@ -468,7 +574,7 @@ fn source_upgrade_preparation_rejects_dirty_source_checkout() {
     let (_remote, seed) = seeded_remote();
     std::fs::write(seed.path().join("uncommitted.txt"), "dirty\n").expect("dirty file");
 
-    let err = prepare_source_workspace_for_upgrade(seed.path()).expect_err("dirty rejected");
+    let err = prepare_source_workspace_for_upgrade(seed.path(), false).expect_err("dirty rejected");
 
     assert!(err.message.contains("uncommitted changes"));
 }
@@ -483,29 +589,17 @@ fn source_upgrade_preparation_rejects_checkout_without_a_commit() {
     assert!(err.message.contains("immutable commit"));
 }
 
-/// Commands are passed through unchanged for a non-explicit branch checkout
-/// and for a snapshot without git metadata.
 #[test]
-fn source_upgrade_command_passes_through_when_no_git_guard_applies() {
-    let branch_checkout = source_workspace_with_package_name("homeboy");
-    git(
-        branch_checkout.path(),
-        &["init", "--initial-branch", "main"],
-    );
+fn source_upgrade_command_passes_through_for_a_snapshot() {
     let snapshot = source_workspace_with_package_name("homeboy");
-
-    for (workspace, explicit, raw) in [
-        (
-            branch_checkout.path(),
-            false,
-            "git pull --ff-only\ncargo build --release",
-        ),
-        (snapshot.path(), true, "cargo build --release"),
-    ] {
-        let command = source_upgrade_command_for_prepared_workspace(raw, workspace, explicit)
-            .expect("source command");
-        assert_eq!(command, raw);
-    }
+    let revision =
+        prepare_source_workspace_for_upgrade(snapshot.path(), false).expect("prepare snapshot");
+    assert_eq!(revision, None);
+    let raw = "cargo build --release";
+    assert_eq!(
+        source_upgrade_command_for_prepared_workspace(raw, revision.is_some()),
+        raw
+    );
 }
 
 #[test]
@@ -529,9 +623,7 @@ fn explicit_source_upgrade_runs_build_phase_without_upstream_on_local_branch_or_
             "set -e\ngit fetch origin\ngit reset --hard origin/main\nsh -c 'git pull --ff-only'\nprintf built > {}",
             quote_path(&build_marker.display().to_string())
         );
-        let command =
-            source_upgrade_command_for_prepared_workspace(&upgrade_command, checkout.path(), true)
-                .expect("explicit source command");
+        let command = source_upgrade_command_for_prepared_workspace(&upgrade_command, true);
 
         run_source_upgrade_command(&command, checkout.path(), Duration::from_secs(5), None)
             .expect("guarded upgrade command reaches build phase");
@@ -565,9 +657,7 @@ fn explicit_source_upgrade_skips_git_switch_main_and_reaches_build_phase() {
         "set -e\ngit switch main\ngit checkout main\nprintf built > {}",
         quote_path(&build_marker.display().to_string())
     );
-    let command =
-        source_upgrade_command_for_prepared_workspace(&upgrade_command, checkout.path(), true)
-            .expect("explicit source command");
+    let command = source_upgrade_command_for_prepared_workspace(&upgrade_command, true);
 
     run_source_upgrade_command(&command, checkout.path(), Duration::from_secs(5), None)
         .expect("guarded upgrade command reaches build phase despite git switch main");
