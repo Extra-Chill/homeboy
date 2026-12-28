@@ -115,11 +115,7 @@ impl CookFeedbackStore {
         homeboy_core::engine::local_files::write_json_file_owner_only(&path, document)
     }
 
-    pub(crate) fn with_lock<T>(
-        &self,
-        cook_id: &str,
-        operation: impl FnOnce() -> Result<T>,
-    ) -> Result<T> {
+    fn with_lock<T>(&self, cook_id: &str, operation: impl FnOnce() -> Result<T>) -> Result<T> {
         use fs4::fs_std::FileExt;
         let path = self.path(cook_id).with_file_name("feedback.lock");
         fs::create_dir_all(path.parent().expect("feedback lock has parent")).map_err(|error| {

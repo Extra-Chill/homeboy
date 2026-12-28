@@ -1792,11 +1792,10 @@ pub(super) fn ensure_published(
     let (lifecycle_store, options) = (ctx.lifecycle_store, ctx.options);
     let run_id = ctx.run_id;
     if options.finalization.no_finalize {
-        use crate::agent_task_feedback::{refuse_unconsumed_feedback, CookFeedbackStore};
+        use crate::agent_task_feedback::refuse_unconsumed_feedback;
         let latest = superseding_green_promotion(lifecycle_store, run_id, &promotion)?;
         let reason =
-            CookFeedbackStore::new(lifecycle_store.data_root()).with_lock(ctx.cook_id, || {
-                refuse_unconsumed_feedback(lifecycle_store, ctx.cook_id, run_id)?;
+            refuse_unconsumed_feedback(lifecycle_store, ctx.cook_id, run_id).and_then(|()| {
                 deliver_local_candidate(
                     lifecycle_store,
                     ctx.cook_id,

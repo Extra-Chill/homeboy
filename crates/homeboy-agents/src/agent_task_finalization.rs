@@ -682,28 +682,19 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
         reverified,
     });
     git_identity.commit_sha = Some(published_sha.clone());
-    let push_branch = || {
-        checkpoint(push)?;
-        timing.time("publish.finalization.push", || {
-            backend.push_branch(&options.path, commit_sha, &head, head_sha.as_deref())
-        })
-    };
-    let tracking = match cook_id.filter(|_| head_sha.as_deref() != Some(commit_sha)) {
-        Some(cook_id) => {
-            // Serialize the last check and push with feedback submission. Once
-            // the push lands, let the PR finish and its continuation revise it.
-            crate::agent_task_feedback::CookFeedbackStore::new(lifecycle_store.data_root())
-                .with_lock(&cook_id, || {
-                    crate::agent_task_feedback::refuse_unconsumed_feedback(
-                        lifecycle_store,
-                        &cook_id,
-                        &options.run_id,
-                    )?;
-                    push_branch()
-                })?
-        }
-        None => push_branch()?,
-    };
+    if let Some(cook_id) = cook_id.filter(|_| push.is_some()) {
+        // If the commit is already on the remote, finish the PR and let the
+        // feedback continuation revise it.
+        crate::agent_task_feedback::refuse_unconsumed_feedback(
+            lifecycle_store,
+            &cook_id,
+            &options.run_id,
+        )?;
+    }
+    checkpoint(push)?;
+    let tracking = timing.time("publish.finalization.push", || {
+        backend.push_branch(&options.path, commit_sha, &head, head_sha.as_deref())
+    })?;
     ensure_published_on_remote(&head, commit_sha, Some(&tracking.verified_remote_sha))?;
     let git_tracking = Some(tracking);
     let mut newly_created = existing.is_none();
