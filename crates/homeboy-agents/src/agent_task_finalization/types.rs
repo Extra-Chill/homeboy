@@ -446,7 +446,7 @@ impl AgentTaskPrFinalizationOptions {
 pub enum PublicationReverificationSkip {
     OperatorEvidence(String),
     PrCi,
-    /// The Cook's `--moved-target pr-checks`. Unlike an operator's recovery it
+    /// The Cook's `pr-checks` policy. Unlike an operator's recovery it
     /// covers only a target that advanced, never a rewritten one.
     CookPolicy,
 }

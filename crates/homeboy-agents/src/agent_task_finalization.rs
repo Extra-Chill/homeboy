@@ -1416,7 +1416,9 @@ pub(crate) fn reverification_label(base_move: PublicationBaseMove, tip: &str) ->
         PublicationBaseMove::SkippedWithOperatorEvidence => {
             "skipped (infrastructure blocked; operator evidence supplied)".to_string()
         }
-        PublicationBaseMove::SkippedForPrCi => "skipped (deferred to required PR CI)".to_string(),
+        PublicationBaseMove::SkippedForPrCi => {
+            "skipped (left to the pull request's checks)".to_string()
+        }
         PublicationBaseMove::NotReverified => "no".to_string(),
     };
     format!("target now {tip}, re-verified: {reverified}")

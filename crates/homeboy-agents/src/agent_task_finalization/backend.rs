@@ -1601,7 +1601,7 @@ pub(super) mod remote_base_tests {
         let root = repo.path();
         let read = |args: &[&str]| homeboy_test_support::git::output(root, args);
         // The candidate and trunk both edit shared.txt in separate hunks: the
-        // target delta overlaps the candidate, so it is re-verified (#20562).
+        // target delta overlaps the candidate, but the replay is clean.
         let lines = (1..=10).map(|n| format!("line {n}\n")).collect::<String>();
         git(root, &["checkout", "main"]);
         std::fs::write(root.join("shared.txt"), &lines).unwrap();
@@ -1654,6 +1654,8 @@ pub(super) mod remote_base_tests {
         options.path = root.display().to_string();
         options.head = Some("feature".into());
         options.manual_finalization = false;
+        options.reverification_skip =
+            crate::agent_task_gate::MovedTargetPolicy::Reverify.reverification_skip();
         let base = candidate.base_sha.clone();
         options.verified_base_sha = Some(base.clone());
         options.candidate = Some(candidate.clone());
@@ -2282,7 +2284,9 @@ pub(super) mod remote_base_tests {
                     if base_move == Some(PublicationBaseMove::SkippedForPrCi) {
                         assert_eq!(report.proof.gates, original_gates, "{name}");
                         assert!(
-                            body.contains("re-verified: skipped (deferred to required PR CI)"),
+                            body.contains(
+                                "re-verified: skipped (left to the pull request's checks)"
+                            ),
                             "{body}"
                         );
                     }

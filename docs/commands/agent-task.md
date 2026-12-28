@@ -1114,14 +1114,27 @@ merged tree exactly matches the gated tree, Cook reuses the passing evidence.
 It also reuses that evidence for a clean replay onto a target that only
 advanced and changed none of the candidate's paths. A candidate whose own gates
 failed is never re-verified: its `--publish-incomplete-draft` PR keeps the
-original red gates and reports `re-verified: no`. Otherwise Cook reruns the
-recorded gates in an isolated checkout, on the Lab runner and in the component
-environment used for verification. The merge fetches blobs a blobless workspace clone lacks from its promisor remote. A
-target that already contains the candidate settles the Cook as superseded. A
-merge conflict or a non-passing gate stops publication. Re-verification gates
-record their starts, heartbeats and Lab admission waits on the attempt, so
-`status` names a queued re-verification instead of calling it stalled, and
-`recover`'s signal or admission bound withdraws a queued gate. A
+original red gates and reports `re-verified: no`. The merge fetches blobs a
+blobless workspace clone lacks from its promisor remote. A target that already
+contains the candidate settles the Cook as superseded. A merge conflict or a
+non-passing re-verification gate stops publication.
+
+By default (`--moved-target pr-checks`), when a green candidate replays cleanly
+onto a target that advanced onto its files, Cook publishes on the live tip
+without running its gates again. The receipt, `status` and PR body record that
+re-verification was left to the PR's checks. Unlike `--verify-ci`, this policy
+does not wait for those checks or determine whether they are required or passing.
+Use `--moved-target reverify` for a repository without useful PR checks: Cook
+reruns its recorded gates on the replay in an isolated checkout, using the
+runner and component environment used for verification. Neither policy changes how Cook handles conflicts,
+contained candidates, rewritten targets or red candidates. Retries and `recover`
+keep the recipe's policy; a recipe without one uses `pr-checks`. An explicit
+`recover --regate` still runs the gates. Set `"moved-target": "reverify"` in a
+workflow `cook` step to opt in.
+
+Re-verification gates record their starts, heartbeats and Lab admission waits
+on the attempt, so `status` names a queued re-verification instead of calling it
+stalled, and `recover`'s signal or admission bound withdraws a queued gate. A
 re-verification gate that never executed reached no verdict: publication stops
 with `gate_environment_unavailable`, naming each such gate's cause. An
 unsettled Lab job or exhausted Lab readmission budget is not retried
@@ -1130,19 +1143,6 @@ Cook pushes the commit on the tip it reconciled; later target
 movement is ordinary PR drift that the PR's own checks cover, so an active
 target cannot starve publication. The completion reports the original gated
 base, the observed target tip, and whether Cook re-verified.
-
-`--moved-target pr-checks` skips that rerun. When a candidate that passed its own
-gates replays cleanly onto a target that advanced onto its files, Cook publishes
-the replay on the live tip without running the gates on it, and the receipt,
-`status` and the PR body say that the re-check was left to the PR's checks. Use it
-when the gates are slow and the repository's PR checks judge the merged result
-anyway. The default, `reverify`, reruns the gates. Conflicts, contained
-candidates, rewritten targets and candidates with red gates are handled the same
-way under both. Unlike `--verify-ci`, it does not make the Cook wait for or react
-to CI; it only decides who judges a moved target. The choice is stored with the
-gate policy, so retries and `recover` keep it, except that an explicit
-`recover --regate` runs the gates. A workflow `cook` step sets
-`"moved-target": "pr-checks"`.
 
 ### Gate execution and reports
 

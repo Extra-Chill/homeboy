@@ -19774,19 +19774,19 @@ fn withheld_gate_output_reaches_the_agent_but_nothing_published() {
 #[test]
 fn publication_choices_survive_the_recipe_and_replacement_gates() {
     homeboy_core::test_support::with_isolated_home(|_| {
-        let pr_checks = crate::agent_task_gate::MovedTargetPolicy::PrChecks;
+        let reverify = crate::agent_task_gate::MovedTargetPolicy::Reverify;
         let cook_id = "withheld-recipe";
         let run_id = "withheld-recipe-attempt-1";
         let (mut options, promotion) = seed_moving_base_attempt_with(cook_id, run_id, |options| {
             options.gates.withhold_gate_output = true;
-            options.gates.moved_target = pr_checks;
+            options.gates.moved_target = reverify;
         });
         let recipes = CookRecipeStore::from_current_data_root().unwrap();
         let recorded = |cook_id: &str| -> VerifyGateOptions {
             serde_json::from_value(recipes.load_recipe(cook_id).unwrap().gate_policy).unwrap()
         };
         assert!(recorded(cook_id).withhold_gate_output);
-        assert_eq!(recorded(cook_id).moved_target, pr_checks);
+        assert_eq!(recorded(cook_id).moved_target, reverify);
 
         let replacement = VerifyGateOptions {
             verify: vec!["./replacement".to_string()],
@@ -19801,14 +19801,14 @@ fn publication_choices_survive_the_recipe_and_replacement_gates() {
             .unwrap();
         assert_eq!(regated.verify, replacement.verify);
         assert!(regated.withhold_gate_output);
-        assert_eq!(regated.moved_target, pr_checks);
+        assert_eq!(regated.moved_target, reverify);
 
         recipes
             .amend_gate_policy(cook_id, &inputs, "replace the gate")
             .unwrap();
         assert_eq!(recorded(cook_id).verify, replacement.verify);
         assert!(recorded(cook_id).withhold_gate_output);
-        assert_eq!(recorded(cook_id).moved_target, pr_checks);
+        assert_eq!(recorded(cook_id).moved_target, reverify);
 
         // A recovered Cook publishes under the policy its recipe records.
         let recovered = super::super::cook_recipe::reconstruct_options_without_dispatcher(
@@ -19817,10 +19817,7 @@ fn publication_choices_survive_the_recipe_and_replacement_gates() {
         .unwrap();
         let finalization =
             cook_finalization_options(&recovered, run_id, &promotion, Vec::new()).unwrap();
-        assert!(matches!(
-            finalization.reverification_skip,
-            Some(crate::agent_task_finalization::PublicationReverificationSkip::CookPolicy)
-        ));
+        assert!(finalization.reverification_skip.is_none());
 
         // This Cook has not reached its provider.
         let stopped = "withheld-pre-provider";
@@ -19836,7 +19833,7 @@ fn publication_choices_survive_the_recipe_and_replacement_gates() {
             .unwrap();
         assert_eq!(recorded(stopped).verify, corrected.verify);
         assert!(recorded(stopped).withhold_gate_output);
-        assert_eq!(recorded(stopped).moved_target, pr_checks);
+        assert_eq!(recorded(stopped).moved_target, reverify);
     });
 }
 
@@ -21814,11 +21811,35 @@ esac
 
     #[test]
     fn agent_task_finalization_advances_promoted_checkout_onto_moved_target() {
+        publish_onto_moved_target(&[false, true], false, None);
+    }
+
+    #[test]
+    fn a_moved_target_is_left_to_pr_checks_by_default() {
+        publish_onto_moved_target(&[false], true, None);
+    }
+
+    #[test]
+    fn moved_target_reverify_from_the_cook_recipe_runs_the_gates() {
+        publish_onto_moved_target(
+            &[false],
+            true,
+            Some(crate::agent_task_gate::MovedTargetPolicy::Reverify),
+        );
+    }
+
+    fn publish_onto_moved_target(
+        obstructions: &[bool],
+        overlap: bool,
+        policy: Option<crate::agent_task_gate::MovedTargetPolicy>,
+    ) {
+        use crate::agent_task_finalization::PublicationBaseMove;
+        use crate::agent_task_gate::MovedTargetPolicy;
         use homeboy_test_support::git::{output, run as git};
 
         homeboy_core::test_support::with_isolated_home(|home| {
             let _gh = open_pr_gh(home);
-            for obstructed in [false, true] {
+            for &obstructed in obstructions {
                 let fixture = tempfile::tempdir_in(home.path()).unwrap();
                 let remote = fixture.path().join("origin.git");
                 let upstream = fixture.path().join("upstream");
@@ -21838,7 +21859,8 @@ esac
                 git(&upstream, &["config", "user.name", "Test"]);
                 git(&upstream, &["config", "user.email", "test@example.test"]);
                 std::fs::write(upstream.join("trunk.txt"), "base\n").unwrap();
-                std::fs::write(upstream.join("feature.txt"), "base\n").unwrap();
+                let lines = (1..=10).map(|n| format!("line {n}\n")).collect::<String>();
+                std::fs::write(upstream.join("feature.txt"), &lines).unwrap();
                 git(&upstream, &["add", "."]);
                 git(&upstream, &["commit", "-m", "base"]);
                 git(&upstream, &["push", "origin", "main"]);
@@ -21854,7 +21876,11 @@ esac
                 git(&destination, &["config", "user.email", "test@example.test"]);
                 git(&destination, &["checkout", "-b", "fix/8058"]);
                 let base = output(&destination, &["rev-parse", "HEAD"]);
-                std::fs::write(destination.join("feature.txt"), "candidate\n").unwrap();
+                std::fs::write(
+                    destination.join("feature.txt"),
+                    lines.replace("line 1\n", "candidate\n"),
+                )
+                .unwrap();
                 git(&destination, &["commit", "-am", "candidate"]);
                 let candidate = crate::agent_task::AgentTaskCandidate {
                     base_sha: base.clone(),
@@ -21876,10 +21902,15 @@ esac
                 options.workspace.to_worktree = destination.display().to_string();
                 options.workspace.source_worktree_path = Some(destination.clone());
                 options.workspace.task_base_sha = Some(base.clone());
-                options.gates.verify = vec![
-                    "test \"$(cat feature.txt)\" = candidate && git reset -q HEAD -- feature.txt"
-                        .into(),
-                ];
+                let replay_gate = home.path().join("replay-gate-ran");
+                if let Some(policy) = policy {
+                    options.gates.moved_target = policy;
+                }
+                options.gates.verify = vec![format!(
+                    "grep -qx candidate feature.txt && git reset -q HEAD -- feature.txt && \
+                     if test -f added.txt; then touch {}; fi",
+                    homeboy_core::error::posix_quote_arg(&replay_gate.to_string_lossy()),
+                )];
                 let run_id = &options.identity.initial_run_id;
                 persist_initial_recipe(&options).unwrap();
                 super::super::super::materialize_initial_cook_attempt(&options).unwrap();
@@ -21923,6 +21954,13 @@ esac
 
                 std::fs::write(upstream.join("trunk.txt"), "advanced\n").unwrap();
                 std::fs::write(upstream.join("added.txt"), "upstream\n").unwrap();
+                if overlap {
+                    std::fs::write(
+                        upstream.join("feature.txt"),
+                        lines.replace("line 10\n", "upstream\n"),
+                    )
+                    .unwrap();
+                }
                 git(&upstream, &["add", "."]);
                 git(&upstream, &["commit", "-m", "advance main"]);
                 if obstructed {
@@ -21939,14 +21977,18 @@ esac
                     hydrate_gate_proof_run_id: Some(run_id.clone()),
                     ..Default::default()
                 };
-                publish_cook_candidate(
+                let recipes = CookRecipeStore::from_current_data_root().unwrap();
+                let recipe = recipes.load_recipe(cook_id).unwrap();
+                let replayed =
+                    super::super::super::cook_recipe::reconstruct_options_without_dispatcher(
+                        &recipe,
+                    )
+                    .unwrap();
+                let report = publish_cook_candidate(
                     run_id,
-                    CookPublication::Automatic(&options, &promotion),
+                    CookPublication::Automatic(&replayed, &promotion),
                     &mut backend,
-                    test_publication_stores(
-                        &CookRecipeStore::from_current_data_root().unwrap(),
-                        &store,
-                    ),
+                    test_publication_stores(&recipes, &store),
                 )
                 .unwrap();
                 let published = output(&remote, &["rev-parse", "refs/heads/fix/8058"]);
@@ -21954,6 +21996,28 @@ esac
                     output(&destination, &["rev-parse", &format!("{published}^1")]),
                     moved
                 );
+                if overlap {
+                    let reverify = policy == Some(MovedTargetPolicy::Reverify);
+                    let expected = if reverify {
+                        PublicationBaseMove::Reverified
+                    } else {
+                        PublicationBaseMove::SkippedForPrCi
+                    };
+                    assert_eq!(
+                        report["publication_intent"]["target"]["publication_base_move"],
+                        serde_json::to_value(expected).unwrap()
+                    );
+                    assert_eq!(replay_gate.exists(), reverify);
+                    assert_eq!(
+                        recipe
+                            .gate_policy
+                            .get("moved_target")
+                            .and_then(Value::as_str),
+                        policy.map(MovedTargetPolicy::as_str)
+                    );
+                    assert!(backend.created);
+                    continue;
+                }
                 let feedback = || {
                     super::super::super::submit_cook_feedback(submission(cook_id, "Fix the review"))
                 };
