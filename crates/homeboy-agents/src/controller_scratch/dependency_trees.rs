@@ -362,6 +362,16 @@ pub(super) fn reclaim(
         {
             continue;
         }
+        // Only whole-lease cleanup can reclaim a worktree whose Git
+        // registration is gone. An hourly tree retry cannot restore it.
+        if super::orphaned_worktree::workspace(resource).is_some() {
+            if options.apply && resource.dependency_trees.is_some() {
+                let mut updated = resource.clone();
+                updated.dependency_trees = None;
+                update_resource(index_path, resource, &updated)?;
+            }
+            continue;
+        }
         if let Some(retry) = state.retry.as_ref().filter(|retry| {
             retry.reason != LEGACY_AGE_RETRY_REASON && pass.now.timestamp() < retry.at
         }) {
