@@ -878,6 +878,7 @@ dependencies = [
  "regex",
  "reqwest",
  "rusqlite",
+ "rustix",
  "security-framework-sys",
  "semver",
  "serde",

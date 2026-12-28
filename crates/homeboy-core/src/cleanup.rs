@@ -46,6 +46,7 @@ pub use caller_cargo_targets::{
     CallerCargoTargetCleanupOptions, CallerCargoTargetCleanupOutput,
 };
 mod checkout_trees;
+pub(crate) mod tree_removal;
 pub use checkout_trees::{
     checkout_trees, inspect_checkout_tree, remove_checkout_tree, CheckoutTree,
     CheckoutTreeInspection, CheckoutTreeRemoval, CheckoutTrees, RetainedCheckoutTree,
