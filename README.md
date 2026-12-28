@@ -53,6 +53,7 @@ Portable repo config starts with `homeboy.json`:
 ```bash
 # Homebrew (macOS/Linux)
 brew tap Extra-Chill/homebrew-tap
+brew trust --formula extra-chill/tap/homeboy
 brew install homeboy
 
 # Release binary

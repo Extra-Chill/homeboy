@@ -16,6 +16,7 @@ TOML
 
 cat > "${PROJECT_DIR}/homeboy.rb" <<'RUBY'
 class Homeboy < Formula
+  version "1.2.3"
 end
 RUBY
 
@@ -66,8 +67,8 @@ if [[ "$1" == "clone" ]]; then
   exit 0
 fi
 
-if [[ "$*" == *' diff --cached --quiet' ]]; then
-  exit 0
+if [[ "$*" == *' symbolic-ref HEAD' ]]; then
+  printf 'refs/heads/main\n'
 fi
 
 exit 0
