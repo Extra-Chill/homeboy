@@ -182,7 +182,7 @@ pub fn gate_failure_excerpt_from_value(gate: &Value) -> Option<String> {
         lines.push("output:".to_string());
         lines.push(output);
     }
-    let tail = bound_tail_bytes(&text_tail(&format!("{stdout}\n{stderr}"), 12), 1024);
+    let tail = short_output_tail(stdout, stderr);
     if !tail.trim().is_empty() {
         lines.push(format!("output tail:\n{tail}"));
     }
@@ -236,6 +236,11 @@ pub fn failure_output_excerpt(stdout: &str, stderr: &str) -> String {
         &text_tail(&combined, GATE_FAILURE_EXCERPT_MAX_LINES),
         GATE_FAILURE_EXCERPT_MAX_BYTES,
     )
+}
+
+pub(crate) fn short_output_tail(stdout: &str, stderr: &str) -> String {
+    let output = homeboy_core::redaction::redact_string(&format!("{stdout}\n{stderr}"));
+    bound_tail_bytes(&text_tail(output.trim(), 12), 1024)
 }
 
 fn bound_tail_bytes(text: &str, max: usize) -> String {
