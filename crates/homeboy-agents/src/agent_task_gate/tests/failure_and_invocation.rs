@@ -9,12 +9,56 @@ fn gate_phase_slug_is_stable_and_bounded() {
         (Some("!!!"), "cargo test", "gate.gate-7"),
         (
             None,
+            "MODE='with spaces' BASE=dd6cf0b48c818abf1956143a1e96befe63c39fa4",
+            "gate.mode-with-spaces-base",
+        ),
+        (
+            None,
+            "MODE='with spaces' OTHER=debug cargo test rev=dd6cf0b48c818abf1956143a1e96befe63c39fa4 --quiet",
+            "gate.cargo-test-rev-quiet",
+        ),
+        (
+            None,
+            "'dd6cf0b48c818abf1956143a1e96befe63c39fa4'",
+            "gate.gate-7",
+        ),
+        (
+            Some("dd6cf0b48c818abf1956143a1e96befe63c39fa4"),
+            "ignored",
+            "gate.dd6cf0b48c818abf1956143a1e96befe63c39fa4",
+        ),
+        (
+            None,
             "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             "gate.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         ),
     ] {
         assert_eq!(super::super::gate_phase_name(label, command, 7), expected);
     }
+}
+
+#[test]
+fn gate_phase_name_is_the_same_for_every_base_commit() {
+    let lint = super::super::lint_scope::cook_scoped_lint_gate(
+        "homeboy --placement local review lint homeboy --path .",
+    )
+    .expect("default lint gate");
+    let names = [
+        "dd6cf0b48c818abf1956143a1e96befe63c39fa4",
+        "D5FFF72B0971052B86F0583A1E96BEFE63C39FA4D5FFF72B0971052B86F0583A",
+    ]
+    .map(|base| {
+        let lint = lint.replace(super::super::lint_scope::COOK_BASE_SHA_PLACEHOLDER, base);
+        let guard = format!(
+            "if git diff --quiet --no-renames {base} -- ':(literal)plugins/demo'; then :; else {lint}; fi"
+        );
+        (
+            super::super::gate_phase_name(None, &lint, 1),
+            super::super::gate_phase_name(None, &guard, 1),
+        )
+    });
+    assert_eq!(names[0], names[1]);
+    assert_ne!(names[0].0, names[0].1);
 }
 
 #[test]
