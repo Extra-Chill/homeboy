@@ -12,9 +12,9 @@ use serde::Serialize;
 use classification::{
     is_agent_task_local_control, is_bounded_agent_task_metadata_read,
     is_controller_owned_fanout_coordination, is_executable_agent_task_retry,
-    is_host_worktree_cleanup, is_local_registry_management, is_plan_only_command,
+    is_local_registry_management, is_plan_only_command,
 };
-pub(crate) use classification::{is_step_coordination, lab_contract_for_cli};
+pub(crate) use classification::{is_host_maintenance, is_step_coordination, lab_contract_for_cli};
 use messages::{
     append_local_placement, lab_routed_controller_notice, primary_action, severity_str,
     warning_message,
@@ -97,7 +97,7 @@ pub(crate) fn parsed_command_preflight_input(
                 })
             ) || (cli.runner.is_none() && cli.placement != Placement::Lab)))
         || is_local_registry_management(&cli.command)
-        || is_host_worktree_cleanup(cli)
+        || is_host_maintenance(cli)
     {
         ControllerExecution::ControllerOnly
     } else if is_lab_preferring_cook(&cli.command)
@@ -554,19 +554,8 @@ pub(crate) fn hot_command(command: &Commands) -> Option<HotCommand> {
     }
 }
 
-/// Local extension replacement is bounded controller configuration work. Its
-/// source has already been admitted by existence, so stale Lab inventory must
-/// not block it. An explicit Lab placement or runner remains an operator-owned
-/// portable routing request and retains the ordinary workload policy.
 pub(crate) fn hot_command_for_cli(cli: &Cli) -> Option<HotCommand> {
-    if is_host_worktree_cleanup(cli) {
-        return None;
-    }
-    let local_extension_refresh = matches!(
-        &cli.command,
-        Commands::Extension(args) if args.refreshes_local_source()
-    );
-    if local_extension_refresh && cli.runner.is_none() && cli.placement != Placement::Lab {
+    if is_host_maintenance(cli) {
         return None;
     }
     hot_command(&cli.command)

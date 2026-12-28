@@ -378,37 +378,24 @@ impl ExtensionArgs {
         }
     }
 
-    pub(crate) fn is_update_command(&self) -> bool {
+    pub(crate) fn maintains_installed_extensions(&self) -> bool {
         matches!(
             self.command,
             ExtensionCommand::Update { .. }
                 | ExtensionCommand::Converge
                 | ExtensionCommand::Refresh { .. }
-                | ExtensionCommand::DevRun { .. }
         )
     }
 
-    /// Update/converge, and a refresh from a remote (Git) source, act on the
-    /// runner's installed extension state only. Lab-routing them must not
-    /// snapshot or upload the invocation cwd (#19405). A refresh from an
-    /// existing local path, and dev-run, still need that path shipped.
+    /// Runner-resident maintenance needs no controller workspace. A refresh
+    /// from an existing local path still needs that path shipped to the runner.
     pub(crate) fn acts_on_installed_extension(&self) -> bool {
-        match &self.command {
-            ExtensionCommand::Update { .. } | ExtensionCommand::Converge => true,
-            ExtensionCommand::Refresh { .. } => !self.refreshes_local_source(),
-            _ => false,
-        }
-    }
-
-    /// A valid local refresh replaces controller extension state from an
-    /// already-present resource. It is not a portable workload unless the
-    /// operator explicitly selects Lab.
-    pub(crate) fn refreshes_local_source(&self) -> bool {
-        matches!(
-            &self.command,
-            ExtensionCommand::Refresh { source, .. }
-                if homeboy_core::extension::lifecycle::is_local_source(source)
-        )
+        self.maintains_installed_extensions()
+            && !matches!(
+                &self.command,
+                ExtensionCommand::Refresh { source, .. }
+                    if homeboy_core::extension::lifecycle::is_local_source(source)
+            )
     }
 
     pub(crate) fn is_readiness_repair_command(&self) -> bool {
