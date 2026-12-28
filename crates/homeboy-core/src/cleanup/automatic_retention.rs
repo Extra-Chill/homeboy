@@ -103,6 +103,8 @@ struct AutomaticRetentionState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cursor: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    category_cursors: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     remote_workspace_cursors: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     repo_artifacts_cursor: Option<super::ArtifactCleanupCursor>,
@@ -148,6 +150,25 @@ impl AutomaticRetentionPass {
     /// The resume cursor the previous pass of this kind left behind.
     pub fn cursor(&self) -> Option<&str> {
         self.state.cursor.as_deref()
+    }
+
+    /// The previous position of an aggregate category in this retention kind.
+    pub fn category_cursor(&self, category: &str) -> Option<&str> {
+        self.state
+            .category_cursors
+            .get(category)
+            .map(String::as_str)
+    }
+
+    /// Save a category's position, or clear it after a complete walk.
+    pub fn set_category_cursor(&mut self, category: &str, cursor: Option<&str>) {
+        if let Some(cursor) = cursor {
+            self.state
+                .category_cursors
+                .insert(category.to_owned(), cursor.to_owned());
+        } else {
+            self.state.category_cursors.remove(category);
+        }
     }
 
     /// Remote workspace scan positions, keyed by runner id.

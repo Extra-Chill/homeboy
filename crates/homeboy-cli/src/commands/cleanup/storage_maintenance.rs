@@ -9,19 +9,17 @@
 //! retention windows).
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
 use std::time::{Duration, Instant, SystemTime};
 
 use homeboy::core::cleanup;
 use homeboy::core::daemon::storage_maintenance::{
     register_storage_maintenance_provider, StorageMaintenanceOutcome, StorageMaintenanceProvider,
 };
-use serde_json::Value;
 
 use super::{
-    cleanup_category_metadata, is_bounded_continuation, run_cleanup_category,
-    save_remote_workspace_cursors, CleanupArgs, CleanupCategoryArg, CleanupInventoryCategory,
-    CleanupPassBudget, CleanupSweep,
+    automatic_category_cursor, cleanup_category_metadata, is_bounded_continuation,
+    run_cleanup_category, save_automatic_category_cursor, CleanupArgs, CleanupCategoryArg,
+    CleanupInventoryCategory, CleanupPassBudget, CleanupSweep,
 };
 
 /// The categories the daemon reclaims, in the order one pass visits them.
@@ -149,11 +147,6 @@ fn reclaim_per_attempt_storage(deadline: Instant) -> StorageMaintenanceOutcome {
                 None
             }
         };
-    let mut cursors: BTreeMap<String, String> = retention
-        .as_ref()
-        .and_then(|pass| pass.cursor())
-        .and_then(|cursor| serde_json::from_str(cursor).ok())
-        .unwrap_or_default();
 
     let _in_process = InProcessCategories::enter();
     let mut categories: Vec<CleanupInventoryCategory> = Vec::new();
@@ -162,14 +155,6 @@ fn reclaim_per_attempt_storage(deadline: Instant) -> StorageMaintenanceOutcome {
             break;
         }
         let name = cleanup_category_metadata(category).category;
-        let remote = category == CleanupCategoryArg::RemoteLabWorkspaces;
-        // Scratch checkpoints into its own index under the deletion lock.
-        // Use the same cursor as the hourly workflow and manual apply, rather
-        // than letting a daemon-local cursor replay or skip part of that walk.
-        let scratch = category == CleanupCategoryArg::ControllerScratch;
-        if scratch {
-            cursors.remove(name);
-        }
         let args = CleanupArgs {
             apply: true,
             include: vec![category],
@@ -179,24 +164,17 @@ fn reclaim_per_attempt_storage(deadline: Instant) -> StorageMaintenanceOutcome {
             runtime_tmp_managed_older_than_days: None,
             limit: None,
             full: false,
-            cursor: if remote {
-                retention.as_ref().map(|pass| {
-                    serde_json::to_string(pass.remote_workspace_cursors()).expect("cursor map")
-                })
-            } else if scratch {
-                None
-            } else {
-                cursors.get(name).cloned()
-            },
+            cursor: None,
             command: None,
         };
-        let sweep = match CleanupSweep::new(&args) {
+        let mut sweep = match CleanupSweep::new(args) {
             Ok(sweep) => sweep,
             Err(error) => {
                 failures.push(format!("{name}: {}", error.message));
                 continue;
             }
         };
+        sweep.args.cursor = automatic_category_cursor(retention.as_ref(), category, &sweep);
         let categories_left = (DAEMON_MAINTENANCE_CATEGORIES.len() - index) as u32;
         let share = pass_deadline
             .duration_since(SystemTime::now())
@@ -204,7 +182,7 @@ fn reclaim_per_attempt_storage(deadline: Instant) -> StorageMaintenanceOutcome {
             / categories_left;
         // Scratch can finish an admitted tree with fresh inspection and removal
         // slices. Leave room for those inside its share of the daemon pass.
-        let share = if scratch {
+        let share = if category == CleanupCategoryArg::ControllerScratch {
             share.saturating_sub(homeboy::agents::controller_scratch::TREE_WORK_HEADROOM)
         } else {
             share
@@ -223,21 +201,8 @@ fn reclaim_per_attempt_storage(deadline: Instant) -> StorageMaintenanceOutcome {
                 failures.push(format!("{}: {}", row.category, failure.message));
             }
         }
-        if remote {
-            if let Some(pass) = retention.as_mut() {
-                save_remote_workspace_cursors(pass, rows);
-            }
-        } else if let Some(row) = rows.iter().find(|row| {
-            !scratch
-                && row.failure.is_none()
-                && row.outcome != super::CLEANUP_PHASE_OUTCOME_DEFERRED
-        }) {
-            // A completed walk clears the cursor so the next pass starts over;
-            // a failed or deferred category keeps the position it had.
-            match row.output.get("next_cursor").and_then(Value::as_str) {
-                Some(next) => cursors.insert(name.to_string(), next.to_string()),
-                None => cursors.remove(name),
-            };
+        if let Some(pass) = retention.as_mut() {
+            save_automatic_category_cursor(pass, category, rows);
         }
     }
 
@@ -247,9 +212,7 @@ fn reclaim_per_attempt_storage(deadline: Instant) -> StorageMaintenanceOutcome {
         } else {
             "partial_failure"
         };
-        let cursor =
-            (!cursors.is_empty()).then(|| serde_json::to_string(&cursors).expect("cursor map"));
-        if let Err(error) = pass.finish(status, cursor) {
+        if let Err(error) = pass.finish(status, None) {
             failures.push(format!("persist resume cursors: {}", error.message));
         }
     }
@@ -491,12 +454,9 @@ mod tests {
                 )
                 .unwrap()
                 .unwrap();
-                let cursors: BTreeMap<String, String> =
-                    serde_json::from_str(pass.cursor().expect("saved cursor map")).unwrap();
-                let cursor = cursors["runtime_tmp"].clone();
-                pass.finish("completed", Some(serde_json::to_string(&cursors).unwrap()))
-                    .unwrap();
-                cursor
+                pass.category_cursor("runtime_tmp")
+                    .expect("saved runtime cursor")
+                    .to_owned()
             };
 
             register_storage_maintenance();
