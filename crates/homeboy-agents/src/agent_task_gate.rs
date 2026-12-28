@@ -376,9 +376,8 @@ fn default_hydrate_dependencies() -> bool {
 pub enum AgentTaskGateExecutionPolicy {
     /// Cook admits lint gates first and still runs them after a failure.
     #[default]
-    LintFirst,
+    OrderedFailFast,
     /// Keep the declared order and block subsequent gates on failure.
-    #[serde(alias = "ordered_fail_fast")]
     DeclaredOrder,
     /// Run every gate even after failures, for independent or exhaustive suites.
     ContinueAll,

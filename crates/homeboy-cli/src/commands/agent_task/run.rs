@@ -156,7 +156,7 @@ pub(super) fn apply_component_lint_gate(
         add_component_lint_gate(args, component)?;
     }
     let gates = &mut args.gates;
-    if gates.execution_policy() == AgentTaskGateExecutionPolicy::LintFirst {
+    if gates.execution_policy() == AgentTaskGateExecutionPolicy::OrderedFailFast {
         let mut changed = false;
         for programs in [&mut gates.verify, &mut gates.private_verify] {
             // A stable sort preserves the caller's order within both groups.
@@ -176,7 +176,7 @@ fn add_component_lint_gate(
     args: &mut AgentTaskCookArgs,
     component: &homeboy::core::component::Component,
 ) -> homeboy::core::Result<()> {
-    use homeboy::agents::agent_task_gate::lint_scope::{is_lint_gate, COOK_BASE_SHA_PLACEHOLDER};
+    use homeboy::agents::agent_task_gate::lint_scope::COOK_BASE_SHA_PLACEHOLDER;
 
     let siblings = lint_components_in_checkout(
         component,
@@ -195,12 +195,13 @@ fn add_component_lint_gate(
     let declares_lint = (!repository_level || siblings.len() > 1)
         && !args.gates.no_component_lint_gate
         && siblings.iter().any(component_declares_lint);
+    // Unlike scheduling, deduplication also recognizes lint inside shell scripts.
     let already_linted = args
         .gates
         .verify
         .iter()
         .chain(&args.gates.private_verify)
-        .any(|program| is_lint_gate(program));
+        .any(|program| program.contains("review lint") || program.contains("homeboy lint"));
     if !declares_lint || already_linted {
         return Ok(());
     }
@@ -215,8 +216,7 @@ fn add_component_lint_gate(
             .collect()
     };
     let label = changed_component_gate_label("lint", linted.iter().map(|c| c.id.as_str()));
-    args.gates
-        .push_controller_verify(gate, "homeboy-injected", Some(label));
+    args.gates.prepend_changed_component_lint(gate, Some(label));
     Ok(())
 }
 

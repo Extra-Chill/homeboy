@@ -165,10 +165,17 @@ fn component_lint_gate_respects_opt_out_replay_and_existing_lint() {
             &["homeboy lint data-machine"][..],
             true,
             false,
+            &["homeboy lint data-machine"][..],
+        ),
+        (
             &[
-                "HOMEBOY_LINT_BASE=__HOMEBOY_COOK_BASE_SHA__ homeboy --placement local review lint data-machine --path . --changed-since __HOMEBOY_COOK_BASE_SHA__",
-                "homeboy lint data-machine",
+                "--verify",
+                "set -eu\nhomeboy review lint data-machine\ncargo test",
             ][..],
+            &[][..],
+            true,
+            false,
+            &["set -eu\nhomeboy review lint data-machine\ncargo test"][..],
         ),
     ] {
         assert_eq!(
@@ -242,6 +249,27 @@ fn lint_gates_run_before_other_gates_by_default() {
     assert_eq!(entries[1]["label"], "explicit lint");
     assert_eq!(entries[4]["visibility"], "private");
     assert_eq!(entries[5]["visibility"], "private");
+
+    use homeboy::agents::agent_task_gate::{AgentTaskGateExecutionPolicy, VerifyGateOptions};
+    let gates: VerifyGateOptions = args.gates.clone().into();
+    let explicit = parse_cook(&[
+        "homeboy",
+        "agent-task",
+        "cook",
+        "--gate-execution-policy",
+        "ordered-fail-fast",
+    ])
+    .gates
+    .execution_policy();
+    let recipe_gates = serde_json::to_value(gates).unwrap();
+    assert_eq!(recipe_gates["execution_policy"], "ordered_fail_fast");
+    let restored: VerifyGateOptions = serde_json::from_value(recipe_gates).unwrap();
+    assert_eq!(
+        restored.execution_policy,
+        AgentTaskGateExecutionPolicy::default()
+    );
+    assert_eq!(restored.execution_policy, explicit);
+    assert_eq!(restored.verify, [scoped, lint, "cargo test", opaque]);
 }
 
 #[test]
@@ -270,6 +298,26 @@ fn declared_order_keeps_the_callers_gate_order() {
         assert_eq!(
             serde_json::to_value(gates).unwrap()["execution_policy"],
             policy.replace('-', "_")
+        );
+        assert_eq!(
+            cook_gates(
+                &[
+                    "--gate-execution-policy",
+                    policy,
+                    "--verify",
+                    "cargo test",
+                    "--verify",
+                    "make test",
+                ],
+                &[],
+                true,
+                false,
+            ),
+            [
+                "HOMEBOY_LINT_BASE=__HOMEBOY_COOK_BASE_SHA__ homeboy --placement local review lint data-machine --path . --changed-since __HOMEBOY_COOK_BASE_SHA__",
+                "cargo test",
+                "make test",
+            ]
         );
     }
 }

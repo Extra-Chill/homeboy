@@ -2985,10 +2985,9 @@ fn run_promotion_gates_inner(
                 reveal_policy,
                 error,
             )
-        } else if let Some(blocking_gate_id) = blocking_gate_id
-            .as_deref()
-            .filter(|_| policy != AgentTaskGateExecutionPolicy::LintFirst || !is_lint_gate(command))
-        {
+        } else if let Some(blocking_gate_id) = blocking_gate_id.as_deref().filter(|_| {
+            policy != AgentTaskGateExecutionPolicy::OrderedFailFast || !is_lint_gate(command)
+        }) {
             crate::agent_task_gate::AgentTaskGateReport::skipped(
                 format!("gate-{index}"),
                 crate::agent_task_gate::legacy_gate_argv(command),
@@ -3292,14 +3291,8 @@ mod lab_gate_binding_tests {
                 std::env::var("PATH").unwrap()
             );
             for (policy, lint_status) in [
-                (
-                    AgentTaskGateExecutionPolicy::default(),
-                    AgentTaskGateStatus::Failed,
-                ),
-                (
-                    AgentTaskGateExecutionPolicy::DeclaredOrder,
-                    AgentTaskGateStatus::Skipped,
-                ),
+                ("ordered_fail_fast", AgentTaskGateStatus::Failed),
+                ("declared_order", AgentTaskGateStatus::Skipped),
             ] {
                 let options: AgentTaskPromotionRequest = serde_json::from_value(json!({
                     "source": "{}", "to_worktree": "fixture", "gates": {

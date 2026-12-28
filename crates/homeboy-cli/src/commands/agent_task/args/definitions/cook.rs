@@ -487,15 +487,16 @@ pub struct VerifyGateArgs {
         value_name = "POLICY"
     )]
     pub private_gate_reveal: AgentTaskGateRevealPolicy,
-    /// Gate scheduling policy: `lint-first` (default) puts lint first and
+    /// Gate scheduling policy: `ordered-fail-fast` (default) puts lint first and
     /// still runs later lint gates after a failure. `declared-order` keeps
-    /// caller order and stops on failure; `continue-all` keeps order and runs all gates.
+    /// caller order and stops on failure; `continue-all` keeps caller order and
+    /// runs all gates. Cook's inferred lint gate goes first under every policy.
     #[arg(
         long = "gate-execution-policy",
-        default_value = "lint-first",
+        default_value = "ordered-fail-fast",
         value_name = "POLICY"
     )]
-    #[arg(value_parser = ["lint-first", "declared-order", "continue-all"])]
+    #[arg(value_parser = ["ordered-fail-fast", "declared-order", "continue-all"])]
     pub gate_execution_policy: String,
     /// Wall-clock timeout, in seconds, for each verification gate command
     /// (default 1800 = 30 min). A gate exceeding this fails. `None` when not
@@ -678,7 +679,7 @@ impl VerifyGateArgs {
         match self.gate_execution_policy.as_str() {
             "continue-all" => AgentTaskGateExecutionPolicy::ContinueAll,
             "declared-order" => AgentTaskGateExecutionPolicy::DeclaredOrder,
-            _ => AgentTaskGateExecutionPolicy::LintFirst,
+            _ => AgentTaskGateExecutionPolicy::OrderedFailFast,
         }
     }
 
@@ -712,6 +713,27 @@ impl VerifyGateArgs {
         source.label = label;
         self.input_sources.push(source);
         self.verify.push(program);
+    }
+
+    /// Declare a controller-derived public gate ahead of every other gate, so
+    /// a cheap check produces evidence before long suites run (#19718).
+    pub(crate) fn prepend_changed_component_lint(
+        &mut self,
+        program: String,
+        label: Option<String>,
+    ) {
+        if self.verify.contains(&program) || self.private_verify.contains(&program) {
+            return;
+        }
+        let mut source = inline_gate_source(
+            &program,
+            AgentTaskGateVisibility::Visible,
+            AgentTaskGateRevealPolicy::FullEvidence,
+        );
+        source.source_kind = "homeboy-injected".to_string();
+        source.label = label;
+        self.input_sources.insert(0, source);
+        self.verify.insert(0, program);
     }
 
     /// Resolve file inputs while the controller invocation directory still owns

@@ -1169,20 +1169,22 @@ available, changed files, and an operator notification. `agent-task status
 completed or is blocked without spelunking Lab artifact paths.
 
 During promotion, each `--verify <command>` is treated as
-a visible deterministic gate in the promoted worktree. By default (`lint-first`),
-Cook puts recognized `homeboy review lint` gates first within each of `--verify`
-and `--private-verify`, preserving relative order within each group. Cook's
-inferred lint gate counts, but opaque shell programs are not classified as lint.
-The plan and `--preview` show the effective order; retained gate contracts and
-recorded recipes are not reordered.
+a visible deterministic gate in the promoted worktree. With the default policy
+(`ordered-fail-fast`), Cook puts recognized `homeboy review lint` gates first
+within each of `--verify` and `--private-verify`, preserving relative order
+among lint gates and among other gates. Opaque shell programs are not classified
+as lint. The plan and `--preview` show the effective order; retained gate
+contracts and recorded recipes are not reordered.
 
-After a failure, later lint gates still run and other gates are marked `skipped`
-with the blocking gate ID. The repair prompt includes the first failure and all
-other failed lint gates, subject to the existing evidence limits and private-gate
-reveal policy. An `unavailable` gate does not block later gates.
+Under the default policy, later lint gates still run after a failure and other
+gates are marked `skipped` with the blocking gate ID. This also applies when
+running a recorded recipe with that policy. The repair prompt includes the first
+failure and all other failed lint gates, subject to the existing evidence limits
+and private-gate reveal policy. An `unavailable` gate does not block later gates.
 Use `--gate-execution-policy declared-order` to keep the caller's order and stop
 at the first failure, or `--gate-execution-policy continue-all` to keep that
-order and run every gate.
+order and run every gate. If Cook adds an inferred lint gate, it goes ahead of
+the caller's gates under every policy.
 Promotion reports gate results as `deterministic_gates[]` using
 `homeboy/agent-task-gate-report/v3`. Failed visible gates set promotion
 `status: "gate_failed"`, exit nonzero, and include
