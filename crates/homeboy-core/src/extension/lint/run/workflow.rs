@@ -320,7 +320,8 @@ pub fn run_main_lint_workflow(
     // A run without findings and with a missing measurement cannot be compared,
     // and a partial measurement is never recorded as a baseline. Findings from
     // producers that ran are still compared against the base.
-    let baseline_context = baseline_provenance(&args, scoped_plan.as_ref(), &producer_summaries);
+    let mut baseline_context =
+        baseline_provenance(&args, scoped_plan.as_ref(), &producer_summaries);
     let skip_baseline = infrastructure_failure || (hard_error && args.baseline_flags.baseline);
     let (baseline_comparison, baseline_exit_override, baseline_provenance) = if skip_baseline {
         (None, None, baseline_context)
@@ -328,27 +329,32 @@ pub fn run_main_lint_workflow(
         && !args.baseline_flags.baseline
         && !args.baseline_flags.ignore_baseline
     {
-        if args.baseline_flags.ratchet {
-            eprintln!("[lint] --changed-since compares against the Git base and does not ratchet the stored baseline");
-        }
-        match process_changed_since_baseline(
-            component,
-            source_path,
-            &args,
-            &baseline_context,
-            &lint_findings,
-        ) {
-            Ok(result) => result,
-            Err(error) if error.code == homeboy_core::ErrorCode::DependencyStepFailed => {
-                finish_scoped_lint_run_dirs(&child_run_dirs, false);
-                return Err(error);
+        if lint_exit_code == 0 && !has_findings && !hard_error && !args.baseline_flags.ratchet {
+            baseline_context.resolution = lint_baseline::LintBaselineResolution::NotNeeded;
+            (None, None, baseline_context)
+        } else {
+            if args.baseline_flags.ratchet {
+                eprintln!("[lint] --changed-since compares against the Git base and does not ratchet the stored baseline");
             }
-            Err(error) => {
-                eprintln!(
-                    "[lint] Changed-since baseline unavailable; preserving full finding set: {}",
-                    error.message
-                );
-                (None, None, baseline_context)
+            match process_changed_since_baseline(
+                component,
+                source_path,
+                &args,
+                &baseline_context,
+                &lint_findings,
+            ) {
+                Ok(result) => result,
+                Err(error) if error.code == homeboy_core::ErrorCode::DependencyStepFailed => {
+                    finish_scoped_lint_run_dirs(&child_run_dirs, false);
+                    return Err(error);
+                }
+                Err(error) => {
+                    eprintln!(
+                        "[lint] Changed-since baseline unavailable; preserving full finding set: {}",
+                        error.message
+                    );
+                    (None, None, baseline_context)
+                }
             }
         }
     } else {
@@ -365,9 +371,8 @@ pub fn run_main_lint_workflow(
         )?
     };
 
-    // Without a base, findings cannot be told apart from inherited ones. A
-    // candidate with no findings needs no comparison, and one whose own
-    // analyzer failed keeps that failure as its verdict.
+    // An invalid base only blocks the verdict when it leaves findings
+    // unattributed and the candidate did not already have a tool error.
     let invalid_baseline = has_findings
         && !hard_error
         && baseline_provenance.resolution == lint_baseline::LintBaselineResolution::BaselineInvalid;
@@ -397,7 +402,7 @@ pub fn run_main_lint_workflow(
         let outcome = match (baseline_provenance.compared, has_findings) {
             (true, _) => "Compared with a partly measured base",
             (false, true) => "Findings could not be compared with the base",
-            (false, false) => "The candidate is clean; the base was not compared",
+            (false, false) => "The base was not measured",
         };
         hints.push(format!("{outcome}: {}", failure.message()));
     }
@@ -431,7 +436,10 @@ pub fn run_main_lint_workflow(
 
     hints.push("Full options: homeboy self docs commands/review".to_string());
 
-    if !args.baseline_flags.baseline && baseline_comparison.is_none() {
+    if !args.baseline_flags.baseline
+        && baseline_comparison.is_none()
+        && baseline_provenance.resolution != lint_baseline::LintBaselineResolution::NotNeeded
+    {
         hints.push(format!(
             "Save lint baseline: homeboy review lint {} --baseline",
             args.component_label

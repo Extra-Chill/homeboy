@@ -703,6 +703,7 @@ test -f "$HOMEBOY_COMPONENT_PATH/installed/dependency" || exit 2
         );
         let mut args = lint_args();
         args.changed_since = Some("baseline".into());
+        args.baseline_flags.ratchet = true;
         args.precomputed_changed_files = Some(vec!["legacy.php".into()]);
         let run =
             || run_main_lint_workflow(&component, root, args.clone(), &RunDir::create().unwrap());
@@ -793,6 +794,7 @@ esac
         let run = || {
             let mut args = lint_args();
             args.changed_since = Some("baseline".into());
+            args.baseline_flags.ratchet = true;
             args.precomputed_changed_files = Some(vec!["legacy.php".into()]);
             let result =
                 run_main_lint_workflow(&component, &root, args, &RunDir::create().unwrap())
@@ -822,8 +824,8 @@ esac
 fn run_lint_against_base(
     base_config: &str,
     candidate_config: &str,
-    finding: Option<&str>,
-) -> crate::extension::lint::LintCommandOutput {
+    [base_finding, candidate_finding]: [Option<&str>; 2],
+) -> (crate::extension::lint::LintCommandOutput, usize) {
     homeboy_core::test_support::with_isolated_home(|home| {
         let source = tempfile::tempdir().expect("source dir");
         let git = |args: &[&str]| homeboy_test_support::git::output(source.path(), args);
@@ -835,19 +837,20 @@ fn run_lint_against_base(
         git(&["config", "user.name", "Homeboy Test"]);
         write("legacy.php", "<?php // base\n");
         write("config", base_config);
-        write("finding", "");
+        write("finding", base_finding.unwrap_or_default());
         git(&["add", "."]);
         git(&["commit", "-qm", "base"]);
         git(&["branch", "baseline"]);
         write("legacy.php", "<?php // candidate\n");
         write("config", candidate_config);
-        write("finding", finding.unwrap_or_default());
+        write("finding", candidate_finding.unwrap_or_default());
         git(&["commit", "-qam", "candidate"]);
 
         let component = routed_lint_component(
             home.path(),
             source.path(),
             r#"#!/bin/sh
+echo run >> "$HOME/lint-runs"
 cd "$HOMEBOY_COMPONENT_PATH"
 printf '[]' > "$HOMEBOY_LINT_FINDINGS_FILE"
 if grep -q broken config; then
@@ -870,31 +873,46 @@ printf '[{"tool":"phpcs","status":"passed","finding_count":0},{"tool":"phpstan",
         let result =
             run_main_lint_workflow(&component, source.path(), args, &RunDir::create().unwrap())
                 .expect("workflow result");
-        crate::extension::lint::report::from_main_workflow(result).0
+        let runs = std::fs::read_to_string(home.path().join("lint-runs")).unwrap();
+        (
+            crate::extension::lint::report::from_main_workflow(result).0,
+            runs.lines().count(),
+        )
     })
 }
 
 #[test]
-fn clean_candidate_passes_and_notes_an_invalid_base() {
-    let output = run_lint_against_base("broken", "ok", None);
+fn clean_candidate_does_not_lint_the_base() {
+    let (output, runs) = run_lint_against_base("broken", "ok", [None, None]);
 
+    assert_eq!(runs, 1);
     assert_eq!((output.status.as_str(), output.exit_code), ("passed", 0));
     assert!(output.failure.is_none());
-    let hints = output.hints.unwrap().join("\n");
-    assert!(
-        hints.contains("base's own lint config or tooling is broken"),
-        "{hints}"
-    );
-    // The config path is reported relative to the removed base checkout.
-    assert!(
-        hints.contains("phpstan: Duplicated key scanFiles (config: config)"),
-        "{hints}"
-    );
+    assert!(output.baseline_comparison.is_none());
+    let provenance = output.baseline_provenance.unwrap();
+    assert_eq!(provenance["resolution"], "not_needed");
+    assert_eq!(provenance["compared"], false);
+    assert!(provenance.get("base_failure").is_none());
+    let hints = output.hints.unwrap_or_default().join("\n");
+    assert!(!hints.contains("the base's own lint config"), "{hints}");
+    assert!(!hints.contains("Save lint baseline"), "{hints}");
+}
+
+#[test]
+fn candidate_finding_still_lints_the_base() {
+    let (output, runs) = run_lint_against_base("ok", "ok", [Some("phpcs"); 2]);
+
+    assert_eq!(runs, 2);
+    assert_eq!((output.status.as_str(), output.exit_code), ("passed", 0));
+    assert!(!output.baseline_comparison.unwrap().drift_increased);
+    let provenance = output.baseline_provenance.unwrap();
+    assert_eq!(provenance["resolution"], "git_base");
+    assert_eq!(provenance["compared"], true);
 }
 
 #[test]
 fn findings_an_invalid_base_cannot_judge_are_baseline_invalid() {
-    let output = run_lint_against_base("broken", "ok", Some("phpstan"));
+    let (output, _) = run_lint_against_base("broken", "ok", [None, Some("phpstan")]);
 
     assert_eq!((output.status.as_str(), output.exit_code), ("error", 2));
     let failure = output.failure.unwrap();
@@ -916,7 +934,7 @@ fn findings_an_invalid_base_cannot_judge_are_baseline_invalid() {
 
 #[test]
 fn findings_from_a_producer_the_base_did_measure_still_fail_the_candidate() {
-    let output = run_lint_against_base("broken", "ok", Some("phpcs"));
+    let (output, _) = run_lint_against_base("broken", "ok", [None, Some("phpcs")]);
 
     assert_eq!((output.status.as_str(), output.exit_code), ("failed", 1));
     assert_eq!(
@@ -928,7 +946,7 @@ fn findings_from_a_producer_the_base_did_measure_still_fail_the_candidate() {
 #[test]
 fn candidate_analyzer_failure_is_a_tool_error_with_its_own_cause() {
     for base in ["ok", "broken"] {
-        let output = run_lint_against_base(base, "broken", None);
+        let (output, _) = run_lint_against_base(base, "broken", [None, None]);
 
         assert_eq!((output.status.as_str(), output.exit_code), ("error", 2));
         let failure = output.failure.unwrap();
@@ -977,6 +995,7 @@ exit 2
         );
         let mut args = lint_args();
         args.changed_since = Some("baseline".to_string());
+        args.baseline_flags.ratchet = true;
         args.precomputed_changed_files = Some(vec!["legacy.php".to_string()]);
         let result = run_main_lint_workflow(
             &component,
@@ -1034,6 +1053,7 @@ done < "$HOMEBOY_LINT_CHANGED_FILES_FILE"
         );
         let mut args = lint_args();
         args.changed_since = Some("baseline".to_string());
+        args.baseline_flags.ratchet = true;
         args.precomputed_changed_files =
             Some(vec!["legacy.php".to_string(), "added.php".to_string()]);
         let result = run_main_lint_workflow(
