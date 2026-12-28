@@ -553,8 +553,8 @@ mod release_deadline_tests {
 /// is a workload (lint, test, build, bench, fuzz, trace, workload, review in
 /// every shape, Cook). Read-only and controller-owned commands are not
 /// workloads; neither is `agent-task recover`, whose step enforces the policy
-/// where its work executes, nor `worktree cleanup` of this host's worktrees. No
-/// environment marker exempts a process: a denying host never runs workloads,
+/// where its work executes, nor maintenance of this host. No environment
+/// marker exempts a process: a denying host never runs workloads,
 /// so a process on it is on the controller.
 fn host_placement_denial(
     cli: &Cli,
@@ -602,6 +602,23 @@ fn enforce_host_placement_policy(cli: &Cli) -> crate::core::Result<()> {
             ),
             cli.runner.as_deref(),
             hot.lab_offload_unsupported_reason,
+        ));
+    }
+    Ok(())
+}
+
+fn validate_extension_maintenance_placement(cli: &Cli) -> crate::core::Result<()> {
+    // The synchronous runner-resident path does not stage a workspace. The
+    // default detached route cannot stage these commands at all.
+    if cli.detach_after_handoff()
+        && !resource_policy::is_host_maintenance(cli)
+        && matches!(&cli.command, Commands::Extension(args) if args.acts_on_installed_extension())
+    {
+        return Err(crate::core::Error::validation_invalid_argument(
+            "placement",
+            "Detached Lab placement cannot maintain runner-installed extensions. Run `homeboy runner exec <runner-id> -- homeboy extension refresh <installed-id>` instead.",
+            cli.runner.clone(),
+            None,
         ));
     }
     Ok(())
@@ -1503,7 +1520,9 @@ impl CliRuntime {
         }
         commands::set_skip_deps_hydration(cli.skip_deps_hydration);
         normalize_runs_runner_options(&mut cli, &normalized);
-        if let Err(error) = normalize_runner_hosted_pin(&mut cli, &mut normalized) {
+        if let Err(error) = normalize_runner_hosted_pin(&mut cli, &mut normalized)
+            .and_then(|()| validate_extension_maintenance_placement(&cli))
+        {
             output_runtime::emit_json_result_for_identity(
                 Err(error),
                 output_file.as_deref(),
@@ -3370,6 +3389,14 @@ fn place_required_environment(cli: &mut Cli) -> crate::core::Result<()> {
     let Some(requested) = &cli.require_environment else {
         return Ok(());
     };
+    if resource_policy::is_host_maintenance(cli) {
+        return Err(crate::core::Error::validation_invalid_argument(
+            "require_environment",
+            "Host maintenance does not select a runner by environment",
+            None,
+            None,
+        ));
+    }
     let requires_remote = cli.placement.requests_lab() || host_placement_denial(cli).is_some();
     let mut offered = Vec::new();
     for runner in crate::runner::runners::list()? {
@@ -5068,6 +5095,141 @@ mod tests {
     }
 
     #[test]
+    fn extension_update_is_host_maintenance_when_local_placement_is_denied() {
+        use crate::core::parsed_command_preflight::ResourceAdmissionDecision;
+        use crate::runner::runners::LabRunnerReadinessState;
+
+        crate::test_support::with_isolated_home(|home| {
+            let policy = home.path().join("policy.json");
+            std::fs::write(&policy, r#"{"placement":{"local":"denied"}}"#).unwrap();
+            let _policy = crate::test_support::EnvVarGuard::set(
+                crate::core::placement_policy::HOST_POLICY_PATH_ENV,
+                policy.to_str().unwrap(),
+            );
+            crate::core::server::create(
+                r#"{"id":"lab-a","host":"192.0.2.1","user":"user"}"#,
+                false,
+            )
+            .unwrap();
+            crate::runner::runners::create(
+                r#"{"id":"lab-a","kind":"ssh","server_id":"lab-a"}"#,
+                false,
+            )
+            .unwrap();
+            let mut config = crate::core::defaults::load_config();
+            config.lab.preferred_runner = Some("lab-a".to_string());
+            crate::core::defaults::save_config(&config).unwrap();
+
+            for placement in [&[][..], &["--placement", "local"]] {
+                for command in [
+                    &["update", "fixture"][..],
+                    &["update", "--all"],
+                    &["converge"],
+                    &["refresh", "https://example.test/extensions.git"],
+                ] {
+                    let args = argv(&[&["homeboy"], placement, &["extension"], command].concat());
+                    let cli = Cli::parse_from(&args);
+                    assert!(
+                        resource_policy::lab_contract_for_cli(&cli).is_none(),
+                        "{args:?}"
+                    );
+                    enforce_host_placement_policy(&cli).unwrap();
+                    let input = resource_policy::parsed_command_preflight_input(&cli, &args);
+                    let result = resolve_live_parsed_command_preflight_with(
+                        &cli,
+                        args,
+                        input,
+                        |_| panic!("must not probe the configured Lab runner"),
+                        |_| panic!("must not reconnect to Lab"),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        result.resource_admission,
+                        ResourceAdmissionDecision::NotRequired
+                    );
+                    assert!(result.selected_runner_id.is_none());
+                    assert!(result.generic_route_runner_id.is_none());
+                }
+            }
+
+            let args = argv(&["homeboy", "review", "test", "fixture"]);
+            let cli = Cli::parse_from(&args);
+            let input = resource_policy::parsed_command_preflight_input(&cli, &args);
+            let error = resolve_live_parsed_command_preflight_with(
+                &cli,
+                args,
+                input,
+                |_| Ok(lab_readiness(LabRunnerReadinessState::Stale)),
+                |_| panic!("stale inventory must not trigger reconnect"),
+            )
+            .expect_err("a workload cannot run locally under the denying policy");
+            assert_eq!(error.code.as_str(), "placement.local_denied_by_host");
+        });
+    }
+
+    #[test]
+    fn explicit_runner_requests_are_not_host_maintenance() {
+        use crate::command_contract::LabWorkspaceModePolicy;
+
+        let source = tempfile::tempdir().unwrap();
+        let source = source.path().to_str().unwrap();
+        for flags in [&["--runner", "lab-a"][..], &["--placement", "lab"]] {
+            for (command, resident) in [
+                (&["worktree", "cleanup", "--dry-run"][..], true),
+                (&["extension", "update", "fixture"][..], true),
+                (&["extension", "update", "--all"][..], true),
+                (&["extension", "converge"][..], true),
+                (
+                    &[
+                        "extension",
+                        "refresh",
+                        "https://example.test/extensions.git",
+                    ][..],
+                    true,
+                ),
+                (&["extension", "refresh", source][..], false),
+            ] {
+                let args = [&["homeboy"], flags, command].concat();
+                let cli = Cli::parse_from(&args);
+                assert!(!resource_policy::is_host_maintenance(&cli), "{args:?}");
+                let contract = resource_policy::lab_contract_for_cli(&cli).unwrap();
+                assert_eq!(
+                    contract.workspace_mode_policy == LabWorkspaceModePolicy::RunnerResident,
+                    resident,
+                    "{args:?}"
+                );
+                if resident && command[0] == "extension" {
+                    let error = validate_extension_maintenance_placement(&cli).unwrap_err();
+                    assert!(error.message.contains("homeboy runner exec <runner-id> -- homeboy extension refresh <installed-id>"));
+                    let waiting =
+                        Cli::parse_from([&["homeboy", "--wait"], flags, command].concat());
+                    validate_extension_maintenance_placement(&waiting).unwrap();
+                } else {
+                    validate_extension_maintenance_placement(&cli).unwrap();
+                }
+            }
+        }
+
+        let dev_run = Cli::parse_from([
+            "homeboy",
+            "extension",
+            "dev-run",
+            "fixture",
+            "--source",
+            source,
+            "--runner",
+            "lab-a",
+            "--",
+            "true",
+        ]);
+        assert!(!resource_policy::is_host_maintenance(&dev_run));
+        assert!(
+            matches!(&dev_run.command, Commands::Extension(args) if args.owns_runner_execution())
+        );
+        validate_extension_maintenance_placement(&dev_run).unwrap();
+    }
+
+    #[test]
     fn local_extension_refresh_completes_without_hot_lab_admission() {
         use crate::core::parsed_command_preflight::{
             resolve_parsed_command_preflight, LabReadinessSnapshot, ParsedCommandPolicySnapshot,
@@ -5097,33 +5259,6 @@ mod tests {
                 input.resource_admission,
                 crate::core::parsed_command_preflight::ResourceAdmissionRequirement::Exempt
             );
-            for routed_args in [
-                vec![
-                    "homeboy".to_string(),
-                    "--placement".to_string(),
-                    "lab".to_string(),
-                    "extension".to_string(),
-                    "refresh".to_string(),
-                    source.to_string_lossy().to_string(),
-                    "--id".to_string(),
-                    "fixture".to_string(),
-                ],
-                vec![
-                    "homeboy".to_string(),
-                    "extension".to_string(),
-                    "refresh".to_string(),
-                    "https://example.test/extensions.git".to_string(),
-                    "--id".to_string(),
-                    "fixture".to_string(),
-                ],
-            ] {
-                let routed_cli = Cli::parse_from(&routed_args);
-                assert!(matches!(
-                    resource_policy::parsed_command_preflight_input(&routed_cli, &routed_args)
-                        .resource_admission,
-                    crate::core::parsed_command_preflight::ResourceAdmissionRequirement::Required { .. }
-                ));
-            }
             let result = resolve_parsed_command_preflight(
                 args.clone(),
                 input,

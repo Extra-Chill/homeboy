@@ -94,7 +94,7 @@ If commands run through a Lab runner, the runner must have compatible Homeboy an
 
 ```bash
 homeboy --runner <runner-id> extension show <extension-id>
-homeboy --runner <runner-id> extension update <extension-id>
+homeboy runner exec <runner-id> -- homeboy extension update <extension-id>
 homeboy runner doctor <runner-id> --scope lab-offload
 ```
 

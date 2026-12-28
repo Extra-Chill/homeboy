@@ -201,7 +201,9 @@ impl Commands {
             Commands::Extension(args) if args.acts_on_installed_extension() => {
                 LabCommandContract::runner_resident(args.update_command_label())
             }
-            Commands::Extension(args) if args.is_update_command() => {
+            Commands::Extension(args)
+                if args.maintains_installed_extensions() || args.owns_runner_execution() =>
+            {
                 LabCommandContract::explicit_runner_simple(args.update_command_label())
             }
             Commands::Extension(args) if args.is_readiness_repair_command() => {

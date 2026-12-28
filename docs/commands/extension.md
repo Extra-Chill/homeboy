@@ -131,6 +131,27 @@ Installs an extension into Homeboy's extensions directory.
 - By default, install refuses to overwrite an existing extension. Use `--replace` to explicitly replace an existing install or link.
 - Repeat `--id` to install several extensions from one source. A git source is fetched once and every extension installs from that one checkout; the result is `extension.install_batch`.
 
+### Placement for extension maintenance
+
+`update`, `converge`, and `refresh` maintain the extensions installed on the host
+where Homeboy runs. With no runner flag or with `--placement local`, they do not
+select a Lab runner and are not subject to workload pressure admission or a host
+policy that denies local workloads. `--require-environment` cannot select a
+runner for host maintenance.
+
+To refresh a runner's installed copy from its recorded source, use:
+
+```sh
+homeboy runner exec <runner-id> -- homeboy extension refresh <installed-id>
+```
+
+`--runner <id>` and `--placement lab` request Lab execution, not local
+maintenance. For `update`, `converge`, and `refresh` by installed ID or Git URL,
+the default detached Lab route is refused before staging; it cannot stage
+runner-resident commands. The existing `--wait` route is synchronous. A Lab
+refresh from an existing local path still stages that source. Use `dev-run` to
+ship a local source, refresh it on the runner, and run a command there.
+
 ### `refresh`
 
 ```sh
@@ -200,6 +221,7 @@ Rapid iteration flow for extension authors. Homeboy snapshots the local extensio
 
 ```sh
 homeboy extension update <extension_id>
+homeboy extension update --all
 ```
 
 Updates an installed extension from its source.
@@ -207,8 +229,6 @@ Updates an installed extension from its source.
 - For a monorepo extension installed at a stable `<extension_id>-vX.Y.Z` tag, update follows the newest stable tag in that extension's release line. Other refs, including branches and commit pins, do not switch to the release line.
 - Linked Git checkouts update in place. For an old Homeboy-managed snapshot, update reinstalls from the recoverable Git source or reports how to reinstall if the origin is unknown.
 - Update runs without an extra confirmation flag.
-- By default, update runs against the local installed extension even when a preferred Lab runner is configured.
-- To update the extension installed on a runner, pass explicit Lab intent with the global runner flag, for example `homeboy --runner <runner-id> extension update <extension_id>`.
 - Homeboy reads typed `source_url` from the extension's manifest to report the extension URL in JSON output. The retired `sourceUrl` spelling in opaque manifest data does not supply update provenance.
 
 ### `converge`

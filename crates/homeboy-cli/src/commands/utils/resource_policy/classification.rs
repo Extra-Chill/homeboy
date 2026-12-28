@@ -232,21 +232,23 @@ pub(super) fn is_local_registry_management(command: &Commands) -> bool {
     matches!(command, Commands::Rig(args) if args.is_runner_source_management_command())
 }
 
-/// `worktree cleanup` acts on the worktrees of the host it runs on. Unless the
-/// operator targets a runner's worktrees (`--runner` or `--placement lab`), it
-/// is maintenance of this host: a Lab runner would clean a different machine,
-/// and refusing it under pressure or host placement policy would block the
-/// command that frees this host's disk (#18416).
-pub(super) fn is_host_worktree_cleanup(cli: &Cli) -> bool {
-    matches!(&cli.command, Commands::Worktree(args) if args.is_cleanup())
-        && cli.runner.is_none()
+/// These commands maintain the host's own worktrees or installed extensions.
+/// Moving them to the default runner would maintain a different machine, and
+/// workload admission must not block maintenance. Only an explicit runner
+/// or required Lab placement changes their target.
+pub(crate) fn is_host_maintenance(cli: &Cli) -> bool {
+    cli.runner.is_none()
         && cli.placement != Placement::Lab
+        && match &cli.command {
+            Commands::Worktree(args) => args.is_cleanup(),
+            Commands::Extension(args) => args.maintains_installed_extensions(),
+            _ => false,
+        }
 }
 
-/// The Lab contract this invocation can route through. Maintenance of this
-/// host's worktrees has none, so no runner is probed or selected for it.
+/// Host maintenance has no Lab contract, so no runner is probed or selected.
 pub(crate) fn lab_contract_for_cli(cli: &Cli) -> Option<LabCommandContract> {
-    if is_host_worktree_cleanup(cli) {
+    if is_host_maintenance(cli) {
         return None;
     }
     cli.command.portability_contract().lab_command()
