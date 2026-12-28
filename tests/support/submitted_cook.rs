@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 /// fixture directories, so it also runs first when an assertion fails.
 pub(super) struct SubmittedCook<'a, F: Fn() -> Command> {
     pub(super) cook_id: &'a str,
-    /// The `--repo` path of the submission, unique to the fixture.
-    pub(super) repo: &'a Path,
+    /// A path argument on the step that identifies this fixture, even when
+    /// the repository is passed as a component ID rather than a path.
+    pub(super) scope: (&'a str, &'a Path),
     /// A Homeboy command bound to the fixture's home.
     pub(super) command: F,
 }
@@ -24,13 +25,14 @@ impl<F: Fn() -> Command> SubmittedCook<'_, F> {
             .output()
             .expect("list processes");
         assert!(output.status.success(), "{output:?}");
-        let repo = self.repo.to_str().expect("fixture repository path");
+        let (scope_flag, scope_path) = self.scope;
+        let scope_path = scope_path.to_str().expect("fixture scope path");
         String::from_utf8_lossy(&output.stdout)
             .lines()
             .filter(|line| {
                 let argv = line.split_whitespace().collect::<Vec<_>>();
                 let names = |flag, value| argv.windows(2).any(|pair| pair == [flag, value]);
-                names("--cook-id", self.cook_id) && names("--repo", repo)
+                names("--cook-id", self.cook_id) && names(scope_flag, scope_path)
             })
             .map(str::to_owned)
             .collect()

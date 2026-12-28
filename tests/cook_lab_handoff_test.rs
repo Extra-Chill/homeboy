@@ -23,7 +23,7 @@ use homeboy_core::api_jobs::JobStore;
 use homeboy_core::observation::ObservationStore;
 use homeboy_core::test_support::{bounded_output, HermeticTestContext, TestBinary};
 
-#[path = "cli_binary/submitted_cook.rs"]
+#[path = "support/submitted_cook.rs"]
 mod submitted_cook;
 use submitted_cook::SubmittedCook;
 
@@ -334,6 +334,12 @@ fn cook_launch_renders_a_human_receipt_and_writes_json() {
         homeboy_core::test_support::shared_committed_git_repo_fixture("early-detach");
     let (_, worktree) = native_task_worktree(&context, "early-detach", &checkout, "cook");
     let receipt_path = context.root().join("receipt.json");
+    let cook_id = format!("agent-task-{}", uuid::Uuid::new_v4());
+    let _submitted = SubmittedCook {
+        cook_id: &cook_id,
+        scope: ("--cwd", &worktree),
+        command: || context.command(TestBinary::HomeboyFixture),
+    };
     let mut command = context.command(TestBinary::HomeboyFixture);
     command.args([
         "--human",
@@ -343,6 +349,8 @@ fn cook_launch_renders_a_human_receipt_and_writes_json() {
         "cook",
         "--output",
         receipt_path.to_str().unwrap(),
+        "--run-id",
+        &cook_id,
         "--backend",
         "fixture",
         "--prompt",
@@ -371,6 +379,7 @@ fn cook_launch_renders_a_human_receipt_and_writes_json() {
             .expect("one JSON receipt");
     let task_id = receipt["run_id"].as_str().expect("Cook id");
     assert!(task_id.starts_with("agent-task-"));
+    assert_eq!(task_id, cook_id);
     let status_command = format!("homeboy agent-task status {task_id}");
     assert_eq!(receipt["status_command"], status_command);
     assert_eq!(receipt["state"], "queued");
@@ -443,6 +452,13 @@ fn detached_cook_validates_inputs_before_receipt() {
             Some("--repro: `/Users/example/private.txt` (rule: machine-local absolute path)"),
         ),
     ] {
+        // Arm cancellation before launch, so a bad receipt or a failed
+        // assertion cannot leave a submitted Cook running.
+        let _cancel_on_exit = SubmittedCook {
+            cook_id: case,
+            scope: ("--cwd", &worktree),
+            command: || context.command(TestBinary::HomeboyFixture),
+        };
         let mut command = context.command(TestBinary::HomeboyFixture);
         command.args([
             "--placement",
@@ -551,6 +567,11 @@ fn detached_cook_materializes_attempt_before_waiting_for_local_pressure() {
             std::ops::ControlFlow::Continue(Some(_))
         ));
         permit
+    };
+    let _submitted = SubmittedCook {
+        cook_id,
+        scope: ("--cwd", &task_worktree),
+        command: || context.command(TestBinary::HomeboyFixture),
     };
     command.env("HOMEBOY_TEST_LOAD_AVERAGES", "1000000,1000000,1000000");
     command.args([
@@ -697,53 +718,6 @@ fn detached_cook_materializes_attempt_before_waiting_for_local_pressure() {
     assert_eq!(wait["queue_position"], 1, "{stdout}");
     assert_eq!(wait["holders"][0]["cook_id"], "running-local-dispatch");
     assert!(wait["eta_seconds"].as_u64().is_some(), "{stdout}");
-
-    // Cancel through the durable Cook alias, then wait on the returned attempt.
-    // The controller job owns process-tree termination and reaping; this keeps
-    // the fixture from leaking its detached child across hermetic teardown.
-    let mut cancel = context.command(TestBinary::HomeboyFixture);
-    cancel.args(["agent-task", "cancel", cook_id]);
-    let cancelled = bounded_output(cancel);
-    let cancelled_stdout = String::from_utf8_lossy(&cancelled.stdout);
-    assert!(
-        cancelled.status.success() || cancelled_stdout.contains("already terminal"),
-        "cancel detached Cook: {cancelled_stdout}"
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let mut status = context.command(TestBinary::HomeboyFixture);
-        status.args(["agent-task", "status", &attempt_id, "--json"]);
-        let status = bounded_output(status);
-        let status_stdout = String::from_utf8_lossy(&status.stdout);
-        assert!(status.status.success(), "{status_stdout}");
-        let terminal = serde_json::from_str::<serde_json::Value>(&status_stdout)
-            .ok()
-            .is_some_and(|status| {
-                [
-                    "/data/state",
-                    "/data/child_run_state",
-                    "/data/lifecycle/execution/state",
-                ]
-                .iter()
-                .filter_map(|pointer| status.pointer(pointer).and_then(serde_json::Value::as_str))
-                // Cancellation can retain an already-harvested candidate.
-                // That is terminal too; it must not keep this cleanup waiting.
-                .any(|state| {
-                    matches!(
-                        state,
-                        "succeeded" | "failed" | "cancelled" | "candidate_recoverable"
-                    )
-                })
-            });
-        if terminal {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "detached Cook did not terminalize after cancellation: {status_stdout}"
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
 }
 
 /// Cancellation between controller start and the atomic child/supervisor
@@ -1585,7 +1559,17 @@ fn identical_task_cook_relaunch_follows_the_pending_cook() {
     let (_checkout_guard, checkout) =
         homeboy_core::test_support::shared_committed_git_repo_fixture("duplicate-task-url");
     let gate = context.root().join("admission.gate");
-    let submit = |prompt: &str| {
+    let submitted_id = format!("agent-task-{}", uuid::Uuid::new_v4());
+    let _submitted = SubmittedCook {
+        cook_id: &submitted_id,
+        scope: ("--repo", &checkout),
+        command: || {
+            // Release the admission gate before cancellation, including on unwind.
+            let _ = std::fs::write(gate.with_extension("release"), "");
+            context.command(TestBinary::HomeboyFixture)
+        },
+    };
+    let submit = |prompt: &str, run_id: Option<&str>| {
         let mut command = context.command(TestBinary::HomeboyFixture);
         command
             .env("HOMEBOY_TEST_COOK_ADMISSION_GATE", &gate)
@@ -1610,30 +1594,28 @@ fn identical_task_cook_relaunch_follows_the_pending_cook() {
                 prompt,
                 "--no-finalize",
             ]);
+        if let Some(run_id) = run_id {
+            command.args(["--run-id", run_id]);
+        }
         bounded_output(command)
     };
-    let first = submit("duplicate Cook");
+    let first = submit("duplicate Cook", Some(&submitted_id));
     assert!(first.status.success(), "{first:?}");
     let first_stdout = std::str::from_utf8(&first.stdout).expect("Cook stdout");
     let receipt: serde_json::Value =
         serde_json::from_str(first_stdout.lines().next().expect("receipt line"))
             .expect("receipt JSON");
     let cook_id = receipt["run_id"].as_str().expect("pending Cook id");
-    let _submitted = SubmittedCook {
-        cook_id,
-        repo: &checkout,
-        command: || context.command(TestBinary::HomeboyFixture),
-    };
+    assert_eq!(cook_id, submitted_id);
 
-    let again = submit("duplicate Cook");
+    let again = submit("duplicate Cook", None);
     let stdout = std::str::from_utf8(&again.stdout).expect("Cook stdout");
     assert_eq!(again.status.code(), Some(0), "{stdout}");
     let envelope: serde_json::Value = serde_json::from_str(stdout).expect("Cook result JSON");
     assert_eq!(envelope["data"]["cook_id"], cook_id, "{stdout}");
     assert_eq!(envelope["data"]["deduplicated"], true, "{stdout}");
 
-    let changed = submit("a different prompt");
-    std::fs::write(gate.with_extension("release"), "").unwrap();
+    let changed = submit("a different prompt", None);
     let stderr = String::from_utf8_lossy(&changed.stderr);
     let stdout = std::str::from_utf8(&changed.stdout).expect("Cook stdout");
     assert_eq!(changed.status.code(), Some(2), "{stdout}\n{stderr}");
@@ -1660,7 +1642,16 @@ fn duplicate_cook_admission_key_reuses_pending_cook() {
     let (_checkout_guard, checkout) =
         homeboy_core::test_support::shared_committed_git_repo_fixture("duplicate-admission-key");
     let gate = context.root().join("admission.gate");
-    let submit = || {
+    let submitted_id = format!("agent-task-{}", uuid::Uuid::new_v4());
+    let _submitted = SubmittedCook {
+        cook_id: &submitted_id,
+        scope: ("--repo", &checkout),
+        command: || {
+            let _ = std::fs::write(gate.with_extension("release"), "");
+            context.command(TestBinary::HomeboyFixture)
+        },
+    };
+    let submit = |run_id: Option<&str>| {
         let mut command = context.command(TestBinary::HomeboyFixture);
         command
             .env("HOMEBOY_TEST_COOK_ADMISSION_GATE", &gate)
@@ -1685,22 +1676,20 @@ fn duplicate_cook_admission_key_reuses_pending_cook() {
                 "--admission-key",
                 "fixture-key",
             ]);
+        if let Some(run_id) = run_id {
+            command.args(["--run-id", run_id]);
+        }
         let output = bounded_output(command);
         assert!(output.status.success(), "{output:?}");
         output
     };
-    let first = submit();
+    let first = submit(Some(&submitted_id));
     let receipt: serde_json::Value = serde_json::from_slice(&first.stdout).expect("launch receipt");
     let cook_id = receipt["run_id"].as_str().expect("pending Cook id");
-    let _submitted = SubmittedCook {
-        cook_id,
-        repo: &checkout,
-        command: || context.command(TestBinary::HomeboyFixture),
-    };
+    assert_eq!(cook_id, submitted_id);
     assert_eq!(receipt["state"], "queued");
 
-    let duplicate = submit();
-    std::fs::write(gate.with_extension("release"), "").unwrap();
+    let duplicate = submit(None);
     let stderr = String::from_utf8_lossy(&duplicate.stderr);
     let stdout = std::str::from_utf8(&duplicate.stdout).expect("Cook stdout");
     assert!(

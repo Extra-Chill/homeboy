@@ -100,7 +100,7 @@ fn cook_startup_persists_the_route_resolved_from_caller_context() {
     let run_id = "agent-task-notification-route-fixture";
     let _submitted = super::submitted_cook::SubmittedCook {
         cook_id: run_id,
-        repo: repository.path(),
+        scope: ("--repo", repository.path()),
         command: || {
             let mut command = command(&home, &[]);
             command.env("PATH", &path);
