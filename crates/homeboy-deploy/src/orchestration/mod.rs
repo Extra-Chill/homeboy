@@ -26,11 +26,11 @@ use super::path_roots::{project_with_detected_path_roots, resolve_effective_remo
 use super::phase_clock;
 use super::planning::{
     load_project_components_with_projection, local_deploy_version, plan_components,
-    ExtensionSkippedComponent,
+    SkippedComponent,
 };
 use super::types::{
     ComponentDeployResult, DeployConfig, DeployOrchestrationResult, DeploySummary,
-    DeploymentProvenanceEvidence, VersionSource, VersionSources,
+    DeploymentProvenanceEvidence, SkipReason, VersionSource, VersionSources,
 };
 use super::version_overrides::fetch_remote_versions_for_project;
 use homeboy_core::git::release_download::{ReleaseArtifactLease, ReleaseArtifactStore};
@@ -41,7 +41,7 @@ mod prepared_payloads;
 mod project_hooks;
 mod smoke_check;
 
-use modes::{extension_skipped_results, run_check_mode, run_dry_run_mode, CheckModeInput};
+use modes::{append_skipped_results, run_check_mode, run_dry_run_mode, CheckModeInput};
 use preflight::{
     check_uncommitted_changes, check_unreleased_commits, guard_checkout_required_selectors,
     guard_head_matches_invocation_checkout, guard_local_build_source_freshness,
@@ -69,14 +69,8 @@ pub(super) struct PreparedDeploymentPlan {
     built_from_commits: HashMap<String, String>,
     _exact_ref_checkouts: Vec<ExactRefCheckout>,
     _tag_ref_checkouts: Vec<ExactRefCheckout>,
-    /// Components `load_project_components_with_projection` could not resolve
-    /// on this host (missing extension, unresolvable artifact, absent local
-    /// checkout). `--outdated` reuses `--check`'s report-and-skip contract for
-    /// these (line ~89 above), so they never reach `plan_components` and never
-    /// appear in `prepared_deployments` — carrying them here is what lets
-    /// `apply_prepared_components` name them in the real deploy result instead
-    /// of dropping them once loading is done (Extra-Chill/extrachill-network#244).
-    extension_skipped: Vec<ExtensionSkippedComponent>,
+    /// Component loading skips retained for the apply result.
+    reported_skips: Vec<SkippedComponent>,
     /// Ordered preparation phases per component, completed by apply.
     phase_timings: HashMap<String, PhaseTimingReport>,
     release_failures: Vec<ComponentDeployResult>,
@@ -174,28 +168,28 @@ pub(super) fn prepare_components(
     validate_supported_build_configs(&loaded.deployable)?;
     super::release_source::bind_release_sources(&project, config, &mut loaded.deployable)?;
 
-    // In check mode, components whose required extensions are missing are skipped
-    // (not hard-failed) so the read-only diff still reports everything else.
-    // If nothing is deployable but components were extension-skipped, surface those
-    // as skipped check results instead of erroring with "no deployable components".
+    let unresolved = loaded
+        .reported_skips
+        .iter()
+        .filter(|skip| skip.skip_reason != SkipReason::NotDeployable);
+    let complete = |mut result| {
+        append_skipped_results(&mut result, &loaded.reported_skips, &project, base_path);
+        PreparedDeployment::Complete(result)
+    };
+
+    // Preserve scoped check results if only resolution errors or ownership
+    // conflicts remain.
     if config.check
         && loaded.deployable.is_empty()
-        && (!loaded.extension_skipped.is_empty() || !conflicts.is_empty())
+        && (unresolved.clone().next().is_some() || !conflicts.is_empty())
     {
-        let results = extension_skipped_results(&loaded.extension_skipped, &project, base_path);
-        let skipped = results.len() as u32;
         let mut result = DeployOrchestrationResult {
-            results,
-            summary: DeploySummary {
-                total: skipped,
-                succeeded: 0,
-                failed: 0,
-                skipped,
-            },
+            results: vec![],
+            summary: DeploySummary::default(),
             deploy_run_id: None,
         };
         ownership::append_conflicts(&mut result, conflicts);
-        return Ok(PreparedDeployment::Complete(result));
+        return Ok(complete(result));
     }
 
     // `--outdated` compares each resolvable component's local vs. remote
@@ -206,39 +200,47 @@ pub(super) fn prepare_components(
     // silent false negative #14813 exists to kill for an unattended
     // `--outdated` poll. Fail loudly here instead, naming every component
     // that could not be resolved and why.
-    if config.outdated && loaded.deployable.is_empty() && !loaded.extension_skipped.is_empty() {
-        let names: Vec<String> = loaded
-            .extension_skipped
-            .iter()
+    if config.outdated && loaded.deployable.is_empty() {
+        let names: Vec<String> = unresolved
             .map(|skip| format!("{}: {}", skip.id, skip.reason))
             .collect();
-        return Err(Error::validation_invalid_argument(
-            "outdated",
-            format!(
-                "--outdated could not resolve any of the {} configured component(s); nothing was compared",
-                names.len()
-            ),
-            None,
-            Some(names),
-        ));
+        if !names.is_empty() {
+            return Err(Error::validation_invalid_argument(
+                "outdated",
+                format!(
+                    "--outdated could not resolve any of the {} configured component(s); nothing was compared",
+                    names.len()
+                ),
+                None,
+                Some(names),
+            ));
+        }
     }
 
-    if loaded.deployable.is_empty() {
-        let unresolved: Vec<String> = loaded
-            .extension_skipped
+    if loaded.deployable.is_empty()
+        || (!config.component_ids.is_empty() && !loaded.reported_skips.is_empty())
+    {
+        let mut skipped_report: Vec<String> = loaded
+            .reported_skips
             .iter()
             .map(|skip| format!("{} ({})", skip.id, skip.reason))
             .collect();
-        let skipped_report: Vec<String> =
-            loaded.skipped.iter().cloned().chain(unresolved).collect();
-        let message = if skipped_report.is_empty() {
-            "No components configured for project".to_string()
-        } else {
+        let message = if !loaded.deployable.is_empty() {
             format!(
-                "No deployable components found — {} component(s) skipped: {}",
-                skipped_report.len(),
+                "Requested components cannot be deployed: {}",
                 skipped_report.join(", ")
             )
+        } else {
+            skipped_report.extend(loaded.skipped.iter().cloned());
+            if skipped_report.is_empty() {
+                "No components configured for project".to_string()
+            } else {
+                format!(
+                    "No deployable components found — {} component(s) skipped: {}",
+                    skipped_report.len(),
+                    skipped_report.join(", ")
+                )
+            }
         };
         return Err(Error::validation_invalid_argument(
             "componentIds",
@@ -292,25 +294,16 @@ pub(super) fn prepare_components(
             &command_targets,
             &ctx.client,
         )?;
-        let unresolved = extension_skipped_results(&loaded.extension_skipped, &project, base_path);
-        result.summary.skipped += unresolved.len() as u32;
-        result.summary.total += unresolved.len() as u32;
-        result.results.extend(unresolved);
         attach_version_sources(&mut result, &planned.components);
-        return Ok(PreparedDeployment::Complete(result));
+        return Ok(complete(result));
     }
     let planned_remote_versions = planned.remote_versions;
     let components = planned.components;
 
     if components.is_empty() {
-        return Ok(PreparedDeployment::Complete(DeployOrchestrationResult {
+        return Ok(complete(DeployOrchestrationResult {
             results: vec![],
-            summary: DeploySummary {
-                total: 0,
-                succeeded: 0,
-                failed: 0,
-                skipped: 0,
-            },
+            summary: DeploySummary::default(),
             deploy_run_id: None,
         }));
     }
@@ -533,7 +526,6 @@ pub(super) fn prepare_components(
             components: &components,
             local_versions: &local_versions,
             remote_versions: &remote_versions,
-            extension_skipped: &loaded.extension_skipped,
             project: &project,
             base_path,
             config,
@@ -543,7 +535,7 @@ pub(super) fn prepare_components(
         });
         attach_version_sources(&mut result, &components);
         ownership::append_conflicts(&mut result, conflicts);
-        return Ok(PreparedDeployment::Complete(result));
+        return Ok(complete(result));
     }
     if config.dry_run && !(config.outdated && config.has_requested_refs()) {
         let mut result = run_dry_run_mode(
@@ -572,7 +564,7 @@ pub(super) fn prepare_components(
             .count() as u32;
         append_release_failures(&mut result, release_failures);
         attach_version_sources(&mut result, &components);
-        return Ok(PreparedDeployment::Complete(result));
+        return Ok(complete(result));
     }
 
     // Only local builds require mutable checkout safety checks. Release assets are
@@ -754,7 +746,7 @@ pub(super) fn prepare_components(
             };
             append_release_failures(&mut result, release_failures);
             attach_version_sources(&mut result, &components);
-            return Ok(PreparedDeployment::Complete(result));
+            return Ok(complete(result));
         }
     };
 
@@ -844,7 +836,7 @@ pub(super) fn prepare_components(
             };
             append_release_failures(&mut result, release_failures);
             attach_version_sources(&mut result, &components);
-            return Ok(PreparedDeployment::Complete(result));
+            return Ok(complete(result));
         }
     }
 
@@ -996,7 +988,7 @@ pub(super) fn prepare_components(
             built_from_commits,
             _exact_ref_checkouts: exact_ref_checkouts,
             _tag_ref_checkouts: tag_ref_checkouts,
-            extension_skipped: loaded.extension_skipped,
+            reported_skips: loaded.reported_skips,
             phase_timings,
             release_failures,
         },
@@ -1110,7 +1102,7 @@ pub(super) fn apply_prepared_components(
         built_from_commits,
         _exact_ref_checkouts,
         _tag_ref_checkouts,
-        extension_skipped,
+        reported_skips,
         mut phase_timings,
         release_failures,
     } = plan;
@@ -1359,20 +1351,17 @@ pub(super) fn apply_prepared_components(
     // could not resolve a third reported only the two it deployed — a
     // released version stayed live on the target for hours with the run
     // reporting unqualified success (Extra-Chill/extrachill-network#244).
-    let skipped_results = extension_skipped_results(&extension_skipped, &project, base_path);
-    let skipped = skipped_results.len() as u32 + deferred;
-    results.extend(skipped_results);
-
     let mut result = DeployOrchestrationResult {
         results,
         summary: DeploySummary {
-            total: succeeded + failed + skipped,
+            total: succeeded + failed + deferred,
             succeeded,
             failed,
-            skipped,
+            skipped: deferred,
         },
         deploy_run_id: None,
     };
+    append_skipped_results(&mut result, &reported_skips, &project, base_path);
     append_release_failures(&mut result, release_failures);
     attach_version_sources(&mut result, &components);
     Ok(result)
@@ -1756,7 +1745,7 @@ mod tests {
     use crate::orchestration_tag_checkout::{
         checkout_deploy_tags, deploy_tag_for_version, restore_branches, TagCheckout,
     };
-    use crate::planning::{load_project_components_with_projection, ExtensionSkippedComponent};
+    use crate::planning::{load_project_components_with_projection, SkippedComponent};
     use crate::types::DeployArtifactSource;
     use homeboy_core::component::ComponentScriptsConfig;
     use homeboy_core::project::ProjectComponentAttachment;
@@ -1766,7 +1755,7 @@ mod tests {
     use std::sync::{Arc, Barrier};
     use tempfile::TempDir;
 
-    use super::modes::{extension_skipped_results, run_dry_run_mode};
+    use super::modes::run_dry_run_mode;
     use super::preflight::{
         auto_pull_version_drift_message, check_uncommitted_changes, check_unreleased_commits,
         verify_expected_version,
@@ -2872,8 +2861,8 @@ if [ "$status" = 1 ]; then printf '\n200'; fi
             );
 
             // The extension-gated component is recorded with a reason, not dropped silently.
-            assert_eq!(loaded.extension_skipped.len(), 1);
-            let skip = &loaded.extension_skipped[0];
+            assert_eq!(loaded.reported_skips.len(), 1);
+            let skip = &loaded.reported_skips[0];
             assert_eq!(skip.id, "gated");
             assert!(
                 skip.reason.contains("nonexistent-extension-xyz789"),
@@ -2912,8 +2901,8 @@ if [ "$status" = 1 ]; then printf '\n200'; fi
             );
 
             // The absent one is a scoped finding carrying the remedy, not a silent drop.
-            assert_eq!(loaded.extension_skipped.len(), 1);
-            let skip = &loaded.extension_skipped[0];
+            assert_eq!(loaded.reported_skips.len(), 1);
+            let skip = &loaded.reported_skips[0];
             assert_eq!(skip.id, "absent");
             assert!(
                 skip.reason.contains("does not exist") && skip.reason.contains("attach-path"),
@@ -2971,18 +2960,25 @@ if [ "$status" = 1 ]; then printf '\n200'; fi
     }
 
     #[test]
-    fn extension_skipped_results_report_skipped_status_with_reason() {
+    fn reported_skips_results_report_skipped_status_with_reason() {
         let project = Project {
             id: "site".to_string(),
             ..Default::default()
         };
-        let skipped = vec![ExtensionSkippedComponent {
+        let skipped = vec![SkippedComponent {
             id: "gated".to_string(),
             skip_reason: crate::types::SkipReason::Misconfigured,
             reason: "missing extension rust".to_string(),
         }];
 
-        let results = extension_skipped_results(&skipped, &project, "/var/www/site");
+        let mut result = DeployOrchestrationResult {
+            results: vec![],
+            summary: DeploySummary::default(),
+            deploy_run_id: None,
+        };
+        append_skipped_results(&mut result, &skipped, &project, "/var/www/site");
+        assert_eq!(result.summary.skipped, 1);
+        let results = result.results;
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].id, "gated");
@@ -3015,7 +3011,7 @@ if [ "$status" = 1 ]; then printf '\n200'; fi
     /// this exercises the genuine deploy path, not a stand-in for it.
     ///
     /// Before this fix, `load_project_components_with_projection` correctly
-    /// recorded `gated` in `extension_skipped` (`check` is `true` here
+    /// recorded `gated` in `reported_skips` (`check` is `true` here
     /// because `--outdated` shares `--check`'s report-and-skip contract —
     /// see `prepare_components`, line ~89), but `PreparedDeploymentPlan`
     /// never carried that list forward, so `apply_prepared_components`
@@ -3263,7 +3259,7 @@ if [ "$status" = 1 ]; then printf '\n200'; fi
     /// chance to prove it unnecessary, so this component was skipped with
     /// "missing extension fixture-toolchain-xyz789" despite being fully
     /// resolvable and deliverable. This test fails on pre-fix code with the
-    /// component landing in `extension_skipped` / `summary.skipped == 1`
+    /// component landing in `reported_skips` / `summary.skipped == 1`
     /// instead of actually deploying.
     #[test]
     fn sweep_deploys_component_whose_artifact_resolves_without_an_uninstalled_toolchain_extension()

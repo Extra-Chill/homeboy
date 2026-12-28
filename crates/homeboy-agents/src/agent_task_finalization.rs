@@ -554,6 +554,7 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
         verified_base.publication_sha.clone_from(&target.live_sha);
         verified_base.behind_by = target.behind_by;
     }
+    let cook_id = crate::agent_task_feedback::publication_cook(lifecycle_store, &options.run_id)?;
     let dates = backend.candidate_dates(&options.path, &candidate.candidate_sha)?;
     drop(prepare);
     let mut timing = homeboy_engine_primitives::phase_timing::PhaseTimer::current();
@@ -670,19 +671,27 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
         ),
     );
     let commit_sha = published_sha.as_str();
-    checkpoint(
-        (head_sha.as_deref() != Some(commit_sha)).then(|| PublicationPush {
-            commit: published_sha.clone(),
-            replaces: head_sha.clone().filter(|_| own_head),
-            candidate_sha: candidate.candidate_sha.clone(),
-            verified_base_sha: base.sha.clone(),
-            target,
-            base_move: intent.target.publication_base_move,
-            changed_files: changed_files.clone(),
-            reverified,
-        }),
-    )?;
+    let push = (head_sha.as_deref() != Some(commit_sha)).then(|| PublicationPush {
+        commit: published_sha.clone(),
+        replaces: head_sha.clone().filter(|_| own_head),
+        candidate_sha: candidate.candidate_sha.clone(),
+        verified_base_sha: base.sha.clone(),
+        target,
+        base_move: intent.target.publication_base_move,
+        changed_files: changed_files.clone(),
+        reverified,
+    });
     git_identity.commit_sha = Some(published_sha.clone());
+    if let Some(cook_id) = cook_id.filter(|_| push.is_some()) {
+        // If the commit is already on the remote, finish the PR and let the
+        // feedback continuation revise it.
+        crate::agent_task_feedback::refuse_unconsumed_feedback(
+            lifecycle_store,
+            &cook_id,
+            &options.run_id,
+        )?;
+    }
+    checkpoint(push)?;
     let tracking = timing.time("publish.finalization.push", || {
         backend.push_branch(&options.path, commit_sha, &head, head_sha.as_deref())
     })?;

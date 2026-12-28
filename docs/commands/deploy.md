@@ -135,8 +135,8 @@ Notes:
 - `deploy_reason` is omitted when not applicable.
 - `status: "applied_unverified"` means the apply completed, but Homeboy could not verify the applied tree. Treat it as terminal-no-retry for mutation, inspect the preserved deploy evidence, and reverify with `homeboy deploy <project> --check`.
 - `component_status` is only present when using `--check` or `--check --dry-run`.
-- `skip_reason` is set exactly when `status` is `skipped`, with `skip_detail` carrying the operator-facing cause (also repeated as a `skipped: ...` warning). `misconfigured` means the component's deploy config cannot be resolved on this host: a missing extension, an artifact-pattern conflict, an absent checkout with no GitHub Release fallback, or otherwise invalid config. `unavailable` means its source could not be reached right now (network, rate limit, remote I/O). Gate on the code, not the warning text.
-- Exit code: the run exits non-zero when any component `failed`, when any component was skipped as `misconfigured`, or when every reported component was skipped, so nothing was compared or deployed. Components that could deploy still deploy, and the full `results` stay in the output. A project-wide `--outdated` where no component resolves fails before comparing, with a `nothing was compared` error naming each component.
+- `skip_reason` is set exactly when `status` is `skipped`, with `skip_detail` carrying the operator-facing cause (also repeated as a `skipped: ...` warning). `not_deployable` means an active attachment has no artifact or deploy strategy. `misconfigured` means the deploy configuration could not be resolved or standalone registry deploy settings were discarded. In the latter case the detail names the discarded fields and points to the project's `component_overrides`. `unavailable` means the source could not be reached right now. Bundled and retired components do not get result rows.
+- Exit code: the run exits non-zero for a failed component, a `misconfigured` skip, or a result containing only `unavailable` skips after ignoring `not_deployable` rows. A plain `not_deployable` row does not fail the run, including when no deployable component is outdated. Other components can still deploy. When `--outdated` cannot resolve any deployable component, its `nothing was compared` diagnostic names the unresolved components, not informational skips.
 - `artifact_path` normally describes the configured artifact. In exact-ref and project-wide latest-release `--outdated` previews it is the absolute path to the exported package, for both `planned` and non-shipping `current` results. Strategies without a package have no package path.
 - `content_key`, when present, identifies the build cache entry. For preview packages that are not cacheable, it is the SHA-256 of the exported bytes instead.
 - Deploy output does not include `build_command`. It records build/deploy exit codes, the artifact path used, and timing for local build work.
@@ -662,12 +662,12 @@ The outcome class (`data.report.status`) is also the notification `--status`:
 |--------|-------|------|
 | `deployed` | `Deployed to <subject>` | something deployed and nothing failed |
 | `dry_run` | `Deploy planned (dry run) - <subject>` | results are `planned` |
-| `nothing_deployed` | `Nothing deployed - N component(s) misconfigured` | every candidate was `skipped`/`unavailable` |
+| `nothing_deployed` | `Nothing deployed - N component(s) misconfigured` | nothing deployed or planned, with actionable skips (excludes `not_deployable`) |
 | `failed` | `Deploy failed - <subject>` | a result `failed`/`applied_unverified`, or an envelope has `success: false` |
-| `misconfigured` | `N component(s) misconfigured for deploy - <subject>` | `--workflow-failed` with skipped components |
+| `misconfigured` | `N component(s) misconfigured for deploy - <subject>` | `--workflow-failed` with actionable skips |
 | `workflow_failed` | `Deploy OK, workflow failed - <subject>` | `--workflow-failed` with clean deploys |
 | `setup_failed` | `Deploy did not run: setup failed - <subject>` | `--workflow-failed` with no result files |
-| `no_op` | — | nothing deployed, planned, skipped, or failed; nothing is sent |
+| `no_op` | — | nothing deployed, planned, actionable, or failed; nothing is sent |
 
 The body holds a `- <id> <previous_version> → <local_version>` line for each
 deployed result (`-> <version>` when there is no previous version). A clean

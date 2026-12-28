@@ -34,8 +34,10 @@ Gates use a cold private target if no slot is safe to reuse, for example when
 its previous checkout still exists and Cargo could read an absolute input path
 from that checkout. Cargo still invalidates units when a watched absolute path
 from a removed checkout no longer resolves, or when build provenance changes.
-The pool follows the usual shared Cargo target retention policy. Provider and
-other managed builds retain their separate cache policy.
+Acquisition-time eviction keeps a budget of idle reusable stores sized for the
+pool slots plus one warm base cache. Idle single-use targets, including
+run-private provider targets, are removed on the next eviction pass without
+counting against that budget. A held lock or fresh lease still protects a target.
 
 `cargo_target.seed` records target preparation on the Cook timeline, including
 for gates dispatched to Lab. Its write-byte field counts artifact bytes copied

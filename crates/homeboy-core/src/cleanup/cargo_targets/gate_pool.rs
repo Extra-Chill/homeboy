@@ -4,7 +4,7 @@ mod source_stamps;
 pub(super) use source_stamps::confirm;
 pub(super) use source_stamps::{PENDING_STAMP, SOURCE_STAMP};
 
-const POOL_SLOTS: usize = 2;
+pub(super) const POOL_SLOTS: usize = 2;
 
 /// Reuse a target in place, exclusively, without sharing writable inodes or
 /// copying artifacts. Busy slots are skipped; overflow and non-Git gates get

@@ -773,27 +773,21 @@ where
     buckets
 }
 
-/// A component skipped during loading because this host cannot resolve it —
-/// an uninstalled extension, an unresolvable artifact, or an absent local checkout.
-///
-/// Carries the human-readable reason so check-mode output can report
-/// `skipped: <reason>` per component instead of aborting the whole pass.
-pub(super) struct ExtensionSkippedComponent {
+/// A component skipped during loading that needs a result row.
+pub(super) struct SkippedComponent {
     pub(crate) id: String,
     pub(crate) skip_reason: super::types::SkipReason,
     pub(crate) reason: String,
 }
 
-/// Result of loading project components, including skipped (non-deployable) component IDs.
+/// Result of loading project components for deploy.
 pub(super) struct LoadedComponents {
     pub(crate) deployable: Vec<Component>,
     /// Resolved path claimants, including peers outside an explicit selection.
     pub(crate) path_claimants: Vec<Component>,
+    /// Bundled and retired components, omitted from result rows.
     pub(crate) skipped: Vec<String>,
-    /// Components skipped because this host cannot resolve them (missing
-    /// extension, unresolvable artifact, or absent local checkout). Only
-    /// populated in check mode; every other mode treats these as hard errors.
-    pub(crate) extension_skipped: Vec<ExtensionSkippedComponent>,
+    pub(crate) reported_skips: Vec<SkippedComponent>,
 }
 
 pub(super) fn load_project_components_with_projection(
@@ -805,7 +799,7 @@ pub(super) fn load_project_components_with_projection(
     let mut path_claimants = Vec::new();
     let mut deployable = Vec::new();
     let mut skipped = Vec::new();
-    let mut extension_skipped = Vec::new();
+    let mut reported_skips = Vec::new();
     let standalone_snapshot = project::StandaloneComponentConfigSnapshot::load();
 
     // Resolution of a checkout-less component is GitHub round trips, so each
@@ -865,7 +859,7 @@ pub(super) fn load_project_components_with_projection(
                     attachment.id,
                     reason
                 );
-                extension_skipped.push(ExtensionSkippedComponent {
+                reported_skips.push(SkippedComponent {
                     id: attachment.id.clone(),
                     skip_reason: super::types::SkipReason::from_error(&error),
                     reason,
@@ -939,7 +933,7 @@ pub(super) fn load_project_components_with_projection(
                                 loaded.id,
                                 reason
                             );
-                            extension_skipped.push(ExtensionSkippedComponent {
+                            reported_skips.push(SkippedComponent {
                                 id: loaded.id.clone(),
                                 skip_reason: super::types::SkipReason::Misconfigured,
                                 reason,
@@ -958,7 +952,7 @@ pub(super) fn load_project_components_with_projection(
                     }
                     let reason = err.message.clone();
                     homeboy_core::log_status!("deploy", "Skipping '{}': {}", loaded.id, reason);
-                    extension_skipped.push(ExtensionSkippedComponent {
+                    reported_skips.push(SkippedComponent {
                         id: loaded.id.clone(),
                         skip_reason: super::types::SkipReason::from_error(&err),
                         reason,
@@ -977,14 +971,10 @@ pub(super) fn load_project_components_with_projection(
             }
             None if !uses_build_artifact => deployable.push(loaded),
             None => {
-                // Skip - component is intentionally non-deployable
-                homeboy_core::log_status!(
-                    "deploy",
-                    "Skipping '{}': no artifact configured (non-deployable component)",
-                    loaded.id
-                );
-                skipped.push(loaded.id.clone());
-                continue;
+                reported_skips.push(artifactless_skip(
+                    &loaded,
+                    standalone_snapshot.get(&loaded.id),
+                ));
             }
         }
     }
@@ -993,8 +983,50 @@ pub(super) fn load_project_components_with_projection(
         deployable,
         path_claimants,
         skipped,
-        extension_skipped,
+        reported_skips,
     })
+}
+
+fn artifactless_skip(component: &Component, registry: Option<&Component>) -> SkippedComponent {
+    use super::types::SkipReason;
+
+    let mut discarded = Vec::new();
+    if let Some(registry) = registry {
+        for (field, missing) in [
+            (
+                "deploy_strategy",
+                registry.deploy_strategy.is_some() && component.deploy_strategy.is_none(),
+            ),
+            (
+                "command_deploy",
+                registry.command_deploy.is_some() && component.command_deploy.is_none(),
+            ),
+            (
+                "git_deploy",
+                registry.git_deploy.is_some() && component.git_deploy.is_none(),
+            ),
+        ] {
+            if missing {
+                discarded.push(field);
+            }
+        }
+    }
+
+    let mut reason = "No artifact or deploy strategy is configured".to_string();
+    let skip_reason = if discarded.is_empty() {
+        SkipReason::NotDeployable
+    } else {
+        reason.push_str(&format!(
+            "; standalone registry deploy settings were discarded: {}. Configure them in the project's component_overrides.",
+            discarded.join(", ")
+        ));
+        SkipReason::Misconfigured
+    };
+    SkippedComponent {
+        id: component.id.clone(),
+        skip_reason,
+        reason,
+    }
 }
 
 /// The prepared-projection source for a component, when one exists.

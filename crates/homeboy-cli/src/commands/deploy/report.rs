@@ -118,6 +118,7 @@ pub struct DeployReportOutput {
 struct ReportRow {
     id: String,
     status: String,
+    skip_reason: Option<homeboy_deploy::SkipReason>,
     #[serde(default)]
     local_version: Option<String>,
     #[serde(default)]
@@ -279,11 +280,14 @@ fn build_report(
         .iter()
         .filter(|row| matches!(row.status.as_str(), "failed" | "applied_unverified"))
         .count();
-    // A skip may be reported by more than one invocation; count each once.
+    // Count actionable skips once even if several invocations report them.
     let skip_lines: BTreeSet<String> = input
         .rows
         .iter()
-        .filter(|row| matches!(row.status.as_str(), "skipped" | "unavailable"))
+        .filter(|row| {
+            matches!(row.status.as_str(), "skipped" | "unavailable")
+                && row.skip_reason != Some(homeboy_deploy::SkipReason::NotDeployable)
+        })
         .map(|row| {
             let reason = row.warnings.join("; ");
             format!(
@@ -333,7 +337,7 @@ fn build_report(
         (
             DeployReportStatus::WorkflowFailed,
             format!("Deploy OK, workflow failed - {subject}"),
-            "Every Homeboy command succeeded and no component was skipped; a later workflow step failed. The server is in the state listed below - investigate the run, not the deploy.".to_string(),
+            "Every Homeboy command succeeded and no component needs deploy configuration or source fixes; a later workflow step failed. The server is in the state listed below - investigate the run, not the deploy.".to_string(),
         )
     } else if planned > 0 && deployed.is_empty() {
         (
@@ -631,19 +635,15 @@ mod tests {
         assert_eq!(report.title, "Deploy planned (dry run) - site");
         assert_eq!(report.body, "1 component(s) would deploy.");
 
-        let report = build_report(
-            &input(&[envelope("site", vec![])]),
-            None,
-            false,
-            DEFAULT_BUDGET,
-        );
+        let informational_skip = input(&[envelope(
+            "site",
+            vec![json!({
+                "id": "docs", "status": "skipped", "skip_reason": "not_deployable"
+            })],
+        )]);
+        let report = build_report(&informational_skip, None, false, DEFAULT_BUDGET);
         assert_eq!(report.status, DeployReportStatus::NoOp);
-        let report = build_report(
-            &input(&[envelope("site", vec![])]),
-            None,
-            true,
-            DEFAULT_BUDGET,
-        );
+        let report = build_report(&informational_skip, None, true, DEFAULT_BUDGET);
         assert_eq!(report.status, DeployReportStatus::WorkflowFailed);
         let report = build_report(&ReportInput::default(), None, true, DEFAULT_BUDGET);
         assert_eq!(report.status, DeployReportStatus::SetupFailed);
