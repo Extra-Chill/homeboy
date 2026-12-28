@@ -56,6 +56,23 @@ def main() -> None:
         )
 
         (base / "lint.json").unlink()
+        write_json(
+            current / "lint.json",
+            {
+                "success": True,
+                "data": {
+                    "status": "passed",
+                    "exit_code": 0,
+                    "findings": [],
+                    "baseline_provenance": {"compared": False, "resolution": "not_needed"},
+                },
+            },
+        )
+        assert_equal(
+            {"lint": "pass"},
+            run_gate({"lint": "pass"}, current, base),
+            "clean lint stays passed without a baseline comparison",
+        )
         (current / "lint.json").unlink()
 
         write_json(base / "test.json", {"success": False, "data": {"test_counts": {"failed": 2, "errors": 1}}})
