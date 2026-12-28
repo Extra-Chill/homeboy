@@ -20,6 +20,7 @@ use crate::test_support::local_client;
 use crate::types::DeployResult;
 use crate::version_overrides::{
     archive_install_override, archive_install_verification, deploy_override_template_vars,
+    resolve_install_override,
 };
 
 const SLUG: &str = "component";
@@ -915,6 +916,98 @@ fn rendered_layout_script_is_valid_shell_without_an_in_place_branch() {
         !script.contains("rm -f \"$target\"") && !script.contains("rm -rf \"$target\" && ln"),
         "the flip never removes then recreates the target"
     );
+}
+
+#[test]
+fn release_layout_requires_explicit_component_opt_in_and_fails_closed() {
+    use homeboy_core::test_support::with_isolated_home;
+    use serde_json::{json, Value};
+
+    with_isolated_home(|home| {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.target()).expect("live tree");
+        fs::write(fixture.target().join("main.txt"), "old").expect("live contents");
+
+        let default_policy = json!({
+            "path_pattern": "/default-layout/",
+            "staging_path": fixture.staging(),
+            "after_switch_command": "true",
+            "direct_install_probe_command": "test \"$FIXTURE_DIRECT_INSTALL\" = yes",
+            "release_layout": {
+                "precondition_command": "echo fixture precondition rejected; exit 3"
+            }
+        });
+        let mut gated_policy = default_policy.clone();
+        gated_policy["path_pattern"] = json!("/components/");
+        gated_policy["release_layout"]["requires_component_setting"] = json!("enable_layout");
+        let manifest = json!({
+            "id": "fixture", "name": "Fixture", "version": "1.0.0",
+            "deploy": { "archive_install": [gated_policy, default_policy] }
+        });
+        let extension = home.path().join(".config/homeboy/extensions/fixture");
+        fs::create_dir_all(&extension).expect("extension directory");
+        fs::write(extension.join("fixture.json"), manifest.to_string()).expect("manifest");
+
+        let resolve = |target: &Path, mut component: Value, direct_install: bool| {
+            component["id"] = json!(SLUG);
+            let client = SshClient {
+                env: HashMap::from([(
+                    "FIXTURE_DIRECT_INSTALL".to_string(),
+                    if direct_install { "yes" } else { "no" }.to_string(),
+                )]),
+                ..local_client()
+            };
+            let install = resolve_install_override(
+                &serde_json::from_value(component).expect("component"),
+                &Default::default(),
+                target.to_str().expect("target"),
+                "/",
+                &client,
+            )
+            .expect("override");
+            let policy = install.archive.expect("archive policy");
+            assert_eq!(
+                install.config.install_command,
+                archive_install_override(&policy).install_command,
+                "install command reflects the selected policy"
+            );
+            policy
+        };
+        let setting = |value: Value| {
+            json!({
+                "extensions": {"fixture": {"settings": {"enable_layout": value}}}
+            })
+        };
+        for component in [json!({}), setting(false.into()), setting("true".into())] {
+            let policy = resolve(&fixture.target(), component, false);
+            assert!(policy.release_layout.is_none());
+            assert!(policy.after_switch_command.is_some());
+        }
+        let direct = resolve(&fixture.target(), json!({}), true);
+        assert!(direct.release_layout.is_none());
+        assert!(direct.after_switch_command.is_none());
+
+        let default_target = Path::new("/default-layout/component");
+        let default_layout = resolve(default_target, json!({}), false);
+        assert!(default_layout.release_layout.is_some());
+        assert!(default_layout.after_switch_command.is_some());
+        let default_direct = resolve(default_target, json!({}), true);
+        assert!(default_direct.release_layout.is_none());
+        assert!(default_direct.after_switch_command.is_none());
+
+        let opted_in = resolve(&fixture.target(), setting(true.into()), true);
+        assert!(opted_in.release_layout.is_some(), "opt-in skips the probe");
+        assert!(opted_in.after_switch_command.is_some());
+        let before = fixture.snapshot();
+        let result = fixture.deploy("v1", &opted_in);
+        assert!(!result.success);
+        fixture.assert_failed_closed(&before, result.error.as_deref(), "precondition failed");
+        assert!(result
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("fixture precondition rejected"));
+    });
 }
 
 /// The shipped WordPress policies opt in to the layout, and their FPM

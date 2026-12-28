@@ -483,7 +483,29 @@ pub(crate) fn resolve_install_override(
     }
     let mut install = find_deploy_override(target)?;
     if let Some(policy) = install.archive.as_mut() {
-        if let Some(probe) = policy.direct_install_probe_command.as_deref() {
+        let required_setting = policy
+            .release_layout
+            .as_ref()
+            .and_then(|layout| layout.requires_component_setting.as_deref());
+        let explicitly_enabled = required_setting.is_some_and(|key| {
+            component
+                .extensions
+                .as_ref()
+                .and_then(|extensions| extensions.get(&install.extension.id))
+                .and_then(|extension| extension.settings.get(key))
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+        });
+        if required_setting.is_some() && !explicitly_enabled {
+            policy.release_layout = None;
+            install.config = archive_install_override(policy);
+        }
+        // An explicit opt-in must fail closed rather than select direct install.
+        if let Some(probe) = policy
+            .direct_install_probe_command
+            .as_deref()
+            .filter(|_| !explicitly_enabled)
+        {
             let vars =
                 install_runtime_vars(component, project, target, base_path, &install.extension);
             let command = format!(
