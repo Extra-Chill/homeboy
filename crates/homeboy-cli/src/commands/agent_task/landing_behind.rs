@@ -3,9 +3,10 @@
 //! Being behind alone is not a reason to refresh: a base that moves faster
 //! than CI would otherwise exhaust every update budget. A behind head merges
 //! as is when the base does not require up-to-date branches, the merge is
-//! clean, and the base's changes since the merge base touch none of the
-//! head's files.
+//! clean, and the base and head share no changed non-documentation files
+//! since their merge base. Conflicts still require repair, even in docs.
 use homeboy::core::{Error, Result};
+use homeboy_core::git::is_docs_file;
 use std::{collections::BTreeSet, path::Path, time::Duration};
 
 /// Local merge evidence for a behind head against the current base.
@@ -42,10 +43,23 @@ pub(super) fn decide(
             BehindLanding::Update(format!("merge evidence unavailable: {}", error.message))
         }
         Ok(evidence) if !evidence.clean => BehindLanding::Repair,
-        Ok(evidence) if !evidence.base_files.is_disjoint(&evidence.head_files) => {
-            BehindLanding::Update("base changed files the head also changes".into())
+        Ok(evidence) => {
+            let shared_sources: Vec<&str> = evidence
+                .base_files
+                .intersection(&evidence.head_files)
+                .map(String::as_str)
+                .filter(|path| !is_docs_file(path))
+                .take(3)
+                .collect();
+            if shared_sources.is_empty() {
+                BehindLanding::Merge
+            } else {
+                BehindLanding::Update(format!(
+                    "base changed files the head also changes: {}",
+                    shared_sources.join(", ")
+                ))
+            }
         }
-        Ok(_) => BehindLanding::Merge,
     }
 }
 
@@ -115,29 +129,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn behind_green_head_merges_only_when_clean_disjoint_and_unprotected() {
+    fn behind_green_head_merges_only_when_clean_without_source_overlap_and_unprotected() {
         let files = |paths: &[&str]| paths.iter().map(|p| p.to_string()).collect();
+        let source_overlap =
+            || BehindLanding::Update("base changed files the head also changes: head.rs".into());
         for (requires_up_to_date, clean, base_files, expected) in [
-            (false, true, &["base.rs"][..], "merge"),
-            (false, true, &["base.rs", "head.rs"][..], "update"),
-            (false, false, &["base.rs"][..], "repair"),
-            (true, true, &["base.rs"][..], "update"),
+            (false, true, &["base.rs"][..], BehindLanding::Merge),
+            (false, true, &["base.rs", "head.rs"][..], source_overlap()),
+            (false, false, &["base.rs"][..], BehindLanding::Repair),
+            (
+                true,
+                true,
+                &["base.rs"][..],
+                BehindLanding::Update("base protection requires up-to-date branches".into()),
+            ),
+            (false, true, &["docs/guide.md"][..], BehindLanding::Merge),
+            (
+                false,
+                true,
+                &["docs/guide.md", "head.rs"][..],
+                source_overlap(),
+            ),
+            (false, false, &["docs/guide.md"][..], BehindLanding::Repair),
         ] {
             let decision = decide(requires_up_to_date, || {
                 assert!(!requires_up_to_date, "evidence is read only when needed");
                 Ok(MergeEvidence {
                     clean,
                     base_files: files(base_files),
-                    head_files: files(&["head.rs"]),
+                    head_files: files(&["head.rs", "docs/guide.md"]),
                 })
             });
-            let got = match decision {
-                BehindLanding::Merge => "merge",
-                BehindLanding::Update(_) => "update",
-                BehindLanding::Repair => "repair",
-            };
             assert_eq!(
-                got, expected,
+                decision, expected,
                 "{requires_up_to_date} {clean} {base_files:?}"
             );
         }
