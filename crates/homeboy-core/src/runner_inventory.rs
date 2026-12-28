@@ -159,19 +159,12 @@ struct SizeRecord {
 }
 
 /// Serve fresh recorded estimates, walk the rest, and record what was walked.
-/// Concurrent requests never wait on each other's walk: a request that finds
-/// the record held reports its roots unwalked.
+/// Hold the record only for lookup and insertion, so walks can overlap.
 fn root_sizes(
     roots: Vec<(String, PathBuf)>,
     budget: Duration,
     record: &std::sync::Mutex<SizeRecord>,
 ) -> Vec<RootUsage> {
-    let Ok(mut record) = record.try_lock() else {
-        return roots
-            .into_iter()
-            .map(|(name, root)| unwalked(name, root))
-            .collect();
-    };
     let now = chrono::Utc::now();
     let deadline = Instant::now() + budget;
     let total = roots.len();
@@ -179,17 +172,20 @@ fn root_sizes(
         .into_iter()
         .enumerate()
         .map(|(index, (name, root))| {
-            if let Some(recorded) = record
+            let recorded = record
+                .lock()
+                .expect("size record mutex poisoned")
                 .roots
                 .get(&name)
                 .filter(|recorded| recorded.root == root)
                 .filter(|recorded| record_is_fresh(recorded, now))
-            {
+                .cloned();
+            if let Some(recorded) = recorded {
                 return RootUsage {
                     measurement: Measurement::Estimated,
                     source: SizeSource::Recorded,
                     filesystem: volume_usage(&root),
-                    ..recorded.clone()
+                    ..recorded
                 };
             }
             // Share the remaining budget across the roots still to walk, so
@@ -198,7 +194,11 @@ fn root_sizes(
             let slice = remaining / (total - index) as u32;
             let mut usage = walk(name.clone(), root, Instant::now() + slice);
             usage.recorded_at = Some(now.to_rfc3339());
-            record.roots.insert(name, usage.clone());
+            record
+                .lock()
+                .expect("size record mutex poisoned")
+                .roots
+                .insert(name, usage.clone());
             usage
         })
         .collect()
@@ -213,8 +213,11 @@ fn record_is_fresh(recorded: &RootUsage, now: chrono::DateTime<chrono::Utc>) -> 
         .is_some_and(|age| age < RECORD_TTL)
 }
 
-fn unwalked(name: String, root: PathBuf) -> RootUsage {
-    RootUsage {
+/// Bounded, non-following walk. Partial totals are lower bounds.
+fn walk(name: String, root: PathBuf, deadline: Instant) -> RootUsage {
+    use crate::cleanup::path_usage::{measure_path, PathUsageOptions};
+
+    let mut usage = RootUsage {
         name,
         filesystem: volume_usage(&root),
         root,
@@ -226,16 +229,9 @@ fn unwalked(name: String, root: PathBuf) -> RootUsage {
         complete: false,
         errors: 0,
         recorded_at: None,
-    }
-}
-
-/// Bounded, non-following walk. Partial totals are lower bounds.
-fn walk(name: String, root: PathBuf, deadline: Instant) -> RootUsage {
-    let mut usage = unwalked(name, root.clone());
-    use crate::cleanup::path_usage::{measure_path, PathUsageOptions};
-
+    };
     let measured = measure_path(
-        &root,
+        &usage.root,
         PathUsageOptions {
             deadline: Some(deadline),
             ignore_errors: true,
@@ -250,7 +246,7 @@ fn walk(name: String, root: PathBuf, deadline: Instant) -> RootUsage {
         usage.entries = measured.visited.saturating_sub(1) as u64;
         usage.errors = measured.errors as u64;
         // An absent root is an empty inventory, not an inspection failure.
-        if !root.exists() && measured.visited == 1 {
+        if !usage.root.exists() && measured.visited == 1 {
             usage.errors = 0;
         }
         usage.complete = measured.pending.is_empty() && usage.errors == 0;
@@ -353,6 +349,54 @@ mod tests {
         assert_eq!(recorded[0].source, SizeSource::Recorded);
         assert_eq!(recorded[0].measurement, Measurement::Estimated);
         assert_eq!(first[0].bytes, recorded[0].bytes);
+    }
+
+    #[test]
+    fn overlapping_requests_each_measure_their_roots() {
+        const WORKERS: usize = 8;
+        const ROUNDS: usize = 12;
+        const ENTRIES: usize = 32;
+        let temp = tempfile::tempdir().unwrap();
+        let roots: Vec<_> = (0..WORKERS)
+            .map(|worker| {
+                let root = temp.path().join(worker.to_string());
+                std::fs::create_dir(&root).unwrap();
+                for entry in 0..ENTRIES {
+                    std::fs::write(root.join(entry.to_string()), b"data").unwrap();
+                }
+                root
+            })
+            .collect();
+        let record = std::sync::Mutex::new(SizeRecord::default());
+        let start = std::sync::Barrier::new(WORKERS);
+        let results = std::thread::scope(|scope| {
+            let workers: Vec<_> = roots
+                .iter()
+                .map(|root| {
+                    scope.spawn(|| {
+                        (0..ROUNDS)
+                            .flat_map(|round| {
+                                // Share a name within each round, but never reuse a
+                                // previous round's estimate.
+                                let roots = vec![(format!("tree-{round}"), root.clone())];
+                                start.wait();
+                                root_sizes(roots, Duration::from_secs(2), &record)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .flat_map(|worker| worker.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        // Check after all rounds so an assertion cannot strand workers at the barrier.
+        assert_eq!(results.len(), WORKERS * ROUNDS);
+        for usage in results {
+            assert_eq!(usage.measurement, Measurement::Measured, "{usage:?}");
+            assert_eq!(usage.entries, ENTRIES as u64, "{usage:?}");
+        }
     }
 
     #[test]
