@@ -1157,7 +1157,7 @@ pub struct AgentTaskGateReport {
     pub stdout: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub stderr: String,
-    /// Phases the gate reported with `homeboy-gate-phase` stdout markers,
+    /// Phases the gate reported with `homeboy-gate-phase` stdout or stderr markers,
     /// in printed order (#17893). Absent for a gate that printed none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub phases: Vec<phases::AgentTaskGatePhase>,
@@ -1971,7 +1971,7 @@ impl AgentTaskGateReport {
             signal: None,
             test_execution_outcome: None,
             test_artifacts: Vec::new(),
-            phases: phases::gate_phases(&stdout),
+            phases: Vec::new(),
             stdout,
             stderr: stderr.into(),
             capture: AgentTaskGateCapture::default(),

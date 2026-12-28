@@ -1,4 +1,8 @@
 //! Best-effort evidence only: never change a gate verdict on sampling failure.
+use homeboy_core::observation::ObservationStore;
+use homeboy_engine_primitives::phase_timing::{
+    PhaseSpan, PhaseStatus, PhaseTimingReport, ResourceUsage,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -144,12 +148,21 @@ pub fn record(report: &super::AgentTaskGateReport, demand_key: Option<&str>) {
     let Some((path, run_id)) = homeboy_core::observation::phase_context::current() else {
         return;
     };
-    if environment.resources.is_none() {
+    let phases = reported_phase_spans(report);
+    if phases.is_empty() && environment.resources.is_none() {
         return;
     }
     let result = (|| -> homeboy_core::Result<()> {
-        let store = homeboy_core::observation::ObservationStore::open_initialized_at(path)?;
-        if let (Some(key), Some(resources)) = (demand_key, &environment.resources) {
+        let store = ObservationStore::open_initialized_at(path)?;
+        if let Err(error) =
+            store.record_phase_spans(&run_id, &uuid::Uuid::new_v4().to_string(), &phases)
+        {
+            homeboy_core::log_status!("observe", "gate phase persistence failed: {}", error);
+        }
+        let Some(resources) = &environment.resources else {
+            return Ok(());
+        };
+        if let Some(key) = demand_key {
             super::gate_weight::record_demand(&store, key, resources)?;
         }
         if let Some(target) = &environment.cargo_target {
@@ -184,14 +197,41 @@ pub fn record(report: &super::AgentTaskGateReport, demand_key: Option<&str>) {
     }
 }
 
+fn reported_phase_spans(report: &super::AgentTaskGateReport) -> PhaseTimingReport {
+    let Some(gate) = report.environment.phase_name.as_deref() else {
+        return PhaseTimingReport::default();
+    };
+    if report.visibility == super::AgentTaskGateVisibility::Private {
+        return PhaseTimingReport::default();
+    }
+    let spans = report
+        .phases
+        .iter()
+        .filter_map(|phase| {
+            let elapsed = chrono::TimeDelta::try_milliseconds(phase.elapsed_ms.try_into().ok()?)?;
+            let started_at = phase.read_at?.checked_sub_signed(elapsed)?;
+            Some(PhaseSpan {
+                id: format!("{gate}.{}", phase.name),
+                attempt_id: None,
+                status: PhaseStatus::Ok,
+                duration_ms: Some(phase.elapsed_ms as f64),
+                started_at: started_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                homeboy_version: homeboy_core::build_identity::current().version,
+                usage: None,
+                blocking_reason: None,
+                child_run_id: None,
+                attributes: Default::default(),
+            })
+        })
+        .collect();
+    PhaseTimingReport { spans }
+}
+
 fn record_seed_span(
-    store: &homeboy_core::observation::ObservationStore,
+    store: &ObservationStore,
     run_id: &str,
     target: &super::AgentTaskGateCargoTargetEvidence,
 ) -> homeboy_core::Result<()> {
-    use homeboy_engine_primitives::phase_timing::{
-        PhaseSpan, PhaseStatus, PhaseTimingReport, ResourceUsage,
-    };
     let (Some(start), Some(ms), Some(bytes)) =
         (target.seed_started_at, target.seed_ms, target.seed_bytes)
     else {
@@ -270,6 +310,56 @@ mod tests {
         assert_eq!(metrics["cargo_target"]["growth_bytes"], 20);
         assert_eq!(metrics["host_pressure_end"]["load"]["one"], 4.0);
         assert!(metrics["cargo_target"].get("path").is_none());
+    }
+
+    #[test]
+    fn reported_gate_phases_become_spans() {
+        use super::super::{
+            execution::run_gate_command_with_policy, AgentTaskGateRevealPolicy,
+            AgentTaskGateVisibility,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let report = run_gate_command_with_policy(
+            root.path(),
+            1,
+            "# lint fixture\necho 'homeboy-gate-phase name=lint.candidate seconds=1.25' >&2",
+            AgentTaskGateVisibility::Visible,
+            AgentTaskGateRevealPolicy::FullEvidence,
+        )
+        .unwrap();
+        assert_eq!(report.phases.len(), 1);
+        let read_at = report.phases[0].read_at.unwrap();
+        let started_at = (read_at - chrono::TimeDelta::milliseconds(1250))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let mut wire = serde_json::to_value(report).unwrap();
+        wire["environment"]
+            .as_object_mut()
+            .unwrap()
+            .remove("resources");
+        let report: super::super::AgentTaskGateReport =
+            serde_json::from_value(wire.clone()).unwrap();
+        let mut private = report.clone();
+        private.visibility = AgentTaskGateVisibility::Private;
+        wire["phases"][0].as_object_mut().unwrap().remove("read_at");
+        let older = serde_json::from_value(wire).unwrap();
+
+        let store =
+            ObservationStore::open_initialized_at(root.path().join("observations.db")).unwrap();
+        let run = store
+            .start_run(homeboy_core::observation::NewRunRecordBuilder::new("agent-task").build())
+            .unwrap();
+        let _scope = homeboy_core::observation::phase_context::for_run(&store, &run.id);
+        record(&private, None);
+        record(&older, None);
+        assert!(store.recorded_phase_spans(&run.id).unwrap().is_empty());
+
+        record(&report, None);
+        let phases = store.recorded_phase_spans(&run.id).unwrap();
+        let span = phases.span("gate.lint-fixture.lint.candidate").unwrap();
+        assert_eq!(span.duration_ms, Some(1250.0));
+        assert_eq!(span.started_at, started_at);
+        assert!(store.list_artifacts(&run.id).unwrap().is_empty());
     }
 
     #[test]

@@ -21,7 +21,25 @@ use homeboy_core::engine::run_dir::{self, RunDir};
 use homeboy_core::finding::HomeboyFinding;
 use homeboy_core::validation_progress::{write_command_artifact, ValidationProgressRecorder};
 use homeboy_extension_contract::ExtensionCapability;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+fn gate_phase_start(args: &LintRunWorkflowArgs) -> Option<Instant> {
+    (args.changed_since.is_some()
+        && std::env::var("HOMEBOY_GATE_ARTIFACT_HANDOFF").as_deref() == Ok("1"))
+    .then(Instant::now)
+}
+
+fn report_gate_phase(name: &str, started: Option<Instant>) {
+    if let Some(started) = started {
+        let _ = writeln!(
+            std::io::stderr(),
+            "homeboy-gate-phase name={name} seconds={:.3}",
+            started.elapsed().as_secs_f64()
+        );
+    }
+}
 
 struct LintRunEvidence {
     findings: Option<Vec<HomeboyFinding>>,
@@ -51,6 +69,7 @@ pub fn run_main_lint_workflow(
     args: LintRunWorkflowArgs,
     run_dir: &RunDir,
 ) -> homeboy_core::Result<LintRunWorkflowResult> {
+    let candidate_started = gate_phase_start(&args);
     let scoped_plan = resolve_scoped_lint_runs(component, &args)?;
     let run_component_checks = component.has_script(ExtensionCapability::Lint)
         && extension::resolve::has_linked_extension_for_capability(
@@ -97,6 +116,7 @@ pub fn run_main_lint_workflow(
             if let Some(ref hints) = hints {
                 eprintln!("{}", hints[0]);
             }
+            report_gate_phase("lint.candidate", candidate_started);
             return Ok(LintRunWorkflowResult {
                 status: "passed".to_string(),
                 component: args.component_label,
@@ -320,6 +340,7 @@ pub fn run_main_lint_workflow(
     // A run without findings and with a missing measurement cannot be compared,
     // and a partial measurement is never recorded as a baseline. Findings from
     // producers that ran are still compared against the base.
+    report_gate_phase("lint.candidate", candidate_started);
     let mut baseline_context =
         baseline_provenance(&args, scoped_plan.as_ref(), &producer_summaries);
     let skip_baseline = infrastructure_failure || (hard_error && args.baseline_flags.baseline);
@@ -854,6 +875,7 @@ pub(super) fn process_changed_since_baseline(
     Option<i32>,
     lint_baseline::LintBaselineProvenance,
 )> {
+    let base_started = gate_phase_start(args);
     let changed_since = args
         .changed_since
         .as_deref()
@@ -901,6 +923,7 @@ pub(super) fn process_changed_since_baseline(
 
     let baseline_component_path = checkout.join(component_suffix);
     let mut base_failures = Vec::new();
+    let mut base_linted = false;
     // `None` when a base run measured nothing.
     let baseline_result = (|| -> homeboy_core::Result<Option<Vec<HomeboyFinding>>> {
         let groups = crate::extension::renamed_baseline::source_groups(
@@ -937,6 +960,7 @@ pub(super) fn process_changed_since_baseline(
                 &repo_root.join(&owner),
             )?;
             let source_run_dir = RunDir::create()?;
+            base_linted = true;
             let result = run_main_lint_workflow(
                 &source_component,
                 &owner_path,
@@ -987,6 +1011,7 @@ pub(super) fn process_changed_since_baseline(
             source_path,
         )?;
         let baseline_run_dir = RunDir::create()?;
+        base_linted = true;
         let result = run_main_lint_workflow(
             &baseline_component,
             &baseline_component_path,
@@ -1016,6 +1041,9 @@ pub(super) fn process_changed_since_baseline(
                 String::from_utf8_lossy(&remove.stderr).trim()
             );
         }
+    }
+    if base_linted {
+        report_gate_phase("lint.base", base_started);
     }
     let baseline_findings = baseline_result?;
 

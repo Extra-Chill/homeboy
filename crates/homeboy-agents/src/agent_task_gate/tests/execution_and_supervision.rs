@@ -1593,19 +1593,12 @@ fn local_gate_records_phase_markers_from_its_whole_stdout() {
 
     assert_eq!(report.status, AgentTaskGateStatus::Succeeded);
     assert!(report.capture.stdout.truncated);
-    assert_eq!(
-        report.phases,
-        vec![
-            phases::AgentTaskGatePhase {
-                name: "tests".to_string(),
-                elapsed_ms: 109_000,
-            },
-            phases::AgentTaskGatePhase {
-                name: "acceptance".to_string(),
-                elapsed_ms: 217_250,
-            },
-        ]
-    );
+    let phases: Vec<_> = report
+        .phases
+        .iter()
+        .map(|phase| (phase.name.as_str(), phase.elapsed_ms))
+        .collect();
+    assert_eq!(phases, [("tests", 109_000), ("acceptance", 217_250)]);
     let value = serde_json::to_value(&report).unwrap();
     assert_eq!(value["phases"][1]["name"], "acceptance");
 
