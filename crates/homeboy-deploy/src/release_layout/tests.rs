@@ -919,6 +919,106 @@ fn rendered_layout_script_is_valid_shell_without_an_in_place_branch() {
 }
 
 #[test]
+fn release_layout_requires_explicit_component_opt_in_and_fails_closed() {
+    use homeboy_core::test_support::with_isolated_home;
+    use serde_json::{json, Value};
+
+    with_isolated_home(|home| {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.target()).expect("live tree");
+        fs::write(fixture.target().join("main.txt"), "old").expect("live contents");
+
+        let default_policy = json!({
+            "path_pattern": "/default-layout/",
+            "staging_path": fixture.staging(),
+            "after_switch_command": "true",
+            "direct_install_probe_command": "test \"$FIXTURE_DIRECT_INSTALL\" = yes",
+            "release_layout": {
+                "precondition_command": "echo fixture precondition rejected; exit 3"
+            }
+        });
+        let mut gated_policy = default_policy.clone();
+        gated_policy["path_pattern"] = json!("/components/");
+        gated_policy["release_layout"]["requires_component_setting"] = json!("enable_layout");
+        let manifest = json!({
+            "id": "fixture", "name": "Fixture", "version": "1.0.0",
+            "deploy": { "archive_install": [gated_policy, default_policy] }
+        });
+        let extension = home.path().join(".config/homeboy/extensions/fixture");
+        fs::create_dir_all(&extension).expect("extension directory");
+        fs::write(extension.join("fixture.json"), manifest.to_string()).expect("manifest");
+
+        let resolve = |target: &Path, mut component: Value, direct_install: bool| {
+            component["id"] = json!(SLUG);
+            let client = SshClient {
+                env: HashMap::from([(
+                    "FIXTURE_DIRECT_INSTALL".to_string(),
+                    if direct_install { "yes" } else { "no" }.to_string(),
+                )]),
+                ..local_client()
+            };
+            let install = resolve_install_override(
+                &serde_json::from_value(component).expect("component"),
+                &Default::default(),
+                target.to_str().expect("target"),
+                "/",
+                &client,
+            )
+            .expect("override");
+            let policy = install.archive.expect("archive policy");
+            assert_eq!(
+                install.config.install_command,
+                archive_install_override(&policy).install_command,
+                "install command reflects the selected policy"
+            );
+            policy
+        };
+        let setting = |value: Value| {
+            json!({
+                "extensions": {"fixture": {"settings": {"enable_layout": value}}}
+            })
+        };
+        let other_extension = json!({
+            "extensions": {"other": {"settings": {"enable_layout": true}}}
+        });
+        for component in [
+            json!({}),
+            setting(false.into()),
+            setting("true".into()),
+            other_extension,
+        ] {
+            let policy = resolve(&fixture.target(), component, false);
+            assert!(policy.release_layout.is_none());
+            assert!(policy.after_switch_command.is_some());
+        }
+        let direct = resolve(&fixture.target(), json!({}), true);
+        assert!(direct.release_layout.is_none());
+        assert!(direct.after_switch_command.is_none());
+
+        let default_target = Path::new("/default-layout/component");
+        let default_layout = resolve(default_target, json!({}), false);
+        assert!(default_layout.release_layout.is_some());
+        assert!(default_layout.after_switch_command.is_some());
+        let default_direct = resolve(default_target, json!({}), true);
+        assert!(default_direct.release_layout.is_none());
+        assert!(default_direct.after_switch_command.is_none());
+
+        let opted_in = resolve(&fixture.target(), setting(true.into()), true);
+        assert!(opted_in.release_layout.is_some(), "opt-in skips the probe");
+        assert!(opted_in.after_switch_command.is_some());
+        let before = fixture.snapshot();
+        let result = fixture.deploy("v1", &opted_in);
+        assert!(!result.success);
+        fixture.assert_failed_closed(&before, result.error.as_deref(), "precondition failed");
+        assert!(result
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("fixture precondition rejected"));
+    });
+}
+
+#[test]
 fn wordpress_archive_layout_requires_theme_opt_in_and_fails_closed() {
     use homeboy_core::test_support::with_isolated_home;
 
@@ -1000,76 +1100,6 @@ fn wordpress_archive_layout_requires_theme_opt_in_and_fails_closed() {
                 error.contains("no writable PHP-FPM socket") || error.contains("php CLI not found"),
                 "{error}"
             );
-        }
-    });
-}
-
-/// A layout gated by `requires_component_setting` applies only when the
-/// component sets that key to JSON `true` for the owning extension.
-#[test]
-fn gated_layout_requires_an_explicit_component_opt_in() {
-    homeboy_core::test_support::with_isolated_home(|home| {
-        let mut policy = Fixture::new().policy(Some(DeployReleaseLayoutPolicy {
-            requires_component_setting: Some("pins_release".to_string()),
-            ..Default::default()
-        }));
-        policy.after_switch_command = Some("true".to_string());
-        // Selects a direct install for targets below /direct/ only.
-        policy.direct_install_probe_command =
-            Some("case \"$target\" in /direct/*) exit 0;; *) exit 1;; esac".to_string());
-        let extension = home.path().join(".config/homeboy/extensions/fixture");
-        fs::create_dir_all(&extension).expect("extension directory");
-        fs::write(
-            extension.join("fixture.json"),
-            serde_json::json!({
-                "name": "Fixture", "version": "1.0.0",
-                "deploy": {"archive_install": [policy]}
-            })
-            .to_string(),
-        )
-        .expect("manifest");
-
-        let resolve = |site: &str, extension: &str, value: Option<serde_json::Value>| {
-            let mut component = serde_json::json!({"id": SLUG});
-            if let Some(value) = value {
-                component["extensions"] =
-                    serde_json::json!({extension: {"settings": {"pins_release": value}}});
-            }
-            resolve_install_override(
-                &serde_json::from_value(component).expect("component"),
-                &Default::default(),
-                &format!("/{site}/components/{SLUG}"),
-                "/",
-                &local_client(),
-            )
-            .expect("override")
-        };
-
-        for (extension, value) in [
-            ("fixture", None),
-            ("fixture", Some(false.into())),
-            ("fixture", Some("true".into())),
-            ("other", Some(true.into())),
-        ] {
-            let install = resolve("site", extension, value.clone());
-            let archive = install.archive.expect("archive policy");
-            assert!(archive.release_layout.is_none(), "{extension}: {value:?}");
-            assert!(archive.after_switch_command.is_some());
-            assert!(!install.config.install_command.contains("release_base="));
-        }
-        let direct = resolve("direct", "fixture", None)
-            .archive
-            .expect("archive policy");
-        assert!(direct.release_layout.is_none());
-        assert!(direct.after_switch_command.is_none());
-
-        // An explicit opt-in also takes precedence over the direct-install probe.
-        for site in ["site", "direct"] {
-            let install = resolve(site, "fixture", Some(true.into()));
-            let archive = install.archive.expect("archive policy");
-            assert!(archive.release_layout.is_some(), "{site}");
-            assert!(archive.after_switch_command.is_some(), "{site}");
-            assert!(install.config.install_command.contains("release_base="));
         }
     });
 }

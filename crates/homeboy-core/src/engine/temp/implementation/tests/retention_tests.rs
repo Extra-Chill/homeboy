@@ -129,13 +129,42 @@ fn active_invocation_lease_survives_transient_pin_loss() {
         assert!(path.exists());
 
         drop(invocation);
+        run_dir.cleanup();
+    });
+}
+
+#[test]
+fn an_interrupted_temp_removal_keeps_its_owner_record() {
+    with_isolated_home(|_| {
+        let runtime_tmp = owned_runtime_tmp_root();
+        env::set_var(runtime_tmpdir_env(), runtime_tmp.path());
+        let run_dir = crate::engine::run_dir::RunDir::create().expect("run dir");
+        let invocation =
+            crate::engine::invocation::InvocationGuard::acquire(&run_dir, &Default::default())
+                .expect("invocation");
+        let exported = invocation.context().tmp_dir;
         #[cfg(unix)]
+        let path = fs::read_link(&exported).expect("managed invocation temp target");
+        #[cfg(not(unix))]
+        let path = exported;
+        let blocked = path.join("payload");
+        fs::write(&blocked, b"payload").expect("temp payload");
+
+        BLOCKED_REMOVAL.with(|slot| slot.replace(Some(blocked.clone())));
+        drop(invocation);
         assert!(
-            !exported_path.exists(),
-            "short temp alias is removed on drop"
+            BLOCKED_REMOVAL.with(|slot| slot.take()).is_none(),
+            "teardown attempted to remove the payload"
         );
-        let removed = cleanup_runtime_tmp_bounded(options).expect("released cleanup");
-        assert_eq!(removed.removed_count, 1);
+
+        assert!(blocked.exists());
+        let owner = read_run_owner(&path).expect("owner survives failed removal");
+        assert_eq!(owner.state, "succeeded");
+        assert!(!path.join(RUNTIME_TEMP_PIN_FILE).exists());
+        let removed =
+            cleanup_runtime_tmp_bounded(bounded_options(true, Some("homeboy-invocation-tmp")))
+                .expect("sweep interrupted teardown");
+        assert_eq!(removed.removed_count, 1, "{:?}", removed.rows);
         assert!(!path.exists());
         run_dir.cleanup();
     });
@@ -950,10 +979,6 @@ fn a_data_root_over_budget_prefers_the_inherited_host_runtime_root() {
         assert!(exported
             .iter()
             .all(|alias| fs::symlink_metadata(alias).is_err()));
-        assert_eq!(
-            cleanup_runtime_tmp_bounded(options).unwrap().removed_count,
-            2
-        );
         assert!(resolved.iter().all(|path| !path.exists()));
 
         run_dir.cleanup();
@@ -984,7 +1009,7 @@ fn an_over_budget_host_runtime_root_is_not_used() {
 /// record — for strays.
 #[cfg(unix)]
 #[test]
-fn cleanup_reclaims_fallback_owners_and_spares_live_invocation_dirs() {
+fn cleanup_spares_live_fallback_invocation_dirs() {
     with_isolated_home(|home| {
         let long_data_root = home.path().join("d".repeat(80));
         fs::create_dir_all(&long_data_root).expect("long data root");
@@ -1023,12 +1048,10 @@ fn cleanup_reclaims_fallback_owners_and_spares_live_invocation_dirs() {
         drop(invocation);
         assert!(!state_dir.exists(), "invocation teardown removes STATE_DIR");
 
-        let reclaimed = cleanup_runtime_tmp_bounded(options).expect("terminal sweep");
-        assert_eq!(
-            reclaimed.removed_count, 1,
-            "the fallback-placed owner is reclaimed once its invocation ends"
+        assert!(
+            !fallback_owner.exists(),
+            "teardown removes the fallback owner"
         );
-        assert!(!fallback_owner.exists());
 
         run_dir.cleanup();
     });

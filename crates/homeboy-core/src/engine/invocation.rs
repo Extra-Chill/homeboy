@@ -383,22 +383,17 @@ impl InvocationGuard {
 
 impl Drop for InvocationGuard {
     fn drop(&mut self) {
-        // Best-effort cleanup of the short-lived invocation directories and
-        // the socket-safe alias to durable managed temp.
-        if let Some(alias) = &self.runtime_tmp_alias {
-            let _ = fs::remove_file(alias);
-        }
         // Decoupled from any caller-provided `RunDir` cleanup so concurrent
         // invocations do not accumulate stale state under the short
         // platform runtime root.
         for path in &self.cleanup_paths {
             let _ = fs::remove_dir_all(path);
         }
-        // The temp tree is intentionally retained as terminal managed storage.
-        // A killed parent leaves its active metadata/pin behind; a normal
-        // teardown releases the pin and records a reclaimable terminal state.
-        super::temp::mark_run_dir_succeeded(&self.runtime_tmp_dir);
-        self.runtime_tmp_pin.take();
+        super::temp::teardown_runtime_temp(
+            &self.runtime_tmp_dir,
+            self.runtime_tmp_alias.as_deref(),
+            self.runtime_tmp_pin.take(),
+        );
 
         let Some(id) = &self.lease_id else {
             return;

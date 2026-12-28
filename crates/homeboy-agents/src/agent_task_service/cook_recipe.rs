@@ -1094,6 +1094,13 @@ pub enum CookContinuationState {
     Claimed,
     Failed,
     Completed,
+    Cancelled,
+}
+
+impl CookContinuationState {
+    pub(crate) fn requires_explicit_rearm(self) -> bool {
+        matches!(self, Self::Failed | Self::Cancelled)
+    }
 }
 
 impl ClaimedCookContinuation {
@@ -2457,9 +2464,9 @@ impl CookRecipeStore {
             .foreign_cook_driver(cook_id)
             .map_or(true, |driver| driver.is_some());
         match continuation_state(work) {
-            state @ (CookContinuationState::Completed | CookContinuationState::Failed) => {
-                ScheduledContinuationGate::Settled(state)
-            }
+            state @ (CookContinuationState::Completed
+            | CookContinuationState::Failed
+            | CookContinuationState::Cancelled) => ScheduledContinuationGate::Settled(state),
             CookContinuationState::Absent => ScheduledContinuationGate::Ready,
             _ if !continuation_claimable(work, foreign_driver) => {
                 ScheduledContinuationGate::HeldByLiveOwner
@@ -2491,7 +2498,10 @@ impl CookRecipeStore {
         };
         let work = record.cook_continuation_work();
         generation < work.map_or(0, |work| work.generation)
-            || continuation_state(work) == CookContinuationState::Completed
+            || matches!(
+                continuation_state(work),
+                CookContinuationState::Completed | CookContinuationState::Cancelled
+            )
     }
 }
 
@@ -2528,6 +2538,7 @@ fn continuation_state(work: Option<&CookContinuationWork>) -> CookContinuationSt
         Some(CookContinuationStage::Pending { .. }) => CookContinuationState::Pending,
         Some(CookContinuationStage::Claimed { .. }) => CookContinuationState::Claimed,
         Some(CookContinuationStage::Completed) => CookContinuationState::Completed,
+        Some(CookContinuationStage::Cancelled { .. }) => CookContinuationState::Cancelled,
         Some(CookContinuationStage::Failed { .. }) => CookContinuationState::Failed,
     }
 }
@@ -2907,7 +2918,7 @@ fn transition_lifecycle_continuation(
                 return false;
             }
             if work.cancel_requested() {
-                apply_continuation_decision(work, ContinuationDecision::Fail("Cook continuation cancelled by operator".into()));
+                work.stage = CookContinuationStage::Cancelled { stopped_worker: None };
                 transitioned = true;
                 return true;
             }
@@ -3047,7 +3058,7 @@ pub fn preflight_continuation_claim(
     }
     let state = continuation_state_in_store(&store, cook_id, run_id)?;
     let admitted = if rearm {
-        state == CookContinuationState::Failed
+        state.requires_explicit_rearm()
     } else {
         matches!(
             state,
@@ -3070,7 +3081,7 @@ pub fn preflight_continuation_claim(
     }
 }
 
-/// Rearm one failed continuation and clear its stale controller cause as one
+/// Rearm a failed or cancelled continuation and clear any stale controller cause as one
 /// recoverable operation: the claim, the reset budget and the cleared cause
 /// land in one record write.
 pub fn claim_continuation_for_recovery_and_clear_failure_in_store(
@@ -3084,8 +3095,7 @@ pub fn claim_continuation_for_recovery_and_clear_failure_in_store(
     let mut claimed = false;
     lifecycle_store.advance_cook_continuation(run_id, |record, continuation, write| {
         let rearmed = update_continuation_work(continuation, |work| {
-            if !matches!(work.stage, CookContinuationStage::Failed { .. })
-                || work.cook_id != cook_id
+            if !continuation_state(Some(work)).requires_explicit_rearm() || work.cook_id != cook_id
             {
                 return false;
             }
@@ -3129,7 +3139,7 @@ fn rearm_state_error(cook_id: &str, run_id: &str, state: CookContinuationState) 
     Error::validation_invalid_argument(
         "cook_continuation.rearm",
         format!(
-            "Cook `{cook_id}` attempt `{run_id}` cannot be rearmed because its continuation is {state:?}; only an existing failed continuation can be rearmed"
+            "Cook `{cook_id}` attempt `{run_id}` cannot be rearmed because its continuation is {state:?}; only an existing failed or cancelled continuation can be rearmed"
         ),
         Some(run_id.to_string()),
         None,
@@ -5847,24 +5857,7 @@ mod tests {
                 .ends_with("agent-task recover cook"));
             assert_eq!(passes.load(Ordering::SeqCst), 0);
 
-            lifecycle
-                .record_promotion(
-                    "run",
-                    serde_json::json!({
-                        "schema": "homeboy/agent-task-promotion-report/v1",
-                        "status": "applied",
-                        "source": {"kind": "aggregate", "task_id": "task", "run_id": "run"},
-                        "to_worktree": "fixture@verified",
-                        "target": {"worktree": "fixture@verified", "path": "/tmp"},
-                        "candidate": {"base_sha": "a", "candidate_sha": "b", "tree_sha": "c"},
-                        "deterministic_gates": [{
-                            "id": "gate", "command": ["cargo", "test"],
-                            "status": "succeeded", "exit_code": 0,
-                        }],
-                        "operator_notification": {"status": "completed", "message": "complete"},
-                    }),
-                )
-                .unwrap();
+            record_passing_promotion(&lifecycle);
             assert!(
                 super::super::cook_promotion::verified_unpublished_candidate(
                     &lifecycle.read_record("run").unwrap()
@@ -5891,6 +5884,132 @@ mod tests {
             };
             assert_eq!(error.details["class"], "agent_task.unclaimed_continuation");
             assert_eq!(passes.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    fn record_passing_promotion(lifecycle: &agent_task_lifecycle::AgentTaskLifecycleStore) {
+        lifecycle
+            .record_promotion(
+                "run",
+                serde_json::json!({
+                    "schema": "homeboy/agent-task-promotion-report/v1",
+                    "status": "applied",
+                    "source": {"kind": "aggregate", "task_id": "task", "run_id": "run"},
+                    "to_worktree": "fixture@verified",
+                    "target": {"worktree": "fixture@verified", "path": "/tmp"},
+                    "candidate": {"base_sha": "a", "candidate_sha": "b", "tree_sha": "c"},
+                    "deterministic_gates": [{
+                        "id": "gate", "command": ["cargo", "test"],
+                        "status": "succeeded", "exit_code": 0,
+                    }],
+                    "operator_notification": {"status": "completed", "message": "complete"},
+                }),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn a_cancelled_continuation_completes_its_work_job_quietly() {
+        use super::super::{
+            run_terminal_cook_continuation, terminal_cook_supervision_step, WorkJobStep,
+        };
+
+        for claimed in [false, true] {
+            homeboy_core::test_support::with_isolated_home(|_| {
+                let store = CookRecipeStore::from_current_data_root().unwrap();
+                let lifecycle = store.lifecycle_store();
+                persist_recipe_run(&store, &lifecycle);
+                store.enqueue_terminal_continuation("cook", "run").unwrap();
+                assert!(terminal_cook_supervision_step(&store, "cook", "run")
+                    .unwrap()
+                    .is_none());
+                let cancel =
+                    || agent_task_lifecycle::cancel_run_in_store(&lifecycle, "cook", None).unwrap();
+                let step = if claimed {
+                    run_terminal_cook_continuation(
+                        &store,
+                        "cook",
+                        "run",
+                        &|_| Ok(None),
+                        |_, _| {
+                            cancel();
+                            Ok((137, CookDisposition::Terminal, None))
+                        },
+                        Value::Null,
+                        Value::Null,
+                    )
+                    .unwrap()
+                } else {
+                    cancel();
+                    terminal_cook_supervision_step(&store, "cook", "run")
+                        .unwrap()
+                        .unwrap()
+                };
+                let WorkJobStep::Complete(result) = step else {
+                    panic!("cancelled job did not finish")
+                };
+                assert_eq!(
+                    result,
+                    serde_json::json!({"cancelled": true, "claimed": claimed})
+                );
+                assert_eq!(
+                    continuation_state_in_store(&store, "cook", "run").unwrap(),
+                    CookContinuationState::Cancelled
+                );
+                let record = lifecycle.read_record("run").unwrap();
+                assert!(record.controller_failure().is_none());
+                assert_eq!(
+                    record.cook_continuation_cancellation().as_deref(),
+                    Some("Cook continuation cancelled")
+                );
+                assert!(lifecycle
+                    .claim_cook_continuation_failed_notification("cook", "run")
+                    .unwrap());
+            });
+        }
+    }
+
+    #[test]
+    fn a_cancelled_verified_continuation_is_not_rearmed() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            use super::super::{run_terminal_cook_continuation, WorkJobStep};
+
+            let store = CookRecipeStore::from_current_data_root().unwrap();
+            let lifecycle = store.lifecycle_store();
+            persist_recipe_run(&store, &lifecycle);
+            store.enqueue_terminal_continuation("cook", "run").unwrap();
+            record_passing_promotion(&lifecycle);
+            assert!(
+                super::super::cook_promotion::verified_unpublished_candidate(
+                    &lifecycle.read_record("run").unwrap()
+                )
+            );
+            agent_task_lifecycle::cancel_run_in_store(&lifecycle, "cook", None).unwrap();
+            let step = run_terminal_cook_continuation(
+                &store,
+                "cook",
+                "run",
+                &|_| Ok(None),
+                |_, _| panic!("cancelled continuation ran a publication pass"),
+                Value::Null,
+                Value::Null,
+            )
+            .unwrap();
+            assert!(matches!(step, WorkJobStep::Complete(result) if result["cancelled"] == true));
+            assert!(!store
+                .rearm_verified_terminal_continuation("cook", "run")
+                .unwrap());
+            assert_eq!(
+                preflight_continuation_claim("cook", "run", true).unwrap(),
+                CookContinuationState::Cancelled
+            );
+            claim_continuation_for_recovery_and_clear_failure_in_store(
+                &store, &lifecycle, "cook", "run",
+            )
+            .unwrap()
+            .expect("explicit recovery can claim cancelled work")
+            .complete()
+            .unwrap();
         });
     }
 

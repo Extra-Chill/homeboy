@@ -37,8 +37,8 @@ impl CookSettlement {
     pub(crate) fn running(&self) -> bool {
         self.0 == Continuation::Claimed
     }
-    pub(crate) fn failed(&self) -> bool {
-        self.0 == Continuation::Failed
+    pub(crate) fn requires_explicit_rearm(&self) -> bool {
+        self.0.requires_explicit_rearm()
     }
     pub(crate) fn completed(&self) -> bool {
         self.0 == Continuation::Completed

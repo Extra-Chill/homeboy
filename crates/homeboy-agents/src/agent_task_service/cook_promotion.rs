@@ -1364,7 +1364,9 @@ fn record_replacement_gate_proof_inner(
             "gate_ids": original.finalization_blocking_gates().map(|gate| &gate.id).collect::<Vec<_>>(),
         });
     }
-    agent_task_lifecycle::record_promotion(
+    let lifecycle_store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
+    lifecycle_store.supersede_continuation_cancellation(run_id)?;
+    lifecycle_store.record_promotion(
         run_id,
         serde_json::to_value(&replacement)
             .map_err(|error| Error::internal_json(error.to_string(), None))?,
@@ -2133,6 +2135,7 @@ fn record_regate_gate_run(
         },
         "recorded_at": chrono::Utc::now().to_rfc3339(),
     });
+    lifecycle_store.supersede_continuation_cancellation(run_id)?;
     lifecycle_store.record_promotion(
         run_id,
         serde_json::to_value(&report)
@@ -2232,6 +2235,7 @@ pub(crate) fn mark_replacement_gate_execution_started(
     lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
     run_id: &str,
 ) -> Result<()> {
+    lifecycle_store.supersede_continuation_cancellation(run_id)?;
     let kind = AgentTaskAdvance::ReplacementGate;
     lifecycle_store.advance_when(run_id, kind, |record, write| {
         record.replacement_gate_execution_mut(write).fence =
@@ -2628,7 +2632,7 @@ fn publish_cook_finalization<B: AgentTaskPrFinalizationBackend + ?Sized>(
     promotion: &AgentTaskPromotionReport,
     finalization: AgentTaskPrFinalizationOptions,
     backend: &mut B,
-    preflight: bool,
+    (preflight, recovery): (bool, bool),
     receipt: Option<&RecoveryPublicationReceipt>,
 ) -> Result<Value> {
     if preflight {
@@ -2640,6 +2644,9 @@ fn publish_cook_finalization<B: AgentTaskPrFinalizationBackend + ?Sized>(
         serde_json::to_value(promotion).unwrap_or(Value::Null),
     )?;
     let report = finalize_pr_with_checkpoint(finalization, backend, lifecycle_store, |push| {
+        if recovery {
+            lifecycle_store.supersede_continuation_cancellation(run_id)?;
+        }
         match receipt {
             Some(RecoveryPublicationReceipt::OperatorAcceptance(acceptance)) => {
                 lifecycle_store.record_operator_acceptance(run_id, acceptance)?
@@ -3171,6 +3178,10 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
         recipe: recipe_store,
         lifecycle: lifecycle_store,
     } = stores;
+    let recovery = matches!(
+        scope_input,
+        CookPublication::Recovery { .. } | CookPublication::Reverify(_)
+    );
     let reverification = match &scope_input {
         CookPublication::Reverify(inputs) => Some(*inputs),
         _ => None,
@@ -3217,7 +3228,7 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
             promotion,
             finalization,
             backend,
-            preflight,
+            (preflight, recovery),
             receipt,
         )?;
         if preflight {
@@ -3432,7 +3443,9 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
             .into_guard("promote.recover.finalization")
     });
     if !explicit_scope {
-        if let Some(receipt) = recover_verified_no_change_finalization(&recipe, &run_id)? {
+        if let Some(receipt) =
+            recover_verified_no_change_finalization(lifecycle_store, &recipe, &run_id, preflight)?
+        {
             return Ok(receipt);
         }
     }
@@ -3693,8 +3706,10 @@ fn cook_recipe_for_retry_lineage(
 /// The candidate is still re-read exactly: a no-change declaration authorizes no
 /// publication only for the clean, bound candidate that deterministic gates checked.
 fn recover_verified_no_change_finalization(
+    lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
     recipe: &super::cook_recipe::AgentTaskCookRecipe,
     run_id: &str,
+    preflight: bool,
 ) -> Result<Option<Value>> {
     let Some(promotion) = persisted_promotion_for_attempt(run_id)? else {
         return Ok(None);
@@ -3802,11 +3817,10 @@ fn recover_verified_no_change_finalization(
         "gate_results": promotion.gate_outcome().gate_results,
     });
     // A completed receipt makes recovery idempotent without inventing a patch publication.
-    agent_task_lifecycle::record_cook_finalization_in_store(
-        &agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?,
-        run_id,
-        receipt.clone(),
-    )?;
+    if !preflight {
+        lifecycle_store.supersede_continuation_cancellation(run_id)?;
+        lifecycle_store.record_cook_finalization(run_id, receipt.clone())?;
+    }
     Ok(Some(receipt))
 }
 
@@ -5972,7 +5986,9 @@ pub(crate) fn cook_failure_context_with_probe_policy(
                 retry_refusal.as_deref(),
                 involuntary_cancellation_retry_admitted,
                 exact_checkpoint_candidate_mismatch(&diagnostic),
-                settlement.as_ref().is_some_and(|s| s.failed()),
+                settlement
+                    .as_ref()
+                    .is_some_and(|s| s.requires_explicit_rearm()),
                 settlement.as_ref().is_some_and(|s| s.completed()),
                 continuation_refusal.as_deref(),
                 provider_outcome_missing,
@@ -6695,11 +6711,13 @@ pub(crate) fn regate_stranded_candidate(
     options.identity.initial_run_id = run_id.to_string();
     options.identity.initial_plan = attempt.plan.clone();
     options.gates = gates;
-    super::cook_gate_setup::promote_with_operation_claim_in_store(
+    let report = super::cook_gate_setup::promote_with_operation_claim_in_store(
         &lifecycle_store,
         &options,
         run_id,
-    )
+    )?;
+    lifecycle_store.supersede_continuation_cancellation(run_id)?;
+    Ok(report)
 }
 
 /// Whether the attempt's applied candidate still has no passing verdict: its

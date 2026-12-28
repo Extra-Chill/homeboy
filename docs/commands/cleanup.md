@@ -88,6 +88,11 @@ until the deadline, so `skipped_count`, retained byte estimates, and reason
 counts summarize the inspected page rather than just the JSON detail rows.
 A partial page carries `next_cursor` and an exact `next_command`.
 
+Before removing each whole lease, apply refreshes its index row, rechecks its
+lifecycle, and checks for workspace use. The removal phase takes a fresh
+process and live Cook observation after the walk, then reuses it for up to one
+second after the read completes. Unreadable evidence still retains the lease.
+
 The recovery window keeps recoverable code, so dependency and build trees inside
 a retained workspace go earlier: once the owning run is terminal and its owner
 process is dead, a pass removes them even when the checkout is dirty or

@@ -64,8 +64,8 @@ pub(crate) struct RuntimeTempPin {
 }
 
 /// A durable, process-scoped owner for temporary bytes created by a Homeboy
-/// workload. Dropping the owner records a terminal, reconstructable lifecycle
-/// state while retaining the directory for normal managed cleanup.
+/// workload. Dropping the owner removes its temp tree. If removal is interrupted,
+/// the terminal owner record lets the existing sweep reclaim what remains.
 #[derive(Debug)]
 pub struct RuntimeTempOwner {
     path: PathBuf,
@@ -218,11 +218,11 @@ runtime_tmp_finish "$runtime_tmp_status""#
 
 impl Drop for RuntimeTempOwner {
     fn drop(&mut self) {
-        if let Some(alias) = &self.runtime_tmp_alias {
-            let _ = fs::remove_file(alias);
-        }
-        mark_run_dir_succeeded(&self.path);
-        self.pin.take();
+        teardown_runtime_temp(
+            &self.path,
+            self.runtime_tmp_alias.as_deref(),
+            self.pin.take(),
+        );
     }
 }
 
@@ -718,8 +718,26 @@ fn initial_owner_state(_producer: Option<&str>) -> &'static str {
     "active"
 }
 
-pub(crate) fn mark_run_dir_succeeded(path: &Path) {
-    update_run_owner(path, "succeeded", "successful teardown");
+pub(crate) fn mark_run_dir_succeeded(path: &Path) -> bool {
+    update_run_owner(path, "succeeded", "successful teardown")
+}
+
+pub(crate) fn teardown_runtime_temp(
+    path: &Path,
+    alias: Option<&Path>,
+    pin: Option<RuntimeTempPin>,
+) {
+    let succeeded = mark_run_dir_succeeded(path);
+    if let Some(alias) = alias {
+        let _ = fs::remove_file(alias);
+    }
+    drop(pin);
+    if !succeeded {
+        return;
+    }
+    if let Ok(metadata) = fs::symlink_metadata(path) {
+        let _ = remove_runtime_tmp_entry(path, &metadata);
+    }
 }
 
 pub(crate) fn retain_failed_run_dir(path: &Path) {
@@ -761,25 +779,23 @@ pub(crate) fn bind_run_dir_owner(
 mod owner_support {
     use super::*;
 
-    pub(super) fn update_run_owner(path: &Path, state: &str, reason: &str) {
-        if !path.exists() {
-            return;
+    pub(super) fn update_run_owner(path: &Path, state: &str, reason: &str) -> bool {
+        if !path.is_dir() || path.parent().is_none() {
+            return false;
         }
-        let Some(_root) = path.parent() else {
-            return;
-        };
         let Ok(_lock) = FsIndexLock::acquire_in(path, RUN_OWNER_LOCK) else {
-            return;
+            return false;
         };
         let Ok(mut owner) = read_run_owner(path) else {
-            return;
+            return false;
         };
-        if owner.state == "active" {
-            owner.state = state.to_string();
-            owner.completed_at = Some(chrono::Utc::now().to_rfc3339());
-            owner.reason = Some(reason.to_string());
-            let _ = write_run_owner(path, &owner);
+        if owner.state != "active" {
+            return owner.state == state;
         }
+        owner.state = state.to_string();
+        owner.completed_at = Some(chrono::Utc::now().to_rfc3339());
+        owner.reason = Some(reason.to_string());
+        write_run_owner(path, &owner).is_ok()
     }
 
     pub(super) fn read_run_owner(path: &Path) -> Result<RuntimeRunOwner> {
@@ -1250,7 +1266,7 @@ fn reap_invocation_temp_dirs_in(
         ) {
             continue;
         }
-        let _ = fs::remove_dir_all(path);
+        let _ = remove_runtime_tmp_entry(&path, &metadata);
     }
     reap_stale_invocation_dirs(root, ttl);
 }
@@ -2573,11 +2589,53 @@ mod cleanup_support {
         path: &Path,
         metadata: &fs::Metadata,
     ) -> std::io::Result<()> {
-        if metadata.is_dir() {
+        if !metadata.is_dir() {
+            return fs::remove_file(path);
+        }
+        remove_runtime_tmp_contents(path, false)?;
+        fs::remove_dir(path)
+    }
+
+    // Keep the owner record discoverable until all payload deletions succeed.
+    // The inode-starved sweep also keeps the cleanup lock it wrote in the entry.
+    pub(super) fn remove_runtime_tmp_contents(
+        path: &Path,
+        keep_cleanup_lock: bool,
+    ) -> std::io::Result<()> {
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name == RUN_OWNER_FILE || (keep_cleanup_lock && name == CLEANUP_LOCK_OWNER_FILE) {
+                continue;
+            }
+            remove_runtime_tmp_child(&entry.path(), entry.file_type()?.is_dir())?;
+        }
+        let owner = path.join(RUN_OWNER_FILE);
+        if let Some(metadata) = ignore_missing(fs::symlink_metadata(&owner))? {
+            remove_runtime_tmp_child(&owner, metadata.is_dir())?;
+        }
+        Ok(())
+    }
+
+    fn remove_runtime_tmp_child(path: &Path, is_dir: bool) -> std::io::Result<()> {
+        #[cfg(test)]
+        if BLOCKED_REMOVAL.with(|blocked| {
+            let mut blocked = blocked.borrow_mut();
+            blocked.take_if(|entry| entry == path).is_some()
+        }) {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        ignore_missing(if is_dir {
             fs::remove_dir_all(path)
         } else {
             fs::remove_file(path)
-        }
+        })?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        pub(super) static BLOCKED_REMOVAL: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     }
 
     pub(super) fn record_removal_failure(

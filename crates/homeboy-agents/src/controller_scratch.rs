@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +12,7 @@ use homeboy_core::{git, paths, Error, Result};
 use homeboy_error::posix_quote_arg;
 
 mod dependency_trees;
+use dependency_trees::WorkspaceUses;
 pub use dependency_trees::{
     DependencyTree, DependencyTreeReport, DependencyTreeState, RetainedDependencyTree,
     ShortenedRecoveryWindow, TREE_WORK_HEADROOM,
@@ -1265,6 +1266,7 @@ pub fn cleanup(
             options,
             cursor,
             deadline,
+            WorkspaceUseSource::default(),
         )?;
         if output.has_more {
             output.dependency_trees.recovery_window = pressure;
@@ -1306,7 +1308,15 @@ fn cleanup_at_index(
     deadline: Option<Instant>,
 ) -> Result<ControllerScratchCleanupOutput> {
     with_cleanup_lock(index_path, options.apply, deadline, || {
-        cleanup_walk(index_path, observation, recovery, options, cursor, deadline)
+        cleanup_walk(
+            index_path,
+            observation,
+            recovery,
+            options,
+            cursor,
+            deadline,
+            WorkspaceUseSource::default(),
+        )
     })
 }
 
@@ -1344,6 +1354,20 @@ fn with_cleanup_lock<T>(
     }
 }
 
+struct WorkspaceUseSource<'a> {
+    read: &'a dyn Fn() -> WorkspaceUses,
+    now: &'a dyn Fn() -> Instant,
+}
+
+impl Default for WorkspaceUseSource<'_> {
+    fn default() -> Self {
+        Self {
+            read: &WorkspaceUses::read,
+            now: &Instant::now,
+        }
+    }
+}
+
 fn cleanup_walk(
     index_path: &Path,
     observation: &ObservationStore,
@@ -1351,6 +1375,7 @@ fn cleanup_walk(
     options: ControllerScratchCleanupOptions,
     cursor: Option<&str>,
     deadline: Option<Instant>,
+    workspace_use: WorkspaceUseSource<'_>,
 ) -> Result<ControllerScratchCleanupOutput> {
     if options.limit == 0 {
         return Err(Error::validation_invalid_argument(
@@ -1564,7 +1589,7 @@ fn cleanup_walk(
         };
         let reason = reason.or_else(|| {
             workspace_uses
-                .get_or_insert_with(dependency_trees::WorkspaceUses::read)
+                .get_or_insert_with(workspace_use.read)
                 .block_reason(resource)
                 .map(str::to_string)
         });
@@ -1684,6 +1709,8 @@ fn cleanup_walk(
     let mutation_candidates = eligible;
     let mut removed = Vec::new();
     let mut removal_error = None;
+    // Never reuse the eligibility walk's observation at the removal boundary.
+    let mut removal_workspace_uses: Option<(Instant, WorkspaceUses)> = None;
     for (attempted, candidate) in mutation_candidates.iter().enumerate() {
         // Like the walk, always make progress: the first admitted candidate
         // is removed even when the budget is already spent.
@@ -1711,9 +1738,22 @@ fn cleanup_walk(
                 });
             // Refresh the selected row before repeating the deletion proof.
             let current = read_index_at_unlocked(index_path)?;
+            if removal_workspace_uses
+                .as_ref()
+                .is_none_or(|(completed, _)| {
+                    (workspace_use.now)().duration_since(*completed) > Duration::from_secs(1)
+                })
+            {
+                let uses = (workspace_use.read)();
+                removal_workspace_uses = Some(((workspace_use.now)(), uses));
+            }
+            let (_, uses) = removal_workspace_uses
+                .as_ref()
+                .expect("removal observation");
             let removal = remove_candidate_from_index(
                 &current,
                 observation,
+                uses,
                 candidate,
                 now,
                 options.retention_override_seconds,
@@ -2500,32 +2540,10 @@ enum ScratchRemoval {
 
 const REMOVAL_RACE_REASON: &str = "resource changed or disappeared before deletion";
 
-#[cfg(test)]
-fn remove_candidate_at(
-    index_path: &Path,
-    observation: &ObservationStore,
-    candidate: &ControllerScratchCandidate,
-    now: chrono::DateTime<chrono::Utc>,
-    retention_override_seconds: Option<i64>,
-) -> Result<ScratchRemoval> {
-    let index = read_index_at_unlocked(index_path)?;
-    let removal = remove_candidate_from_index(
-        &index,
-        observation,
-        candidate,
-        now,
-        retention_override_seconds,
-        std::time::Duration::ZERO,
-    );
-    if matches!(removal, Ok(ScratchRemoval::Removed)) {
-        record_removals(index_path, &[candidate])?;
-    }
-    removal
-}
-
 fn remove_candidate_from_index(
     index: &ControllerScratchIndex,
     observation: &ObservationStore,
+    workspace_uses: &WorkspaceUses,
     candidate: &ControllerScratchCandidate,
     now: chrono::DateTime<chrono::Utc>,
     retention_override_seconds: Option<i64>,
@@ -2555,9 +2573,7 @@ fn remove_candidate_from_index(
     {
         return Ok(ScratchRemoval::Skipped(REMOVAL_RACE_REASON.to_string()));
     }
-    if let Some(reason) =
-        dependency_trees::WorkspaceUses::read().block_reason(&index.resources[position])
-    {
+    if let Some(reason) = workspace_uses.block_reason(&index.resources[position]) {
         return Ok(ScratchRemoval::Skipped(reason.to_string()));
     }
     // Git first. A registered worktree deleted behind Git leaves a live
@@ -6282,17 +6298,163 @@ mod tests {
         );
 
         assert!(matches!(
-            remove_candidate_at(
-                &data_root.path().join("controller-scratch/resources.json"),
+            remove_candidate_from_index(
+                &read_index_at(data_root.path()),
                 &observation,
+                &WorkspaceUses::read(),
                 &candidate,
                 chrono::Utc::now(),
                 None,
+                Duration::ZERO,
             )
             .expect("remove"),
             ScratchRemoval::Skipped(reason) if reason == REMOVAL_RACE_REASON
         ));
         assert!(scratch.exists());
+    }
+
+    fn released_leases(data_root: &Path, count: usize) -> Vec<PathBuf> {
+        let root = data_root.join("controller-scratch/attempts");
+        let mut paths = Vec::new();
+        let mut resources = Vec::new();
+        for number in 0..count {
+            let path = root.join(format!("attempt-{number:02}"));
+            fs::create_dir_all(&path).unwrap();
+            let mut row = resource(&path, &root);
+            row.lease_id = format!("lease-{number:02}");
+            row.lifecycle_state = "released".to_string();
+            row.ephemeral = true;
+            row.created_at = format!("2020-01-01T00:00:{number:02}Z");
+            paths.push(path);
+            resources.push(row);
+        }
+        write_index_at(
+            data_root,
+            &ControllerScratchIndex {
+                schema: schema(),
+                resources,
+            },
+        );
+        paths
+    }
+
+    fn clean_released_leases(
+        data_root: &Path,
+        workspace_use: WorkspaceUseSource<'_>,
+    ) -> ControllerScratchCleanupOutput {
+        let (_observation_root, observation) = observation_store();
+        let index_path = data_root.join("controller-scratch/resources.json");
+        with_cleanup_lock(&index_path, true, None, || {
+            cleanup_walk(
+                &index_path,
+                &observation,
+                &test_recovery_retention(data_root),
+                ControllerScratchCleanupOptions {
+                    apply: true,
+                    limit: 16,
+                    full: true,
+                    retention_override_seconds: Some(0),
+                },
+                None,
+                None,
+                workspace_use,
+            )
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn removals_share_a_recent_workspace_observation() {
+        use std::cell::Cell;
+
+        let _home = homeboy_core::test_support::HomeGuard::new();
+        let data_root = tempfile::tempdir().unwrap();
+        let paths = released_leases(data_root.path(), 9);
+        let start = Instant::now();
+        let time = Cell::new(start);
+        let reads = Cell::new(0);
+        let read = || {
+            match reads.get() {
+                0 | 1 => assert!(paths.iter().all(|path| path.exists())),
+                2 => {
+                    assert!(paths[..8].iter().all(|path| !path.exists()));
+                    assert!(paths[8].exists());
+                }
+                _ => panic!("unexpected workspace observation"),
+            }
+            let uses = WorkspaceUses::read();
+            reads.set(reads.get() + 1);
+            // Simulate a slow read so measuring from its start would expire it
+            // before the next candidate, even though it just completed.
+            time.set(time.get() + Duration::from_secs(2));
+            uses
+        };
+        let now = || {
+            if reads.get() == 2 && !paths[7].exists() {
+                time.set(start + Duration::from_secs(6));
+            }
+            time.get()
+        };
+        let output = clean_released_leases(
+            data_root.path(),
+            WorkspaceUseSource {
+                read: &read,
+                now: &now,
+            },
+        );
+        assert_eq!(reads.get(), 3, "one walk read and two removal reads");
+        assert_eq!(output.applied_count, 9);
+        assert!(paths.iter().all(|path| !path.exists()));
+    }
+
+    #[test]
+    fn a_workspace_in_use_is_kept_when_the_observation_is_shared() {
+        use homeboy_core::child_reaper::ReapingChild;
+        use std::cell::{Cell, RefCell};
+        use std::process::{Command, Stdio};
+
+        let _home = homeboy_core::test_support::HomeGuard::new();
+        let data_root = tempfile::tempdir().unwrap();
+        let paths = released_leases(data_root.path(), 3);
+        let reads = Cell::new(0);
+        let child = RefCell::new(None);
+        let read = || {
+            if reads.get() == 1 {
+                // Use the middle lease only after the walk has admitted it.
+                let mut process = ReapingChild::from(
+                    Command::new("sh")
+                        .args(["-c", "read -r unused"])
+                        .current_dir(&paths[1])
+                        .stdin(Stdio::piped())
+                        .spawn()
+                        .unwrap(),
+                );
+                let input = process.stdin.take().unwrap();
+                child.replace(Some((process, input)));
+            }
+            reads.set(reads.get() + 1);
+            WorkspaceUses::read()
+        };
+        let now = Instant::now();
+        let output = clean_released_leases(
+            data_root.path(),
+            WorkspaceUseSource {
+                read: &read,
+                now: &|| now,
+            },
+        );
+        assert_eq!(reads.get(), 2, "one walk read and one shared removal read");
+        assert_eq!(output.candidate_count, 3);
+        assert_eq!(output.applied_count, 2);
+        assert_eq!(output.skipped.len(), 1);
+        assert_eq!(output.skipped[0].path, paths[1].to_str().unwrap());
+        assert_eq!(
+            output.skipped[0].reason,
+            "a live process uses this workspace"
+        );
+        assert!(paths[1].is_dir());
+        assert!(!paths[0].exists());
+        assert!(!paths[2].exists());
     }
 
     #[test]

@@ -45,9 +45,7 @@ pub fn run_terminal_cook_continuation(
         }
         ScheduledContinuationClaim::Unavailable => {
             // A second consumer can own the continuation while this WorkJob is
-            // recovered. Only a completed claim is a completed job; an active
-            // claim must remain supervised until that consumer settles its
-            // durable state.
+            // recovered. Supervise a live claim until its durable state settles.
             let state = super::continuation_state_in_store(store, cook_id, run_id)?;
             return match state {
                 CookContinuationState::Pending | CookContinuationState::Claimed => {
@@ -57,18 +55,14 @@ pub fn run_terminal_cook_continuation(
                         wait: Duration::from_millis(250),
                     })
                 }
-                CookContinuationState::Completed => Ok(WorkJobStep::Complete(
-                    serde_json::json!({ "claimed": false, "completed": true }),
-                )),
-                CookContinuationState::Failed | CookContinuationState::Absent => {
-                    // A rearmed continuation is claimed by this job's next poll.
-                    settle_unclaimed_terminal_continuation(store, cook_id, run_id, state)?;
-                    Ok(WorkJobStep::Continue {
-                        checkpoint,
-                        progress,
-                        wait: Duration::from_millis(250),
-                    })
-                }
+                state => Ok(
+                    settle_unclaimed_terminal_continuation(store, cook_id, run_id, state)?
+                        .unwrap_or(WorkJobStep::Continue {
+                            checkpoint,
+                            progress,
+                            wait: Duration::from_millis(250),
+                        }),
+                ),
             };
         }
     };
@@ -79,13 +73,11 @@ pub fn run_terminal_cook_continuation(
             (code, disposition)
         })
     });
+    let state = super::continuation_state_in_store(store, cook_id, run_id)?;
     let failure = match outcome {
         // A completed continuation completes the job, including one the pass
         // handed over to a follow-up attempt it left in flight (#19651).
-        Ok(exit_code)
-            if super::continuation_state_in_store(store, cook_id, run_id)?
-                == CookContinuationState::Completed =>
-        {
+        Ok(exit_code) if state == CookContinuationState::Completed => {
             return Ok(WorkJobStep::Complete(serde_json::json!({
                 "claimed": true,
                 "cook_id": cook_id,
@@ -93,7 +85,7 @@ pub fn run_terminal_cook_continuation(
                 "exit_code": exit_code,
             })));
         }
-        Ok(0) => {
+        Ok(0) if state != CookContinuationState::Cancelled => {
             return Ok(WorkJobStep::Continue {
                 checkpoint,
                 progress,
@@ -103,7 +95,6 @@ pub fn run_terminal_cook_continuation(
         Ok(exit_code) => terminal_continuation_exit_error(exit_code, pass_failure),
         Err(error) => error,
     };
-    let state = super::continuation_state_in_store(store, cook_id, run_id)?;
     terminal_continuation_failure_step(state, failure, || {
         announce_failed_terminal_continuation(store, cook_id, run_id);
     })
@@ -245,6 +236,7 @@ fn terminal_continuation_failure_step(
             "error_code": failure.code.as_str(),
             "message": failure.message,
         }))),
+        CookContinuationState::Cancelled => Ok(cancelled_work_job_step(true)),
         CookContinuationState::Failed => {
             announce_failed();
             Err(failure)
@@ -253,25 +245,38 @@ fn terminal_continuation_failure_step(
     }
 }
 
+fn cancelled_work_job_step(claimed: bool) -> super::WorkJobStep {
+    super::WorkJobStep::Complete(serde_json::json!({ "claimed": claimed, "cancelled": true }))
+}
+
 /// Settle a terminal continuation this job found neither claimable nor live.
 ///
 /// A failed continuation whose candidate already passed its gates is rearmed,
 /// so the next pass publishes from the recorded verification without a regate
-/// (#20960). Anything else stops with a typed, recoverable failure naming the
-/// exact `recover` command, never `internal.unexpected`.
+/// (#20960). Completed and cancelled continuations finish the job quietly;
+/// other stops give a typed failure naming the exact `recover` command.
 fn settle_unclaimed_terminal_continuation(
     store: &CookRecipeStore,
     cook_id: &str,
     run_id: &str,
     state: super::CookContinuationState,
-) -> Result<()> {
-    use super::CookContinuationState;
+) -> Result<Option<super::WorkJobStep>> {
+    use super::{CookContinuationState, WorkJobStep};
 
-    if state == CookContinuationState::Failed {
-        if store.rearm_verified_terminal_continuation(cook_id, run_id)? {
-            return Ok(());
+    match state {
+        CookContinuationState::Completed => {
+            return Ok(Some(WorkJobStep::Complete(
+                serde_json::json!({ "claimed": false, "completed": true }),
+            )))
         }
-        announce_failed_terminal_continuation(store, cook_id, run_id);
+        CookContinuationState::Cancelled => return Ok(Some(cancelled_work_job_step(false))),
+        CookContinuationState::Failed => {
+            if store.rearm_verified_terminal_continuation(cook_id, run_id)? {
+                return Ok(None);
+            }
+            announce_failed_terminal_continuation(store, cook_id, run_id);
+        }
+        _ => {}
     }
     let command = super::cook_recovery_command_in_store(
         &store.lifecycle_store(),
@@ -331,7 +336,7 @@ pub fn terminal_cook_supervision_step(
     cook_id: &str,
     run_id: &str,
 ) -> Result<Option<super::WorkJobStep>> {
-    use super::{CookContinuationState, ScheduledContinuationGate, WorkJobStep};
+    use super::{ScheduledContinuationGate, WorkJobStep};
     let (reason, wait) = match store.scheduled_continuation_gate(cook_id, run_id) {
         ScheduledContinuationGate::RetryAfter(wait) => {
             ("retry_backoff", wait.min(TERMINAL_COOK_RETRY_POLL_MAX))
@@ -341,15 +346,9 @@ pub fn terminal_cook_supervision_step(
         ScheduledContinuationGate::HeldByLiveOwner => {
             ("cook_driver_or_claim", Duration::from_secs(1))
         }
-        ScheduledContinuationGate::Settled(CookContinuationState::Completed) => {
-            return Ok(Some(WorkJobStep::Complete(
-                serde_json::json!({ "claimed": false, "completed": true }),
-            )));
-        }
         ScheduledContinuationGate::Settled(state) => {
             // A rearmed continuation is ready for a worker to claim.
-            settle_unclaimed_terminal_continuation(store, cook_id, run_id, state)?;
-            return Ok(None);
+            return settle_unclaimed_terminal_continuation(store, cook_id, run_id, state);
         }
         ScheduledContinuationGate::Ready => return Ok(None),
     };

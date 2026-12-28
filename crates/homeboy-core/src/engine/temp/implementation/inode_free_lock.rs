@@ -69,25 +69,27 @@ fn empty_into_lock(lock: &Path, owner: &RuntimeTempCleanupLockOwner) -> io::Resu
             Err(error) => return Err(io::Error::other(error.to_string())),
         }
         if !remove_one_leaf(lock)? {
+            remove_runtime_tmp_contents(lock, false)?;
             fs::remove_dir(lock)?;
             return Ok(false);
         }
         set_modified(lock, SystemTime::now())?;
     }
-    for child in fs::read_dir(lock)? {
-        let child = child?;
-        if child.file_name() != CLEANUP_LOCK_OWNER_FILE {
-            remove_tree(&child.path())?;
-        }
-    }
+    remove_runtime_tmp_contents(lock, true)?;
     Ok(true)
 }
 
-/// Remove one file or empty directory below `root`; `false` when none is left.
+/// Remove one file or empty directory below `root`, other than the root owner record.
 fn remove_one_leaf(root: &Path) -> io::Result<bool> {
     let mut dir = root.to_path_buf();
     loop {
-        let Some(child) = fs::read_dir(&dir)?.next().transpose()? else {
+        let child = fs::read_dir(&dir)?.find(|entry| {
+            dir != root
+                || !entry
+                    .as_ref()
+                    .is_ok_and(|child| child.file_name() == RUN_OWNER_FILE)
+        });
+        let Some(child) = child.transpose()? else {
             return if dir == root {
                 Ok(false)
             } else {

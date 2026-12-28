@@ -2386,7 +2386,10 @@ fn supervise_terminal_cook_worker(
             }
             None => {
                 request.interrupted_workers += 1;
-                if request.interrupted_workers > TERMINAL_COOK_MAX_INTERRUPTED_WORKERS {
+                if request.interrupted_workers > TERMINAL_COOK_MAX_INTERRUPTED_WORKERS
+                    && !agent_task_lifecycle::exact_record(&request.run_id)
+                        .is_ok_and(|record| record.cook_continuation_cancellation().is_some())
+                {
                     return Err(Error::internal_unexpected(format!(
                         "terminal Cook continuation worker exited without an outcome {} times",
                         request.interrupted_workers

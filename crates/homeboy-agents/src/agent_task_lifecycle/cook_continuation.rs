@@ -86,9 +86,56 @@ pub enum CookContinuationStage {
         cancel_requested: bool,
     },
     Completed,
+    Cancelled {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stopped_worker: Option<CookContinuationStoppedWorker>,
+    },
     Failed {
         diagnostic: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CookContinuationStoppedWorker {
+    pub pid: u32,
+    pub signal: String,
+}
+
+impl CookContinuationStage {
+    pub fn cancellation_message(&self) -> Option<String> {
+        let Self::Cancelled { stopped_worker } = self else {
+            return None;
+        };
+        Some(match stopped_worker {
+            Some(worker) => format!(
+                "Cook continuation cancelled; worker pid {} stopped by {}",
+                worker.pid, worker.signal
+            ),
+            None => "Cook continuation cancelled".into(),
+        })
+    }
+}
+
+impl super::AgentTaskLifecycleStore {
+    /// Explicit recovery has started or adopted delivery work outside the
+    /// continuation. Retire the cancellation without making the old work
+    /// claimable again, even if the recovery itself goes on to fail.
+    pub(crate) fn supersede_continuation_cancellation(
+        &self,
+        run_id: &str,
+    ) -> homeboy_core::Result<()> {
+        self.advance_cook_continuation(run_id, |_, continuation, _| {
+            let Some(work) = continuation.work.as_mut() else {
+                return false;
+            };
+            if !matches!(work.stage, CookContinuationStage::Cancelled { .. }) {
+                return false;
+            }
+            work.stage = CookContinuationStage::Completed;
+            true
+        })?;
+        Ok(())
+    }
 }
 
 impl CookContinuationWork {

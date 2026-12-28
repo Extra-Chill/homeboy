@@ -4,6 +4,18 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.570.17] - 2026-12-28
+
+### Fixed
+- record a cancelled continuation as cancelled, not failed
+- reuse a recent process listing across scratch deletions
+
+## [0.570.16] - 2026-12-28
+
+### Fixed
+- remove an invocation's temp tree when it ends
+- wait for unlisted required checks
+
 ## [0.570.15] - 2026-12-27
 
 ### Fixed
