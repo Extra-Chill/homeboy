@@ -643,7 +643,7 @@ Use these outputs to gate downstream jobs:
 | `version` | No | `latest` | Homeboy version to install (e.g. `0.52.0`) |
 | `source` | No | | Path to build homeboy from source (e.g. `.`). Falls back to release binary. |
 | `extension` | No | | Extension ID (e.g. `wordpress`, `rust`, `node`) |
-| `extension-source` | No | `Extra-Chill/homeboy` | Git URL to install the extension from. Extensions live in `extensions/` of the Homeboy repository. If an install from the default fails (an `extension-ref` naming a commit from the frozen `Extra-Chill/homeboy-extensions`, or a Homeboy release without nested extension roots), it is retried from `Extra-Chill/homeboy-extensions` with a warning. |
+| `extension-source` | No | `Extra-Chill/homeboy` | Git URL to install the extension from. The default uses the Homeboy monorepo's `extensions/` directory. See [legacy extension pins](#legacy-extension-pins) for the two cases that select the frozen repository before installation. |
 | `extension-ref` | No | | Git revision to install the extension at. When it is immutable (a commit SHA, or a tag that `git ls-remote` still resolves to the installed commit) and the restored Homeboy cache tree was installed from the same source at the same ref, the cached install is reused instead of reinstalled. Branches and an empty ref always refresh through `homeboy extension refresh`. On supported CLIs, exact-ref deploys keep already installed extensions with that pin rather than replacing them with the CLI release's versions. |
 | `commands` | No | `review lint,review test` | Comma-separated commands to run |
 | `component` | No | *(repo name)* | Component name (auto-detected from repo) |
@@ -692,6 +692,21 @@ Test reconciliation consumes Homeboy's `homeboy/test-outcomes/v1` and `homeboy/t
 | `release-verify-github-release` | No | `true` | Verify that a successful release has a GitHub Release |
 
 Quality command inputs `lint`, `test`, and `build` are action-level shorthand. Homeboy Action runs them through Homeboy's review umbrella, for example `commands: test` emits `homeboy review test <component> --path <workspace>`. Commands that remain top-level in Homeboy, including `bench`, are emitted as top-level commands.
+
+### Legacy extension pins
+
+With the default `extension-source`, the action selects the frozen
+`Extra-Chill/homeboy-extensions` repository before installation only if the
+selected Homeboy is older than `0.438.0` (the first release with nested
+extension roots), or GitHub confirms that an `extension-ref` commit SHA is
+missing from `Extra-Chill/homeboy`. The action warns why and how to move the
+pin: use Homeboy `0.438.0` or newer and, if pinned, a monorepo ref such as
+`wordpress-vX.Y.Z`.
+
+If the commit lookup is inconclusive, the action keeps the monorepo as the
+source. An install failure stops the action with the original error and exit
+code before any release step; it does not trigger an install from another
+repository.
 
 ## Outputs
 

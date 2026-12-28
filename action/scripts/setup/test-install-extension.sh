@@ -24,6 +24,10 @@ trap 'rm -rf "${TMP_DIR}"' EXIT
 mkdir -p "${TMP_DIR}/bin"
 cat > "${TMP_DIR}/bin/homeboy" <<'STUB'
 #!/usr/bin/env bash
+if [ "$*" = '--version' ]; then
+  echo "homeboy ${HOMEBOY_STUB_VERSION:-0.438.0+build}"
+  exit 0
+fi
 if [ "$*" = 'extension refresh --help' ]; then
   [ "${LEGACY_CLI:-false}" = true ] || echo '  --skip-setup'
   exit 0
@@ -34,9 +38,9 @@ if [ "$1 $2" = 'extension refresh' ] && [ "${LEGACY_CLI:-false}" != true ]; then
   set -- "${@:1:$#-1}"
 fi
 printf '%s\n' "$*" >> "${HOMEBOY_CALL_LOG}"
-# Simulate a source that cannot serve the install (e.g. a ref missing there).
 if [ -n "${HOMEBOY_FAIL_SOURCE:-}" ] && [[ " $* " == *" ${HOMEBOY_FAIL_SOURCE} "* ]]; then
-  exit 1
+  echo 'error: extension manifest is incompatible' >&2
+  exit 23
 fi
 # With HOMEBOY_STUB_REVISION set, materialize the tree the way Homeboy does: a
 # manifest plus the resolved revision Homeboy records in `.source-revision`.
@@ -51,7 +55,22 @@ if [ -n "${HOMEBOY_STUB_REVISION:-}" ]; then
   fi
 fi
 STUB
-chmod +x "${TMP_DIR}/bin/homeboy"
+cat > "${TMP_DIR}/bin/curl" <<'STUB'
+#!/usr/bin/env bash
+case "${@: -1}" in
+  https://api.github.com/repos/Extra-Chill/homeboy/commits/*) ;;
+  *) echo "Unexpected curl request: ${@: -1}" >&2; exit 99 ;;
+esac
+ref="${@: -1}"
+case "${ref##*/}" in
+  dd63b7be) printf '{"message":"No commit found for SHA: dd63b7be"}\n422' ;;
+  33e943094f) printf '{"sha":"33e943094fb9e35b2c52a84522d034fa76d86571"}\n200' ;;
+  12345678) exit 28 ;; # Network timeout: no answer about the commit.
+  76543210) printf '{"message":"Not Found"}\n404' ;; # Not a commit-specific answer.
+  *) exit 99 ;;
+esac
+STUB
+chmod +x "${TMP_DIR}/bin/homeboy" "${TMP_DIR}/bin/curl"
 
 export PATH="${TMP_DIR}/bin:${PATH}"
 export EXTENSION_SOURCE="/extensions"
@@ -120,22 +139,44 @@ assert_equals \
   "$(cat "${HOMEBOY_CALL_LOG}")" \
   "monorepo source installs without touching the frozen repository"
 
-: > "${HOMEBOY_CALL_LOG}"
-EXTENSION_SOURCE="${MONO}" EXTENSION_REF="dd63b7be" EXTENSION_INPUT="" HOMEBOY_FAIL_SOURCE="${MONO}" \
-  bash "${ROOT_DIR}/scripts/setup/install-extension.sh" >"${TMP_DIR}/fallback.out" 2>&1
-assert_equals \
-  $'extension refresh '"${MONO}"$' --id nodejs --ref dd63b7be\nextension refresh '"${LEGACY}"$' --id nodejs --ref dd63b7be\nextension refresh '"${LEGACY}"$' --id wordpress --ref dd63b7be' \
-  "$(cat "${HOMEBOY_CALL_LOG}")" \
-  "a failed monorepo install stops at the first failure and retries every extension from the frozen repository"
-assert_equals "1" "$(grep -c '^::warning::.*retrying from the frozen' "${TMP_DIR}/fallback.out")" "fallback emits one warning"
+for ref in wordpress-v3.53.12 12345678; do
+  : > "${HOMEBOY_CALL_LOG}"
+  status=0
+  EXTENSION_SOURCE="${MONO}" EXTENSION_REF="${ref}" EXTENSION_INPUT="" HOMEBOY_FAIL_SOURCE="${MONO}" \
+    bash "${ROOT_DIR}/scripts/setup/install-extension.sh" >"${TMP_DIR}/install.out" 2>"${TMP_DIR}/install.err" || status=$?
+  assert_equals "23" "${status}" "monorepo install at ${ref} preserves its exit code"
+  assert_equals "error: extension manifest is incompatible" "$(cat "${TMP_DIR}/install.err")" \
+    "monorepo install at ${ref} preserves its diagnostic"
+  assert_equals "extension refresh ${MONO} --id nodejs --ref ${ref}" "$(cat "${HOMEBOY_CALL_LOG}")" \
+    "monorepo install at ${ref} stops at the first failure without trying the frozen repository"
+  assert_equals "0" "$(grep -c '^::warning::' "${TMP_DIR}/install.out" || true)" \
+    "monorepo install at ${ref} does not warn about legacy routing"
+done
 
 : > "${HOMEBOY_CALL_LOG}"
-EXTENSION_SOURCE="${MONO}.git" EXTENSION_INPUT="" HOMEBOY_FAIL_SOURCE="${MONO}.git" \
-  bash "${ROOT_DIR}/scripts/setup/install-extension.sh" >/dev/null 2>&1
+EXTENSION_SOURCE="${MONO}.git/" EXTENSION_REF="dd63b7be" EXTENSION_INPUT="" \
+  bash "${ROOT_DIR}/scripts/setup/install-extension.sh" >"${TMP_DIR}/install.out"
 assert_equals \
-  $'extension refresh '"${MONO}"$'.git --id nodejs\nextension refresh '"${LEGACY}"$' --id nodejs\nextension refresh '"${LEGACY}"$' --id wordpress' \
-  "$(cat "${HOMEBOY_CALL_LOG}")" \
-  "an unpinned install falls back too, and a .git suffix still counts as the monorepo"
+  $'extension refresh '"${LEGACY}"$' --id nodejs --ref dd63b7be\nextension refresh '"${LEGACY}"$' --id wordpress --ref dd63b7be' \
+  "$(cat "${HOMEBOY_CALL_LOG}")" "a missing commit pin installs directly from the frozen repository"
+assert_equals "1" "$(grep -c '^::warning::' "${TMP_DIR}/install.out")" "a missing commit pin emits one warning"
+grep -q '^::warning::.*dd63b7be.*not found.*Pin extension-ref' "${TMP_DIR}/install.out"
+
+: > "${HOMEBOY_CALL_LOG}"
+EXTENSION_SOURCE="${MONO}" EXTENSION_INPUT="wordpress" HOMEBOY_STUB_VERSION="0.437.4" \
+  bash "${ROOT_DIR}/scripts/setup/install-extension.sh" >"${TMP_DIR}/install.out"
+assert_equals "extension refresh ${LEGACY} --id wordpress" "$(cat "${HOMEBOY_CALL_LOG}")" \
+  "Homeboy before 0.438.0 installs directly from the frozen repository"
+assert_equals "1" "$(grep -c '^::warning::' "${TMP_DIR}/install.out")" "an old Homeboy version emits one warning"
+grep -q '^::warning::.*0\.437\.4.*nested extension roots.*0\.438\.0 or newer' "${TMP_DIR}/install.out"
+
+for ref in 33e943094f 76543210; do
+  : > "${HOMEBOY_CALL_LOG}"
+  EXTENSION_SOURCE="${MONO}" EXTENSION_REF="${ref}" EXTENSION_INPUT="wordpress" \
+    bash "${ROOT_DIR}/scripts/setup/install-extension.sh" >/dev/null
+  assert_equals "extension refresh ${MONO} --id wordpress --ref ${ref}" "$(cat "${HOMEBOY_CALL_LOG}")" \
+    "a present commit or an inconclusive HTTP response keeps the monorepo source"
+done
 
 : > "${HOMEBOY_CALL_LOG}"
 if EXTENSION_SOURCE="/custom" EXTENSION_INPUT="wordpress" HOMEBOY_FAIL_SOURCE="/custom" \
@@ -319,16 +360,6 @@ mkdir "${EXT_DIR}/.wordpress.homeboy-action-install"
 : > "${HOMEBOY_CALL_LOG}"
 HOMEBOY_STUB_REVISION="${REV_A}" EXTENSION_REF="aaaaaaa" run_install
 assert_equals "${INSTALL_BOTH_A}" "$(install_calls)" "a corrupt or unreadable marker falls back to a fresh install"
-
-# The legacy-source fallback never reuses: every extension is reinstalled.
-reset_store
-HOMEBOY_STUB_REVISION="${REV_A}" EXTENSION_SOURCE="${MONO}" EXTENSION_REF="aaaaaaa" run_install
-rm -f "${EXT_DIR}/.wordpress.homeboy-action-install"
-: > "${HOMEBOY_CALL_LOG}"
-HOMEBOY_STUB_REVISION="${REV_A}" EXTENSION_SOURCE="${MONO}" EXTENSION_REF="aaaaaaa" HOMEBOY_FAIL_SOURCE="${MONO}" run_install
-assert_equals \
-  $'extension refresh '"${MONO}"$' --id wordpress --ref aaaaaaa\nextension refresh '"${LEGACY}"$' --id nodejs --ref aaaaaaa\nextension refresh '"${LEGACY}"$' --id wordpress --ref aaaaaaa' \
-  "$(install_calls)" "the legacy-source fallback reinstalls every extension"
 
 reset_store
 LEGACY_CLI=true EXTENSION_INPUT=wordpress run_install
