@@ -2307,20 +2307,52 @@ pub(crate) fn verify_publication_candidate(
     // Re-verification reports gate progress and admission waits like the
     // promotion it replays, so a queued gate is not read as a stall (#20300),
     // and `recover`'s signal and admission bound cancel it (#20304).
-    let supervision = crate::agent_task_gate::foreground_cancellable(
+    let mut supervision = crate::agent_task_gate::foreground_cancellable(
         crate::agent_task_lifecycle::durable_progress_gate_supervision(
             lifecycle_store,
             &options.gates,
             run_id,
         ),
     );
+    use crate::agent_task_feedback::{publication_cook, refuse_unconsumed_feedback};
+    let cook_id = publication_cook(lifecycle_store, run_id)?;
+    let refusal = Arc::new(std::sync::OnceLock::new());
+    if let Some(cook_id) = cook_id {
+        let cancelled = supervision.is_cancelled;
+        let refusal = Arc::clone(&refusal);
+        let store = lifecycle_store.clone();
+        let run_id = run_id.to_owned();
+        supervision.is_cancelled = Arc::new(move || {
+            if refusal.get().is_some() {
+                return true;
+            }
+            if let Err(error) = refuse_unconsumed_feedback(&store, &cook_id, &run_id) {
+                // Preserve the reason for cancelling, rather than reporting
+                // the interrupted gate as a failed verification.
+                let _ = refusal.set(error);
+                return true;
+            }
+            cancelled()
+        });
+    }
     let gates = crate::agent_task_lifecycle::with_durable_promotion_progress(
         lifecycle_store,
         run_id,
         supervision,
         || {
             crate::agent_task_gate::verdict::without_reuse(|| {
-                run_promotion_gates(&options, path, None, Some(candidate), store)
+                promotion_cancellation()();
+                if let Some(error) = refusal.get() {
+                    return Err(error.clone());
+                }
+                let result = run_promotion_gates(&options, path, None, Some(candidate), store);
+                // Also check after the last gate, even if it finished between
+                // cancellation polls or returned a failure.
+                promotion_cancellation()();
+                match refusal.get() {
+                    Some(error) => Err(error.clone()),
+                    None => result,
+                }
             })
         },
     )?;

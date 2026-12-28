@@ -115,7 +115,11 @@ impl CookFeedbackStore {
         homeboy_core::engine::local_files::write_json_file_owner_only(&path, document)
     }
 
-    fn with_lock<T>(&self, cook_id: &str, operation: impl FnOnce() -> Result<T>) -> Result<T> {
+    pub(crate) fn with_lock<T>(
+        &self,
+        cook_id: &str,
+        operation: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
         use fs4::fs_std::FileExt;
         let path = self.path(cook_id).with_file_name("feedback.lock");
         fs::create_dir_all(path.parent().expect("feedback lock has parent")).map_err(|error| {
@@ -835,6 +839,41 @@ pub(crate) fn has_new_feedback(
     unconsumed(lifecycle, cook_id, None)
         .iter()
         .any(|item| item.consumed_by_attempt_id.is_none())
+}
+
+/// Find the Cook whose feedback governs the candidate of this attempt.
+pub(crate) fn publication_cook(
+    lifecycle: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
+    run_id: &str,
+) -> Result<Option<String>> {
+    match lifecycle.read_record(run_id) {
+        Ok(record) => Ok(record.cook_id().map(str::to_owned)),
+        Err(error) if error.message.contains("agent-task run record not found") => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Refuse to deliver a candidate that did not receive the Cook's pending feedback.
+pub(crate) fn refuse_unconsumed_feedback(
+    lifecycle: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
+    cook_id: &str,
+    run_id: &str,
+) -> Result<()> {
+    let pending = unconsumed(lifecycle, cook_id, Some(run_id));
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let keys = pending
+        .iter()
+        .map(|feedback| format!("`{}`", feedback.idempotency_key))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(crate::agent_task_service::CookDeliveryBlockerCode::FeedbackUnconsumed.mark(
+        Error::invalid_argument(
+            "cook_feedback",
+            format!("feedback {keys} not consumed by any attempt; the green candidate was kept and not published as the feedback result"),
+        ),
+    ))
 }
 
 /// The Cook's pending operator feedback, except the findings `carrier`

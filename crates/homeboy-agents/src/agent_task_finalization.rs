@@ -554,6 +554,7 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
         verified_base.publication_sha.clone_from(&target.live_sha);
         verified_base.behind_by = target.behind_by;
     }
+    let cook_id = crate::agent_task_feedback::publication_cook(lifecycle_store, &options.run_id)?;
     let dates = backend.candidate_dates(&options.path, &candidate.candidate_sha)?;
     drop(prepare);
     let mut timing = homeboy_engine_primitives::phase_timing::PhaseTimer::current();
@@ -670,22 +671,39 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
         ),
     );
     let commit_sha = published_sha.as_str();
-    checkpoint(
-        (head_sha.as_deref() != Some(commit_sha)).then(|| PublicationPush {
-            commit: published_sha.clone(),
-            replaces: head_sha.clone().filter(|_| own_head),
-            candidate_sha: candidate.candidate_sha.clone(),
-            verified_base_sha: base.sha.clone(),
-            target,
-            base_move: intent.target.publication_base_move,
-            changed_files: changed_files.clone(),
-            reverified,
-        }),
-    )?;
+    let push = (head_sha.as_deref() != Some(commit_sha)).then(|| PublicationPush {
+        commit: published_sha.clone(),
+        replaces: head_sha.clone().filter(|_| own_head),
+        candidate_sha: candidate.candidate_sha.clone(),
+        verified_base_sha: base.sha.clone(),
+        target,
+        base_move: intent.target.publication_base_move,
+        changed_files: changed_files.clone(),
+        reverified,
+    });
     git_identity.commit_sha = Some(published_sha.clone());
-    let tracking = timing.time("publish.finalization.push", || {
-        backend.push_branch(&options.path, commit_sha, &head, head_sha.as_deref())
-    })?;
+    let push_branch = || {
+        checkpoint(push)?;
+        timing.time("publish.finalization.push", || {
+            backend.push_branch(&options.path, commit_sha, &head, head_sha.as_deref())
+        })
+    };
+    let tracking = match cook_id.filter(|_| head_sha.as_deref() != Some(commit_sha)) {
+        Some(cook_id) => {
+            // Serialize the last check and push with feedback submission. Once
+            // the push lands, let the PR finish and its continuation revise it.
+            crate::agent_task_feedback::CookFeedbackStore::new(lifecycle_store.data_root())
+                .with_lock(&cook_id, || {
+                    crate::agent_task_feedback::refuse_unconsumed_feedback(
+                        lifecycle_store,
+                        &cook_id,
+                        &options.run_id,
+                    )?;
+                    push_branch()
+                })?
+        }
+        None => push_branch()?,
+    };
     ensure_published_on_remote(&head, commit_sha, Some(&tracking.verified_remote_sha))?;
     let git_tracking = Some(tracking);
     let mut newly_created = existing.is_none();
