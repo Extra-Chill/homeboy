@@ -7,6 +7,7 @@ trap 'rm -rf "${TMP_DIR}"' EXIT
 
 PROJECT_DIR="${TMP_DIR}/project"
 TAP_DIR="${TMP_DIR}/tap"
+REMOTE="${TMP_DIR}/remote.git"
 BIN_DIR="${TMP_DIR}/bin"
 mkdir -p "${PROJECT_DIR}" "${TAP_DIR}/Formula" "${BIN_DIR}"
 
@@ -67,24 +68,27 @@ git -C "${TAP_DIR}" config user.email "fixture@example.com"
 touch "${TAP_DIR}/.gitkeep"
 git -C "${TAP_DIR}" add .gitkeep
 git -C "${TAP_DIR}" commit -m initial >/dev/null
+git clone --bare "${TAP_DIR}" "${REMOTE}"
 
 cd "${PROJECT_DIR}"
 export EVENT_LOG="${TMP_DIR}/events.log"
 export REAL_GIT
 PATH="${BIN_DIR}:${PATH}" \
-HOMEBOY_HOMEBREW_TAP_DIR="${TAP_DIR}" \
-HOMEBOY_HOMEBREW_SKIP_PUSH=true \
+GIT_CONFIG_COUNT=1 \
+GIT_CONFIG_KEY_0="url.${REMOTE}.insteadOf" \
+GIT_CONFIG_VALUE_0=https://github.com/Extra-Chill/homebrew-tap.git \
+HOMEBREW_TAP_TOKEN=fixture-token \
 HOMEBOY_HOMEBREW_SKIP_STYLE=true \
 HOMEBOY_SETTINGS_JSON='{"release":{"version":"1.2.3","artifacts":[{"path":"homeboy.rb","type":"homebrew"}]}}' \
 bash "${SCRIPT_DIR}/publish-crates.sh"
 
-if ! cmp -s "${PROJECT_DIR}/homeboy.rb" "${TAP_DIR}/Formula/homeboy.rb"; then
+if ! git -C "${REMOTE}" show HEAD:Formula/homeboy.rb | cmp -s "${PROJECT_DIR}/homeboy.rb" -; then
   printf 'formula was not copied into tap\n' >&2
   exit 1
 fi
 
-LAST_SUBJECT="$(git -C "${TAP_DIR}" log -1 --format=%s)"
-LAST_AUTHOR="$(git -C "${TAP_DIR}" log -1 --format='%an <%ae>')"
+LAST_SUBJECT="$(git -C "${REMOTE}" log -1 --format=%s)"
+LAST_AUTHOR="$(git -C "${REMOTE}" log -1 --format='%an <%ae>')"
 
 if [[ "${LAST_SUBJECT}" != "homeboy 1.2.3" ]]; then
   printf 'unexpected tap commit subject: %s\n' "${LAST_SUBJECT}" >&2

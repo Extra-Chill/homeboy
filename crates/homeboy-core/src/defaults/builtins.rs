@@ -7,28 +7,9 @@ use serde::Deserialize;
 use std::fs;
 use std::sync::OnceLock;
 
-/// Defaults that an ecosystem extension may supply, with a generic fallback
-/// compiled into core.
-///
-/// Two documents implement this same schema, and they are deliberately NOT
-/// copies of each other (#11099):
-///
-/// * The bundled asset under this crate's `assets/defaults/` is core's
-///   fallback. It is framework-agnostic on purpose (#2240): only generic
-///   dev-tool manifests, a generic source layout, and no presupposed file
-///   extension. A test at the bottom of this file pins that agnosticism.
-/// * The document owned by the extensions repository is an ecosystem
-///   *override*, loaded at runtime via the `EXTENSION_DEFAULTS_PATH`
-///   environment variable. It intentionally carries the extra
-///   framework-specific candidates, source directories, and file extensions
-///   that core must not bake in.
-///
-/// So a field-by-field difference between the two is the design working, not
-/// drift. The one field where they must agree is
-/// `install_methods.source.upgrade_command`, which describes how *Homeboy
-/// itself* is rebuilt and has nothing to do with any ecosystem; the override
-/// copy is currently stale there and is tracked for a follow-up in the
-/// extensions repository.
+/// The bundled defaults under this crate's `assets/defaults/` are framework-agnostic
+/// (#2240). Operators can supply their own document via `EXTENSION_DEFAULTS_PATH`
+/// for ecosystem-specific candidates, source directories, and file extensions.
 #[derive(Debug, Clone, Deserialize)]
 struct ExtensionProvidedDefaults {
     install_methods: InstallMethodsConfig,
