@@ -329,13 +329,19 @@ fn live_cleanup_lock_timeout_reports_typed_owner_and_remediation() {
     )
     .expect_err("live owner blocks contender");
 
-    assert!(error.message.contains("test.live-owner"));
-    assert!(error.message.contains("linux_starttime_ticks"));
-    assert!(error.message.contains("acquisition_age_ms"));
-    assert!(error.message.contains("lease_deadline_unix_ms"));
-    assert!(error.message.contains("status_command"));
-    assert!(error.message.contains("watch_command"));
-    assert!(error.message.contains("do not delete the lock manually"));
+    assert_eq!(error.code, crate::error::ErrorCode::CleanupCategoryLocked);
+    let guidance = &error.details["runtime_cleanup_lock"];
+    let owner = &guidance["owner"];
+    assert_eq!(owner["operation"], "test.live-owner");
+    assert!(owner.get("linux_starttime_ticks").is_some());
+    assert!(owner["acquisition_age_ms"].is_u64());
+    assert!(owner["lease_deadline_unix_ms"].is_u64());
+    assert!(guidance["status_command"].is_string());
+    assert!(guidance["watch_command"].is_string());
+    assert!(guidance["remediation"]
+        .as_str()
+        .unwrap()
+        .contains("do not delete the lock manually"));
 }
 
 #[test]
@@ -355,9 +361,10 @@ fn cleanup_lock_guidance_shell_quotes_metacharacter_paths() {
     .expect_err("live owner blocks contender");
     let owner_path = root.join(CLEANUP_LOCK_DIR).join(CLEANUP_LOCK_OWNER_FILE);
     let quoted = crate::error::posix_quote_arg(&owner_path.display().to_string());
-    assert!(error
-        .message
-        .contains(&format!("cat {}", quoted.replace('\\', "\\\\"))));
+    assert_eq!(
+        error.details["runtime_cleanup_lock"]["status_command"],
+        format!("cat {quoted}")
+    );
 }
 
 #[test]
@@ -399,8 +406,9 @@ fn cleanup_lock_owner_without_start_identity_uses_lease_window_for_retry_guidanc
         Duration::from_secs(300),
     )
     .expect_err("unstamped live owner blocks contender");
-    assert!(!error.message.contains("\"retry_after_ms\":20"));
-    assert!(error.message.contains("\"lease_deadline_unix_ms\":"));
+    let guidance = &error.details["runtime_cleanup_lock"];
+    assert!(guidance["retry_after_ms"].as_u64().unwrap() > 20);
+    assert!(guidance["owner"]["lease_deadline_unix_ms"].is_u64());
 }
 
 #[test]
@@ -587,7 +595,7 @@ fn live_owner_is_not_reclaimed_by_the_relaxed_staleness_rule() {
         Duration::from_secs(0),
     )
     .expect_err("a live owner keeps its lock even with an expired lease");
-    assert!(error.message.contains("timed out acquiring"));
+    assert_eq!(error.code, crate::error::ErrorCode::CleanupCategoryLocked);
     assert!(owner_path.exists(), "live owner's lock must survive");
     drop(first);
 }
@@ -1235,7 +1243,10 @@ fn a_cleaner_without_a_free_inode_and_an_ordinary_one_exclude_each_other() {
     drop(exhausted);
     assert!(!entry.exists());
     let blocked = acquire("test.ordinary").expect_err("the starved cleaner holds the lock");
-    assert!(blocked.message.contains("test.starved"));
+    assert_eq!(
+        blocked.details["runtime_cleanup_lock"]["owner"]["operation"],
+        "test.starved"
+    );
     drop(starved);
     acquire("test.ordinary").expect("released");
 }

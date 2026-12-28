@@ -178,6 +178,8 @@ pub enum ErrorCode {
     ObservationStoreBusy,
     ObservationStoreNewerSchema,
 
+    CleanupCategoryLocked,
+
     /// Admission was refused because measured free capacity is below a policy
     /// reserve, while the filesystem can still accept writes.
     ResourceCapacityReserve,
@@ -285,6 +287,7 @@ impl ErrorCode {
 
             ErrorCode::ObservationStoreBusy => "observation_store.busy",
             ErrorCode::ObservationStoreNewerSchema => "observation_store.newer_schema",
+            ErrorCode::CleanupCategoryLocked => "cleanup.category_locked",
 
             ErrorCode::ResourceCapacityReserve => "resource.capacity_reserve",
             ErrorCode::RunnerCapacityBusy => "runner.capacity_busy",
@@ -365,6 +368,7 @@ impl ErrorCode {
             "git.transient_transport" => Self::GitTransientTransport,
             "observation_store.busy" => Self::ObservationStoreBusy,
             "observation_store.newer_schema" => Self::ObservationStoreNewerSchema,
+            "cleanup.category_locked" => Self::CleanupCategoryLocked,
             "resource.capacity_reserve" => Self::ResourceCapacityReserve,
             "runner.capacity_busy" => Self::RunnerCapacityBusy,
             "storage.exhausted" => Self::StorageExhausted,
@@ -1673,6 +1677,15 @@ impl Error {
         });
 
         Self::new(ErrorCode::InternalJsonError, "JSON error", details)
+    }
+
+    /// Another cleanup owns the lock, so this category could not start.
+    pub fn cleanup_category_locked(cleanup: &str) -> Self {
+        Self::new(
+            ErrorCode::CleanupCategoryLocked,
+            format!("another {cleanup} holds the cleanup lock"),
+            serde_json::Value::Null,
+        )
     }
 
     pub fn internal_unexpected(error: impl Into<String>) -> Self {

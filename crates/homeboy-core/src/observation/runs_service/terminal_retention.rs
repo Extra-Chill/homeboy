@@ -213,8 +213,8 @@ pub fn retain_terminal_runs(
                 Some("lock terminal retention".to_string()),
             )
         })? {
-            return Err(Error::internal_unexpected(
-                "another terminal-run retention apply is active",
+            return Err(Error::cleanup_category_locked(
+                "terminal-run retention apply",
             ));
         }
         Some(lock)

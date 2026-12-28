@@ -594,6 +594,7 @@ pub(crate) fn exit_code_for_error(code: ErrorCode) -> i32 {
         ErrorCode::InternalIoError
         | ErrorCode::ReleaseDeadlineExceeded
         | ErrorCode::InternalJsonError
+        | ErrorCode::CleanupCategoryLocked
         | ErrorCode::InternalUnexpected => 1,
     }
 }
