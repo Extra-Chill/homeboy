@@ -669,6 +669,8 @@ pub enum SkipReason {
     /// The component's source could not be reached on this host right now
     /// (network, rate limit, remote I/O). The config itself may be valid.
     Unavailable,
+    /// The attachment has no artifact or deploy strategy. Informational only.
+    NotDeployable,
 }
 
 impl SkipReason {
@@ -1685,17 +1687,41 @@ pub struct DeployOrchestrationResult {
 }
 
 impl DeployOrchestrationResult {
+    /// The most useful diagnostic for a run whose exit code indicates failure.
+    pub(crate) fn failure_detail(&self) -> Option<String> {
+        self.results
+            .iter()
+            .find_map(|row| row.error.clone())
+            .or_else(|| {
+                [SkipReason::Misconfigured, SkipReason::Unavailable]
+                    .into_iter()
+                    .find_map(|reason| {
+                        self.results.iter().find_map(|row| {
+                            if row.skip_reason != Some(reason) {
+                                return None;
+                            }
+                            row.skip_detail
+                                .as_ref()
+                                .map(|detail| format!("{}: {detail}", row.id))
+                        })
+                    })
+            })
+    }
+
     /// The run's process exit code. Non-zero when any component failed, any
-    /// component was skipped as misconfigured, or every reported component was
-    /// skipped, so nothing was compared or deployed. Components that did
+    /// component was skipped as misconfigured, or only unavailable components
+    /// remain after ignoring non-deployable attachments. Components that did
     /// deploy are unaffected; this only decides how the run is reported.
     pub fn exit_code(&self) -> i32 {
         let misconfigured = self
             .results
             .iter()
             .any(|row| row.skip_reason == Some(SkipReason::Misconfigured));
-        let nothing_compared =
-            !self.results.is_empty() && self.results.iter().all(|row| row.skip_reason.is_some());
+        let nothing_compared = self
+            .results
+            .iter()
+            .any(|row| row.skip_reason == Some(SkipReason::Unavailable))
+            && self.results.iter().all(|row| row.skip_reason.is_some());
         i32::from(self.summary.failed > 0 || misconfigured || nothing_compared)
     }
 }
