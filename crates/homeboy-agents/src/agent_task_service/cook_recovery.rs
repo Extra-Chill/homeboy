@@ -208,7 +208,12 @@ impl CookRecoveryStep {
                 reason.clone(),
                 command(&["recover", run_id, "--publish-partial"]),
             ),
-            Self::None { reason } => (reason.clone(), command(&["status", run_id])),
+            Self::None { reason } => (
+                reason.clone(),
+                super::cook_timeout::explicit_timeout_command(reason)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| command(&["status", run_id])),
+            ),
             Self::NotRecoverable {
                 reason,
                 operator_step,
@@ -258,7 +263,7 @@ impl CookRecoveryStep {
         CookRecoveryNextAction {
             label,
             command,
-            show: matches!(self, Self::None { .. })
+            show: (matches!(self, Self::None { .. }) && self.explicit_timeout_command().is_none())
                 || matches!(self, Self::NotRecoverable { operator_step, .. }
                     if operator_step.starts_with("gh pr view ")
                         || operator_step.starts_with("homeboy agent-task status ")),
@@ -313,7 +318,14 @@ impl CookRecoveryStep {
         }
     }
 
-    /// The mutating legal action for this step, rendered by [`Self::next_action`].
+    pub(crate) fn explicit_timeout_command(&self) -> Option<&str> {
+        match self {
+            Self::None { reason } => super::cook_timeout::explicit_timeout_command(reason),
+            _ => None,
+        }
+    }
+
+    /// The legal action for this step, including an admitted explicit retry.
     pub(crate) fn recovery_actions(
         &self,
         prefix: &str,
@@ -321,6 +333,7 @@ impl CookRecoveryStep {
     ) -> Vec<super::AgentTaskCookRecoveryAction> {
         let command = self.next_action(prefix, run_id).command;
         self.action_name()
+            .or_else(|| self.explicit_timeout_command().map(|_| "resume"))
             .map(|action| super::AgentTaskCookRecoveryAction {
                 action: action.to_string(),
                 command,
@@ -369,6 +382,10 @@ pub(crate) struct CookRecoveryInputs<'a> {
     pub continuation_refusal: Option<&'a str>,
     /// Authoritative observation has no provider outcome to continue.
     pub provider_outcome_missing: bool,
+    /// The selected outcome and delivery have no candidate to publish.
+    pub candidate_missing: bool,
+    /// A wall-clock provider timeout without a candidate requires an explicit override.
+    pub provider_timeout_retry: Option<&'a str>,
     /// A dispatch or continuation error recorded after the agent ran.
     pub post_agent_failure: Option<&'a str>,
     /// The attempt whose recorded review form is consulted below.
@@ -522,6 +539,12 @@ format!(
     // or continuation changes the input (#20075).
     if let Some(error) = &inputs.input_error {
         return CookRecoveryStep::not_recoverable(error);
+    }
+    if let Some(reason) = inputs
+        .provider_timeout_retry
+        .filter(|_| !inputs.pending_operator_feedback)
+    {
+        return CookRecoveryStep::none(reason);
     }
     if inputs.provider_outcome_missing && !inputs.pending_operator_feedback {
         if let Some(record) = inputs
@@ -728,6 +751,12 @@ format!(
             replaces_checkpoint: false,
         };
     }
+    if status == Some(CookStatus::NoCandidate)
+        && inputs.candidate_missing
+        && inputs.agent_incomplete_reason.is_some()
+    {
+        return continuation_step(inputs);
+    }
     let continuation_eligible = match status {
         Some(CookStatus::ReviewReady)
         | Some(CookStatus::GreenNoFinalize)
@@ -845,7 +874,7 @@ fn removed_runner_attempt(record: &agent_task_lifecycle::AgentTaskRunRecord) -> 
 /// The agent declared the task incomplete: no step that re-reads its verdict
 /// can publish the candidate (#16772).
 fn agent_incomplete_stop(inputs: &CookRecoveryInputs<'_>) -> Option<CookRecoveryStep> {
-    inputs.agent_incomplete_reason.map(|reason| {
+    inputs.agent_incomplete_reason.filter(|_| !inputs.candidate_missing).map(|reason| {
         CookRecoveryStep::none(format!(
             "The agent's review form declares the task incomplete: {reason}. Continuing would re-read the same verdict. Publish the green candidate as partial and file its remaining scope with `{command}`.",
             reason = reason.trim_end_matches('.'),
@@ -893,25 +922,27 @@ pub(crate) fn recorded_delivery_blocker(
 
 /// Continue the Cook, rearming its failed terminal continuation first.
 fn continuation_step(inputs: &CookRecoveryInputs<'_>) -> CookRecoveryStep {
-    // Continuation replays the same attempt and re-reads its agent's
-    // verdict, so an incomplete review form stops it whatever the status.
+    if (inputs.candidate_missing || inputs.provider_outcome_missing)
+        && (inputs.continuation_refusal.is_some() || inputs.agent_incomplete_reason.is_some())
+    {
+        return if inputs.retry_admitted {
+            CookRecoveryStep::Retry {
+                replaces_checkpoint: false,
+            }
+        } else {
+            CookRecoveryStep::none(format!(
+                "{}; retry admission refused this attempt: {}. Inspect it with `homeboy agent-task diagnose {}`.",
+                inputs.continuation_refusal.unwrap_or("No provider candidate exists"),
+                inputs.retry_refusal.unwrap_or("retry is not admitted"),
+                inputs.run_id
+            ))
+        };
+    }
+    // Continuation re-reads the same verdict when there is a candidate.
     if let Some(step) = agent_incomplete_stop(inputs) {
         return step;
     }
     if let Some(refusal) = inputs.continuation_refusal {
-        if inputs.provider_outcome_missing {
-            return if inputs.retry_admitted {
-                CookRecoveryStep::Retry {
-                    replaces_checkpoint: false,
-                }
-            } else {
-                CookRecoveryStep::none(format!(
-                    "No provider candidate exists; retry admission refused this attempt: {}. Inspect it with `homeboy agent-task diagnose {}`.",
-                    inputs.retry_refusal.unwrap_or("retry is not admitted"),
-                    inputs.run_id
-                ))
-            };
-        }
         return CookRecoveryStep::none(format!(
             "Continuation cannot admit this attempt's candidate: {refusal}. Inspect it with `homeboy agent-task diagnose {}`.",
             inputs.run_id
@@ -3724,7 +3755,12 @@ fn plan_recovery_step(
     }
     let continuation_title = validate_step_inputs(&mut plan, &overrides, &publish)?;
     if !overrides.is_empty() {
-        validate_overrides(&plan, preflight)?;
+        validate_overrides(&plan, preflight && overrides.has_route_override())?;
+        if let Some(timeout_ms) = overrides.timeout_ms {
+            let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
+            let record = store.read_record_bounded(&plan.run_id)?;
+            super::execution::preflight_cook_timeout_override(&store, &record, timeout_ms)?;
+        }
     }
     // Keep the normal retry contract: only a terminal pre-execution failure
     // may change its recipe, and retry still reserves the successor.
@@ -4147,10 +4183,9 @@ fn validate_step_inputs<'a>(
     }
 }
 
-/// Overrides reserve a fresh provider attempt. They never combine with a
-/// preflight or an artifact selection, and a step that forbids a fresh attempt
-/// refuses them rather than silently ignoring them.
-fn validate_overrides(plan: &CookRecoveryPlan, preflight: bool) -> Result<()> {
+/// Overrides reserve a fresh provider attempt. Route overrides cannot be
+/// preflighted, and steps that forbid a fresh attempt refuse all overrides.
+fn validate_overrides(plan: &CookRecoveryPlan, route_preflight: bool) -> Result<()> {
     let refuse = |message: &str| {
         Err(Error::validation_invalid_argument(
             "recovery-override",
@@ -4159,8 +4194,8 @@ fn validate_overrides(plan: &CookRecoveryPlan, preflight: bool) -> Result<()> {
             Some(vec![format!("homeboy agent-task recover {}", plan.run_id)]),
         ))
     };
-    if preflight {
-        return refuse("timeout and provider-route overrides cannot be combined with --preflight");
+    if route_preflight {
+        return refuse("provider-route overrides cannot be combined with --preflight");
     }
     match &plan.step {
         CookRecoveryStep::ReplayRunnerResult { .. } => refuse("runner result replay reserves no provider attempt to override"),
@@ -4935,6 +4970,35 @@ mod tests {
     }
 
     #[test]
+    fn pending_feedback_retries_a_timed_out_attempt_without_a_raised_budget() {
+        let timeout_stop = "Provider timed out; retry with a higher --timeout-ms";
+        for (pending, admitted, expected) in [
+            (true, true, CookRecoveryStep::Retry { replaces_checkpoint: false }),
+            (
+                true,
+                false,
+                CookRecoveryStep::none(
+                    "Pending operator feedback requires a revision, but retry admission refused this attempt: budget exhausted.",
+                ),
+            ),
+            (false, true, CookRecoveryStep::none(timeout_stop)),
+        ] {
+            assert_eq!(
+                step("failed", |inputs| {
+                    inputs.provider_timeout_retry = Some(timeout_stop);
+                    inputs.candidate_missing = true;
+                    inputs.continuation_refusal = Some("no immutable candidate");
+                    inputs.pending_operator_feedback = pending;
+                    inputs.retry_admitted = admitted;
+                    inputs.retry_refusal = (!admitted).then_some("budget exhausted");
+                }),
+                expected,
+                "pending={pending}, admitted={admitted}"
+            );
+        }
+    }
+
+    #[test]
     fn failed_terminal_continuation_rearms_instead_of_retrying_provider() {
         for status in ["failed", "pre_execution_failure"] {
             assert_eq!(
@@ -4952,7 +5016,7 @@ mod tests {
         for (missing, admitted, expected) in [
             (true, true, CookRecoveryStep::Retry { replaces_checkpoint: false }),
             (true, false, CookRecoveryStep::none(
-                "No provider candidate exists; retry admission refused this attempt: retry budget exhausted. Inspect it with `homeboy agent-task diagnose attempt`.",
+                "candidate admission refused; retry admission refused this attempt: retry budget exhausted. Inspect it with `homeboy agent-task diagnose attempt`.",
             )),
             (false, true, CookRecoveryStep::none(
                 "Continuation cannot admit this attempt's candidate: candidate admission refused. Inspect it with `homeboy agent-task diagnose attempt`.",
@@ -4969,7 +5033,38 @@ mod tests {
     }
 
     #[test]
-    fn agent_reported_incomplete_candidate_has_no_continuation_step() {
+    fn an_incomplete_attempt_without_a_candidate_is_never_offered_partial_publication() {
+        for status in ["failed", "no_candidate"] {
+            for admitted in [true, false] {
+                let decided = step(status, |inputs| {
+                    inputs.run_id = "attempt";
+                    inputs.agent_incomplete_reason = Some("no files changed");
+                    inputs.candidate_missing = true;
+                    inputs.continuation_refusal = Some("no immutable candidate");
+                    inputs.retry_admitted = admitted;
+                    inputs.retry_refusal = (!admitted).then_some("attempt budget exhausted");
+                });
+                if admitted {
+                    assert_eq!(
+                        decided,
+                        CookRecoveryStep::Retry {
+                            replaces_checkpoint: false
+                        }
+                    );
+                } else {
+                    assert!(matches!(&decided, CookRecoveryStep::None { reason }
+                        if reason.contains("attempt budget exhausted")));
+                    assert_eq!(
+                        decided.next_action("homeboy", "attempt").command,
+                        "homeboy agent-task status attempt"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_incomplete_attempt_with_a_candidate_still_offers_partial_publication() {
         let reason = "the PR could not be opened";
         let decided = step("candidate_recoverable", |inputs| {
             inputs.run_id = "cook-attempt-1";

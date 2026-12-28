@@ -686,7 +686,7 @@ fn admitted_repository_integrity_evidence(
 }
 
 /// The provider outcome a continuation promotes, with its aggregate.
-fn continuation_outcome<'a>(
+pub(super) fn continuation_outcome<'a>(
     run_id: &str,
     aggregate: Option<&'a AgentTaskAggregate>,
 ) -> Result<(
@@ -5684,6 +5684,36 @@ pub(crate) fn cook_failure_context_with_probe_policy(
             })
     });
     let aggregate = lifecycle_store.read_aggregate(record_run_id).ok();
+    let selected_outcome = continuation_outcome(record_run_id, aggregate.as_ref())
+        .ok()
+        .map(|(_, outcome)| outcome);
+    let candidate_missing = promotion
+        .as_ref()
+        .is_none_or(|promotion| promotion["candidate"].is_null())
+        && record.as_ref().is_none_or(|record| {
+            record.candidate_adoption().is_none() && !record.has_harvested_candidate()
+        })
+        && selected_outcome.is_none_or(|outcome| outcome.candidate.is_none());
+    let provider_timeout = record
+        .as_ref()
+        .zip(selected_outcome)
+        .filter(|(record, outcome)| {
+            candidate_missing
+                && record.state() == homeboy_lifecycle_contract::RunExecutionState::Failed
+                && super::cook_timeout::outcome_is_timeout(outcome)
+        })
+        .and_then(|(record, _)| {
+            let plan = &recipe
+                .attempts
+                .iter()
+                .find(|attempt| attempt.run_id == record_run_id)?
+                .plan;
+            let timeout = super::cook_timeout::provider_timeout_ms(aggregate.as_ref()?, plan)?;
+            Some((
+                record,
+                timeout.max(super::cook_timeout::effective_plan_timeout_ms(plan)),
+            ))
+        });
     let pre_provider_cause = aggregate.as_ref().and_then(|aggregate| {
         pre_provider_diagnostic_cause(
             provider_executions_consumed,
@@ -5955,6 +5985,9 @@ pub(crate) fn cook_failure_context_with_probe_policy(
                 .is_ok_and(|(_, aggregate)| {
                     aggregate.is_none_or(|aggregate| aggregate.outcomes.is_empty())
                 });
+            let provider_timeout_retry = provider_timeout.map(|(record, timeout)| {
+                super::cook_timeout::provider_timeout_retry_reason(lifecycle_store, record, timeout)
+            });
             let continuation_refusal = record
                 .as_ref()
                 .and_then(|record| continuation_candidate_refusal(lifecycle_store, record));
@@ -5988,7 +6021,7 @@ pub(crate) fn cook_failure_context_with_probe_policy(
                 blocking_claim.is_some(),
                 pending_operator_feedback,
                 feedback_handoff.as_deref(),
-                if provider_outcome_missing || pending_operator_feedback {
+                if provider_outcome_missing || candidate_missing || pending_operator_feedback {
                     retry_admitted
                 } else {
                     continuation_admitted
@@ -6002,7 +6035,11 @@ pub(crate) fn cook_failure_context_with_probe_policy(
                 settlement.as_ref().is_some_and(|s| s.completed()),
                 continuation_refusal.as_deref(),
                 provider_outcome_missing,
-                agent_incomplete_reason(lifecycle_store, record_run_id).as_deref(),
+                candidate_missing,
+                provider_timeout_retry.as_deref(),
+                selected_outcome
+                    .and_then(incomplete_outcome_reason)
+                    .as_deref(),
                 adoptable_candidate_ref.as_deref(),
                 delivered_candidate,
                 post_agent_failure.and_then(|failure| failure["message"].as_str()),
@@ -6503,6 +6540,10 @@ fn agent_incomplete_reason(
     run_id: &str,
 ) -> Option<String> {
     let outcome = selected_outcome_for_attempt_in_store(lifecycle_store, run_id).ok()?;
+    incomplete_outcome_reason(&outcome)
+}
+
+fn incomplete_outcome_reason(outcome: &crate::agent_task::AgentTaskOutcome) -> Option<String> {
     crate::agent_task_review_dossier::AiFilledReviewForm::from_outcome_outputs(&outcome.outputs)
         .ok()
         .flatten()?
@@ -6784,6 +6825,8 @@ fn cook_recovery_actions(
         false,
         None,
         false,
+        false,
+        None,
         None,
         None,
         DeliveredCandidateFacts::default(),
@@ -6812,6 +6855,8 @@ fn cook_recovery_actions_with_prefix(
     continuation_completed: bool,
     continuation_refusal: Option<&str>,
     provider_outcome_missing: bool,
+    candidate_missing: bool,
+    provider_timeout_retry: Option<&str>,
     agent_incomplete_reason: Option<&str>,
     adoptable_candidate_ref: Option<&str>,
     delivered_candidate: DeliveredCandidateFacts,
@@ -6841,6 +6886,8 @@ fn cook_recovery_actions_with_prefix(
             continuation_completed,
             continuation_refusal,
             provider_outcome_missing,
+            candidate_missing,
+            provider_timeout_retry,
             run_id,
             record,
             agent_incomplete_reason,
@@ -7212,6 +7259,8 @@ mod recovery_action_tests {
                 false,
                 None,
                 false,
+                false,
+                None,
                 incomplete,
                 None,
                 candidate,

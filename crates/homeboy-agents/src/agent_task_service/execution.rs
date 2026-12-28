@@ -9,10 +9,7 @@ use std::time::Duration;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::agent_task::{
-    AgentTaskFailureClassification, AgentTaskOutcomeStatus, AgentTaskRequest,
-    AgentTaskWorkspaceMode,
-};
+use crate::agent_task::{AgentTaskRequest, AgentTaskWorkspaceMode};
 use crate::agent_task_lifecycle::{self, AgentTaskRunRecord};
 use crate::agent_task_scheduler::{
     AgentTaskAggregate, AgentTaskExecutionBudget, AgentTaskPlan, SharedAgentTaskExecutor,
@@ -1510,6 +1507,22 @@ pub fn retry(
     })
 }
 
+pub(super) fn preflight_cook_timeout_override(
+    store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    source: &agent_task_lifecycle::AgentTaskRunRecord,
+    timeout_ms: u64,
+) -> Result<()> {
+    let mut retry = retry_admission_in_store(store, source, true, false)?.ok_or_else(|| {
+        Error::validation_invalid_argument(
+            "timeout-ms",
+            "a timeout increase requires a retryable durable Cook attempt",
+            Some(source.run_id.clone()),
+            None,
+        )
+    })?;
+    apply_cook_timeout_override(store, source, &mut retry, timeout_ms)
+}
+
 fn apply_cook_timeout_override(
     lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
     source: &agent_task_lifecycle::AgentTaskRunRecord,
@@ -1517,15 +1530,9 @@ fn apply_cook_timeout_override(
     timeout_ms: u64,
 ) -> Result<()> {
     let aggregate = lifecycle_store.read_aggregate(&source.run_id)?;
-    let timeout_outcome = aggregate.outcomes.iter().find(|outcome| {
-        outcome.status == AgentTaskOutcomeStatus::Timeout
-            || outcome.failure_classification == Some(AgentTaskFailureClassification::Timeout)
-            || outcome
-                .diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.class == "agent_task.provider_timeout")
-    });
-    let Some(timeout_outcome) = timeout_outcome else {
+    let Some(previous_timeout_ms) =
+        super::cook_timeout::provider_timeout_ms(&aggregate, &retry.plan)
+    else {
         return Err(Error::validation_invalid_argument(
             "timeout-ms",
             "Cook timeout override requires a terminal provider timeout",
@@ -1568,24 +1575,8 @@ fn apply_cook_timeout_override(
         ));
     }
 
-    let diagnostic_timeout_ms = timeout_outcome
-        .diagnostics
-        .iter()
-        .filter_map(|diagnostic| diagnostic.data["timeout_ms"].as_u64())
-        .max();
-    let previous_timeout_ms = retry
-        .plan
-        .tasks
-        .iter()
-        .map(|task| {
-            crate::agent_task_timeout::effective_provider_timeout_ms(
-                task.limits.timeout_ms.or(retry.plan.options.timeout_ms),
-                task.limits.max_runtime_ms,
-            )
-        })
-        .chain(diagnostic_timeout_ms)
-        .max()
-        .unwrap_or(crate::agent_task_timeout::DEFAULT_PROVIDER_TIMEOUT_MS);
+    let previous_timeout_ms =
+        previous_timeout_ms.max(super::cook_timeout::effective_plan_timeout_ms(&retry.plan));
     if timeout_ms <= previous_timeout_ms {
         return Err(Error::validation_invalid_argument(
             "timeout-ms",
@@ -1597,7 +1588,8 @@ fn apply_cook_timeout_override(
         ));
     }
 
-    let recipe = super::load_recipe(&retry.cook_id)?;
+    let recipe =
+        super::CookRecipeStore::for_lifecycle_store(lifecycle_store).load_recipe(&retry.cook_id)?;
     let budget: AgentTaskExecutionBudget = serde_json::from_value(
         recipe.retry_budget["execution_budget"].clone(),
     )

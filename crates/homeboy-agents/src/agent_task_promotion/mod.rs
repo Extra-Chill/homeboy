@@ -23,6 +23,7 @@ pub(crate) mod local_delivery;
 pub(crate) use committed_changes::resolve_candidate_revision;
 mod fingerprint;
 mod promote;
+pub(crate) use promote::promotion_accepts_outcome_status;
 pub(crate) mod residue;
 pub(crate) use residue::restore_unpublished_cook_destination;
 mod run_plan_projection;

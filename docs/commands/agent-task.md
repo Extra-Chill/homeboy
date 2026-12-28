@@ -1864,9 +1864,13 @@ stays in promotion history), so `status` and `diagnose` show the new
 gate run. After an interrupted gate execution, a fresh rerun requires
 `--reason <TEXT>` and the original owner must no longer be live.
 
-`--preflight` reports the step and its read-only admission without
-mutation; `--timeout-ms`, `--backend`, `--selector`, and `--model`
-re-dispatch a continuation with an explicit provider override.
+`--preflight` reports the step and its read-only admission without mutation.
+After a wall-clock provider timeout without a candidate, bare `recover` starts
+a new attempt only if operator feedback is pending and retry admission allows
+it. If the retry budget allows, `recover <id> --timeout-ms <MS>` requests a
+fresh attempt with a higher limit, with or without pending feedback. Add
+`--preflight` to check that increase without reserving an attempt. Provider-route overrides
+(`--backend`, `--selector`, and `--model`) cannot be preflighted.
 `--regate` with replacement verification flags (including
 `--verify` and `--verify-file`) re-verifies an applied
 candidate whose gates failed, deferred or timed out, with those commands

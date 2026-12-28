@@ -1074,6 +1074,8 @@ mod tests {
             (&["--regate", "--detach"][..], true),
             (&["--detach", "--wait"][..], false),
             (&["--detach", "--preflight"][..], false),
+            (&["--timeout-ms", "100", "--preflight"][..], true),
+            (&["--backend", "test", "--preflight"][..], false),
             (&["--wait=45s", "--admission-timeout", "2m"][..], true),
             (&["--wait=bad"][..], false),
             (&["--admission-timeout", "bad"][..], false),

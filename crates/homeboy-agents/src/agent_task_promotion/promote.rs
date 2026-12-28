@@ -832,6 +832,15 @@ fn verify_promotion_gate(
     )
 }
 
+pub(crate) fn promotion_accepts_outcome_status(status: AgentTaskOutcomeStatus) -> bool {
+    matches!(
+        status,
+        AgentTaskOutcomeStatus::Succeeded
+            | AgentTaskOutcomeStatus::CandidateRecoverable
+            | AgentTaskOutcomeStatus::NoOp
+    )
+}
+
 fn promote_with_provider_and_checkpoint_internal(
     options: AgentTaskPromotionRequest,
     checkpoint: &mut impl FnMut(&AgentTaskPromotionReport) -> Result<()>,
@@ -855,13 +864,7 @@ fn promote_with_provider_and_checkpoint_internal(
     let failed_candidate_adoption = options.candidate_ref.is_some()
         && outcome.status == AgentTaskOutcomeStatus::Failed
         && has_candidate_adoption_recovery_eligibility(&outcome);
-    if !matches!(
-        outcome.status,
-        AgentTaskOutcomeStatus::Succeeded
-            | AgentTaskOutcomeStatus::CandidateRecoverable
-            | AgentTaskOutcomeStatus::NoOp
-    ) && !failed_candidate_adoption
-    {
+    if !promotion_accepts_outcome_status(outcome.status) && !failed_candidate_adoption {
         let problem = if options.candidate_ref.is_some()
             && outcome.status == AgentTaskOutcomeStatus::Failed
         {
