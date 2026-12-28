@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [4.4.7] - 2026-12-28
+
+### Fixed
+- keep PHPStan running past WPINC guards
+
 ## [4.4.6] - 2026-12-27
 
 ### Fixed
