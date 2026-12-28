@@ -62,7 +62,7 @@ pub(super) fn remove_entry_as_lock(
             Err(error) if error.is_storage_exhausted() => false,
             Err(error) => return Err(io::Error::other(error.to_string())),
         };
-        super::remove_tree(
+        remove_tree_path(
             lock,
             RemovalPolicy {
                 keep: Some(std::ffi::OsStr::new(CLEANUP_LOCK_OWNER_FILE)),

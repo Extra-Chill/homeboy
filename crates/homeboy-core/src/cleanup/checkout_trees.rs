@@ -282,7 +282,7 @@ pub fn remove_checkout_tree(
     }
     let deadline = deadline.map(|end| end.max(Instant::now() + minimum_work));
     let mut progress = super::tree_removal::TreeRemoval::default();
-    if let Err(error) = super::tree_removal::remove_tree(
+    if let Err(error) = super::tree_removal::remove_tree_path(
         &checkout.join(&tree.relative_path),
         super::tree_removal::RemovalPolicy {
             deadline,

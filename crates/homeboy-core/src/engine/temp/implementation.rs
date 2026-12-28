@@ -1,6 +1,6 @@
 //! Runtime-temp implementation behind the stable `engine::temp` facade.
 
-use crate::cleanup::tree_removal::{remove_tree, RemovalPolicy, TreeRemoval};
+use crate::cleanup::tree_removal::{remove_tree_path, RemovalPolicy, TreeRemoval};
 use crate::error::{Error, Result};
 use crate::paths;
 use homeboy_engine_primitives::fs_index_lock::{FsIndexLock, FsIndexLockConfig};
@@ -2512,7 +2512,7 @@ mod cleanup_support {
         deadline: Option<Instant>,
         progress: &mut TreeRemoval,
     ) -> std::io::Result<()> {
-        remove_tree(path, runtime_removal_policy(deadline), progress)
+        remove_tree_path(path, runtime_removal_policy(deadline), progress)
     }
 
     pub(super) fn runtime_removal_policy(deadline: Option<Instant>) -> RemovalPolicy<'static> {
