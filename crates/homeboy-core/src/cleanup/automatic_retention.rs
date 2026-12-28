@@ -7,7 +7,9 @@
 //! proceeds without waiting on an age heuristic.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -84,9 +86,6 @@ pub struct AutomaticRetentionOutput {
 #[derive(Debug, Serialize)]
 pub struct RuntimeTempRetentionOutput {
     pub root: String,
-    pub managed_bytes: u64,
-    pub protected_bytes: u64,
-    pub reclaimable_bytes: u64,
     pub reclaimed_bytes: u64,
     pub continuation_required: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -364,41 +363,19 @@ fn run_automatic_runtime_temp_retention_in(
     let Some(mut pass) = begin_automatic_retention_pass(store, kind, now)? else {
         return Ok(base);
     };
-    let whole_walk = pass.cursor().is_none();
     let runtime_tmp = cleanup_runtime_tmp_retention(retention, pass.cursor(), deadline)?;
     let status = pass_status(
-        runtime_tmp.reclaimed_bytes == 0,
+        runtime_tmp.cleanup.unlinked_count == 0,
         runtime_tmp.continuation_required,
     );
-    // A resumed or cut-short walk saw only part of the root, and a spent
-    // budget leaves entries unmeasured.
-    if whole_walk
-        && !runtime_tmp.continuation_required
-        && deadline.is_none_or(|deadline| SystemTime::now() < deadline)
-    {
-        pass.set_category_size("runtime_tmp", retained_runtime_bytes(&runtime_tmp));
-    }
+    // Apply no longer measures retained trees. Discard the old snapshot.
+    pass.state.category_sizes.remove("runtime_tmp");
     pass.finish(status, runtime_tmp.next_cursor.clone())?;
     Ok(AutomaticRetentionOutput {
         status,
         runtime_tmp: Some(runtime_tmp),
         ..base
     })
-}
-
-/// Allocated bytes of the managed runs the pass left in place, by root. The
-/// walk does not measure unmanaged entries it keeps.
-fn retained_runtime_bytes(output: &RuntimeTempRetentionOutput) -> BTreeMap<String, u64> {
-    let mut bytes_by_root = BTreeMap::from([(output.root.clone(), 0)]);
-    for row in &output.cleanup.rows {
-        if row.owner_id.is_none() || row.action == "removed" {
-            continue;
-        }
-        if let Some(root) = Path::new(&row.path).parent() {
-            *bytes_by_root.entry(root.display().to_string()).or_default() += row.allocated_bytes;
-        }
-    }
-    bytes_by_root
 }
 
 fn pass_status(no_progress: bool, continuation_required: bool) -> &'static str {
@@ -430,23 +407,8 @@ fn cleanup_runtime_tmp_retention(
                     .unwrap_or(Duration::ZERO)
         }),
     })?;
-    let managed_bytes = cleanup
-        .rows
-        .iter()
-        .filter(|row| row.owner_id.is_some())
-        .map(|row| row.size_bytes)
-        .sum();
-    let protected_bytes = cleanup
-        .rows
-        .iter()
-        .filter(|row| row.protection_reason.is_some())
-        .map(|row| row.size_bytes)
-        .sum();
     Ok(RuntimeTempRetentionOutput {
         root: cleanup.runtime_tmp_root.clone(),
-        managed_bytes,
-        protected_bytes,
-        reclaimable_bytes: cleanup.totals.planned_size_bytes,
         reclaimed_bytes: cleanup.totals.removed_size_bytes,
         continuation_required: cleanup.has_more,
         next_cursor: cleanup.next_cursor.clone(),
@@ -685,6 +647,18 @@ mod tests {
         let mut config = enabled_retention();
         config.runtime_tmp_days = 0;
         config.limit = 1;
+        let mut legacy = begin_automatic_retention_pass(
+            open(&db),
+            AutomaticRetentionKind::RuntimeTemp,
+            SystemTime::now(),
+        )
+        .unwrap()
+        .unwrap();
+        legacy.set_category_size(
+            "runtime_tmp",
+            BTreeMap::from([(runtime.path().display().to_string(), 1024)]),
+        );
+        legacy.finish("completed", None).unwrap();
 
         // `limit` bounds reclaim candidates: the live owner is walked past and
         // protected, and the pass still reaches one stale root behind it.
@@ -693,7 +667,12 @@ mod tests {
                 .unwrap();
         let first_runtime = first.runtime_tmp.unwrap();
         assert!(live.path().exists());
-        assert!(first_runtime.protected_bytes >= b"live payload".len() as u64);
+        assert!(first_runtime.cleanup.rows.iter().any(|row| {
+            row.path == live.path().to_string_lossy() && row.protection_reason.is_some()
+        }));
+        assert!(!measured_category_sizes(&open(&db))
+            .unwrap()
+            .contains_key("runtime_tmp"));
         assert!(first_runtime.reclaimed_bytes >= b"stale payload".len() as u64);
         assert_eq!(stale.iter().filter(|path| path.exists()).count(), 1);
         assert!(first_runtime.continuation_required);
@@ -710,7 +689,7 @@ mod tests {
         let second_runtime = second.runtime_tmp.unwrap();
         assert!(stale.iter().all(|path| !path.exists()));
         assert!(live.path().exists());
-        assert!(second_runtime.reclaimable_bytes >= b"stale payload".len() as u64);
+        assert_eq!(second_runtime.cleanup.removed_count, 1);
         assert!(second_runtime.reclaimed_bytes >= b"stale payload".len() as u64);
     }
 

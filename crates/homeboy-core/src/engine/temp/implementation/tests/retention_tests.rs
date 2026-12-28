@@ -102,6 +102,10 @@ fn spent_runtime_tmp_passes_reclaim_both_backlogs() {
                 )
             };
             let unexpired = scratch("live scratch", Duration::from_secs(3600));
+            let late = scratch(
+                "scratch that expires between sweeps",
+                Duration::from_secs(3600),
+            );
             let expired = scratch("expired scratch", Duration::ZERO);
             let mut owner = read_run_owner(&expired).unwrap();
             owner.scratch.as_mut().unwrap().expires_at = "2000-01-01T00:00:00Z".into();
@@ -207,12 +211,17 @@ fn spent_runtime_tmp_passes_reclaim_both_backlogs() {
                         assert_eq!(row.allocated_bytes, 0);
                     }
                 }
+                cursor = output.next_cursor;
                 if !output.has_more {
                     break;
                 }
-                cursor = Some(output.next_cursor.expect("continuation"));
+                assert!(cursor.is_some(), "an unfinished sweep must be resumable");
             }
             assert!(saw_failure, "the sweep must encounter the blocked entry");
+            assert!(
+                cursor.is_none(),
+                "a removal error must not strand the sweep"
+            );
             assert!(blocked_file.is_file());
             assert!(!nested.exists(), "the read-only subtree was not reclaimed");
             assert!(
@@ -234,7 +243,39 @@ fn spent_runtime_tmp_passes_reclaim_both_backlogs() {
                 }
             }
 
-            // With the simulated failure gone, a fresh sweep retries it.
+            // Let a managed entry expire after its lane finished. A later
+            // sweep must both reclaim it and retry the still-blocked entry.
+            let mut owner = read_run_owner(&late).unwrap();
+            owner.scratch.as_mut().unwrap().expires_at = "2000-01-01T00:00:00Z".into();
+            write_run_owner(&late, &owner).unwrap();
+            let mut retried_failure = false;
+            for _ in 0..4 {
+                let mut options = bounded_options(true, None);
+                options.limit = limit;
+                options.deadline = Some(Instant::now());
+                options.cursor = cursor.as_deref();
+                BLOCKED_REMOVAL.with(|slot| slot.replace(Some(blocked_file.clone())));
+                let output = cleanup_runtime_tmp_bounded(options);
+                BLOCKED_REMOVAL.with(|slot| slot.take());
+                let output = output.expect("next bounded sweep");
+                retried_failure |= output
+                    .rows
+                    .iter()
+                    .any(|row| row.path == blocked.to_string_lossy() && row.action == "failed");
+                cursor = output.next_cursor;
+                if !output.has_more {
+                    break;
+                }
+            }
+            assert!(
+                !late.exists(),
+                "an unmanaged failure starved managed cleanup"
+            );
+            assert!(retried_failure, "a fresh sweep must retry removal failures");
+            assert!(blocked_file.is_file());
+            assert!(cursor.is_none());
+
+            // Once the simulated failure is gone, that retry can succeed.
             let mut options = bounded_options(true, None);
             options.limit = limit;
             let output = cleanup_runtime_tmp_bounded(options).expect("fresh sweep");

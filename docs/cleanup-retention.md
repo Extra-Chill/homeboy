@@ -293,8 +293,11 @@ Bounded applying passes reclaim expired managed entries and old unmanaged
 entries before measuring failed-run evidence for byte retention. They do not
 measure protected trees; dry runs still report sizes. A pass can stop inside a
 large tree and resume it on the next pass. It leaves the owner record until
-last and rechecks protections before resuming. The daemon retries promptly only
-if the pass unlinked entries and more work remains.
+last and rechecks protections before resuming. Removal errors are reported and
+retried on the next full sweep, so one blocked entry cannot stall other work.
+The daemon retries promptly only if the pass unlinked entries and more work
+remains. Automatic retention reports reclaimed bytes, not totals for retained
+or reclaimable runtime-temp trees; use a dry run for planned sizes.
 
 The invocation runtime root also holds each invocation's state and artifact
 directories. Teardown removes them. If the process was killed first, the

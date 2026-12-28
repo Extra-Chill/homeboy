@@ -1662,7 +1662,6 @@ fn cleanup_runtime_tmp_root(
                 .as_deref()
                 .is_some_and(|after| !order(name, after).is_gt())
         });
-        let mut checkpoint_blocked = false;
         let mut reached_end = true;
         for (name, path) in &lists[index][start..] {
             if sweep.output.remaining_limit(options.limit) == 0
@@ -1677,15 +1676,7 @@ fn cleanup_runtime_tmp_root(
                 break;
             }
             match sweep.visit(index, name, path, lane)? {
-                Visit::Advance if !checkpoint_blocked => lane.after = Some(name.clone()),
-                Visit::Advance => {}
-                Visit::Retry => {
-                    checkpoint_blocked = true;
-                    if index == FAILED_RUNS {
-                        reached_end = false;
-                        break;
-                    }
-                }
+                Visit::Advance => lane.after = Some(name.clone()),
                 Visit::Pause => {
                     reached_end = false;
                     break;
@@ -1693,7 +1684,7 @@ fn cleanup_runtime_tmp_root(
             }
         }
         quick_exhausted &= reached_end;
-        lane.done = reached_end && !checkpoint_blocked;
+        lane.done = reached_end;
     }
     cursor.unmanaged_first = !cursor.unmanaged_first;
     output.has_more = cursor.lanes.iter().any(|lane| !lane.done);
@@ -1754,7 +1745,6 @@ fn managed_order(left: &str, right: &str) -> std::cmp::Ordering {
 
 enum Visit {
     Advance,
-    Retry,
     Pause,
 }
 
@@ -1950,7 +1940,7 @@ impl RuntimeSweep<'_> {
                 row.action = "skip".into();
                 row.reason = "runtime tmp path changed after inspection".into();
                 self.output.skipped_count += 1;
-                return Ok(Visit::Retry);
+                return Ok(Visit::Advance);
             }
             #[cfg(unix)]
             let cache_lease = owner
@@ -2018,7 +2008,7 @@ impl RuntimeSweep<'_> {
         row.reason = protection.clone();
         row.protection_reason = Some(protection);
         self.output.skipped_count += 1;
-        Visit::Retry
+        Visit::Advance
     }
 }
 
