@@ -4,6 +4,13 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.574.2] - 2026-12-28
+
+### Fixed
+- report the runner's own reason when preflight stops an upgrade
+- update the source checkout before recording its revision
+- skip daemon startup when a managed peer serves the store
+
 ## [0.574.1] - 2026-12-28
 
 ### Fixed
