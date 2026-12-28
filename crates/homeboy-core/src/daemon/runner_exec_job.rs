@@ -14,6 +14,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
@@ -215,9 +216,17 @@ fn read_redaction_digests(dir: &Path) -> Option<Vec<SecretDigest>> {
     serde_json::from_value(record["secrets"].clone()).ok()
 }
 
+/// Secret masking for live events, using the same record as recovered results.
+/// No record means no output can safely be published. Apply the general
+/// redaction policy after masking secrets in the decoded text.
+pub fn output_secret_mask(dir: &Path) -> Option<impl Fn(&str) -> String + use<>> {
+    let secrets = read_redaction_digests(dir)?;
+    let policy = crate::redaction::RedactionPolicy::default();
+    Some(move |text: &str| redact_digests(text, &secrets, policy.replacement()))
+}
+
 /// Replace every span of `text` whose SHA-256 matches a recorded secret,
-/// longest secret first. Bounded by the output capture limit and only run on
-/// the recovery path.
+/// longest secret first.
 fn redact_digests(text: &str, digests: &[SecretDigest], replacement: &str) -> String {
     if digests.is_empty() {
         return text.to_string();
@@ -320,7 +329,20 @@ fn supervise_adopted(
     // must never grant custody of another job's processes).
     let cgroup = crate::job_cgroup::JobCgroup::for_job(&job_id.to_string())
         .ok()
-        .flatten();
+        .flatten()
+        .map(Arc::new);
+    let elapsed = store.get(job_id).ok().and_then(|job| job.started_at_ms);
+    let elapsed = Duration::from_millis(elapsed.map_or(0, |start| {
+        crate::api_jobs::timestamp_ms().saturating_sub(start)
+    }));
+    let progress_job = job.clone();
+    let mut output = super::runner_exec_driver::active_driver().follow_adopted_output(
+        custody.dir(),
+        pid,
+        elapsed,
+        cgroup.clone(),
+        Arc::new(move |data| progress_job.progress(data).map(|_| ())),
+    );
     let root_state = || process_identity_state_with_start_identity(pid, None, Some(&identity));
     loop {
         match root_state() {
@@ -337,7 +359,13 @@ fn supervise_adopted(
                 }
                 return;
             }
-            _ => std::thread::sleep(SUPERVISE_POLL),
+            ProcessIdentityState::Live => {
+                if let Some(poll) = &mut output {
+                    poll(false);
+                }
+                std::thread::sleep(SUPERVISE_POLL);
+            }
+            ProcessIdentityState::Unverifiable => std::thread::sleep(SUPERVISE_POLL),
         }
     }
     if let Some(cgroup) = &cgroup {
@@ -350,6 +378,9 @@ fn supervise_adopted(
                 let _ = writeln!(stderr, "\n{message}");
             }
         }
+    }
+    if let Some(poll) = &mut output {
+        poll(true);
     }
     // Without a job cgroup there is no safe post-exit PID/PGID custody:
     // the identifier may already belong to unrelated work.

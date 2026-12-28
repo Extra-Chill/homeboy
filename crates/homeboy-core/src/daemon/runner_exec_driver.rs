@@ -16,7 +16,9 @@
 //! reached when a runner job was actually dispatched.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -203,6 +205,9 @@ impl From<crate::engine::command::ExecutionIdentity> for RunnerChildIdentity {
 /// identity as captured by its execution owner at spawn.
 pub type ExecChildStarted = Arc<dyn Fn(RunnerChildIdentity) -> Result<()> + Send + Sync + 'static>;
 
+/// Poll a job's existing output under custody. Pass `true` for the final drain.
+pub type ExecOutputPoll = Box<dyn FnMut(bool) + Send>;
+
 /// The runner process prepare+execute contract the daemon depends on.
 pub trait RunnerExecDriver: Send + Sync {
     /// Prepare a runner process plan from the exec request.
@@ -220,6 +225,19 @@ pub trait RunnerExecDriver: Send + Sync {
         Err(Error::internal_unexpected(
             "runner exec driver does not support staged direct execution",
         ))
+    }
+
+    /// Follow output for a child already re-adopted by the daemon. This hook
+    /// observes only: the daemon still owns supervision and terminalization.
+    fn follow_adopted_output(
+        &self,
+        _dir: &Path,
+        _pid: u32,
+        _elapsed: Duration,
+        _job_cgroup: Option<Arc<crate::job_cgroup::JobCgroup>>,
+        _progress_sink: ExecProgressSink,
+    ) -> Option<ExecOutputPoll> {
+        None
     }
 
     /// Execute a prepared runner child, driving it with the daemon's
@@ -270,7 +288,7 @@ homeboy_engine_primitives::provider_registry_arc! {
     register: pub fn register_runner_exec_driver,
     /// Resolve the active driver, cloning the `Arc` so the registry lock is not
     /// held while a (potentially long-running) child process executes.
-    active: fn active_driver,
+    active: pub(super) fn active_driver,
 }
 
 /// Prepare a runner process via the registered driver (or the no-op driver).
