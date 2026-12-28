@@ -18,7 +18,7 @@ pub struct ProcessRow {
     pub cpu_time: Option<u64>,
 }
 
-/// One wide observation, shared by diagnostics and lifecycle callers. Environment
+/// One wide observation for callers that need command or resource details. Environment
 /// is requested only by containment cleanup; it can contain sensitive values.
 pub fn snapshot(include_environment: bool) -> io::Result<Vec<ProcessRow>> {
     let mut command = Command::new("ps");
@@ -266,33 +266,91 @@ mod tests {
     }
 }
 
+/// A narrow process table read for supervision: no argument or resource scan.
 #[cfg(target_os = "macos")]
-fn enrich_native_identity(row: &mut ProcessRow) {
-    unsafe {
-        let mut bsd: libc::proc_bsdinfo = std::mem::zeroed();
-        let size = std::mem::size_of_val(&bsd) as i32;
-        if libc::proc_pidinfo(
-            row.pid as i32,
+pub(crate) fn macos_identity_snapshot() -> io::Result<Vec<ProcessRow>> {
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    if count <= 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Leave room for processes born between sizing and filling the list.
+    let mut pids = vec![0i32; count as usize + 128];
+    loop {
+        let read = unsafe {
+            libc::proc_listallpids(
+                pids.as_mut_ptr().cast(),
+                std::mem::size_of_val(pids.as_slice()) as i32,
+            )
+        };
+        if read <= 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if (read as usize) < pids.len() {
+            pids.truncate(read as usize);
+            break;
+        }
+        pids.resize(pids.len() * 2, 0);
+    }
+    Ok(pids
+        .into_iter()
+        .filter(|&pid| pid > 0)
+        .filter_map(|pid| {
+            let bsd = macos_bsd_info(pid)?;
+            let started_at = (bsd.pbi_start_tvsec, bsd.pbi_start_tvusec);
+            (started_at != (0, 0)).then(|| ProcessRow {
+                pid: pid as u32,
+                parent_pid: bsd.pbi_ppid,
+                started_at,
+                cpu_time: macos_cpu_time(pid),
+                ..ProcessRow::default()
+            })
+        })
+        .collect())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_process_is_running(pid: u32) -> bool {
+    // A zombie can be returned as SZOMB or be absent from the BSD info lookup.
+    macos_bsd_info(pid as libc::pid_t).is_some_and(|info| info.pbi_status != libc::SZOMB)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_bsd_info(pid: libc::pid_t) -> Option<libc::proc_bsdinfo> {
+    let mut bsd: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&bsd) as i32;
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid,
             libc::PROC_PIDTBSDINFO,
             0,
             (&mut bsd as *mut libc::proc_bsdinfo).cast(),
             size,
-        ) != size
-        {
-            // A process may exit (or be inaccessible) during enumeration.
-            return;
-        }
-        let mut task: libc::proc_taskinfo = std::mem::zeroed();
-        let size = std::mem::size_of_val(&task) as i32;
-        let cpu_time = (libc::proc_pidinfo(
-            row.pid as i32,
+        )
+    };
+    (read == size).then_some(bsd)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_cpu_time(pid: libc::pid_t) -> Option<u64> {
+    let mut task: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&task) as i32;
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid,
             libc::PROC_PIDTASKINFO,
             0,
             (&mut task as *mut libc::proc_taskinfo).cast(),
             size,
-        ) == size)
-            .then(|| task.pti_total_user.saturating_add(task.pti_total_system));
+        )
+    };
+    (read == size).then(|| task.pti_total_user.saturating_add(task.pti_total_system))
+}
+
+#[cfg(target_os = "macos")]
+fn enrich_native_identity(row: &mut ProcessRow) {
+    let pid = row.pid as libc::pid_t;
+    if let Some(bsd) = macos_bsd_info(pid) {
         row.started_at = (bsd.pbi_start_tvsec, bsd.pbi_start_tvusec);
-        row.cpu_time = cpu_time;
+        row.cpu_time = macos_cpu_time(pid);
     }
 }
