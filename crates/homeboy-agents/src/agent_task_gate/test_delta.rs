@@ -49,9 +49,11 @@ impl fmt::Display for TestRunRefusal {
 impl TestRunRefusal {
     pub(crate) fn shows_broken_base(self, failures: &TestFailures) -> bool {
         match self {
-            Self::DidNotFinish | Self::GateSetupFailed | Self::DidNotExecute => false,
-            // Empty filters retain their existing admission status.
-            Self::NoTestsMatched | Self::SuiteSetupFailed => true,
+            Self::DidNotFinish
+            | Self::GateSetupFailed
+            | Self::DidNotExecute
+            | Self::NoTestsMatched => false,
+            Self::SuiteSetupFailed => true,
             _ => failures.failed > 0 || !failures.ids.is_empty() || failures.suite_setup_failed,
         }
     }
@@ -270,6 +272,11 @@ pub(crate) struct TestFailures {
 }
 
 impl TestFailures {
+    /// Only a measured empty selection has neither passes nor failure identities.
+    pub(crate) fn no_tests_matched(&self) -> bool {
+        self.passed == 0 && self.ids.is_empty()
+    }
+
     fn selected_any(&self) -> bool {
         self.passed + self.failed + self.ignored > 0 || !self.ids.is_empty()
     }
@@ -279,6 +286,8 @@ impl TestFailures {
 pub struct CookTestDelta {
     pub base_sha: String,
     pub runner_exit_code: i32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub base_no_tests_matched: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pre_existing: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -293,9 +302,34 @@ pub(crate) fn compare(
     cancelled: impl Fn() -> bool,
 ) -> homeboy_core::Result<AgentTaskGateReport> {
     let run = || super::execution::without_failure_rerun(&run);
+    let base_no_tests_matched = base.no_tests_matched();
+    let new_delta = |runner_exit_code| CookTestDelta {
+        base_sha: base_sha.to_owned(),
+        runner_exit_code,
+        base_no_tests_matched,
+        pre_existing: Vec::new(),
+        flaky: Vec::new(),
+    };
+    let finish_refusal = |mut report: AgentTaskGateReport, refusal| {
+        if base_no_tests_matched {
+            let runner_exit_code = report
+                .test_result
+                .as_ref()
+                .map_or(report.exit_code, |result| result.runner_exit_code);
+            report.cook_test_delta = Some(new_delta(runner_exit_code));
+            if refusal == TestRunRefusal::NoTestsMatched {
+                reject_unproven_new_tests(&mut report, "The test command matched no tests on the base or the candidate; the change must add them.");
+            } else if report.status == AgentTaskGateStatus::Succeeded {
+                reject_unproven_new_tests(&mut report, "The base matched no tests and the candidate did not establish that the required tests ran and passed.");
+            }
+            super::placement::rebuild_terminal_step(&mut report);
+        }
+        report
+    };
     let mut report = run()?;
-    let Ok(first) = runner.failures(&report) else {
-        return Ok(report);
+    let first = match runner.failures(&report) {
+        Ok(first) => first,
+        Err(refusal) => return Ok(finish_refusal(report, refusal)),
     };
     let new = first
         .ids
@@ -318,7 +352,10 @@ pub(crate) fn compare(
                 final_failures = confirmed;
                 report = rerun;
             }
-            Err(_) if rerun.status != AgentTaskGateStatus::Succeeded => return Ok(rerun),
+            Err(TestRunRefusal::NoTestsMatched) if base_no_tests_matched => {}
+            Err(refusal) if rerun.status != AgentTaskGateStatus::Succeeded => {
+                return Ok(finish_refusal(rerun, refusal));
+            }
             // A retry that reported no comparable tests cannot clear a failure.
             _ => {}
         }
@@ -328,12 +365,15 @@ pub(crate) fn compare(
         .intersection(&base.ids)
         .map(|id| homeboy_core::redaction::redact_string(id))
         .collect::<Vec<_>>();
-    if !pre_existing.is_empty() || !flaky.is_empty() || !regressions.is_empty() {
+    if base_no_tests_matched
+        || !pre_existing.is_empty()
+        || !flaky.is_empty()
+        || !regressions.is_empty()
+    {
         report.cook_test_delta = Some(CookTestDelta {
-            base_sha: base_sha.to_owned(),
-            runner_exit_code: report.exit_code,
             pre_existing,
             flaky,
+            ..new_delta(report.exit_code)
         });
     }
     if regressions.is_empty() {
@@ -374,6 +414,24 @@ pub(crate) fn compare(
     }
     super::placement::rebuild_terminal_step(&mut report);
     Ok(report)
+}
+
+fn reject_unproven_new_tests(report: &mut AgentTaskGateReport, message: &str) {
+    report.status = AgentTaskGateStatus::Failed;
+    if report.exit_code == 0 {
+        report.exit_code = 1;
+    }
+    report.failing_statement = None;
+    let mut evidence = super::failure_evidence::gate_failure_evidence(
+        &report.command.join(" "),
+        report.exit_code,
+        "",
+        "",
+        None,
+    );
+    evidence.summary = message.to_owned();
+    evidence.agent_feedback = message.to_owned();
+    report.failure_evidence = Some(evidence);
 }
 
 #[cfg(test)]

@@ -225,9 +225,13 @@ fn project_gate(index: usize, gate: &Value, cancellation: Option<&Value>) -> Val
             if let Some(summary) = &mutation {
                 Some(summary.clone())
             } else {
-                text("/failure_evidence/summary")
-                    .filter(|summary| !summary.trim().is_empty())
-                    .map(homeboy_core::redaction::redact_string)
+                (revealed
+                    || gate.pointer("/cook_test_delta/base_no_tests_matched")
+                        != Some(&Value::Bool(true)))
+                .then(|| text("/failure_evidence/summary"))
+                .flatten()
+                .filter(|summary| !summary.trim().is_empty())
+                .map(homeboy_core::redaction::redact_string)
             }
         }
     };

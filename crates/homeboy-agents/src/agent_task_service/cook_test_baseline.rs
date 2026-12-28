@@ -104,7 +104,6 @@ fn refusal_evidence(
 fn checked_failures(
     index: usize,
     base: &str,
-    command: &str,
     runner: TestRunner,
     report: &AgentTaskGateReport,
 ) -> Result<TestFailures> {
@@ -121,23 +120,14 @@ fn checked_failures(
             (true, "whole test suite is red".to_owned(), failures)
         }
         Ok(failures) => return Ok(failures),
+        Err(TestRunRefusal::NoTestsMatched) => return Ok(TestFailures::default()),
         Err(refusal) => {
             let failures = runner.parse(report);
             let red = refusal.shows_broken_base(&failures);
-            let reason = match refusal {
-                TestRunRefusal::NoTestsMatched
-                    if report.visibility == AgentTaskGateVisibility::Visible =>
-                {
-                    format!(
-                        "{refusal}: `{}`",
-                        homeboy_core::redaction::redact_string(command)
-                    )
-                }
-                TestRunRefusal::NoTestsMatched => refusal.to_string(),
-                _ if !revealed => {
-                    "the private test gate did not establish a comparable result".to_owned()
-                }
-                _ => refusal.to_string(),
+            let reason = if revealed {
+                refusal.to_string()
+            } else {
+                "the private test gate did not establish a comparable result".to_owned()
             };
             (red, reason, failures)
         }
@@ -261,7 +251,7 @@ pub(crate) fn measure(
                 &environment,
                 &gates.gate_package_artifacts,
             )?;
-            checked_failures(index, base, command, runner, &report)
+            checked_failures(index, base, runner, &report)
         })();
         run_dir.finish(observed.is_ok());
         observed
@@ -319,14 +309,27 @@ pub(super) fn admit(store: &ObservationStore, options: &super::cook::CookRequest
             let Some(runner) = runner(gates, command) else {
                 continue;
             };
-            measure(
+            let index = i + offset + 1;
+            let measurement = measure(
                 store,
                 repo,
                 &base,
                 gates,
-                (i + offset + 1, command, runner),
+                (index, command, runner),
                 (visibility, reveal),
             )?;
+            if measurement.no_tests_matched() {
+                let name = if visibility == AgentTaskGateVisibility::Visible {
+                    crate::agent_task_gate::gate_label(command, &gates.input_sources).map(|label| {
+                        let label = homeboy_core::redaction::redact_string(&label);
+                        format!("gate-{index} ({})", label.replace(['\r', '\n'], " "))
+                    })
+                } else {
+                    None
+                }
+                .unwrap_or_else(|| format!("gate-{index}"));
+                eprintln!("Cook gate admission: {name} matched no tests on the base; the candidate must add and pass them.");
+            }
         }
         Ok(())
     })
@@ -358,7 +361,7 @@ mod tests {
                 "job_id": "private_job",
                 "diagnostic": {"message": "private_diagnostic"}
             }));
-            let error = checked_failures(1, "base", "private_command", TestRunner::Cargo, &report)
+            let error = checked_failures(1, "base", TestRunner::Cargo, &report)
                 .unwrap_err();
             assert_eq!(stop_status(&error.details), Some(CookStatus::BaselineRed));
             let serialized = format!("{} {}", error.message, error.details);

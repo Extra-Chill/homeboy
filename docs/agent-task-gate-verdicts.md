@@ -8,8 +8,11 @@ It reuses measurements for the same repository, commit, command, and gate
 environment. A partially failing base is comparable only when the report
 names all its failures. A refused run is `baseline_red` when a completed run
 names or counts failing tests, or the test runner reports that the suite could
-not build or load. An all-red suite still stops admission. An empty filter
-keeps its `baseline_red` status and names the command for a visible gate.
+not build or load. An all-red suite still stops admission. If no tests match
+on the base, Cook caches an empty measurement and names the gate at admission.
+The candidate must add matching tests and pass them; a zero-test run fails even
+if the runner exits successfully. Gate evidence records `base_no_tests_matched`,
+and the PR verification text notes it for visible gates.
 Without evidence that the base is broken, a refused check is unmeasured:
 Cook stops as `blocked_environment` with a retryable `environment`
 classification. This includes gates that never ran or finished, dependency
