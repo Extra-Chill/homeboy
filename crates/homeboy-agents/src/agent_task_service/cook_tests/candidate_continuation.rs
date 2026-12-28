@@ -255,6 +255,16 @@ fn publication_failure_recover_publishes_same_candidate_without_provider_executi
         test_publish_with_review_inputs(run, &Default::default(), false, &mut failed)
             .expect_err("injected publication failure");
         assert!(!failed.created);
+        // Model a retained amendment written before publication normalized it.
+        let recipes = CookRecipeStore::from_current_data_root().unwrap();
+        let mut recipe = recipes.load_recipe(&options.identity.cook_id).unwrap();
+        recipe.gate_policy["amendments"] = serde_json::json!([{
+            "recorded_at": "2026-12-21T00:00:00Z",
+            "reason": "Replace the check.\n\n- Keep `<!-- marker -->` intact.",
+            "old_commands": [INVALID_GATE],
+            "new_commands": ["test \"$(cat tracked.txt)\" = promoted"],
+        }]);
+        recipes.persist_recipe(&recipe).unwrap();
         let performer = PublishCandidate(std::sync::Mutex::new(CaptureBackend {
             hydrate_run_id: Some(run.clone()),
             committed_sha: Some(sha.clone()),
@@ -267,7 +277,15 @@ fn publication_failure_recover_publishes_same_candidate_without_provider_executi
             report.step,
             crate::agent_task_service::CookRecoveryStep::Publish
         );
-        assert!(performer.0.lock().unwrap().created);
+        let backend = performer.0.lock().unwrap();
+        assert!(backend.created);
+        assert!(
+            backend
+                .body
+                .contains("Replace the check. - Keep `&lt;!-- marker -->` intact."),
+            "{}",
+            backend.body
+        );
         assert_eq!(
             homeboy_test_support::git::output(&target, &["rev-parse", "HEAD"]),
             before_head

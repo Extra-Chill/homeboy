@@ -2051,8 +2051,9 @@ candidate, and the ledger keeps the finding and who resolved it.
 
 Use `cook-feedback <cook-id> --verify '<command>'` or `--verify-file <path>`
 to replace the public gates, with or without a finding. Homeboy validates the
-replacement before queuing it and records the old and new commands and the
-amendment time in review evidence. With no finding, the feedback worker
+replacement before queuing it. Review evidence shows the old and new commands,
+the amendment time, and a redacted one-line reason of at most 240 characters.
+The full finding stays in the feedback ledger. With no finding, the feedback worker
 re-gates a retained candidate blocked by its gates without starting a new
 provider attempt. With a finding, the rework uses the amended gates.
 

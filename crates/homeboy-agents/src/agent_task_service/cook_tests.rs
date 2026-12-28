@@ -7400,15 +7400,12 @@ fn retryable_pre_provider_cook(cook_id: &str, max_attempts: u32) -> CookRequest 
     options
 }
 
-#[test]
-fn cook_feedback_and_pre_execution_failure_recovery_queue_a_retry() {
-    use homeboy_control_plane_contract::*;
+fn run_feedback_recovery_fixture_child(test_name: &str) -> bool {
     use std::time::{Duration, Instant};
 
     const CHILD: &str = "HOMEBOY_TEST_RECOVER_RETRY_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        // A deadlocked action cannot be joined in-process. Bound the test in
-        // a child so a regression cannot hold up the rest of the suite.
+        // Bound the child so a deadlock cannot hold up other tests.
         let bin = tempfile::tempdir().unwrap();
         homeboy_test_support::write_executable(
             &bin.path().join("gh"),
@@ -7426,6 +7423,11 @@ case "$1 $2" in
   'pr list') echo '[{"number":1,"title":"Existing PR","state":"OPEN","url":"https://github.com/example/fixture/pull/1","baseRefName":"main","headRefName":"candidate"}]' ;;
   'api -X')
     [ "$3 $4" = 'PATCH repos/example/fixture/pulls/1' ] || exit 1
+    if [ -n "$HOMEBOY_FEEDBACK_TEST_BODY" ]; then
+      for arg in "$@"; do
+        case "$arg" in body=@*) cp "${arg#body=@}" "$HOMEBOY_FEEDBACK_TEST_BODY" ;; esac
+      done
+    fi
     echo '{"html_url":"https://github.com/example/fixture/pull/1"}' ;;
   *) printf 'unexpected gh call: %s\n' "$*" >&2; exit 1 ;;
 esac
@@ -7439,11 +7441,9 @@ esac
         .unwrap();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .env("PATH", paths)
-            .args([
-                "--exact",
-                "agent_task_service::cook::tests::cook_feedback_and_pre_execution_failure_recovery_queue_a_retry",
-                "--nocapture",
-            ])
+            .arg("--exact")
+            .arg(format!("agent_task_service::cook::tests::{test_name}"))
+            .arg("--nocapture")
             .env(CHILD, "1")
             // The recover action runs on the CLI's production 32 MiB stack.
             .env("RUST_MIN_STACK", (32 * 1024 * 1024).to_string())
@@ -7453,7 +7453,7 @@ esac
         while Instant::now() < deadline {
             if let Some(status) = child.try_wait().expect("poll recovery test child") {
                 assert!(status.success(), "recovery test child failed: {status}");
-                return;
+                return true;
             }
             std::thread::sleep(Duration::from_millis(25));
         }
@@ -7461,7 +7461,17 @@ esac
         child.wait().expect("reap recovery test child");
         panic!("Cook recovery fixture did not finish within 90 seconds");
     }
+    false
+}
 
+#[test]
+fn cook_feedback_and_pre_execution_failure_recovery_queue_a_retry() {
+    if run_feedback_recovery_fixture_child(
+        "cook_feedback_and_pre_execution_failure_recovery_queue_a_retry",
+    ) {
+        return;
+    }
+    use homeboy_control_plane_contract::*;
     homeboy_core::test_support::with_isolated_home(|_| {
         let cook_id = "cook-18809";
         let options = retryable_pre_provider_cook(cook_id, 2);
@@ -7495,10 +7505,22 @@ esac
         let record = test_lifecycle_store().read_record(successor).unwrap();
         assert_eq!(record.retry_of(), Some(source.as_str()));
     });
-    recover_published_cook_from_feedback(false);
+    recover_published_cook_from_feedback(false, None);
     // #20663: ship feedback must dispatch from the PR head after reaping.
-    recover_published_cook_from_feedback(true);
+    recover_published_cook_from_feedback(true, None);
     recover_failed_published_feedback_successor();
+}
+
+#[test]
+fn multi_line_feedback_with_new_gates_still_publishes() {
+    if run_feedback_recovery_fixture_child("multi_line_feedback_with_new_gates_still_publishes") {
+        return;
+    }
+    let feedback = format!(
+        "Address findings.\n\n1. Keep the original work.\n2. Update `<!-- marker -->`.\n\nAuthorization: Bearer fixture-secret-123\n\n{}\n\nUnpublished tail.",
+        "é".repeat(240),
+    );
+    recover_published_cook_from_feedback(false, Some(&feedback));
 }
 
 fn recover_failed_published_feedback_successor() {
@@ -7611,7 +7633,7 @@ fn recover_failed_published_feedback_successor() {
     });
 }
 
-fn recover_published_cook_from_feedback(reaped: bool) {
+fn recover_published_cook_from_feedback(reaped: bool, amended_feedback: Option<&str>) {
     homeboy_core::test_support::with_isolated_home(|_| {
         let cook_id = "cook-published-recover";
         let pr = "https://github.com/example/fixture/pull/1";
@@ -7708,14 +7730,34 @@ fn recover_published_cook_from_feedback(reaped: bool) {
             );
             assert!(!destination.exists());
         }
-        let receipt = super::super::submit_cook_feedback(super::super::CookFeedbackSubmission {
+        let body = root.path().join("published-review.md");
+        let _capture_body = amended_feedback.map(|_| {
+            homeboy_core::test_support::EnvVarGuard::set(
+                "HOMEBOY_FEEDBACK_TEST_BODY",
+                body.to_str().unwrap(),
+            )
+        });
+        let submission = super::super::CookFeedbackSubmission {
             cook_id: cook_id.into(),
             candidate: Some(head.clone()),
             author: "reviewer".into(),
             source: if reaped { "ship" } else { "ci" }.into(),
-            text: "Address findings".into(),
+            text: amended_feedback.unwrap_or("Address findings").into(),
             idempotency_key: None,
-        })
+        };
+        let replacement = "set -eu\ntest -s addressed";
+        let receipt = if amended_feedback.is_some() {
+            super::super::submit_cook_gate_feedback(
+                cook_id,
+                Some(submission.clone()),
+                VerifyGateOptions {
+                    verify: vec![replacement.into()],
+                    ..Default::default()
+                },
+            )
+        } else {
+            super::super::submit_cook_feedback(submission.clone())
+        }
         .unwrap();
         assert_eq!(receipt["state"], "queued");
         if reaped {
@@ -7743,7 +7785,15 @@ fn recover_published_cook_from_feedback(reaped: bool) {
         assert_eq!(recipe.attempts[1].run_id, successor);
         assert_eq!(recipe.source_refs, [issue]);
         assert_eq!(recipe.finalization, original.finalization);
-        assert_eq!(recipe.gate_policy, original.gate_policy);
+        if let Some(feedback) = amended_feedback {
+            assert_eq!(
+                recipe.gate_policy["verify"],
+                serde_json::json!([replacement])
+            );
+            assert_eq!(recipe.gate_policy["amendments"][0]["reason"], feedback);
+        } else {
+            assert_eq!(recipe.gate_policy, original.gate_policy);
+        }
         assert_eq!(
             recipe.attempts[0].plan.tasks[0]
                 .workspace
@@ -7767,7 +7817,10 @@ fn recover_published_cook_from_feedback(reaped: bool) {
         let intent = current_intent(&test_lifecycle_store(), successor);
         let (_, code) = crate::agent_task_service::execute_execution_step_reported(
             &intent.intent_id,
-            Arc::new(PublishedFeedbackExecutor(head.clone())),
+            Arc::new(PublishedFeedbackExecutor {
+                head: head.clone(),
+                feedback: submission.text.clone(),
+            }),
             |_| Ok(None),
             &QueuedRunTransport,
         )
@@ -7803,16 +7856,42 @@ fn recover_published_cook_from_feedback(reaped: bool) {
         );
         let feedback =
             crate::agent_task_feedback::CookFeedbackStore::from_current_data_root().unwrap();
+        let findings = feedback.list(cook_id).unwrap();
         assert_eq!(
-            feedback.list(cook_id).unwrap()[0]
-                .consumed_by_attempt_id
-                .as_deref(),
+            findings[0].consumed_by_attempt_id.as_deref(),
             Some(successor)
         );
+        assert_eq!(findings[0].text, submission.text);
+        if amended_feedback.is_some() {
+            let body = std::fs::read_to_string(body).expect("published PR body");
+            let amendment = body
+                .lines()
+                .find(|line| line.starts_with("- Gate-policy amendment ("))
+                .unwrap_or_else(|| panic!("missing amendment in published body:\n{body}"));
+            let (_, reason) = amendment.split_once("; ").unwrap();
+            let (reason, commands) = reason.split_once("): ").unwrap();
+            assert!(
+                reason.starts_with(
+                    "Address findings. 1. Keep the original work. 2. Update `&lt;!-- marker -->`."
+                ),
+                "{reason}"
+            );
+            assert_eq!(reason.chars().count(), 240);
+            assert!(reason.ends_with('…'), "{reason}");
+            assert_eq!(
+                commands,
+                r#"["test -f addressed"] → ["set -eu\ntest -s addressed"]"#
+            );
+            assert!(!body.contains("Unpublished tail."));
+            assert!(!body.contains("fixture-secret-123"));
+        }
     });
 }
 
-struct PublishedFeedbackExecutor(String);
+struct PublishedFeedbackExecutor {
+    head: String,
+    feedback: String,
+}
 
 impl AgentTaskExecutorAdapter for PublishedFeedbackExecutor {
     fn execute(
@@ -7822,16 +7901,16 @@ impl AgentTaskExecutorAdapter for PublishedFeedbackExecutor {
     ) -> crate::agent_task::AgentTaskOutcome {
         assert_eq!(
             request.inputs["homeboy"]["cook_feedback"][0]["text"],
-            "Address findings"
+            self.feedback
         );
         assert_eq!(
             request.inputs["homeboy"]["cook_feedback"][0]["candidate_sha"],
-            self.0
+            self.head
         );
         let root = Path::new(request.workspace.root.as_deref().unwrap());
         assert_eq!(
             homeboy_test_support::git::output(root, &["rev-parse", "HEAD"]),
-            self.0
+            self.head
         );
         std::fs::write(root.join("addressed"), "feedback addressed\n").unwrap();
         homeboy_test_support::git::output(root, &["add", "addressed"]);
@@ -16435,7 +16514,6 @@ fn operator_verified_incomplete_cook_publishes_complete() {
         let publish = |preflight, backend: &mut CaptureBackend| {
             test_publish_with_review_inputs(run_id, &request, preflight, backend)
         };
-        // Unrenderable evidence is refused before the immutable receipt is written.
         // Even valid operator evidence must not reserve the route if the
         // finalization engine refuses the durable candidate.
         let mut mismatched = promotion.clone();
@@ -16450,11 +16528,15 @@ fn operator_verified_incomplete_cook_publishes_complete() {
             .operator_acceptance
             .is_none());
         backend.synthetic_gate_proof = Some(promotion);
+        // Preflight accepts operator markup without recording acceptance or opening a PR.
         let markup = crate::agent_task_service::CookPublishRequest {
             evidence: Some("passed </details>".into()),
             ..Default::default()
         };
-        assert!(test_publish_with_review_inputs(run_id, &markup, false, &mut backend).is_err());
+        let preflight =
+            test_publish_with_review_inputs(run_id, &markup, true, &mut backend).unwrap();
+        assert_eq!(preflight["status"], "validated");
+        assert_eq!(backend.create_count, 0);
         assert!(test_lifecycle_store()
             .read_record(run_id)
             .unwrap()
@@ -16503,6 +16585,18 @@ fn operator_verified_incomplete_cook_publishes_complete() {
         );
         publish(false, &mut backend).unwrap();
         assert_eq!(backend.create_count, 1, "replay must not create another PR");
+
+        // Operator preflight echoes raw evidence, not a dossier. Render it using
+        // the same evidence builder as publication and the published dossier.
+        let mut dossier: crate::agent_task_review_dossier::AgentTaskReviewDossier =
+            serde_json::from_value(result["review_dossier"].clone()).unwrap();
+        dossier.evidence = super::super::cook_promotion::operator_acceptance_evidence(
+            preflight["evidence"].as_str().unwrap(),
+        );
+        let body =
+            crate::agent_task_review_dossier::render_review_dossier(&dossier, &Default::default());
+        assert!(body.contains("passed &lt;/details>"), "{body}");
+        assert!(!body.contains("passed </details>"), "{body}");
     });
 }
 
@@ -18835,6 +18929,11 @@ fn finalization_options_for_task(
     if let Some(origin) = origin {
         homeboy_test_support::git::output(target.path(), &["init", "-q"]);
         homeboy_test_support::git::output(target.path(), &["remote", "add", "origin", origin]);
+        std::fs::write(
+            target.path().join("homeboy.json"),
+            serde_json::json!({"id": "homeboy", "remote_url": origin}).to_string(),
+        )
+        .unwrap();
     }
     recipe_store
         .persist_initial_recipe(&options)

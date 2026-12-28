@@ -38,8 +38,9 @@ use crate::agent_task_promotion::{
     AgentTaskPromotionReport, AgentTaskPromotionRequest, AgentTaskPromotionStatus,
 };
 use crate::agent_task_review_dossier::{
-    resolve_review_profile, AgentTaskReviewAiAssistance, AgentTaskReviewCookRun,
-    AgentTaskReviewDossier, AgentTaskReviewEvidence, AgentTaskReviewOverride,
+    gate_evidence_excerpt, resolve_review_profile, AgentTaskReviewAiAssistance,
+    AgentTaskReviewCookRun, AgentTaskReviewDossier, AgentTaskReviewEvidence,
+    AgentTaskReviewOverride,
 };
 use crate::agent_task_scheduler::AgentTaskAggregate;
 use homeboy_core::{Error, Result};
@@ -4120,32 +4121,41 @@ fn cook_review_dossier_with_stores_and_review_form(
         .as_ref()
         .filter(|candidate| candidate.excluded_dependency_paths > 0)
     {
-        evidence.push(AgentTaskReviewEvidence {
-            summary: format!(
+        evidence.push(AgentTaskReviewEvidence::new(
+            format!(
                 "Candidate capture excluded {} unchanged dependency setup paths.",
                 candidate.excluded_dependency_paths
             ),
-            url: None,
-        });
+            None,
+        ));
     }
     if let Ok(recipe) = store.load_recipe(&options.identity.cook_id) {
         if let Some(amendments) = recipe.gate_policy["amendments"].as_array() {
-            evidence.extend(amendments.iter().map(|amendment| AgentTaskReviewEvidence {
-                summary: homeboy_core::redaction::redact_string(&format!(
-                    "Gate-policy amendment ({}; {}): {} → {}",
-                    amendment["recorded_at"].as_str().unwrap_or_default(),
+            evidence.extend(amendments.iter().map(|amendment| {
+                use homeboy_core::redaction::redact_string;
+
+                // Redact before taking the excerpt so it cannot expose part of a secret.
+                let reason = gate_evidence_excerpt(&redact_string(
                     amendment["reason"].as_str().unwrap_or_default(),
-                    amendment["old_commands"],
-                    amendment["new_commands"],
-                )),
-                url: None,
+                ));
+                let commands = redact_string(&format!(
+                    "{} → {}",
+                    amendment["old_commands"], amendment["new_commands"],
+                ));
+                AgentTaskReviewEvidence::new(
+                    format!(
+                        "Gate-policy amendment ({}; {reason}): {commands}",
+                        amendment["recorded_at"].as_str().unwrap_or_default(),
+                    ),
+                    None,
+                )
             }));
         }
     }
     for steer in super::cook_steers(lifecycle_store, &options.identity.cook_id) {
         let field = |key: &str| steer[key].as_str().unwrap_or_default();
-        evidence.push(AgentTaskReviewEvidence {
-            summary: format!(
+        evidence.push(AgentTaskReviewEvidence::new(
+            format!(
                 "Cook steer on {} at {} by {} ({}; {}; SHA-256 `{}`).",
                 field("run_id"),
                 field("timestamp"),
@@ -4154,27 +4164,27 @@ fn cook_review_dossier_with_stores_and_review_form(
                 field("delivery_mode"),
                 field("content_sha256")
             ),
-            url: None,
-        });
+            None,
+        ));
     }
     if let Some(form) = review_form {
-        evidence.push(AgentTaskReviewEvidence {
-            summary: format!(
+        evidence.push(AgentTaskReviewEvidence::new(
+            format!(
                 "Review form provenance: supplied by {} using {} ({}) rather than a recorded provider outcome.",
                 form.operator, form.tool, form.model
             ),
-            url: None,
-        });
+            None,
+        ));
     }
     let partial = RecoveryPublicationReceipt::partial(receipt, Some(&record));
     if let Some(partial) = partial {
-        evidence.push(AgentTaskReviewEvidence {
-            summary: format!(
+        evidence.push(AgentTaskReviewEvidence::new(
+            format!(
                 "Partial delivery. Remaining scope: {}",
                 terminal_form.incomplete_reason
             ),
-            url: Some(partial.source.clone()),
-        });
+            Some(partial.source.clone()),
+        ));
     }
     // Form-only continuations may substitute the implementation promotion for
     // candidate metadata; the persisted terminal record remains recovery proof.
@@ -4201,22 +4211,22 @@ fn cook_review_dossier_with_stores_and_review_form(
                 .as_u64()
                 .unwrap_or_default();
             evidence.extend([
-                AgentTaskReviewEvidence {
-                    summary: format!(
+                // The durable record is operator-only. Keep this reviewer-facing
+                // provenance as text so `enrich_dossier` does not remove it.
+                AgentTaskReviewEvidence::new(
+                    format!(
                         "Recovery retained {original_gates} infrastructure-invalid gate record(s)."
                     ),
-                    // The durable record is operator-only. Keep this reviewer-facing
-                    // provenance as text so `enrich_dossier` does not remove it.
-                    url: None,
-                },
-                AgentTaskReviewEvidence {
-                    summary: format!("Replacement proof covers {gate_count} gate(s)."),
-                    url: None,
-                },
-                AgentTaskReviewEvidence {
-                    summary: "Replacement verification authorized by operator.".to_string(),
-                    url: None,
-                },
+                    None,
+                ),
+                AgentTaskReviewEvidence::new(
+                    format!("Replacement proof covers {gate_count} gate(s)."),
+                    None,
+                ),
+                AgentTaskReviewEvidence::new(
+                    "Replacement verification authorized by operator.",
+                    None,
+                ),
             ]);
         }
     }
@@ -7412,15 +7422,15 @@ fn gate_override_evidence(receipt: &Value, label: &str) -> AgentTaskReviewEviden
         .as_str()
         .map(|digest| format!("; report SHA-256: {digest}"))
         .unwrap_or_default();
-    AgentTaskReviewEvidence {
-        summary: format!(
+    AgentTaskReviewEvidence::new(
+        format!(
             "{label}: gate(s) {gates} overridden by {}. Reason: {}. Candidate: {}{digest}.",
             field("operator"),
             field("reason"),
             field("candidate_sha")
         ),
-        url: None,
-    }
+        None,
+    )
 }
 
 /// Each non-empty line of operator evidence becomes a reviewer evidence entry.
@@ -7428,9 +7438,8 @@ pub(crate) fn operator_acceptance_evidence(text: &str) -> Vec<AgentTaskReviewEvi
     text.lines()
         .map(|line| line.trim().trim_start_matches(['-', '*']).trim())
         .filter(|line| !line.is_empty())
-        .map(|line| AgentTaskReviewEvidence {
-            summary: format!("Operator-verified acceptance: {line}"),
-            url: None,
+        .map(|line| {
+            AgentTaskReviewEvidence::new(format!("Operator-verified acceptance: {line}"), None)
         })
         .collect()
 }
