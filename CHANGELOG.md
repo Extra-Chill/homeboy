@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.574.10] - 2026-12-28
+
+### Fixed
+- remove child folders after the last record is released
+- reclaim recovered attempts after their source checkout is gone
+
 ## [0.574.9] - 2026-12-28
 
 ### Fixed
