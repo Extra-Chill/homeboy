@@ -533,9 +533,10 @@ pub(crate) fn execute_runner_process_until_cancelled_with_progress(
     require_child_identity_acknowledgement: bool,
     child_started: Option<homeboy_core::daemon::runner_exec_driver::ExecChildStarted>,
     #[cfg(unix)] verified_cwd_fd: Option<std::os::fd::RawFd>,
-    output_dir: Option<&Path>,
+    durable_output: Option<(&Path, u64)>,
     job_cgroup: Option<Arc<homeboy_core::job_cgroup::JobCgroup>>,
 ) -> Result<ProcessOutput> {
+    let output_dir = durable_output.map(|(dir, _)| dir);
     let temp_owner = runner_temp_owner(&plan.env, output_dir)?;
     let mut command = match output_dir {
         Some(dir) => runner_exec_job::command(dir, &plan.command)?,
@@ -569,7 +570,7 @@ pub(crate) fn execute_runner_process_until_cancelled_with_progress(
         &plan.env,
         &plan.secret_env_names,
         plan.runner.settings.concurrency_limit,
-        (output_dir, job_cgroup),
+        (durable_output, job_cgroup),
     )
 }
 
@@ -2012,7 +2013,7 @@ pub(super) fn command_output_until_cancelled_with_progress(
     secret_env_names: &[String],
     concurrency_limit: Option<usize>,
     containment: (
-        Option<&Path>,
+        Option<(&Path, u64)>,
         Option<Arc<homeboy_core::job_cgroup::JobCgroup>>,
     ),
 ) -> Result<ProcessOutput> {

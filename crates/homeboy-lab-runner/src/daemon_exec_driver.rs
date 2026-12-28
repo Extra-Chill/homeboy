@@ -12,13 +12,14 @@ use std::time::Duration;
 use serde_json::Value;
 
 use homeboy_core::daemon::runner_exec_driver::{
-    DaemonExecOutput, ExecCancellationProbe, ExecChildStarted, ExecOutputPoll, ExecProgressSink,
-    PreparedDaemonExec, PreparedDaemonExecRequest, RunnerExecDriver, RunnerExecPrepareRequest,
+    AdoptedResourceGuard, DaemonExecOutput, ExecCancellationProbe, ExecChildStarted,
+    ExecOutputPoll, ExecProgressSink, PreparedDaemonExec, PreparedDaemonExecRequest,
+    RunnerExecDriver, RunnerExecPrepareRequest,
 };
 use homeboy_core::error::Result;
 use homeboy_core::runner_job_execution_context::RunnerJobExecutionContext;
 use homeboy_core::secret_env_plan::SecretEnvPlan;
-use homeboy_runner_contract::RunnerExecutionEnvelope;
+use homeboy_runner_contract::{RunnerExecutionEnvelope, RunnerResourceGuardLimits};
 use uuid::Uuid;
 
 use super::execution::{
@@ -94,6 +95,17 @@ impl RunnerExecDriver for RunnerDaemonExecDriver {
     ) -> Option<ExecOutputPoll> {
         Some(super::resource_metrics::follow_adopted_output(
             dir, pid, elapsed, cgroup, sink,
+        ))
+    }
+
+    fn resume_resource_guard(
+        &self,
+        pid: u32,
+        cgroup: Option<Arc<homeboy_core::job_cgroup::JobCgroup>>,
+        limits: RunnerResourceGuardLimits,
+    ) -> Option<Box<dyn AdoptedResourceGuard>> {
+        Some(super::resource_metrics::resume_resource_guard(
+            pid, cgroup, limits,
         ))
     }
 
@@ -326,7 +338,10 @@ fn execute_daemon_exec(
             .as_ref()
             .and_then(|staged| staged.workspace.as_ref())
             .map(super::staged_workspace::StagedWorkspaceDirectory::fd),
-        prepared.output_dir.as_deref(),
+        prepared
+            .output_dir
+            .as_deref()
+            .map(|dir| (dir, prepared.heartbeat_only_stall.timeout_seconds)),
         prepared.job_cgroup.clone(),
     )?;
     let (stdout, stderr) = super::execution::redaction::redact_runner_exec_streams(

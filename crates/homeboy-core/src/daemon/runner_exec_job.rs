@@ -14,14 +14,16 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use serde_json::json;
+use homeboy_runner_contract::{RunnerResourceGuardLimits, RunnerResourceMetrics};
+use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::api_jobs::{JobStore, RunnerJobLiveOutput};
-use crate::daemon::runner_exec_driver::RunnerChildIdentity;
+use super::runner_exec_driver::{AdoptedResourceGuard, RunnerChildIdentity};
+use super::runner_exec_liveness::{self, ExecLiveness};
+use crate::api_jobs::{JobHandle, JobStore, LocalChildStartDiscriminator, RunnerJobLiveOutput};
 use crate::engine::command::{
     capture_file_tail, CommandCaptureMetadata, DEFAULT_CAPTURE_LIMIT_BYTES,
 };
@@ -38,6 +40,7 @@ const STDERR_FILE: &str = "stderr.log";
 const EXIT_FILE: &str = "exit.json";
 const REDACTION_FILE: &str = "redaction.json";
 const REDACTION_SCHEMA: &str = "homeboy/runner-exec-redaction/v1";
+const SUPERVISION_FILE: &str = "supervision.json";
 const CUSTODY_FILE: &str = "custody.lock";
 const SCRATCH_FILE: &str = "scratch-path";
 pub const SCRATCH_PURPOSE: &str = "runner exec";
@@ -199,6 +202,41 @@ pub fn write_redaction_values(dir: &Path, values: &[String]) -> Result<()> {
     fs::write(&path, bytes).map_err(|error| io_error(error, &path))
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedSupervision {
+    stall_timeout_seconds: u64,
+    resource_guard: SavedResourceGuard,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SavedResourceGuard {
+    Disabled,
+    Limits(RunnerResourceGuardLimits),
+}
+
+/// Save the effective policy before spawn. Zero explicitly disables the stall timeout.
+pub fn write_supervision_policy(
+    dir: &Path,
+    stall_timeout_seconds: u64,
+    limits: Option<&RunnerResourceGuardLimits>,
+) -> Result<()> {
+    let path = dir.join(SUPERVISION_FILE);
+    let record = SavedSupervision {
+        stall_timeout_seconds,
+        resource_guard: limits
+            .cloned()
+            .map_or(SavedResourceGuard::Disabled, SavedResourceGuard::Limits),
+    };
+    let bytes = serde_json::to_vec(&record)
+        .map_err(|error| Error::internal_json(error.to_string(), None))?;
+    fs::write(&path, bytes).map_err(|error| io_error(error, &path))
+}
+
+fn read_supervision_policy(dir: &Path) -> Option<SavedSupervision> {
+    serde_json::from_slice(&fs::read(dir.join(SUPERVISION_FILE)).ok()?).ok()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct SecretDigest {
     len: usize,
@@ -324,7 +362,27 @@ fn supervise_adopted(
     identity: ProcessStartIdentity,
     custody: RunnerExecCustody,
 ) {
+    let adopted_at = Instant::now();
     let job = store.handle(job_id);
+    let policy = read_supervision_policy(custody.dir());
+    if policy.is_none() {
+        let _ = job.progress(json!({
+            "phase": "runner_exec_supervision_policy_unavailable",
+            "message": "Saved stall timeout and resource limits are missing or unreadable; neither protection resumed. Existing kernel cgroup limits still apply, if present.",
+        }));
+    }
+    let stall_timeout = policy.as_ref().and_then(|policy| {
+        crate::server::HeartbeatOnlyStallPolicy {
+            timeout_seconds: policy.stall_timeout_seconds,
+        }
+        .timeout()
+    });
+    let liveness = stall_timeout.map(|_| {
+        let mut liveness = ExecLiveness::new(adopted_at);
+        let discriminator = LocalChildStartDiscriminator::from(identity.clone());
+        liveness.record_child(pid, Some(pid), format!("{discriminator:?}"));
+        Arc::new(Mutex::new(liveness))
+    });
     // Recover by job identity, not by the PID's current cgroup (PID reuse
     // must never grant custody of another job's processes).
     let cgroup = crate::job_cgroup::JobCgroup::for_job(&job_id.to_string())
@@ -336,17 +394,32 @@ fn supervise_adopted(
         crate::api_jobs::timestamp_ms().saturating_sub(start)
     }));
     let progress_job = job.clone();
-    let mut output = super::runner_exec_driver::active_driver().follow_adopted_output(
+    let progress_liveness = liveness.clone();
+    let driver = super::runner_exec_driver::active_driver();
+    let mut output = driver.follow_adopted_output(
         custody.dir(),
         pid,
         elapsed,
         cgroup.clone(),
-        Arc::new(move |data| progress_job.progress(data).map(|_| ())),
+        Arc::new(move |data| {
+            if let Some(liveness) = &progress_liveness {
+                liveness
+                    .lock()
+                    .expect("runner exec liveness lock")
+                    .observe(&data, Instant::now());
+            }
+            progress_job.progress(data).map(|_| ())
+        }),
     );
     let root_state = || process_identity_state_with_start_identity(pid, None, Some(&identity));
-    loop {
+    let mut limits = policy.and_then(|policy| match policy.resource_guard {
+        SavedResourceGuard::Disabled => None,
+        SavedResourceGuard::Limits(limits) => Some(limits),
+    });
+    let mut guard: Option<Box<dyn AdoptedResourceGuard>> = None;
+    let stop = loop {
         match root_state() {
-            ProcessIdentityState::Dead | ProcessIdentityState::IdentityMismatch => break,
+            ProcessIdentityState::Dead | ProcessIdentityState::IdentityMismatch => break None,
             ProcessIdentityState::Live
                 if super::replacement_stop::cancellation_actionable(&job) =>
             {
@@ -363,32 +436,110 @@ fn supervise_adopted(
                 if let Some(poll) = &mut output {
                     poll(false);
                 }
+                if let Some(limits) = limits.take() {
+                    guard = driver.resume_resource_guard(pid, cgroup.clone(), limits);
+                }
+                if guard.as_ref().is_some_and(|guard| guard.violated()) {
+                    break Some(AdoptedStop::Guard);
+                }
+                if let Some((timeout, evidence)) =
+                    stall_timeout
+                        .zip(liveness.as_ref())
+                        .and_then(|(timeout, liveness)| {
+                            liveness
+                                .lock()
+                                .expect("runner exec liveness lock")
+                                .stall_evidence(timeout)
+                                .map(|evidence| (timeout, evidence))
+                        })
+                {
+                    runner_exec_liveness::cancellation_requested(&job, &evidence);
+                    break Some(AdoptedStop::Stall { timeout, evidence });
+                }
                 std::thread::sleep(SUPERVISE_POLL);
             }
             ProcessIdentityState::Unverifiable => std::thread::sleep(SUPERVISE_POLL),
         }
-    }
-    if let Some(cgroup) = &cgroup {
-        if let Ok(Some(message)) = cgroup.stop_with_evidence() {
-            use std::io::Write;
-            if let Ok(mut stderr) = fs::OpenOptions::new()
-                .append(true)
-                .open(custody.dir().join(STDERR_FILE))
-            {
-                let _ = writeln!(stderr, "\n{message}");
-            }
+    };
+    // A just-exited wrapper's PID/PGID may already belong to unrelated work.
+    // The cgroup below is keyed by job ID and does not depend on the PID.
+    let stopped = stop.as_ref().map(|_| match root_state() {
+        ProcessIdentityState::Live => {
+            crate::process::terminate_isolated_process_group(pid, CANCEL_GRACE).map(|_| ())
         }
-    }
+        ProcessIdentityState::Dead | ProcessIdentityState::IdentityMismatch => Ok(()),
+        ProcessIdentityState::Unverifiable => Err(Error::internal_unexpected(
+            "cannot verify runner child identity before stopping it",
+        )),
+    });
+    let metrics = guard.map(|guard| guard.finish(elapsed.saturating_add(adopted_at.elapsed())));
+    let cgroup_stop = cgroup
+        .as_deref()
+        .map_or(Ok(()), |cgroup| stop_adopted_cgroup(cgroup, custody.dir()));
     if let Some(poll) = &mut output {
         poll(true);
     }
-    // Without a job cgroup there is no safe post-exit PID/PGID custody:
-    // the identifier may already belong to unrelated work.
-    let _ = terminalize(store, job_id, custody.dir());
+    if let Some(stopped) = stopped {
+        let confirmed = stopped.and(cgroup_stop).and_then(|()| match root_state() {
+            ProcessIdentityState::Dead | ProcessIdentityState::IdentityMismatch => Ok(()),
+            _ => Err(Error::internal_unexpected(
+                "runner child exit could not be confirmed",
+            )),
+        });
+        if let Err(error) = confirmed {
+            if let Some(AdoptedStop::Stall { evidence, .. }) = &stop {
+                runner_exec_liveness::reap_unconfirmed(&job, evidence, error);
+            }
+            custody.abandon();
+            return;
+        }
+    }
+    if let Some(AdoptedStop::Stall { timeout, evidence }) = stop {
+        if runner_exec_liveness::reap_confirmed(
+            &job,
+            &evidence,
+            recorded_exit_code(custody.dir()).unwrap_or(1),
+        )
+        .is_ok()
+        {
+            let _ = store.cancel(
+                job_id,
+                runner_exec_liveness::heartbeat_only_stall_reason(timeout),
+            );
+        }
+        return;
+    }
+    let _ = terminalize(store, &job, custody.dir(), metrics);
 }
 
-fn terminalize(store: &JobStore, job_id: Uuid, dir: &Path) -> Result<()> {
-    let job = store.handle(job_id);
+fn stop_adopted_cgroup(cgroup: &crate::job_cgroup::JobCgroup, dir: &Path) -> Result<()> {
+    let evidence = cgroup.stop_with_evidence().map_err(|error| {
+        Error::internal_io(
+            error.to_string(),
+            Some("stop runner job cgroup".to_string()),
+        )
+    })?;
+    if let Some(message) = evidence {
+        use std::io::Write;
+        if let Ok(mut stderr) = OpenOptions::new().append(true).open(stderr_path(dir)) {
+            let _ = writeln!(stderr, "\n{message}");
+        }
+    }
+    Ok(())
+}
+
+enum AdoptedStop {
+    Stall { timeout: Duration, evidence: Value },
+    Guard,
+}
+
+fn terminalize(
+    store: &JobStore,
+    job: &JobHandle,
+    dir: &Path,
+    metrics: Option<RunnerResourceMetrics>,
+) -> Result<()> {
+    let job_id = job.job_id();
     if job.is_terminal() {
         return Ok(());
     }
@@ -397,37 +548,54 @@ fn terminalize(store: &JobStore, job_id: Uuid, dir: &Path) -> Result<()> {
             .fail_with_data(job_id, message, Some(json!({ "reason": reason })))
             .map(|_| ())
     };
-    let Some(exit_code) = recorded_exit_code(dir) else {
+    let guard_violation = metrics
+        .as_ref()
+        .and_then(|metrics| metrics.guard_violation.as_ref());
+    // A guard stop can kill the wrapper before it writes an exit record.
+    let Some(exit_code) = recorded_exit_code(dir).or_else(|| guard_violation.map(|_| 1)) else {
         return fail(
             "runner exec child exited while no daemon supervised it and left no exit record",
             "runner_exec_exit_unrecorded",
         );
     };
-    let Some(secrets) = read_redaction_digests(dir) else {
-        return fail(
-            "runner exec output cannot be redacted: its redaction record is missing",
-            "runner_exec_redaction_unrecorded",
-        );
+    let output = read_redaction_digests(dir).map(|secrets| {
+        let (stdout, stderr, capture) = read_output(dir)?;
+        Ok((
+            redact_output(&stdout, &secrets),
+            redact_output(&stderr, &secrets),
+            capture,
+        ))
+    });
+    let (stdout, stderr, capture) = match output {
+        Some(Ok((stdout, stderr, capture))) => (stdout, stderr, Some(capture)),
+        // Keep the violation even when output cannot safely be published.
+        _ if guard_violation.is_some() => (String::new(), String::new(), None),
+        Some(Err(error)) => return Err(error),
+        None => {
+            return fail(
+                "runner exec output cannot be redacted: its redaction record is missing",
+                "runner_exec_redaction_unrecorded",
+            );
+        }
     };
-    let (stdout, stderr, capture) = read_output(dir)?;
-    let (stdout, stderr) = (
-        redact_output(&stdout, &secrets),
-        redact_output(&stderr, &secrets),
-    );
     if !stdout.is_empty() {
         job.stdout(stdout.clone())?;
     }
     if !stderr.is_empty() {
         job.stderr(stderr.clone())?;
     }
-    let result = json!({
+    let mut result = json!({
         "exit_code": exit_code,
         "stdout": stdout,
         "stderr": stderr,
         "capture": capture,
         "recovery": "runner_exec_child_readopted",
     });
-    if exit_code == 0 {
+    if let Some(violation) = guard_violation {
+        result["metrics"] = json!(metrics);
+        job.result(result)?;
+        store.fail(job_id, violation.operator_message())?;
+    } else if exit_code == 0 {
         store.complete(job_id, Some(result))?;
     } else {
         job.result(result)?;
@@ -550,13 +718,14 @@ mod tests {
     /// A child spawned the way the daemon spawns it, by a daemon that then
     /// died: its custody is released and its store handle is gone.
     fn spawn_then_lose_daemon(path: &Path, script: &str) -> (Uuid, Child) {
-        spawn_then_lose_scoped_daemon(path, script, Some(scope("own")))
+        spawn_then_lose_scoped_daemon(path, script, Some(scope("own")), None)
     }
 
     fn spawn_then_lose_scoped_daemon(
         path: &Path,
         script: &str,
         daemon_scope: Option<DaemonScope>,
+        stall_timeout_seconds: Option<u64>,
     ) -> (Uuid, Child) {
         let store = JobStore::open_without_reconciliation(path)
             .unwrap()
@@ -575,6 +744,9 @@ mod tests {
             .unwrap();
         let custody = RunnerExecCustody::acquire(job.id).unwrap();
         write_redaction_values(custody.dir(), &["s3cret".to_string()]).unwrap();
+        if let Some(timeout) = stall_timeout_seconds {
+            write_supervision_policy(custody.dir(), timeout, None).unwrap();
+        }
         let argv = ["/bin/sh", "-c", script].map(String::from);
         let (child, identity) = spawn(&mut command(custody.dir(), &argv).unwrap()).unwrap();
         store
@@ -618,6 +790,86 @@ mod tests {
             .find(|event| event.kind == JobEventKind::Result)
             .and_then(|event| event.data)
             .expect("result event")
+    }
+
+    #[test]
+    fn a_re_adopted_child_that_stalls_is_cancelled_with_the_same_evidence() {
+        with_isolated_home(|home| {
+            let path = home.path().join("jobs.sqlite");
+            let (job_id, child) =
+                spawn_then_lose_scoped_daemon(&path, "exec sleep 60", Some(scope("own")), Some(1));
+            let mut child = crate::child_reaper::ReapingChild::from(child);
+            let store = restarted_daemon(&path);
+            recover_runner_exec_jobs(&store).unwrap();
+            assert_eq!(wait_terminal(&store, job_id).status, JobStatus::Cancelled);
+            assert!(!child.wait().unwrap().success());
+            let events = store.events(job_id).unwrap();
+            let stall = |phase: &str| {
+                events
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, event)| {
+                        let data = event.data.as_ref()?;
+                        (data["phase"] == phase).then_some((i, data))
+                    })
+                    .expect("stall event")
+            };
+            let (selected, request) = stall("heartbeat_only_stall_cancellation_requested");
+            let (confirmed, reap) = stall("heartbeat_only_stall_reap_confirmed");
+            assert!(selected < confirmed);
+            assert_eq!(request["evidence"], reap["evidence"]);
+            assert_eq!(
+                request["evidence"]["classification"],
+                "heartbeat_only_stall"
+            );
+            assert_eq!(request["evidence"]["timeout_ms"], 1000);
+            assert_eq!(request["evidence"]["child"]["pid"], child.id());
+            assert_eq!(reap["reap"]["confirmed"], true);
+            let reason = runner_exec_liveness::heartbeat_only_stall_reason(Duration::from_secs(1));
+            assert!(events
+                .iter()
+                .any(|event| event.message.as_deref() == Some(&reason)));
+        });
+    }
+
+    #[test]
+    fn a_re_adopted_child_without_saved_limits_says_so_and_keeps_running() {
+        with_isolated_home(|home| {
+            let path = home.path().join("jobs.sqlite");
+            let release = home.path().join("release");
+            let script = format!(
+                "while [ -d '{}' ] && [ ! -f '{}' ]; do sleep 0.05; done",
+                home.path().display(),
+                release.display()
+            );
+            let (job_id, child) = spawn_then_lose_daemon(&path, &script);
+            let mut child = crate::child_reaper::ReapingChild::from(child);
+            let store = restarted_daemon(&path);
+            recover_runner_exec_jobs(&store).unwrap();
+            let notices = || {
+                store
+                    .events(job_id)
+                    .unwrap()
+                    .iter()
+                    .filter(|event| {
+                        event.data.as_ref().is_some_and(|data| {
+                            data["phase"] == "runner_exec_supervision_policy_unavailable"
+                        })
+                    })
+                    .count()
+            };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while notices() == 0 {
+                assert!(Instant::now() < deadline, "missing supervision notice");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(store.get(job_id).unwrap().status, JobStatus::Running);
+            assert!(child.try_wait().unwrap().is_none());
+            fs::write(release, "").unwrap();
+            assert!(child.wait().unwrap().success());
+            assert_eq!(wait_terminal(&store, job_id).status, JobStatus::Succeeded);
+            assert_eq!(notices(), 1);
+        });
     }
 
     #[test]
@@ -810,7 +1062,7 @@ mod tests {
             let script = format!("echo spawn >> {}; sleep 1; exit 0", counter.display());
             let (job_id, mut child) = spawn_then_lose_daemon(&path, &script);
             let (legacy_id, mut legacy_child) =
-                spawn_then_lose_scoped_daemon(&path, "sleep 1; exit 0", None);
+                spawn_then_lose_scoped_daemon(&path, "sleep 1; exit 0", None, None);
             let reaper = std::thread::spawn(move || child.wait());
             let legacy_reaper = std::thread::spawn(move || legacy_child.wait());
 
