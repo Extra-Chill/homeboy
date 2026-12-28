@@ -2,6 +2,11 @@
 
 All notable changes to Homeboy Action will be documented in this file.
 
+## [2.32.2] - 2026-12-28
+
+### Fixed
+- report leftover processes as containment failures
+
 ## [2.32.1] - 2026-12-28
 
 ### Fixed
