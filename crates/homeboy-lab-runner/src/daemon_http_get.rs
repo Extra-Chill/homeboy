@@ -61,12 +61,12 @@ pub(crate) fn classify_reqwest_error(err: &reqwest::Error) -> DaemonHttpErrorKin
     }
 }
 
-/// Minimal CLI-style success envelope read by the runner daemon HTTP GET
-/// helper that `connection.rs` and `execution.rs` share (#5362).
+/// The runner daemon's HTTP GET envelope. Callers that check the HTTP
+/// status themselves can read the payload without using the shared transport.
 #[derive(Debug, Clone, Deserialize)]
-struct DaemonGetEnvelope {
+pub struct DaemonGetEnvelope {
     success: bool,
-    data: Option<Value>,
+    pub data: Option<Value>,
     error: Option<Value>,
 }
 
