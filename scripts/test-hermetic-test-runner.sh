@@ -66,6 +66,22 @@ XDG_CONFIG_HOME=/operator/xdg run_bounded sh -c '
     [ -n "$CARGO_HOME" ] && [ -n "$RUSTUP_HOME" ]
 ' || { echo "runner inherited operator state" >&2; exit 1; }
 
+# A normal run must not fork the shell helpers it used to need for setup.
+mkdir "$scratch/bin"
+: > "$scratch/helper-calls"
+for helper in dirname id mktemp env cut grep mkdir chmod; do
+    real=$(command -v "$helper")
+    printf '#!%s\necho %s >> "%s"\nexec "%s" "$@"\n' \
+        "$(command -v sh)" "$helper" "$scratch/helper-calls" "$real" > "$scratch/bin/$helper"
+done
+chmod +x "$scratch/bin/"*
+PATH="$scratch/bin:$PATH" run_bounded /bin/true
+if [ -s "$scratch/helper-calls" ]; then
+    echo "runner started setup helpers:" >&2
+    cat "$scratch/helper-calls" >&2
+    exit 1
+fi
+
 started="$(date +%s)"
 run_bounded sh -c 'printf "%s" "$TMPDIR" > "$1"; exit 0' sh "$scratch/clean-tmp"
 elapsed=$(( $(date +%s) - started ))

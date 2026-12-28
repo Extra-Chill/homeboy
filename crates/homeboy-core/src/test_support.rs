@@ -2394,8 +2394,7 @@ mod tests {
         // sequential spawns is not a regression.
         for run in 0..4 {
             let started = Instant::now();
-            let status = Command::new("sh")
-                .arg(&runner)
+            let status = Command::new(&runner)
                 .arg("true")
                 .status()
                 .expect("run hermetic test runner");
@@ -2438,8 +2437,7 @@ mod tests {
             .expect("workspace root");
         let runner = workspace.join("scripts/nextest-hermetic-test-environment.sh");
 
-        let output = Command::new("sh")
-            .arg(&runner)
+        let output = Command::new(&runner)
             .args([
                 "sh",
                 "-c",
@@ -2519,8 +2517,7 @@ mod tests {
             .parent()
             .and_then(Path::parent)
             .expect("workspace root");
-        let output = Command::new("sh")
-            .arg(workspace.join("scripts/nextest-hermetic-test-environment.sh"))
+        let output = Command::new(workspace.join("scripts/nextest-hermetic-test-environment.sh"))
             .args([
                 "sh",
                 "-c",
@@ -2545,8 +2542,8 @@ mod tests {
             .parent()
             .and_then(Path::parent)
             .expect("workspace root");
-        let mut child = Command::new("sh")
-            .arg(workspace.join("scripts/nextest-hermetic-test-environment.sh"))
+        let runner = workspace.join("scripts/nextest-hermetic-test-environment.sh");
+        let mut child = Command::new(runner)
             .args([
                 "perl",
                 "-e",
@@ -2574,8 +2571,7 @@ mod tests {
             .parent()
             .and_then(Path::parent)
             .expect("workspace root");
-        let output = Command::new("sh")
-            .arg(workspace.join("scripts/nextest-hermetic-test-environment.sh"))
+        let output = Command::new(workspace.join("scripts/nextest-hermetic-test-environment.sh"))
             .args(["sh", "-c", "kill -KILL $$"])
             .output()
             .expect("run hermetic test runner");
@@ -2592,8 +2588,7 @@ mod tests {
             .expect("workspace root");
         let runner = workspace.join("scripts/nextest-hermetic-test-environment.sh");
         let outer = tempfile::tempdir().expect("outer invocation tmpdir");
-        let output = Command::new("sh")
-            .arg(runner)
+        let output = Command::new(runner)
             .args(["sh", "-c", "printf '%s' \"$TMPDIR\""])
             .env("TMPDIR", outer.path())
             .output()
@@ -2624,8 +2619,7 @@ mod tests {
         for exit_code in [0, 101] {
             let temp = tempfile::tempdir().expect("tempdir");
             let descendant = temp.path().join("descendant.pid");
-            let output = Command::new("sh")
-                .arg(&runner)
+            let output = Command::new(&runner)
                 .args([
                     "sh",
                     "-c",

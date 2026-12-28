@@ -1,172 +1,134 @@
-#!/bin/sh
-set -eu
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use Cwd qw(abs_path);
+use Fcntl qw(O_CREAT O_EXCL O_WRONLY);
+use File::Basename qw(dirname);
+use File::Path qw(make_path);
+use File::Temp qw(tempdir);
+use IO::Handle;
+use POSIX qw(setsid WNOHANG EINTR EAGAIN _exit);
+use Time::HiRes qw(time);
 
-# Cargo owns the shared target for compilation. Test binaries must not inherit
-# that production routing because several hermetic fixtures resolve source
-# binaries and paths from their own isolated workspace.
-unset CARGO_TARGET_DIR
-
-# CI itself runs through Homeboy and exports its runtime root. The test harness
-# owns its runtime root, so inheriting the controller's makes fixture state land
-# outside each test's isolated home.
-unset HOMEBOY_RUNTIME_TMPDIR
-
-# The outer runner job owns its snapshot, placement, and caller identity. Each
-# test owns an independent controller/runner fixture; inheriting the outer job
-# makes fixture harvest validate unrelated transport metadata and changes CLI
-# routing before the test can establish its own context.
-unset HOMEBOY_SOURCE_SNAPSHOT_JSON HOMEBOY_LAB_OFFLOAD_JSON
-unset HOMEBOY_RUNNER_HOSTED_EXEC HOMEBOY_RUNNER_PLACEMENT_RESOLVED
-unset HOMEBOY_RUNNER_ID HOMEBOY_LAB_RUNNER_ID HOMEBOY_LAB_EXECUTION_RUNNER_ID
-unset HOMEBOY_RUNNER_JOB_ID HOMEBOY_RUNNER_CHILD_RESERVATION
-unset HOMEBOY_RUNNER_JOB_EXECUTION_CONTEXT_ID
-unset HOMEBOY_CALLER_CONTEXT
-
-# Give the test a PRIVATE temp root rather than unsetting TMPDIR (#12345).
-#
-# Unsetting it did not isolate anything. It handed every test the shared system
-# `/tmp` -- the least isolated directory on the machine -- and silently assumed
-# that directory is executable.
-#
-# On a host that mounts /tmp noexec, a fixture that writes a mock executable
-# into its temp dir cannot run it, and the failure mode is not an error. Bash's
-# PATH search calls access(X_OK); Linux fails that on a noexec mount, so bash
-# SKIPS the mock and invokes the real binary further down PATH. The test does
-# not report a missing mock -- it quietly talks to the real tool and asserts
-# against whatever that returns. `tests/release_asset_completeness_test.rs`
-# failed all 7 of its cases that way, reporting a GitHub release lookup error
-# for a tag that never existed.
-#
-# The root is a system temp directory that is PROVEN executable, chosen by
-# actually running a script from it rather than assuming.
-#
-# It must live outside the repository. `target/` is tempting -- cargo runs test
-# binaries from there, so it is exec-capable by construction -- but a temp
-# workspace nested inside a git checkout is not equivalent to one in /tmp: code
-# that walks up looking for a repository root escapes the temp directory and
-# finds the real one. That regressed
-# `from_spec_dispatch_defaults_replace_stale_cwd_in_snapshot_workspace`, which
-# resolved its isolated workspace to the homeboy checkout itself. `target/` is
-# kept only as a last resort, for a host where no system temp directory can
-# execute anything at all.
-#
-# The probe executable is persistent per user and reused, not rewritten per
-# run: macOS scans every newly written executable on its first exec (~100ms),
-# which every test process would otherwise pay. It is published atomically, so
-# a concurrent run only ever executes a complete probe.
-hermetic_exec_probe() {
-    probe_dir="$1"
-    [ -d "$probe_dir" ] && [ -w "$probe_dir" ] || return 1
-    probe="${probe_dir}/.homeboy-exec-probe-$(id -u)"
-    if [ ! -x "$probe" ]; then
-        staged="${probe}.$$"
-        printf '#!/bin/sh\nexit 0\n' > "$staged" 2>/dev/null &&
-            chmod +x "$staged" 2>/dev/null &&
-            mv -f "$staged" "$probe" 2>/dev/null
-        rm -f "$staged"
-    fi
-    "$probe" 2>/dev/null
+sub exec_quietly {
+    open STDERR, ">", "/dev/null" or _exit(127);
+    exec { $_[0] } @_ or _exit(127);
 }
 
-hermetic_workspace_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-hermetic_tmp_parent=""
-# The outer Homeboy invocation exports its own durable TMPDIR. Nesting test
-# roots there makes short-path aliases resolve to a different physical path and
-# lets invocation cleanup own the parent of live test state. Prefer canonical
-# system roots; retain an unrelated caller TMPDIR as a portable fallback.
-# Prefer disk-backed scratch: /tmp and /dev/shm can be small, shared tmpfs
-# volumes. Build/deploy fixtures exercise real capacity admission and must not
-# compete with the host's RAM-backed scratch for their filesystem reserve.
-for hermetic_candidate in /var/tmp /tmp /dev/shm "${TMPDIR:-}"; do
-    [ -n "$hermetic_candidate" ] || continue
-    if hermetic_exec_probe "$hermetic_candidate"; then
-        hermetic_tmp_parent="$(CDPATH= cd -- "$hermetic_candidate" && pwd -P)"
-        break
-    fi
-done
-hermetic_tmp_source=system
-if [ -z "$hermetic_tmp_parent" ]; then
-    # Nothing on this host can execute from a system temp directory. Fall back
-    # into the tree, which cargo has already proven executable, and accept that
-    # repository-root walks will see the checkout.
-    hermetic_tmp_parent="${hermetic_workspace_root}/target/.test-tmp"
-    hermetic_tmp_source=in_tree
-fi
-# Which root was chosen, so a test can assert the preference held rather than
-# hard-coding a location that is only correct on some hosts.
-HOMEBOY_TEST_TMP_SOURCE="$hermetic_tmp_source"
-export HOMEBOY_TEST_TMP_SOURCE
-hermetic_tmp_parent="${hermetic_tmp_parent}/.homeboy-test-tmp"
-if ! mkdir -p "$hermetic_tmp_parent"; then
-    echo "hermetic test environment: cannot create the temp root at $hermetic_tmp_parent" >&2
-    exit 1
-fi
-TMPDIR="$(mktemp -d "$hermetic_tmp_parent/run.XXXXXX")"
-export TMPDIR
-# All three spellings must name the same root. Code reading TMP or TEMP must not
-# land somewhere else than code reading TMPDIR.
-TMP="$TMPDIR"
-TEMP="$TMPDIR"
-export TMP TEMP
+sub run_quietly {
+    my $pid = fork();
+    return 0 unless defined $pid;
+    exec_quietly(@_) if $pid == 0;
+    my $reaped;
+    do { $reaped = waitpid($pid, 0) } while $reaped == -1 && $! == EINTR;
+    return $reaped == $pid && $? == 0;
+}
 
-# Isolate the entire test binary, including tests which only read defaults and
-# never construct a HomeGuard. Preserve toolchain locations before replacing
-# HOME so fixture commands can still find the installed Rust toolchain.
-CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
-RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
-export CARGO_HOME RUSTUP_HOME
-# Only test-runner controls belong to the outer invocation. Tests may explicitly
-# inject any product context after startup; none comes from the operator job.
-for hermetic_name in $(env | cut -d= -f1 | grep '^HOMEBOY_' || true); do
-    case "$hermetic_name" in
-        HOMEBOY_TEST_*) ;;
-        *) unset "$hermetic_name" ;;
-    esac
-done
-HOME="$TMPDIR/home"
-XDG_CONFIG_HOME="$HOME/.config"
-XDG_DATA_HOME="$HOME/.local/share"
-XDG_CACHE_HOME="$HOME/.cache"
-XDG_STATE_HOME="$HOME/.local/state"
-XDG_RUNTIME_DIR="$HOME/run"
-export HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME XDG_RUNTIME_DIR
-mkdir -p "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR"
-chmod 700 "$HOME" "$XDG_RUNTIME_DIR"
+# Actually execute a script: a writable directory can be on a noexec mount,
+# where fixture PATH searches would silently skip mock tools (#12345).
+# Keep the probe per user so macOS only scans it on first execution, and
+# publish it atomically so concurrent tests only execute a complete script.
+sub hermetic_exec_probe {
+    my ($dir) = @_;
+    return 0 unless -d $dir && -w $dir;
+    my $probe = "$dir/.homeboy-exec-probe-$>";
+    if (!-x $probe) {
+        my $staged = "$probe.$$";
+        if (sysopen(my $file, $staged, O_WRONLY | O_CREAT | O_EXCL)) {
+            my $written = print {$file} "#!/bin/sh\nexit 0\n";
+            if (close($file) && $written && chmod((0777 & ~umask()), $staged)) {
+                rename $staged, $probe;
+            }
+            unlink $staged;
+        }
+    }
+    return run_quietly($probe);
+}
 
-# Git 2.47+ runs auto maintenance detached after fetch, commit and similar
-# commands. That background git escapes the fixture's process group, outlives
-# the fixture, and keeps writing into temp repositories the test is removing.
-# Keep fixture git in the foreground through a system-level config layer that
-# includes the real one. Unlike GIT_CONFIG_* entries, which Homeboy's git
-# transport deliberately replaces for remote commands, this layer reaches every
-# git the test spawns.
-hermetic_git_system_config="$(git var GIT_CONFIG_SYSTEM 2>/dev/null || printf '%s' /etc/gitconfig)"
-GIT_CONFIG_SYSTEM="$TMPDIR/.hermetic-gitconfig"
-printf '[include]\n\tpath = %s\n[maintenance]\n\tautoDetach = false\n[gc]\n\tautoDetach = false\n' \
-    "$hermetic_git_system_config" > "$GIT_CONFIG_SYSTEM"
-export GIT_CONFIG_SYSTEM
-# Runner transport may disable system config. Our private system layer is
-# intentional and must reach fixture git, including transport-replaced envs.
-unset GIT_CONFIG_NOSYSTEM
-unset hermetic_git_system_config
+sub setup_tempdir {
+    # Prefer disk-backed scratch over shared tmpfs, and canonical system roots
+    # over a caller TMPDIR that the outer invocation may own and clean up.
+    my $parent;
+    for my $candidate ("/var/tmp", "/tmp", "/dev/shm", $ENV{TMPDIR} // "") {
+        next unless length($candidate) && hermetic_exec_probe($candidate);
+        $parent = abs_path($candidate) or die "cannot resolve the temp root at $candidate: $!\n";
+        last;
+    }
+    $ENV{HOMEBOY_TEST_TMP_SOURCE} = "system";
+    if (!defined $parent) {
+        # Last resort only: walking up from a temp workspace in target/ can
+        # find the real checkout instead of staying isolated (#12377).
+        my $workspace = abs_path(dirname($0) . "/..")
+            or die "cannot resolve the workspace: $!\n";
+        $parent = "$workspace/target/.test-tmp";
+        $ENV{HOMEBOY_TEST_TMP_SOURCE} = "in_tree";
+    }
+    $parent .= "/.homeboy-test-tmp";
+    make_path($parent);
+    my $tmpdir = tempdir("run.XXXXXX", DIR => $parent);
+    # All three spellings must name the same private root.
+    @ENV{qw(TMPDIR TMP TEMP)} = ($tmpdir) x 3;
+}
 
-# Cargo's runner is the last parent guaranteed to receive cancellation when a
-# test binary is interrupted. A Perl parent uses waitpid(WNOHANG), rather than
-# a shell `wait` held open by inherited descriptors, then reaps the test group.
-# Homeboy test daemons deliberately stay in this group instead of daemonizing.
+sub setup_git_config {
+    # Git 2.47+ can detach maintenance, escaping the test group while it is
+    # still writing into the fixture. A system-level layer keeps it in the
+    # foreground even when Homeboy's transport replaces GIT_CONFIG_* entries.
+    my $system_config = "/etc/gitconfig";
+    my $pid = open my $git, "-|";
+    if (defined $pid) {
+        exec_quietly("git", "var", "GIT_CONFIG_SYSTEM") if $pid == 0;
+        my $config = do { local $/; <$git> } // "";
+        if (close $git) {
+            $config =~ s/\n+\z//;
+            $system_config = $config;
+        }
+    }
+    $ENV{GIT_CONFIG_SYSTEM} = "$ENV{TMPDIR}/.hermetic-gitconfig";
+    open my $layer, ">", $ENV{GIT_CONFIG_SYSTEM} or die "git system config: $!\n";
+    print {$layer} "[include]\n\tpath = $system_config\n[maintenance]\n\tautoDetach = false\n[gc]\n\tautoDetach = false\n";
+    close $layer or die "git system config: $!\n";
+    delete $ENV{GIT_CONFIG_NOSYSTEM};
+}
+
+sub setup_environment {
+    # Cargo owns the shared compilation target, but fixtures resolve paths and
+    # source binaries from their own workspaces.
+    delete $ENV{CARGO_TARGET_DIR};
+    # Test controls carry through; controller routing, runtime roots, caller
+    # identity and all other product context belong to the outer job only.
+    delete @ENV{grep { /^HOMEBOY_/ && !/^HOMEBOY_TEST_/ } keys %ENV};
+    setup_tempdir();
+
+    # Preserve toolchain locations before replacing the operator's home.
+    for my $tool ([CARGO_HOME => ".cargo"], [RUSTUP_HOME => ".rustup"]) {
+        my ($name, $relative) = @$tool;
+        next if length($ENV{$name} // "");
+        $ENV{$name} = ($ENV{HOME} // die "HOME is not set\n") . "/$relative";
+    }
+    my $home = $ENV{HOME} = "$ENV{TMPDIR}/home";
+    my %xdg = (
+        XDG_CONFIG_HOME => "$home/.config",
+        XDG_DATA_HOME => "$home/.local/share",
+        XDG_CACHE_HOME => "$home/.cache",
+        XDG_STATE_HOME => "$home/.local/state",
+        XDG_RUNTIME_DIR => "$home/run",
+    );
+    @ENV{keys %xdg} = values %xdg;
+    make_path(values %xdg);
+    chmod(0700, $home, $xdg{XDG_RUNTIME_DIR}) == 2 or die "private home permissions: $!\n";
+    setup_git_config();
+}
+
+# Cargo's runner is the last parent guaranteed to receive cancellation. Use
+# waitpid(WNOHANG) rather than a shell wait held open by inherited descriptors,
+# then reap the test group. Keep the temp root only when debugging with
+# HOMEBOY_TEST_KEEP_TMPDIR=1.
 #
-# It also owns the temp root above: this script `exec`s into it, so an EXIT trap
-# here would never fire, and an accumulating per-test directory under `target/`
-# would be a disk leak. Set HOMEBOY_TEST_KEEP_TMPDIR=1 to retain it for
-# debugging.
-#
-# Two deadlines bound the binary (#19693). A slow suite on a loaded host is not
-# a hung one, so the tight bound is a stall: no test completed (no libtest
-# result on stdout, in its pretty, quiet or JSON format) for HOMEBOY_TEST_STALL_SECONDS
-# (default 900). HOMEBOY_TEST_TIMEOUT_SECONDS (default 3600) is the generous
-# absolute backstop. HOMEBOY_TEST_ALLOW_UNBOUNDED=1 with
-# HOMEBOY_TEST_TIMEOUT_SECONDS=unbounded disables both.
-exec perl -MPOSIX=setsid,WNOHANG,EINTR,EAGAIN -MTime::HiRes=time -MIO::Handle -e '
+# Two deadlines bound the binary (#19693): a stall with no libtest completion
+# (default 900s) and an absolute backstop (default 3600s). Explicitly allowing
+# unbounded execution disables both.
+sub run_test {
     my $timeout_value = $ENV{HOMEBOY_TEST_TIMEOUT_SECONDS};
     my $unbounded = defined($timeout_value) && $timeout_value eq "unbounded"
         && ($ENV{HOMEBOY_TEST_ALLOW_UNBOUNDED} // "") eq "1";
@@ -198,7 +160,7 @@ exec perl -MPOSIX=setsid,WNOHANG,EINTR,EAGAIN -MTime::HiRes=time -MIO::Handle -e
     $output->blocking(0);
     my $remove_tree = sub {
         my ($tree) = @_;
-        system("sh", "-c", "rm -rf -- \"\$1\" 2>/dev/null", "sh", $tree);
+        run_quietly("rm", "-rf", "--", $tree);
         return unless -e $tree;
         # Fixtures seal some directories read-only, and rm cannot empty those.
         system("find", $tree, "-type", "d", "!", "-perm", "-u+rwx", "-exec", "chmod", "u+rwx", "{}", ";");
@@ -411,4 +373,10 @@ exec perl -MPOSIX=setsid,WNOHANG,EINTR,EAGAIN -MTime::HiRes=time -MIO::Handle -e
         exit(128 + $signal);
     }
     exit($exit >> 8);
-' -- "$@"
+}
+
+eval { setup_environment(); 1 } or do {
+    print STDERR "hermetic test environment: $@";
+    exit 1;
+};
+run_test();
