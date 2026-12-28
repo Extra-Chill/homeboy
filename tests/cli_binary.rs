@@ -69,7 +69,7 @@ mod runs_hotspots;
 #[path = "cli_binary/runs_list_cook.rs"]
 mod runs_list_cook;
 #[cfg(unix)]
-#[path = "cli_binary/submitted_cook.rs"]
+#[path = "support/submitted_cook.rs"]
 mod submitted_cook;
 #[path = "cli_binary/unknown_command.rs"]
 mod unknown_command;

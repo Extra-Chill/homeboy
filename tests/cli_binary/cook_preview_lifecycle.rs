@@ -363,7 +363,7 @@ fn cook_explicit_base_must_exist_on_origin() {
     );
     let _submitted = super::submitted_cook::SubmittedCook {
         cook_id: run_id,
-        repo: &repo,
+        scope: ("--repo", &repo),
         command: || fixture_command(home.path(), &repo, &path),
     };
     let submit = cook("trunk", &[]);
@@ -437,7 +437,7 @@ fn cook_validates_before_recording_and_returns_before_admission() {
 
     let _submitted = super::submitted_cook::SubmittedCook {
         cook_id: "queued-cook",
-        repo: &repo,
+        scope: ("--repo", &repo),
         command,
     };
     let accepted = submit("queued-cook", "true", &[]);
