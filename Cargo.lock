@@ -718,7 +718,7 @@ dependencies = [
 
 [[package]]
 name = "homeboy"
-version = "0.574.8"
+version = "0.574.9"
 dependencies = [
  "base64",
  "chrono",
@@ -1038,7 +1038,9 @@ version = "0.1.0"
 dependencies = [
  "homeboy-error",
  "homeboy-product-identity",
+ "proc-macro2",
  "shellexpand",
+ "syn",
 ]
 
 [[package]]
