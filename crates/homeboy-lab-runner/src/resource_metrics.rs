@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use homeboy_core::daemon::runner_exec_driver::AdoptedResourceGuard;
 use homeboy_core::daemon::runner_exec_job;
 use homeboy_core::engine::command::{
     supports_process_tree_isolation, terminate_process_tree_and_reap,
@@ -190,7 +191,7 @@ pub(crate) fn measured_command_output_until_cancelled_with_progress(
     stdout_line_observer: Option<StdoutLineObserver>,
     child_started: Option<homeboy_core::daemon::runner_exec_driver::ExecChildStarted>,
     concurrency_limit: Option<usize>,
-    containment: (Option<&Path>, Option<Arc<JobCgroup>>),
+    containment: (Option<(&Path, u64)>, Option<Arc<JobCgroup>>),
 ) -> Result<MeasuredOutput> {
     let (output_dir, admitted) = containment;
     if require_child_identity_acknowledgement {
@@ -204,10 +205,10 @@ pub(crate) fn measured_command_output_until_cancelled_with_progress(
             ));
         }
     }
-    if let Some(dir) = output_dir {
+    if let Some(durable_output) = output_dir {
         return durable_command_output_until_cancelled(
             command,
-            dir,
+            durable_output,
             is_cancelled,
             progress_sink,
             require_child_identity_acknowledgement,
@@ -293,7 +294,7 @@ pub(crate) fn measured_command_output_until_cancelled_with_progress(
 )]
 fn durable_command_output_until_cancelled(
     command: &mut Command,
-    dir: &Path,
+    (dir, stall_timeout_seconds): (&Path, u64),
     mut is_cancelled: impl FnMut() -> bool,
     progress_sink: Option<RunnerCommandProgressSink>,
     require_child_identity_acknowledgement: bool,
@@ -308,6 +309,7 @@ fn durable_command_output_until_cancelled(
         )
     };
     let guard_limits = resolved_resource_guard_limits(concurrency_limit);
+    runner_exec_job::write_supervision_policy(dir, stall_timeout_seconds, guard_limits.as_ref())?;
     let job_cgroup = create_job_cgroup(Some(dir), guard_limits.as_ref(), admitted)?;
     if let Some(job) = &job_cgroup {
         job.join_before_exec(command);
@@ -752,6 +754,35 @@ struct ResourceMetricsCollector {
     /// Sampled launch-cgroup evidence, used only without a job cgroup.
     cgroup_memory: Option<CgroupMemoryCollector>,
     job_cgroup: Option<Arc<JobCgroup>>,
+}
+
+pub(crate) fn resume_resource_guard(
+    pid: u32,
+    cgroup: Option<Arc<JobCgroup>>,
+    limits: RunnerResourceGuardLimits,
+) -> Box<dyn AdoptedResourceGuard> {
+    // The follower already supplies heartbeats. Only resume resource sampling.
+    Box::new(ResourceMetricsCollector::start(
+        pid,
+        None,
+        None,
+        Some(limits),
+        cgroup,
+    ))
+}
+
+impl AdoptedResourceGuard for ResourceMetricsCollector {
+    fn violated(&self) -> bool {
+        self.state
+            .lock()
+            .expect("resource metrics mutex poisoned")
+            .guard_violation
+            .is_some()
+    }
+
+    fn finish(self: Box<Self>, elapsed: Duration) -> RunnerResourceMetrics {
+        (*self).finish(elapsed)
+    }
 }
 
 impl ResourceMetricsCollector {

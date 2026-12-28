@@ -23,7 +23,7 @@ fn adopted_output_daemon_probe() {
 struct Daemon(Child);
 
 impl Daemon {
-    fn start(client: &reqwest::blocking::Client) -> (Self, String) {
+    fn start(client: &reqwest::blocking::Client, process_limit: &str) -> (Self, String) {
         let daemon = Self(
             Command::new(std::env::current_exe().unwrap())
                 .args([
@@ -35,6 +35,12 @@ impl Daemon {
                     "--nocapture",
                 ])
                 .env(SERVE_PROBE, "1")
+                .env(
+                    homeboy_runner_contract::PROCESS_COUNT_LIMIT_ENV,
+                    process_limit,
+                )
+                .env_remove(homeboy_runner_contract::PROCESS_COUNT_CEILING_ENV)
+                .env(homeboy_runner_contract::RSS_LIMIT_ENV, u64::MAX.to_string())
                 .spawn()
                 .unwrap(),
         );
@@ -75,6 +81,124 @@ fn wait_for<T>(what: &str, budget: Duration, mut read: impl FnMut() -> Option<T>
     }
 }
 
+fn submit(client: &reqwest::blocking::Client, url: &str, submission: Value) -> String {
+    let response: Value = client
+        .post(format!("{url}/exec"))
+        .json(&submission)
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    response["data"]["body"]["job"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("submit: {response}"))
+        .to_owned()
+}
+
+fn get_job(client: &reqwest::blocking::Client, url: &str, job: &str, suffix: &str) -> Value {
+    client
+        .get(format!("{url}/jobs/{job}{suffix}"))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_re_adopted_child_over_its_limits_is_stopped_with_the_violation() {
+    check_saved_process_limit("8", "8");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_re_adopted_child_uses_the_limits_it_started_with() {
+    check_saved_process_limit("8", "128");
+}
+
+#[cfg(target_os = "linux")]
+fn check_saved_process_limit(original_limit: &str, replacement_limit: &str) {
+    let _home = create_lab_local_runner();
+    let gates = tempfile::tempdir().unwrap();
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let (old, url) = Daemon::start(&client, original_limit);
+    let script = r#"cd "$1" || exit 1
+printf '%s\n' 'ready to burst'
+while [ -d "$1" ] && [ ! -f burst ]; do sleep 0.05; done
+[ -f burst ] || exit 0
+for n in 1 2 3 4 5 6 7 8 9 10; do sleep 25 & done
+wait
+"#;
+    let job = submit(
+        &client,
+        &url,
+        direct_submission(
+            vec![
+                "/bin/sh",
+                "-c",
+                script,
+                "probe",
+                gates.path().to_str().unwrap(),
+            ],
+            "adopted-resource-guard",
+        ),
+    );
+    let budget = Duration::from_secs(20);
+    wait_for("old daemon following the child", budget, || {
+        let events = get_job(&client, &url, &job, "/events");
+        events["data"]["body"]["events"]
+            .as_array()?
+            .iter()
+            .any(|event| {
+                event["data"]["phase"] == "command_output"
+                    && event["data"]["text"] == "ready to burst\n"
+            })
+            .then_some(())
+    });
+    drop(old);
+    let (_new, url) = Daemon::start(&client, replacement_limit);
+    fs::write(gates.path().join("burst"), "").unwrap();
+    let finished = wait_for("resource guard failure", budget, || {
+        let response = get_job(&client, &url, &job, "");
+        let job = &response["data"]["body"]["job"];
+        (job["status"] != "running").then(|| job.clone())
+    });
+    assert_eq!(finished["status"], "failed");
+    assert_ne!(
+        finished["error"],
+        "runner exec child exited while no daemon supervised it and left no exit record"
+    );
+    let events = get_job(&client, &url, &job, "/events");
+    let result = events["data"]["body"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["kind"] == "result")
+        .expect("guard result");
+    let violation = homeboy_runner_contract::find_resource_guard_stop(&result["data"])
+        .expect("standard resource guard violation")
+        .violation;
+    assert_eq!(violation.reason, "process_count_limit_exceeded");
+    assert_eq!(
+        violation.process_count_limit,
+        original_limit.parse::<u64>().unwrap()
+    );
+    assert!(violation.process_count > violation.process_count_limit);
+    let error = events["data"]["body"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["kind"] == "error")
+        .expect("guard error");
+    assert_eq!(error["message"], violation.operator_message());
+}
+
 #[test]
 fn a_re_adopted_child_keeps_reporting_progress_and_heartbeats() {
     let _home = create_lab_local_runner();
@@ -84,7 +208,7 @@ fn a_re_adopted_child_keeps_reporting_progress_and_heartbeats() {
         .timeout(Duration::from_secs(2))
         .build()
         .unwrap();
-    let (old, url) = Daemon::start(&client);
+    let (old, url) = Daemon::start(&client, "128");
     let script = format!(
         r#"cd "$1" || exit 1
 printf '%s\n' '{RUNNER_PROGRESS_LINE_PREFIX}{{"schema":"{RUNNER_PROGRESS_SCHEMA}","phase":"before"}}'
@@ -104,26 +228,8 @@ while [ -d "$1" ] && [ ! -f finish ]; do sleep 0.05; done
         ],
         "adopted-output",
     );
-    let response: Value = client
-        .post(format!("{url}/exec"))
-        .json(&submission)
-        .send()
-        .unwrap()
-        .json()
-        .unwrap();
-    let job = response["data"]["body"]["job"]["id"]
-        .as_str()
-        .unwrap_or_else(|| panic!("submit: {response}"));
-    let get = |url: &str, suffix: &str| -> Value {
-        client
-            .get(format!("{url}/jobs/{job}{suffix}"))
-            .send()
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .unwrap()
-    };
+    let job = submit(&client, &url, submission);
+    let get = |url: &str, suffix: &str| get_job(&client, url, &job, suffix);
     let wait_for_events = |url: &str, what, budget, predicate: &dyn Fn(&[Value]) -> bool| {
         wait_for(what, budget, || {
             let response = get(url, "/events");
@@ -138,7 +244,7 @@ while [ -d "$1" ] && [ ! -f finish ]; do sleep 0.05; done
     });
     drop(old);
 
-    let (_new, url) = Daemon::start(&client);
+    let (_new, url) = Daemon::start(&client, "128");
     fs::write(gates.path().join("advance"), "").unwrap();
     wait_for_events(
         &url,

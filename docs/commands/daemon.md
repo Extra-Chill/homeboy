@@ -272,8 +272,11 @@ whose lease is not its own:
 - runner children with a verified start identity are re-adopted without
   restarting the child. Progress, command output, and heartbeats resume while
   it runs, and retained results are settled. Without the redaction record,
-  only heartbeats resume. The original daemon's heartbeat-only stall timeout
-  and sampled resource guard do not resume;
+  only heartbeats resume. The saved heartbeat-only stall timeout and sampled
+  resource limits resume without using the replacement daemon's settings.
+  The stall window starts over at takeover, and caught-up progress counts.
+  If the saved policy is missing or unreadable, the job records that neither
+  protection resumed; existing kernel cgroup limits still apply if present;
 - resumable controller jobs resume through their drivers;
 - jobs the successor cannot continue fail with a durable cause. Failure to
   verify a process does not authorize signaling it.

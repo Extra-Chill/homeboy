@@ -26,7 +26,9 @@ use crate::error::{Error, Result};
 use crate::runner_job_execution_context::RunnerJobExecutionContext;
 use crate::server::HeartbeatOnlyStallPolicy;
 use crate::source_snapshot::SourceSnapshot;
-use homeboy_runner_contract::RunnerExecutionEnvelope;
+use homeboy_runner_contract::{
+    RunnerExecutionEnvelope, RunnerResourceGuardLimits, RunnerResourceMetrics,
+};
 use uuid::Uuid;
 
 /// Everything the driver needs to build a runner process plan. Mirrors the
@@ -208,6 +210,12 @@ pub type ExecChildStarted = Arc<dyn Fn(RunnerChildIdentity) -> Result<()> + Send
 /// Poll a job's existing output under custody. Pass `true` for the final drain.
 pub type ExecOutputPoll = Box<dyn FnMut(bool) + Send>;
 
+/// A resumed sampler observes the job; only the daemon can stop it.
+pub trait AdoptedResourceGuard {
+    fn violated(&self) -> bool;
+    fn finish(self: Box<Self>, elapsed: Duration) -> RunnerResourceMetrics;
+}
+
 /// The runner process prepare+execute contract the daemon depends on.
 pub trait RunnerExecDriver: Send + Sync {
     /// Prepare a runner process plan from the exec request.
@@ -237,6 +245,16 @@ pub trait RunnerExecDriver: Send + Sync {
         _job_cgroup: Option<Arc<crate::job_cgroup::JobCgroup>>,
         _progress_sink: ExecProgressSink,
     ) -> Option<ExecOutputPoll> {
+        None
+    }
+
+    /// Resume sampling with the job's saved limits, without reconfiguring its cgroup.
+    fn resume_resource_guard(
+        &self,
+        _pid: u32,
+        _job_cgroup: Option<Arc<crate::job_cgroup::JobCgroup>>,
+        _limits: RunnerResourceGuardLimits,
+    ) -> Option<Box<dyn AdoptedResourceGuard>> {
         None
     }
 

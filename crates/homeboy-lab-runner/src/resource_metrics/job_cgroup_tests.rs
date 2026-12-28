@@ -239,7 +239,7 @@ exit 1
     .expect("durable job command");
     let output = durable_command_output_until_cancelled(
         &mut command,
-        temp.path(),
+        (temp.path(), 0),
         || false,
         None,
         false,
@@ -419,7 +419,7 @@ fn delegated_cancel_kills_escaped_descendants() {
         None,
         None,
         Some(1),
-        (Some(&dir), None),
+        (Some((&dir, 0)), None),
     )
     .expect("cancelled job completes");
 
