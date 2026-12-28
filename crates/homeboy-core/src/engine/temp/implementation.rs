@@ -2346,7 +2346,8 @@ mod cleanup_support {
         let owner = fs::read_to_string(&owner_path)
             .ok()
             .and_then(|raw| serde_json::from_str::<RuntimeTempCleanupLockOwner>(&raw).ok());
-        let owner = owner.map(|owner| {
+        let identity_state = owner.as_ref().map(process_identity_state);
+        let owner = owner.zip(identity_state).map(|(owner, identity_state)| {
             let lease_deadline_unix_ms = if owner.lease_deadline_unix_ms == 0 {
                 owner
                     .heartbeat_unix_ms
@@ -2366,7 +2367,7 @@ mod cleanup_support {
                 "heartbeat_age_ms": now.saturating_sub(owner.heartbeat_unix_ms),
                 "lease_deadline_unix_ms": lease_deadline_unix_ms,
                 "progress": owner.progress,
-                "identity_state": format!("{:?}", process_identity_state(&owner)),
+                "identity_state": format!("{identity_state:?}"),
             })
         });
         let retry_after_ms = owner
@@ -2387,10 +2388,14 @@ mod cleanup_support {
             "retry_after_ms": retry_after_ms,
             "remediation": "Homeboy reclaims the lock automatically after its lease is stale and the recorded process identity has exited; do not delete the lock manually.",
         });
-        let mut error = Error::internal_unexpected(format!(
-            "timed out acquiring runtime cleanup lock {}; diagnostics={guidance}",
-            path.display()
-        ));
+        let mut error = if identity_state == Some(crate::process::ProcessIdentityState::Live) {
+            Error::cleanup_category_locked("runtime-temp cleanup")
+        } else {
+            Error::internal_unexpected(format!(
+                "timed out acquiring runtime cleanup lock {}; diagnostics={guidance}",
+                path.display()
+            ))
+        };
         error.details["runtime_cleanup_lock"] = guidance;
         error
     }

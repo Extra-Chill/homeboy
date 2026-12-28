@@ -1337,10 +1337,7 @@ fn with_cleanup_lock<T>(
             while !file.try_lock_exclusive()? {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    return Err(Error::internal_io(
-                        "another controller scratch cleanup is in progress".to_string(),
-                        Some(root.display().to_string()),
-                    ));
+                    return Err(Error::cleanup_category_locked("controller scratch cleanup"));
                 }
                 std::thread::sleep(remaining.min(std::time::Duration::from_millis(25)));
             }

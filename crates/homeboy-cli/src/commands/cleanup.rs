@@ -2181,10 +2181,25 @@ fn automatic_retention() -> CmdResult<Value> {
                                         value["status"] = Value::from(output.status);
                                         value
                                     }
-                                    Err(error) => serde_json::json!({
-                                        "status": "retained",
-                                        "reason": cleanup_error_message(&error),
-                                    }),
+                                    Err(error) => {
+                                        let category = cleanup_category_error(
+                                            RUNTIME_TMP_METADATA,
+                                            true,
+                                            CleanupCategoryCommandOverrides::default(),
+                                            || "homeboy cleanup automatic-retention".to_string(),
+                                            error,
+                                        );
+                                        if category.failure.is_some() {
+                                            serde_json::json!({
+                                                "status": "retained",
+                                                "reason": category.skip_reason,
+                                            })
+                                        } else {
+                                            let mut output = category.output;
+                                            output["status"] = Value::from(category.outcome);
+                                            output
+                                        }
+                                    }
                                 };
                             }
                         }
@@ -2209,6 +2224,7 @@ fn automatic_retention() -> CmdResult<Value> {
     let cleanup_continuation_required = cleanup.output["continuation_required"] == true
         || repo_artifacts["scan_complete"] == false
         || repo_artifacts["status"] == "busy"
+        || runtime_tmp["status"] == CLEANUP_PHASE_OUTCOME_DEFERRED
         || !rotation.deferred.is_empty();
     let failure = reconciliation
         .failure_summary()
@@ -3467,19 +3483,39 @@ fn isolate_cleanup_category(
     categories: &mut Vec<CleanupInventoryCategory>,
     metadata: CleanupInventoryCategoryMetadata,
     apply: bool,
-    canonical_cleanup_command: Option<&str>,
-    specialist_command: Option<&str>,
+    commands: CleanupCategoryCommandOverrides<'_>,
+    replay: impl FnOnce() -> String,
     action: impl FnOnce() -> homeboy::core::Result<Vec<CleanupInventoryCategory>>,
 ) {
     match action() {
         Ok(mut completed) => categories.append(&mut completed),
-        Err(error) => categories.push(cleanup_category_failure(
+        Err(error) => categories.push(cleanup_category_error(
+            metadata, apply, commands, replay, error,
+        )),
+    }
+}
+
+fn cleanup_category_error(
+    metadata: CleanupInventoryCategoryMetadata,
+    apply: bool,
+    commands: CleanupCategoryCommandOverrides<'_>,
+    replay: impl FnOnce() -> String,
+    error: homeboy::core::Error,
+) -> CleanupInventoryCategory {
+    if error.code == homeboy::core::error::ErrorCode::CleanupCategoryLocked {
+        let mut category = cleanup_category_deferred(metadata, apply, error.message, replay());
+        if !error.details.is_null() {
+            category.output["details"] = error.details;
+        }
+        category
+    } else {
+        cleanup_category_failure(
             metadata,
             apply,
-            canonical_cleanup_command,
-            specialist_command,
+            commands.canonical,
+            commands.specialist,
             error,
-        )),
+        )
     }
 }
 
@@ -3511,36 +3547,27 @@ fn isolate_cleanup_category_bounded(
         // A spawned child is reaped by its supervisor; only a category with
         // no supervisor stops its fixture at its own deadline.
         let fixture_deadline = deadline.filter(|_| !is_cleanup_category_child(metadata));
-        match run_cleanup_category_fixture(metadata.category, fixture_deadline) {
-            Ok(None) => {}
-            Ok(Some(timeout)) => {
-                categories.push(cleanup_category_timeout_failure(
-                    metadata,
-                    apply,
-                    timeout,
-                    Some(format!("fixture: {}", metadata.category)),
-                    cleanup_category_replay_command(metadata, args),
-                ));
-                return;
-            }
-            Err(error) => {
-                categories.push(cleanup_category_failure(
-                    metadata,
-                    apply,
-                    commands.canonical,
-                    commands.specialist,
-                    error,
-                ));
-                return;
-            }
+        let fixture = run_cleanup_category_fixture(metadata.category, fixture_deadline);
+        if let Ok(Some(timeout)) = fixture {
+            categories.push(cleanup_category_timeout_failure(
+                metadata,
+                apply,
+                timeout,
+                Some(format!("fixture: {}", metadata.category)),
+                cleanup_category_replay_command(metadata, args),
+            ));
+            return;
         }
         isolate_cleanup_category(
             categories,
             metadata,
             apply,
-            commands.canonical,
-            commands.specialist,
-            action,
+            commands,
+            || cleanup_category_replay_command(metadata, args),
+            || {
+                fixture?;
+                action()
+            },
         );
         return;
     }
@@ -3556,10 +3583,13 @@ fn isolate_cleanup_category_bounded(
     match run_cleanup_category_process(metadata, args, deadline) {
         Ok(mut completed) => {
             let failed = completed.iter().any(|category| category.failure.is_some());
+            let deferred = completed
+                .iter()
+                .any(|row| row.outcome == CLEANUP_PHASE_OUTCOME_DEFERRED);
             report_cleanup_progress(serde_json::json!({
-                "phase": if failed { "category_failed" } else { "category_completed" },
+                "phase": if failed { "category_failed" } else if deferred { "category_deferred" } else { "category_completed" },
                 "category": metadata.category,
-                "outcome": if failed { "failed" } else if completed.iter().any(is_bounded_continuation) { "partial" } else { "completed" },
+                "outcome": if failed { "failed" } else if deferred { CLEANUP_PHASE_OUTCOME_DEFERRED } else if completed.iter().any(is_bounded_continuation) { "partial" } else { "completed" },
                 "continuation_command": completed.iter().find(|category| is_bounded_continuation(category))
                     .map(|category| category.continuation_command.clone())
                     .unwrap_or_else(|| metadata.canonical_cleanup_command(apply)),
@@ -3874,14 +3904,10 @@ fn cleanup_category_start_minimum(metadata: CleanupInventoryCategoryMetadata) ->
     }
 }
 
-/// Outcome marker for a phase the pass budget did not start this pass.
+/// Outcome marker for a phase that could not start work this pass.
 const CLEANUP_PHASE_OUTCOME_DEFERRED: &str = "deferred";
 
-/// A category the pass did not start because its budget ran out first.
-///
-/// Not a failure and not a timeout: the category was never given a deadline.
-/// It is a resumable continuation, and the next pass of a rotating caller
-/// starts with it.
+/// A resumable category that did not start work, not a failure or timeout.
 fn cleanup_category_deferred(
     metadata: CleanupInventoryCategoryMetadata,
     apply: bool,
@@ -7021,12 +7047,11 @@ mod tests {
             &mut categories,
             RUNTIME_TMP_METADATA,
             true,
-            Some(
-                "homeboy cleanup --include runtime-tmp --runtime-tmp-managed-older-than-days 3 --apply",
-            ),
-            Some(
-                "homeboy self cleanup-runtime-tmp --runtime-tmp-managed-older-than-days 3 --apply",
-            ),
+            CleanupCategoryCommandOverrides {
+                canonical: Some("homeboy cleanup --include runtime-tmp --runtime-tmp-managed-older-than-days 3 --apply"),
+                specialist: Some("homeboy self cleanup-runtime-tmp --runtime-tmp-managed-older-than-days 3 --apply"),
+            },
+            || unreachable!("not deferred"),
             || {
             executed.push("runtime_tmp");
             Err(homeboy::core::Error::internal_io(
@@ -7039,8 +7064,8 @@ mod tests {
             &mut categories,
             CONTROLLER_SCRATCH_METADATA,
             true,
-            None,
-            None,
+            CleanupCategoryCommandOverrides::default(),
+            || unreachable!("not deferred"),
             || {
                 executed.push("controller_scratch");
                 category_from_output(
@@ -7062,8 +7087,8 @@ mod tests {
             &mut categories,
             CONTROLLER_SCRATCH_METADATA,
             true,
-            None,
-            None,
+            CleanupCategoryCommandOverrides::default(),
+            || unreachable!("not deferred"),
             || {
                 executed.push("controller_scratch");
                 category_from_output(
@@ -7116,7 +7141,7 @@ mod tests {
     }
 
     #[test]
-    fn local_aggregate_failure_isolated_across_categories() {
+    fn a_category_with_an_io_error_still_fails() {
         homeboy::test_support::with_isolated_home(|root| {
             let blocked_root = root.path().join("runtime-tmp-file");
             std::fs::write(&blocked_root, "not a directory").expect("runtime temp fixture");
@@ -7724,6 +7749,95 @@ mod tests {
             assert!(store.get_run(&protected).unwrap().is_some());
             assert!(open_pass().category_cursor("terminal_runs").is_none());
         });
+    }
+
+    #[test]
+    fn a_category_locked_by_another_cleanup_is_deferred() {
+        use fs4::fs_std::FileExt;
+        use homeboy::core::observation::ObservationStore;
+        use std::fs::{self, OpenOptions};
+
+        for (category, include, owner) in [
+            (
+                "controller_scratch",
+                "controller-scratch",
+                "controller scratch cleanup",
+            ),
+            (
+                "terminal_runs",
+                "terminal-runs",
+                "terminal-run retention apply",
+            ),
+        ] {
+            with_isolated_home(|_| {
+                let mut config = defaults::load_config();
+                // Keep the existing scratch lock wait short without shortening the pass.
+                config.retention.cleanup_category_max_seconds = 1;
+                defaults::save_config(&config).unwrap();
+                let store = ObservationStore::open_initialized().unwrap();
+                let open_pass = || {
+                    cleanup::begin_automatic_retention_pass(
+                        ObservationStore::open_initialized().unwrap(),
+                        cleanup::AutomaticRetentionKind::Controller,
+                        SystemTime::now(),
+                    )
+                    .unwrap()
+                    .unwrap()
+                };
+                let data = store.data_root().unwrap();
+                let scratch = data.join("controller-scratch");
+                let scratch_position = "controller-scratch-recovery:saved position";
+                let lock = if category == "controller_scratch" {
+                    fs::create_dir_all(&scratch).unwrap();
+                    fs::write(scratch.join("resources.walk"), scratch_position).unwrap();
+                    fs::File::open(&scratch).unwrap()
+                } else {
+                    let mut pass = open_pass();
+                    pass.set_category_cursor(category, Some("saved position"));
+                    pass.finish("completed", None).unwrap();
+                    OpenOptions::new()
+                        .create(true)
+                        .truncate(false)
+                        .write(true)
+                        .open(data.join("terminal-run-retention.lock"))
+                        .unwrap()
+                };
+                FileExt::lock_exclusive(&lock).unwrap();
+
+                let (output, code) = automatic_retention().unwrap();
+                assert_eq!(code, 0, "{category}: {output:#}");
+                assert_eq!(output["status"], "partial");
+                let inventory = &output["cleanup"]["categories"];
+                assert_eq!(inventory["failed_category_count"], 0);
+                let rows = inventory["categories"].as_array().unwrap();
+                let row = rows.iter().find(|row| row["category"] == category).unwrap();
+                assert_eq!(row["outcome"], "deferred");
+                assert!(row["failure"].is_null());
+                assert!(row["skip_reason"].as_str().unwrap().contains(owner));
+                assert!(row["continuation_command"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&format!("homeboy cleanup --include {include} --apply")));
+                assert!(
+                    rows.iter()
+                        .filter(|row| row["category"] != category)
+                        .all(|row| { row["outcome"] != "deferred" && row["failure"].is_null() }),
+                    "{output:#}"
+                );
+                if category == "terminal_runs" {
+                    assert_eq!(
+                        open_pass().category_cursor(category),
+                        Some("saved position")
+                    );
+                }
+                if category == "controller_scratch" {
+                    assert_eq!(
+                        fs::read_to_string(scratch.join("resources.walk")).unwrap(),
+                        scratch_position
+                    );
+                }
+            });
+        }
     }
 
     #[test]
