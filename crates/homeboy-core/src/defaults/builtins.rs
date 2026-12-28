@@ -196,6 +196,7 @@ mod tests {
             .trim_end()
             .ends_with("cargo build --release"));
         assert!(!config.upgrade_command.contains("cargo install"));
+        assert!(!config.upgrade_command.contains("git pull"));
     }
 
     #[test]

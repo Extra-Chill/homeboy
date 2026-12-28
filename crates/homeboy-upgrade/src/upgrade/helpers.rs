@@ -480,7 +480,7 @@ fn run_controller_upgrade_with_operation(
                     .expect("explicit source path");
                 // Validate before the release gate and any extension or runner
                 // work. A dirty source tree is never an acceptable controller.
-                prepare_source_workspace_for_upgrade(source_path)?;
+                prepare_source_workspace_for_upgrade(source_path, true)?;
                 Ok::<_, Error>(source_upgrade_decision(
                     &target_version,
                     &target_identity,
@@ -4531,7 +4531,7 @@ version = "0.0.0"
         init_git_source(source.path(), "1.2.3");
         std::fs::write(source.path().join("dirty"), "uncommitted").expect("dirty source");
 
-        let error = prepare_source_workspace_for_upgrade(source.path())
+        let error = prepare_source_workspace_for_upgrade(source.path(), true)
             .expect_err("dirty source must be rejected during preflight");
 
         assert!(error.message.contains("uncommitted changes"));

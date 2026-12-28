@@ -1,7 +1,7 @@
 use homeboy_core::defaults;
 use homeboy_core::engine::shell::quote_path;
 use homeboy_core::error::{Error, ErrorCode, Result};
-use homeboy_core::git::{run_git, run_git_output};
+use homeboy_core::git::{pull_repo, run_git, run_git_output};
 use homeboy_core::stream_capture::{bound_captured_stream, StreamCaptureMetadata};
 use homeboy_engine_primitives::command::{
     supports_process_tree_isolation, wait_with_bounded_output_supervised_owned, ExecutionOwner,
@@ -208,7 +208,8 @@ pub(crate) fn execute_upgrade(
                 ));
             }
             let workspace_root = resolve_source_workspace(source_path)?;
-            let source_revision = prepare_source_workspace_for_upgrade(&workspace_root)?;
+            let source_revision =
+                prepare_source_workspace_for_upgrade(&workspace_root, explicit_source_path)?;
             // Keep this lease alive through the build and promotion. Cleanup can
             // reclaim a terminal target, but cannot remove this live output.
             let cargo_target = homeboy_core::acquire_isolated_cargo_target(
@@ -221,9 +222,8 @@ pub(crate) fn execute_upgrade(
             // Execute the upgrade command from defaults
             let cmd = source_upgrade_command_for_prepared_workspace(
                 &defaults.install_methods.source.upgrade_command,
-                &workspace_root,
-                explicit_source_path,
-            )?;
+                source_revision.is_some(),
+            );
             phase("building_candidate")?;
             run_source_upgrade_command(
                 &cmd,
@@ -1599,6 +1599,7 @@ pub(crate) fn resolve_source_workspace(source_path: Option<&Path>) -> Result<Pat
 
 pub(crate) fn prepare_source_workspace_for_upgrade(
     workspace_root: &Path,
+    explicit_source_path: bool,
 ) -> Result<Option<String>> {
     if !run_git_output(
         workspace_root,
@@ -1611,11 +1612,34 @@ pub(crate) fn prepare_source_workspace_for_upgrade(
         return Ok(None);
     }
 
-    // A caller-selected source path is an immutable build input. In particular,
-    // worktree branches may be local-only or detached and must not be rewritten
-    // to an origin branch before the source build or runner materialization.
     ensure_clean_source_workspace(workspace_root)?;
+    // A caller-selected checkout is built as-is, as are detached checkouts
+    // and branches without an upstream.
+    if !explicit_source_path && source_checkout_has_upstream(workspace_root)? {
+        // This uses the shared bounded fetch and fast-forward-only merge.
+        pull_repo(workspace_root)?;
+    }
     source_workspace_revision(workspace_root).map(Some)
+}
+
+fn source_checkout_has_upstream(workspace_root: &Path) -> Result<bool> {
+    let branch = run_git_output(
+        workspace_root,
+        &["symbolic-ref", "--quiet", "HEAD"],
+        "resolve source checkout branch",
+    )?;
+    if !branch.status.success() {
+        return Ok(false);
+    }
+    // Read the configured tracking ref even if it has not been fetched yet
+    // or was pruned. The update itself should report a missing remote ref.
+    let branch = String::from_utf8_lossy(&branch.stdout);
+    let upstream = run_git(
+        workspace_root,
+        &["for-each-ref", "--format=%(upstream)", branch.trim_end()],
+        "resolve source checkout upstream",
+    )?;
+    Ok(!upstream.trim().is_empty())
 }
 
 fn ensure_clean_source_workspace(workspace_root: &Path) -> Result<()> {
@@ -1656,19 +1680,19 @@ fn source_workspace_revision(workspace_root: &Path) -> Result<String> {
     Ok(revision)
 }
 
-const EXPLICIT_SOURCE_GIT_UPDATE_GUARD: &str = r#"HOMEBOY_REAL_GIT="$(command -v git)"
+const SOURCE_GIT_UPDATE_GUARD: &str = r#"HOMEBOY_REAL_GIT="$(command -v git)"
 HOMEBOY_GIT_GUARD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/homeboy-git-guard.XXXXXX")"
 cat > "$HOMEBOY_GIT_GUARD_DIR/git" <<'HOMEBOY_GIT_GUARD'
 #!/bin/sh
-# An explicitly selected --source-path is an immutable build input: build the
-# exact ref the caller checked out. Skip git subcommands that would rewrite or
-# move it. `switch`/`checkout` are skipped too so an upgrade command that runs
+# Homeboy has already prepared and recorded the revision to build. Skip Git
+# updates in existing upgrade commands so they build that exact revision.
+# `switch`/`checkout` are skipped too so an upgrade command that runs
 # `git switch main` does not collide with another worktree that already has
 # main checked out (#6987) — the source stays on its current ref.
 for homeboy_git_arg in "$@"; do
   case "$homeboy_git_arg" in
     pull|fetch|reset|switch|checkout)
-      echo "Skipping git $homeboy_git_arg for explicitly selected source checkout"
+      echo "Skipping git $homeboy_git_arg for prepared source checkout"
       exit 0
       ;;
   esac
@@ -1682,35 +1706,15 @@ export PATH"#;
 
 fn source_upgrade_command_for_prepared_workspace(
     upgrade_command: &str,
-    workspace_root: &Path,
-    explicit_source_path: bool,
-) -> Result<String> {
-    if !run_git_output(
-        workspace_root,
-        &["rev-parse", "--is-inside-work-tree"],
-        "prepare source checkout",
-    )?
-    .status
-    .success()
-    {
-        return Ok(upgrade_command.to_string());
+    git_checkout: bool,
+) -> String {
+    if !git_checkout {
+        return upgrade_command.to_string();
     }
 
-    if !explicit_source_path
-        && run_git_output(
-            workspace_root,
-            &["symbolic-ref", "-q", "HEAD"],
-            "prepare source checkout",
-        )?
-        .status
-        .success()
-    {
-        return Ok(upgrade_command.to_string());
-    }
-
-    Ok(format!(
-        "{EXPLICIT_SOURCE_GIT_UPDATE_GUARD}\n\n(\n{upgrade_command}\n)\nhomeboy_upgrade_status=$?\nrm -rf \"$HOMEBOY_GIT_GUARD_DIR\"\nexit $homeboy_upgrade_status"
-    ))
+    format!(
+        "{SOURCE_GIT_UPDATE_GUARD}\n\n(\n{upgrade_command}\n)\nhomeboy_upgrade_status=$?\nrm -rf \"$HOMEBOY_GIT_GUARD_DIR\"\nexit $homeboy_upgrade_status"
+    )
 }
 
 fn workspace_from_exe_path(exe_path: &Path) -> Option<PathBuf> {

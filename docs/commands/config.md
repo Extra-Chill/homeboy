@@ -28,7 +28,7 @@ values include the `homeboy.json` path; values supplied by defaults report
 `"builtin"`. Pointer reads apply the same secret redaction as a full config read.
 Keys that themselves contain dots (hostnames) still use a JSON pointer.
 
-An unscoped `config show` elides the large multi-line
+An unscoped `config show` elides the multi-line
 `defaults.install_methods.source.upgrade_command` script so
 settings like `agent_task`, `notifications`, and `placement` aren't buried
 in install/upgrade shell programs. The elided entry names the exact pointer
@@ -129,7 +129,7 @@ homeboy config path
       },
       "source": {
         "path_patterns": ["/target/release/", "/target/debug/"],
-        "upgrade_command": "git pull && cargo build --release"
+        "upgrade_command": "set -e\n. \"$HOME/.cargo/env\"\ncargo build --release"
       },
       "binary": {
         "path_patterns": ["/bin/homeboy", "homeboy.exe"]
