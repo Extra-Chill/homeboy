@@ -225,17 +225,21 @@ phpstan_ended_without_report() {
     local exit_code="$1"
     local output="$2"
     local report="$3"
-    local cause
+    local cause=""
 
     # The config loaded and its excludePaths cover the whole requested scope:
     # an empty target set, like a scope with no runtime PHP. A full run that
     # analyses nothing stays a failure.
-    if [ "$PHPSTAN_SCOPED" -eq 1 ] && printf '%s' "$output" | grep -q 'No files found to analyse'; then
+    if [ "$exit_code" -ne 0 ] && [ "$PHPSTAN_SCOPED" -eq 1 ] && printf '%s' "$output" | grep -q 'No files found to analyse'; then
         echo "PHPStan scoped lint: the PHPStan config excludes every file in the requested scope, skipping static analysis"
         exit 0
     fi
 
-    cause=$(printf '%s' "$output" | php "${SCRIPT_DIR}/phpstan-failure-cause.php" 2>/dev/null || true)
+    if [ "$exit_code" -ne 0 ]; then
+        cause=$(printf '%s' "$output" | php "${SCRIPT_DIR}/phpstan-failure-cause.php" 2>/dev/null || true)
+    elif [ -s "${COMPOSITE_AUTOLOAD_DIR}/last-included" ]; then
+        cause="last file loaded when PHPStan exited: $(< "${COMPOSITE_AUTOLOAD_DIR}/last-included")"
+    fi
     phpstan_did_not_analyse \
         "exited ${exit_code} without producing a ${report}${cause:+: ${cause}}" \
         "${output}$(phpstan_memory_limit_hint "$output")"
@@ -301,6 +305,8 @@ if [ -n "$PHPSTAN_COMPONENT_CONFIG" ]; then
 fi
 
 homeboy_run_phpstan() {
+    # Report only the last file from this invocation, not a prior worker failure.
+    rm -f "${COMPOSITE_AUTOLOAD_DIR}/last-included"
     # PHPStan resolves project-relative configuration and %currentWorkingDirectory%
     # from its process CWD, not from the generated config file in TMPDIR.
     (cd "$PLUGIN_PATH" && "$PHPSTAN_BIN" "$@")
@@ -928,7 +934,17 @@ generate_composite_autoload() {
     mkdir -p "$COMPOSITE_AUTOLOAD_DIR"
 
     {
-        printf '%s\n' '<?php'
+        cat <<'PHP'
+<?php
+if (!defined('WPINC')) {
+    define('WPINC', 'wp-includes');
+}
+
+register_shutdown_function(static function () {
+    $files = get_included_files();
+    @file_put_contents(__FILE__ . '.d/last-included', end($files));
+});
+PHP
         printf '%s\n' '$autoloadFiles = ['
 
         local autoloaderless_dependencies=""
@@ -1217,13 +1233,7 @@ run_phpstan_json() {
         [ -f "$COMPOSITE_AUTOLOAD" ] && retry_args+=(--autoload-file="$COMPOSITE_AUTOLOAD")
         add_phpstan_retry_targets
         stderr_file=$(homeboy_mktemp 'phpstan-stderr.XXXXXX')
-        # PHPStan --debug mode has a known interaction with --autoload-file
-        # where running from a CWD different than the analysed path causes
-        # analysis to stop after the first file (exit 0 with no results).
-        # Work around by running from inside $PLUGIN_PATH in a subshell and
-        # passing `.` as the positional path argument. Full-report retry below
-        # does the same.
-        raw_output=$(cd "$PLUGIN_PATH" && "$PHPSTAN_BIN" "${retry_args[@]}" --error-format=json 2>"$stderr_file")
+        raw_output=$(homeboy_run_phpstan "${retry_args[@]}" --error-format=json 2>"$stderr_file")
         json_exit=$?
         stderr_output=$(cat "$stderr_file")
         rm -f "$stderr_file"
@@ -1630,10 +1640,7 @@ if [ "$full_exit" -ne 0 ] && \
     set +e
     retry_stdout_file=$(homeboy_mktemp 'phpstan-stdout.XXXXXX')
     retry_stderr_file=$(homeboy_mktemp 'phpstan-stderr.XXXXXX')
-    # PHPStan --debug + --autoload-file + CWD != analysed path causes analysis
-    # to stop after the first file. Work around by running from inside
-    # $PLUGIN_PATH and passing `.` as the positional path argument.
-    (cd "$PLUGIN_PATH" && "$PHPSTAN_BIN" "${retry_args[@]}" --error-format=table) >"$retry_stdout_file" 2>"$retry_stderr_file"
+    homeboy_run_phpstan "${retry_args[@]}" --error-format=table >"$retry_stdout_file" 2>"$retry_stderr_file"
     full_exit=$?
     # --debug dumps one line per analysed file to stdout BEFORE PHPStan's
     # formatted results section. Drop the bare file paths (absolute paths
