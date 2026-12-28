@@ -8,8 +8,7 @@ use super::*;
 use serde::{Deserialize, Serialize};
 
 use super::super::git::{
-    bundle_prerequisites, git_object_cache_path, source_refs_covered_by_head,
-    GIT_OBJECT_CACHE_REF_LIMIT,
+    bundle_prerequisites, cached_commits, git_object_cache_path, source_refs_covered_by_head,
 };
 
 #[derive(Serialize, Deserialize)]
@@ -40,8 +39,10 @@ pub struct CookMaterializationEstimate {
     pub base_cached: Option<bool>,
     pub origin_advertises_base: Option<bool>,
     pub transfer: &'static str,
-    pub estimated_bytes: u64,
-    pub estimated_seconds: u64,
+    pub estimated_bytes: Option<u64>,
+    pub estimated_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     pub bytes_per_second: u64,
     pub throughput_source: &'static str,
 }
@@ -62,6 +63,7 @@ pub(super) fn plan_cook_source(
             control,
         )?)
     };
+    let tips = cached_commits(None, &probe.object_cache, control)?;
     let cached = |reference: &str, sha: &str| {
         valid_sha(sha)
             && control
@@ -81,18 +83,6 @@ pub(super) fn plan_cook_source(
     // The install fast path can only fetch a retained HEAD ref.
     let head_cached = cached(&format!("refs/homeboy/{}", probe.head), &probe.head);
     let base_cached = cached(&probe.base, &probe.base);
-    let tips = control
-        .read_git_evidence(
-            Path::new(&probe.object_cache),
-            &[
-                "for-each-ref",
-                "--sort=-committerdate",
-                &format!("--count={GIT_OBJECT_CACHE_REF_LIMIT}"),
-                "--format=%(objectname)",
-                "refs/homeboy/",
-            ],
-        )
-        .unwrap_or_default();
     // An advertised exact tip is positive fetch evidence; absence does not
     // establish that an unadvertised ancestor is fetchable by SHA.
     let origin_tips = probe
@@ -128,11 +118,7 @@ pub(super) fn plan_cook_source(
         available_bytes: 0,
         available_inodes: 0,
         total_bytes: 0,
-        tips: vec![tips
-            .lines()
-            .filter(|tip| valid_sha(tip))
-            .map(str::to_owned)
-            .collect()],
+        tips: vec![tips],
         missing: Vec::new(),
         gate_tree_supported: true,
         gate_head_patch_supported: true,
@@ -341,31 +327,61 @@ pub fn estimate_cook_materialization(
         },
     )?;
     let plan_control = WorkspaceControl::before(Some(Instant::now() + Duration::from_secs(6)));
-    let response: Option<PlanResponse> = invoke(&runner, scratch.path(), None, &plan_control)
-        .ok()
-        .and_then(|value| serde_json::from_value(value).ok())
-        .filter(|response: &PlanResponse| response.lab_contract_version == CONTRACT);
-    let mut tips = response
-        .as_ref()
-        .and_then(|plan| plan.tips.first())
-        .cloned()
-        .unwrap_or_default();
-    let inventory = response.and_then(|plan| plan.cook_probe);
-    let base_cached = resolved_base
-        .as_ref()
-        .and(inventory.as_ref())
-        .map(|inventory| inventory.base_cached);
+    let response = (|| -> Result<_> {
+        let plan: PlanResponse =
+            serde_json::from_value(invoke(&runner, scratch.path(), None, &plan_control)?)
+                .map_err(io)?;
+        if plan.lab_contract_version != CONTRACT {
+            return Err(io(format!(
+                "runner inventory contract mismatch: expected {CONTRACT}, got {}",
+                plan.lab_contract_version
+            )));
+        }
+        let inventory = plan
+            .cook_probe
+            .ok_or_else(|| io("missing Cook inventory"))?;
+        let tips = plan
+            .tips
+            .into_iter()
+            .next()
+            .ok_or_else(|| io("missing Cook cache tips"))?;
+        Ok((inventory, tips))
+    })();
+    let observed = super::super::git::observed_bundle_throughput(runner_id);
+    let bytes_per_second = observed.unwrap_or(1_000_000);
+    let mut estimate = CookMaterializationEstimate {
+        runner: runner_id.into(),
+        base_sha: resolved_base.clone(),
+        base_cached: None,
+        origin_advertises_base: None,
+        transfer: "unknown",
+        estimated_bytes: None,
+        estimated_seconds: None,
+        reason: None,
+        bytes_per_second,
+        throughput_source: if observed.is_some() {
+            "observed_bundle_transfer_and_apply"
+        } else {
+            "baseline"
+        },
+    };
+    let (inventory, mut tips) = match response {
+        Ok(response) => response,
+        Err(error) => {
+            estimate.reason = Some(format!(
+                "runner_inventory_unavailable: {}",
+                homeboy_core::redaction::redact_string(&error.attributed_message())
+            ));
+            return Ok(estimate);
+        }
+    };
+    estimate.base_cached = resolved_base.as_ref().map(|_| inventory.base_cached);
+    estimate.origin_advertises_base = inventory.origin_advertises_base;
     tips.retain(|tip| valid_sha(tip));
-    let head_cached = inventory
-        .as_ref()
-        .is_some_and(|inventory| inventory.head_cached)
-        && tips.contains(&head);
-    let origin_tips = inventory
-        .as_ref()
-        .map(|inventory| inventory.origin_tips.as_slice())
-        .unwrap_or_default();
+    let head_cached = inventory.head_cached && tips.contains(&head);
+    let origin_tips = &inventory.origin_tips;
     let (transfer, estimated_bytes) = if head_cached
-        && base_cached == Some(true)
+        && estimate.base_cached == Some(true)
         && source_refs_covered_by_head(source, &head, std::slice::from_ref(base), &control)
     {
         ("runner_cache", 0)
@@ -409,23 +425,10 @@ pub fn estimate_cook_materialization(
             bytes,
         )
     };
-    let observed = super::super::git::observed_bundle_throughput(runner_id);
-    let bytes_per_second = observed.unwrap_or(1_000_000);
-    Ok(CookMaterializationEstimate {
-        runner: runner_id.into(),
-        base_sha: resolved_base,
-        base_cached,
-        origin_advertises_base: inventory.and_then(|inventory| inventory.origin_advertises_base),
-        transfer,
-        estimated_bytes,
-        estimated_seconds: estimated_bytes.div_ceil(bytes_per_second),
-        bytes_per_second,
-        throughput_source: if observed.is_some() {
-            "observed_bundle_transfer_and_apply"
-        } else {
-            "baseline"
-        },
-    })
+    estimate.transfer = transfer;
+    estimate.estimated_bytes = Some(estimated_bytes);
+    estimate.estimated_seconds = Some(estimated_bytes.div_ceil(bytes_per_second));
+    Ok(estimate)
 }
 
 fn known_origin_tips(
@@ -587,9 +590,9 @@ exec git upload-pack "$COOK_UPSTREAM"
                     .expect("staged source must pass harvest Git checkout verification");
                 output
             };
-            assert_eq!(estimate("direct").estimated_bytes, 0);
-            assert!(estimate("opt-in").estimated_bytes > 0);
-            assert!(estimate("host-opt-in").estimated_bytes > 0);
+            assert_eq!(estimate("direct").estimated_bytes, Some(0));
+            assert!(estimate("opt-in").estimated_bytes.unwrap() > 0);
+            assert!(estimate("host-opt-in").estimated_bytes.unwrap() > 0);
             let direct = sync("direct", "published", &base);
             assert_eq!(
                 direct
@@ -664,6 +667,65 @@ exec git upload-pack "$COOK_UPSTREAM"
     }
 
     #[test]
+    fn failed_runner_inventory_is_an_unknown_transfer_not_a_full_bundle() {
+        crate::test_support::with_isolated_home(|home| {
+            let source = home.path().join("source");
+            let root = home.path().join("runner");
+            fs::create_dir(&source).unwrap();
+            let git = |args: &[&str]| homeboy_core::git::run_git_trimmed(&source, args).unwrap();
+            git(&["init", "-b", "main"]);
+            git(&["config", "user.name", "Cook Fixture"]);
+            git(&["config", "user.email", "fixture@example.test"]);
+            fs::write(source.join("base"), "base content".repeat(4096)).unwrap();
+            git(&["add", "base"]);
+            git(&["commit", "-m", "base"]);
+            let base = git(&["rev-parse", "HEAD"]);
+            git(&["commit", "--allow-empty", "-m", "head"]);
+            let head = git(&["rev-parse", "HEAD"]);
+            crate::create(
+                &serde_json::json!({"id":"fixture", "kind":"local", "workspace_root":root})
+                    .to_string(),
+                false,
+            )
+            .unwrap();
+            let remote = deterministic_remote_path(root.to_str().unwrap(), &source, &head, None);
+            let cache = git_object_cache_path(&remote, "homeboy-controller-bundle");
+            let estimate =
+                || estimate_cook_materialization("fixture", &source, Some(&base)).unwrap();
+
+            fs::create_dir_all(&cache).unwrap(); // Exists, but Git cannot list it.
+            let unknown = serde_json::to_value(estimate()).unwrap();
+            assert_eq!(unknown["transfer"], "unknown");
+            assert!(unknown.get("estimated_bytes").unwrap().is_null());
+            assert!(unknown.get("estimated_seconds").unwrap().is_null());
+            let reason = unknown["reason"].as_str().unwrap();
+            assert!(
+                reason.starts_with("runner_inventory_unavailable:"),
+                "{reason}"
+            );
+            assert!(reason.contains("not a git repository"), "{reason}");
+
+            fs::remove_dir(&cache).unwrap();
+            let cold = estimate();
+            assert_eq!(cold.transfer, "bundle");
+            assert!(cold.estimated_bytes.unwrap() > 0);
+            assert!(cold.reason.is_none());
+
+            git(&["clone", "--bare", ".", &cache]);
+            git(&[
+                "--git-dir",
+                &cache,
+                "update-ref",
+                &format!("refs/homeboy/{base}"),
+                &base,
+            ]);
+            let warm = estimate();
+            assert_eq!(warm.transfer, "delta");
+            assert!(warm.estimated_bytes.unwrap() < cold.estimated_bytes.unwrap());
+        });
+    }
+
+    #[test]
     fn cook_inventory_plan_reads_cache_without_creating_a_workspace() {
         let temp = tempfile::tempdir().unwrap();
         let cache = temp.path().join("cache.git");
@@ -695,18 +757,20 @@ exec git upload-pack "$COOK_UPSTREAM"
         let git = |args: &[&str]| {
             homeboy_core::git::run_git(&cache, args, "prepare Cook cache fixture").unwrap()
         };
-        git(&["init"]);
-        git(&[
+        git(&["init", "--bare"]);
+        let tree = git(&["mktree"]);
+        let sha = git(&[
             "-c",
             "user.name=Fixture",
             "-c",
             "user.email=fixture@example.test",
-            "commit",
-            "--allow-empty",
+            "commit-tree",
+            tree.trim(),
             "-m",
             "base",
-        ]);
-        let sha = git(&["rev-parse", "HEAD"]).trim().to_owned();
+        ])
+        .trim()
+        .to_owned();
         git(&["update-ref", &format!("refs/homeboy/{sha}"), &sha]);
         let warm = inspect(&sha);
         let inventory = warm.cook_probe.unwrap();

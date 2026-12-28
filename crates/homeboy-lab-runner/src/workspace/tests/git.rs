@@ -827,6 +827,135 @@ fn controller_git_bundle_transfers_only_commits_missing_from_runner_cache() {
     });
 }
 
+#[test]
+fn failed_cache_listing_is_retried_once_before_a_full_transfer() {
+    use std::os::unix::fs::PermissionsExt;
+
+    crate::test_support::with_isolated_home(|home| {
+        let source = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        git(source.path(), &["init", "-b", "main"]);
+        let commit = |name: &str| {
+            git(
+                source.path(),
+                &[
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.test",
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    name,
+                ],
+            );
+            homeboy_test_support::git::output(source.path(), &["rev-parse", "HEAD"])
+        };
+        crate::create(
+            &serde_json::json!({"id":"fixture", "kind":"local", "workspace_root":root.path()})
+                .to_string(),
+            false,
+        )
+        .unwrap();
+        let runner = crate::load("fixture").unwrap();
+        let materialize = |name: &str, head: &str| {
+            crate::workspace::git::materialize_git_bundle_controlled(
+                &runner,
+                crate::workspace::git::ControllerGitBundleMaterializationRequest {
+                    metadata_only: false,
+                    local_path: source.path(),
+                    remote_path: root.path().join(name).to_str().unwrap(),
+                    head,
+                    branch: Some("main"),
+                    remote_url: "https://example.test/repo.git",
+                    changed_since_base: None,
+                    git_fetch_refs: &[],
+                    allow_dirty_lab_workspace: false,
+                },
+                &crate::workspace::WorkspaceControl::default(),
+            )
+            .unwrap()
+        };
+
+        let fake_bin = home.path().join("fake-bin");
+        fs::create_dir(&fake_bin).unwrap();
+        let fake_git = fake_bin.join("git");
+        fs::write(
+            &fake_git,
+            r#"#!/bin/sh
+set -eu
+if [ "${2:-}" = for-each-ref ] && [ "${4:-}" = --count=64 ]; then
+    printf 'list\n' >> "$INVENTORY_TRACE"
+    if [ "$(wc -l < "$INVENTORY_TRACE")" -le "$INVENTORY_FAILURES" ]; then
+        echo 'fixture inventory listing failure' >&2
+        exit 1
+    fi
+fi
+PATH=$INVENTORY_REAL_PATH exec git "$@"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = std::env::var_os("PATH").unwrap();
+        let trace = home.path().join("inventory-trace");
+        std::env::set_var("INVENTORY_TRACE", &trace);
+        std::env::set_var("INVENTORY_REAL_PATH", &path);
+        std::env::set_var(
+            "PATH",
+            std::env::join_paths(std::iter::once(fake_bin).chain(std::env::split_paths(&path)))
+                .unwrap(),
+        );
+
+        let observations = homeboy_core::observation::ObservationStore::open_initialized_at(
+            root.path().join("timing.db"),
+        )
+        .unwrap();
+        let run = observations
+            .start_run(homeboy_core::observation::NewRunRecordBuilder::new("test").build())
+            .unwrap();
+        let _timing = homeboy_core::observation::phase_context::for_run(&observations, &run.id);
+
+        std::env::set_var("INVENTORY_FAILURES", "0");
+        let base = commit("base");
+        assert!(materialize("cold", &base).prerequisites.is_empty());
+        assert!(!trace.exists(), "a missing cache needs no Git listing");
+
+        let head = commit("head");
+        for (failures, name, expected) in [(1, "warm", vec![base]), (2, "full", Vec::new())] {
+            // Advance HEAD before the second case because the first transfer warms the cache.
+            let newer_head = (failures == 2).then(|| commit("newer"));
+            fs::write(&trace, "").unwrap();
+            std::env::set_var("INVENTORY_FAILURES", failures.to_string());
+            let bundle = materialize(name, newer_head.as_deref().unwrap_or(&head));
+            assert_eq!(bundle.provenance, "controller_git_bundle");
+            assert_eq!(bundle.prerequisites, expected);
+            assert_eq!(fs::read_to_string(&trace).unwrap(), "list\nlist\n");
+        }
+        let events = observations
+            .control_plane_event_stream(
+                &homeboy_control_plane_contract::RunId::new(run.id.as_str()).unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+        let mut attempts: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                event.kind == "materialization.retry"
+                    && event.data["step"] == "stage.lab.source_materialization.runner_inventory"
+            })
+            .map(|event| {
+                assert!(event.data["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("fixture inventory listing failure"));
+                event.data["attempt"].as_u64().unwrap()
+            })
+            .collect();
+        attempts.sort_unstable();
+        assert_eq!(attempts, [1, 1, 2]);
+    });
+}
+
 /// The bundle boundary is decided for the whole runner cache in a fixed number
 /// of processes: excluded are exactly the cached commits known locally that do
 /// not contain `HEAD`, in cache order, deduplicated.

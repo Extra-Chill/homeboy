@@ -156,12 +156,12 @@ pub(super) fn materialize_git_bundle_with_origin(
     // resolved SHA is recorded separately in provenance and verified on Lab.
     let refs = controller_bundle_refs("HEAD", request.changed_since_base, request.git_fetch_refs);
     let object_cache = git_object_cache_path(request.remote_path, request.remote_url);
-    let mut cached = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
-        .time::<_, homeboy_core::Error>(
-        "stage.lab.source_materialization.runner_inventory",
-        || cached_commits(runner, &object_cache, control),
-    )?;
-
+    let inventory = retry_cached_commits(runner, &object_cache, control)?;
+    // A failed inventory retry uses the complete closure, independent of cache state.
+    let (mut cached, verified) = match inventory {
+        Some(cached) => (cached, verified),
+        None => (Vec::new(), &[][..]),
+    };
     cached.extend_from_slice(verified);
 
     // The runner already holds this exact commit (a sibling of the same batch,
@@ -435,30 +435,68 @@ pub(crate) fn bundle_prerequisites(
     Ok(prerequisites)
 }
 
-/// The commits the runner's object cache records, newest first. An
-/// unreachable or empty cache yields none.
-fn cached_commits(
+fn retry_cached_commits(
     runner: &Runner,
+    object_cache: &str,
+    control: &WorkspaceControl,
+) -> Result<Option<Vec<String>>> {
+    const STEP: &str = "stage.lab.source_materialization.runner_inventory";
+    for attempt in 1..=2 {
+        let started = std::time::Instant::now();
+        match super::control::materialization_step(STEP, attempt > 1, || {
+            cached_commits(Some(runner), object_cache, control)
+        }) {
+            Ok(commits) => return Ok(Some(commits)),
+            Err(error) if control.checkpoint().is_err() => return Err(error),
+            Err(error) => super::control::record_materialization_retry(
+                STEP,
+                attempt,
+                &error,
+                started.elapsed(),
+            ),
+        }
+    }
+    Ok(None)
+}
+
+/// The commits the runner's object cache records, newest first. Only a
+/// missing cache or a successful empty listing supplies an empty inventory.
+pub(super) fn cached_commits(
+    runner: Option<&Runner>,
     object_cache: &str,
     control: &WorkspaceControl,
 ) -> Result<Vec<String>> {
     let list = format!(
-        "git -C {cache} for-each-ref --sort=-committerdate --count={GIT_OBJECT_CACHE_REF_LIMIT} --format='%(objectname)' refs/homeboy/ 2>/dev/null || true",
+        r#"cache={cache}
+if [ ! -e "$cache" ] && [ ! -L "$cache" ]; then
+    # Check the nearest existing ancestor before treating the path as absent.
+    parent=${{cache%/*}}
+    while [ -n "$parent" ] && [ ! -e "$parent" ] && [ ! -L "$parent" ]; do
+        parent=${{parent%/*}}
+    done
+    if [ ! -d "${{parent:-/}}" ] || [ ! -x "${{parent:-/}}" ]; then
+        printf 'Cannot inspect git object cache: %s\n' "$cache" >&2
+        exit 1
+    fi
+    exit 0
+fi
+GIT_NO_LAZY_FETCH=1 git --git-dir="$cache" for-each-ref --sort=-committerdate --count={GIT_OBJECT_CACHE_REF_LIMIT} --format='%(objectname)' refs/homeboy/"#,
         cache = posix_quote_arg(object_cache),
     );
-    let output = control.output(
-        Command::new("sh").args(["-c", &super::util::shell_command_for_runner(runner, &list)?]),
-        "list runner git object cache",
-    )?;
-    if !output.status.success() {
-        return Ok(Vec::new());
-    }
-    Ok(String::from_utf8_lossy(&output.stdout)
+    let command = match runner {
+        Some(runner) => super::util::shell_command_for_runner(runner, &list)?,
+        None => list,
+    };
+    let action = "list runner git object cache";
+    let output = control.output(Command::new("sh").args(["-c", &command]), action)?;
+    let tips = String::from_utf8_lossy(&output.stdout)
         .lines()
         .map(str::trim)
-        .filter(|commit| commit.len() >= 40 && commit.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .map(str::to_string)
-        .collect())
+        .filter(|commit| exact_commit_id(commit))
+        .map(str::to_owned)
+        .collect();
+    super::util::shell_output_failure(output, action)?;
+    Ok(tips)
 }
 
 /// Commits named by the bundle's non-`HEAD` refs, which the runner workspace

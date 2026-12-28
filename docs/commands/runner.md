@@ -1272,7 +1272,7 @@ Private/proxied sources:
 - Private or proxy-dependent source access stays on the controller machine.
 - Materialize those sources with `homeboy runner workspace sync <runner-id> --path <local-worktree> --mode snapshot`.
 - Use the returned `remote_path` for downstream `runner exec --cwd` or job inputs.
-- Lab Cook and Git-backed gate staging fetch exact commits from origin by default, using the runner's own HTTPS or SSH credentials. Unpublished objects travel in a controller bundle. When origin access fails, staging falls back to a controller bundle and records the reason (for example, `auth_denied` or `origin_unreachable`). The Cook transfer estimate prices controller-sent Git objects, not runner-origin fetches.
+- Lab Cook and Git-backed gate staging fetch exact commits from origin by default, using the runner's own HTTPS or SSH credentials. Unpublished objects travel in a controller bundle. When origin access fails, staging falls back to a controller bundle and records the reason (for example, `auth_denied` or `origin_unreachable`). The Cook transfer estimate prices controller-sent Git objects, not runner-origin fetches. If the runner inventory is unreadable, the estimate reports an unknown size instead of pricing a full bundle. Controller bundle staging retries a failed inventory listing once and records the failure before sending a full bundle if the retry also fails.
 - For a runner that cannot reach its source remotes directly, set `"policy": {"source_transport": "controller"}` in the runner configuration. To route only particular origins, set `"policy": {"controller_routed_hosts": ["github.example-enterprise.com"]}`. The `HOMEBOY_PRIVATE_PROXIED_SOURCE_HOSTS` host list remains an opt-in controller-routing policy.
 
 Safety rules:

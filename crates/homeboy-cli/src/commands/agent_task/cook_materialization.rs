@@ -52,10 +52,12 @@ fn local_admission(evidence: ResourceAdmissionEvidence) -> ResourceAdmissionDeci
 }
 
 pub(super) fn budget_reason(cost: &CookMaterializationEstimate) -> Option<String> {
-    (cost.estimated_seconds > TRANSFER_BUDGET_SECONDS).then(|| {
+    let seconds = cost.estimated_seconds?;
+    let bytes = cost.estimated_bytes?;
+    (seconds > TRANSFER_BUDGET_SECONDS).then(|| {
         format!(
             "Lab runner `{}` would need about {} bytes ({} s, over the {} s Cook transfer budget); use --placement lab to accept this cost",
-            cost.runner, cost.estimated_bytes, cost.estimated_seconds, TRANSFER_BUDGET_SECONDS,
+            cost.runner, bytes, seconds, TRANSFER_BUDGET_SECONDS,
         )
     })
 }
@@ -143,8 +145,7 @@ mod tests {
     use super::*;
     use clap::Parser;
 
-    #[test]
-    fn cook_transfer_budget_prefers_local_for_cold_closure_and_lab_for_warm_cache() {
+    fn lab_preflight() -> ParsedCommandPreflightResult {
         let cli = crate::cli_surface::Cli::parse_from([
             "homeboy",
             "agent-task",
@@ -158,7 +159,7 @@ mod tests {
         let input =
             crate::commands::utils::resource_policy::parsed_command_preflight_input(&cli, &argv);
         let directive = crate::cli_runtime::placement_directive(&cli, Some("fixture-lab"), false);
-        let original = ParsedCommandPreflightResult::new(
+        ParsedCommandPreflightResult::new(
             argv,
             input,
             None,
@@ -167,15 +168,48 @@ mod tests {
             FallbackDirective::None,
             directive,
             Some("fixture-lab".into()),
-        );
+        )
+    }
+
+    #[test]
+    fn unknown_transfer_estimate_keeps_lab_placement() {
+        let cost = CookMaterializationEstimate {
+            runner: "fixture-lab".into(),
+            base_sha: Some("a".repeat(40)),
+            base_cached: None,
+            origin_advertises_base: None,
+            transfer: "unknown",
+            estimated_bytes: None,
+            estimated_seconds: None,
+            reason: Some("runner_inventory_unavailable: fixture probe failed".into()),
+            bytes_per_second: 1_000_000,
+            throughput_source: "baseline",
+        };
+        for local_denial in [None, Some("fixture host policy".into())] {
+            let mut preflight = lab_preflight();
+            preflight.local_execution_denial = local_denial;
+            apply_budget(&mut preflight, &cost, ResourceAdmissionDecision::Admitted).unwrap();
+            assert_eq!(
+                preflight.placement.selected,
+                EffectiveExecutionPlacement::Lab
+            );
+            assert_eq!(preflight.selected_runner_id.as_deref(), Some("fixture-lab"));
+            assert!(preflight.placement.runner.is_some());
+        }
+    }
+
+    #[test]
+    fn cook_transfer_budget_prefers_local_for_cold_closure_and_lab_for_warm_cache() {
+        let original = lab_preflight();
         let mut cold = CookMaterializationEstimate {
             runner: "fixture-lab".into(),
             base_sha: Some("a".repeat(40)),
             base_cached: Some(false),
             origin_advertises_base: Some(false),
             transfer: "bundle",
-            estimated_bytes: 3_000_000_000,
-            estimated_seconds: 3_000,
+            estimated_bytes: Some(3_000_000_000),
+            estimated_seconds: Some(3_000),
+            reason: None,
             bytes_per_second: 1_000_000,
             throughput_source: "baseline",
         };
@@ -210,8 +244,8 @@ mod tests {
         let mut warm = original;
         cold.base_cached = Some(true);
         cold.transfer = "runner_cache";
-        cold.estimated_bytes = 0;
-        cold.estimated_seconds = 0;
+        cold.estimated_bytes = Some(0);
+        cold.estimated_seconds = Some(0);
         apply_budget(&mut warm, &cold, ResourceAdmissionDecision::Admitted).unwrap();
         assert_eq!(warm.placement.selected, EffectiveExecutionPlacement::Lab);
         assert_eq!(warm.selected_runner_id.as_deref(), Some("fixture-lab"));
