@@ -392,6 +392,7 @@ fn release_deployment_config(
         outdated: false,
         behind_upstream: false,
         dry_run: false,
+        package_only: false,
         check: false,
         force: true,
         skip_build: true,

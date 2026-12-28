@@ -3,7 +3,7 @@
 ## Synopsis
 
 ```sh
-homeboy deploy [<project_id>|<component_id>] [<component_ids...>] [-p|--project <id>] [-c|--component <id>]... [--all] [--outdated|--behind-upstream] [--head|--ref <git-ref-or-sha>] [--release-set <path>] [--emit-release-set <path>] [--check] [--dry-run] [--confirm-dangerous] [--json '<spec>']
+homeboy deploy [<project_id>|<component_id>] [<component_ids...>] [-p|--project <id>] [-c|--component <id>]... [--all] [--outdated|--behind-upstream] [--head|--ref <git-ref-or-sha>] [--release-set <path>] [--emit-release-set <path>] [--check] [--dry-run] [--package-only] [--confirm-dangerous] [--json '<spec>']
 # If no component IDs are provided, you must use --all, --outdated, --behind-upstream, or --check.
 ```
 
@@ -224,6 +224,8 @@ An exact-ref dry run without `--outdated` resolves the ref without checking out,
 
 With `--outdated`, Homeboy builds or restores the exact-ref packages before comparing them with the target. Preview results reference named copies under `deploy-preview` in the build cache (`HOMEBOY_BUILD_CACHE_DIR`, or the default build cache). These paths survive checkout and deploy cleanup. A subsequent deploy with the same build cache key restores the same package bytes while the cache entry is available.
 
+To export packages against an empty target, use `homeboy deploy myproject --ref "$SHA" --outdated --dry-run --package-only`. This skips the install-override probe and release-layout precondition. Each planned row warns that the install route was not checked, so this preview is not evidence that the packages can be installed. `--package-only` requires `--ref`, `--outdated`, and `--dry-run` and cannot be combined with `--check` or `--emit-release-set`.
+
 ## Check Component Status
 
 Use `--check` to view version status for all components without building or deploying:
@@ -424,7 +426,7 @@ error carries the reason:
 ERROR: release layout precondition failed (exit 1); …/wp-content/plugins/my-plugin is unchanged: release precondition: /run/php/php8.4-fpm.sock: revalidate_path=off …
 ```
 
-`--dry-run` reports the selected archive install route and runs the same
+`--dry-run` without `--package-only` reports the selected archive install route and runs the same
 release-layout precondition when applicable. A failed precondition reports the
 component, project, and command output. These checks do not stage or publish an
 archive; the WordPress precondition creates and removes its temporary PHP worker

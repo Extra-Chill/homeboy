@@ -740,6 +740,7 @@ impl DeployConfig {
             outdated: false,
             behind_upstream: false,
             dry_run: false,
+            package_only: false,
             check: false,
             force: false,
             skip_build: request.config.skip_build,

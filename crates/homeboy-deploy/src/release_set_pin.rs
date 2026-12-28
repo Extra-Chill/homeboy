@@ -28,9 +28,9 @@ pub fn plan_release_set(
     config: &DeployConfig,
     plan: &DeployOrchestrationResult,
 ) -> Result<ReleaseSetManifest> {
-    if !config.dry_run {
+    if !config.dry_run || config.package_only {
         return Err(emit_error(
-            "a release set can only be emitted from a --dry-run plan",
+            "a release set can only be emitted from a --dry-run plan without --package-only",
         ));
     }
     if plan.summary.failed > 0 {

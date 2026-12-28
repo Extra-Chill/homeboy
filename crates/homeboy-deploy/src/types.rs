@@ -105,6 +105,8 @@ pub struct DeployConfig {
     pub outdated: bool,
     pub behind_upstream: bool,
     pub dry_run: bool,
+    /// Export exact-ref preview packages without checking the install route.
+    pub package_only: bool,
     pub check: bool,
     pub force: bool,
     /// Skip build if artifact already exists (used by release --deploy)
@@ -164,6 +166,7 @@ impl DeployConfig {
             outdated: false,
             behind_upstream: false,
             dry_run: false,
+            package_only: false,
             check: true,
             force: false,
             skip_build: true,

@@ -80,6 +80,13 @@ pub struct DeployArgs {
     /// Preview what would be deployed without executing
     #[arg(long)]
     pub dry_run: bool,
+    /// Build and export packages without checking the install route (requires --dry-run --outdated --ref)
+    #[arg(
+        long,
+        requires_all = ["dry_run", "outdated", "requested_ref"],
+        conflicts_with_all = ["check", "emit_release_set"]
+    )]
+    pub package_only: bool,
     /// Confirm dangerous deploy modes like --head, --ref, or --force
     #[arg(long)]
     pub confirm_dangerous: bool,
@@ -597,6 +604,7 @@ fn build_config(args: &DeployArgs, skip_build: bool) -> DeployConfig {
         outdated: args.outdated,
         behind_upstream: args.behind_upstream,
         dry_run: args.dry_run,
+        package_only: args.package_only,
         check: args.check,
         force: args.force,
         skip_build,
