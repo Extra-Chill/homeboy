@@ -56,7 +56,7 @@ pub(super) fn validate_selection(
         .deployable
         .retain(|component| !conflicted.contains(component.id.as_str()));
     loaded
-        .extension_skipped
+        .reported_skips
         .retain(|skip| !conflicted.contains(skip.id.as_str()));
     config
         .component_ids

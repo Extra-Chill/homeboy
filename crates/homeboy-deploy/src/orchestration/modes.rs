@@ -16,8 +16,8 @@ use super::super::orchestration_tag_checkout::{
     deploy_tag_for_version, latest_default_deploy_tag, TagCheckout,
 };
 use super::super::planning::{
-    calculate_component_status_with_git_cache, calculate_release_state, ExtensionSkippedComponent,
-    GitProbeCache, PlannedComponents,
+    calculate_component_status_with_git_cache, calculate_release_state, GitProbeCache,
+    PlannedComponents, SkippedComponent,
 };
 use super::super::types::{
     compare_deployed_versions, ComponentDeployResult, ComponentStatus, DeployArtifactSource,
@@ -33,7 +33,6 @@ pub(super) struct CheckModeInput<'a> {
     pub(super) components: &'a [Component],
     pub(super) local_versions: &'a HashMap<String, String>,
     pub(super) remote_versions: &'a HashMap<String, String>,
-    pub(super) extension_skipped: &'a [ExtensionSkippedComponent],
     pub(super) project: &'a Project,
     pub(super) base_path: &'a str,
     pub(super) config: &'a DeployConfig,
@@ -48,7 +47,6 @@ pub(super) fn run_check_mode(input: CheckModeInput<'_>) -> DeployOrchestrationRe
         components,
         local_versions,
         remote_versions,
-        extension_skipped,
         project,
         base_path,
         config,
@@ -57,7 +55,7 @@ pub(super) fn run_check_mode(input: CheckModeInput<'_>) -> DeployOrchestrationRe
         unavailable_canonical_packages,
     } = input;
     let mut git_probe_cache = GitProbeCache::default();
-    let mut results: Vec<ComponentDeployResult> = components
+    let results: Vec<ComponentDeployResult> = components
         .iter()
         .map(|c| {
             if c.deploy_config().is_command_deploy() {
@@ -170,12 +168,6 @@ pub(super) fn run_check_mode(input: CheckModeInput<'_>) -> DeployOrchestrationRe
         })
         .collect();
 
-    // Append components skipped because a required extension is not installed, so the
-    // check-mode diff reports per-component status for the whole project (issue #4587).
-    let skipped_results = extension_skipped_results(extension_skipped, project, base_path);
-    let skipped = skipped_results.len() as u32;
-    results.extend(skipped_results);
-
     let total = results.len() as u32;
     DeployOrchestrationResult {
         results,
@@ -183,32 +175,29 @@ pub(super) fn run_check_mode(input: CheckModeInput<'_>) -> DeployOrchestrationRe
             total,
             succeeded: 0,
             failed: 0,
-            skipped,
+            skipped: 0,
         },
         deploy_run_id: None,
     }
 }
 
-/// Build check-mode result rows for components skipped due to missing extensions.
-///
-/// Each row is `status: "skipped"` with a warning explaining the missing extension,
-/// so operators see `skipped: missing extension <id>` instead of the whole pass aborting.
-pub(super) fn extension_skipped_results(
-    extension_skipped: &[ExtensionSkippedComponent],
+/// Append reportable loading skips and count them in the result summary.
+pub(super) fn append_skipped_results(
+    result: &mut DeployOrchestrationResult,
+    skips: &[SkippedComponent],
     project: &Project,
     base_path: &str,
-) -> Vec<ComponentDeployResult> {
-    extension_skipped
-        .iter()
-        .map(|skip| {
-            let component = Component {
-                id: skip.id.clone(),
-                ..Default::default()
-            };
-            ComponentDeployResult::new_for_project(&component, project, base_path)
-                .skipped(skip.skip_reason, &skip.reason)
-        })
-        .collect()
+) {
+    result.summary.skipped += skips.len() as u32;
+    result.summary.total += skips.len() as u32;
+    result.results.extend(skips.iter().map(|skip| {
+        let component = Component {
+            id: skip.id.clone(),
+            ..Default::default()
+        };
+        ComponentDeployResult::new_for_project(&component, project, base_path)
+            .skipped(skip.skip_reason, &skip.reason)
+    }));
 }
 
 /// Report a candidate that was already prepared for exact-ref content comparison.
@@ -1307,7 +1296,6 @@ mod tests {
             components: std::slice::from_ref(&component),
             local_versions: &local_versions,
             remote_versions: &remote_versions,
-            extension_skipped: &[],
             project: &Project::default(),
             base_path: "/srv/site",
             config: &config,
@@ -1413,7 +1401,6 @@ mod tests {
             components: std::slice::from_ref(&component),
             local_versions: &versions,
             remote_versions: &versions,
-            extension_skipped: &[],
             project: &Project::default(),
             base_path: ".",
             config: &config,
@@ -1444,7 +1431,6 @@ mod tests {
             components: std::slice::from_ref(&component),
             local_versions: &versions,
             remote_versions: &versions,
-            extension_skipped: &[],
             project: &Project::default(),
             base_path: ".",
             config: &config,
@@ -1463,7 +1449,6 @@ mod tests {
             components: std::slice::from_ref(&component),
             local_versions: &versions,
             remote_versions: &versions,
-            extension_skipped: &[],
             project: &Project::default(),
             base_path: ".",
             config: &config,
@@ -1543,7 +1528,6 @@ mod tests {
             components: &[component],
             local_versions: &versions,
             remote_versions: &versions,
-            extension_skipped: &[],
             project: &Project::default(),
             base_path: ".",
             config: &config,
@@ -1602,7 +1586,6 @@ mod tests {
             components: &[component],
             local_versions: &local_versions,
             remote_versions: &remote_versions,
-            extension_skipped: &[],
             project: &Project::default(),
             base_path: ".",
             config: &DeployConfig::check_all_no_pull_head(),
@@ -1638,7 +1621,6 @@ mod tests {
             components: &[component],
             local_versions: &versions,
             remote_versions: &versions,
-            extension_skipped: &[],
             project: &Project::default(),
             base_path: ".",
             config: &DeployConfig::check_all_no_pull_head(),
@@ -1699,7 +1681,6 @@ mod tests {
                 components: std::slice::from_ref(&component),
                 local_versions: &versions,
                 remote_versions: &versions,
-                extension_skipped: &[],
                 project: &Project::default(),
                 base_path: ".",
                 config: &config,
@@ -1737,7 +1718,6 @@ mod tests {
             components: &[component],
             local_versions: &versions,
             remote_versions: &versions,
-            extension_skipped: &[],
             project: &Project::default(),
             base_path: ".",
             config: &DeployConfig::check_all_no_pull_head(),

@@ -519,7 +519,8 @@ impl StandaloneComponentConfigSnapshot {
         snapshot
     }
 
-    fn get(&self, component_id: &str) -> Option<&crate::component::Component> {
+    /// The standalone registry entry, before project overrides are applied.
+    pub fn get(&self, component_id: &str) -> Option<&crate::component::Component> {
         self.components.get(component_id)
     }
 }

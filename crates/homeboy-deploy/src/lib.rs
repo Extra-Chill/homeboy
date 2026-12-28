@@ -345,14 +345,18 @@ fn apply_project_deployment(
         disclose_server_routes(&project, &config, &mut result);
     }
     if let Some(observation) = observation.as_mut() {
+        let failed = result.exit_code() != 0;
         observation.finish(
-            if result.summary.failed == 0 {
+            if !failed {
                 homeboy_core::observation::RunStatus::Pass
             } else {
                 homeboy_core::observation::RunStatus::Fail
             },
-            (result.summary.failed > 0)
-                .then_some("deployment reported one or more failures".to_string()),
+            failed.then(|| {
+                result
+                    .failure_detail()
+                    .unwrap_or_else(|| "deployment reported one or more failures".to_string())
+            }),
         );
         result.deploy_run_id = Some(observation.run_id().to_string());
     }
@@ -443,9 +447,7 @@ fn persist_target_outcome(
         return Ok(());
     };
     let (status, error) = match result {
-        Ok(result) if result.summary.failed == 0 => {
-            (lifecycle::DeployTargetStatus::Succeeded, None)
-        }
+        Ok(result) if result.exit_code() == 0 => (lifecycle::DeployTargetStatus::Succeeded, None),
         Ok(result) => {
             let applied_unverified_only = result
                 .results
@@ -453,9 +455,7 @@ fn persist_target_outcome(
                 .any(|row| row.status == "applied_unverified")
                 && result.results.iter().all(|row| row.status != "failed");
             let error = result
-                .results
-                .iter()
-                .find_map(|row| row.error.clone())
+                .failure_detail()
                 .unwrap_or_else(|| "Deployment failed".to_string());
             (
                 if applied_unverified_only {
@@ -873,14 +873,12 @@ pub fn run_multi(
                 ) {
                     aggregate.link_target(&project_id, target_run_id)?;
                 }
-                let deploy_failed = result.summary.failed > 0;
+                let deploy_failed = result.exit_code() != 0;
                 let is_planned = config.dry_run || config.check;
 
                 if deploy_failed {
                     let error_msg = result
-                        .results
-                        .iter()
-                        .find_map(|r| r.error.clone())
+                        .failure_detail()
                         .unwrap_or_else(|| "Deployment failed".to_string());
                     let applied_unverified_only = result
                         .results
@@ -1248,6 +1246,238 @@ mod tests {
             );
             let current = run("site", &config).expect("current install");
             assert!(current.results.is_empty());
+        });
+    }
+
+    fn save_artifactless_project(
+        root: &Path,
+        attachment: ProjectComponentAttachment,
+    ) -> std::path::PathBuf {
+        server::save(&Server {
+            id: "local".into(),
+            host: "localhost".into(),
+            user: "test".into(),
+            port: 22,
+            identity_file: None,
+            aliases: vec![],
+            kind: None,
+            auth: None,
+            env: Default::default(),
+            runner: None,
+        })
+        .expect("save server");
+        let source = root.join("source");
+        let install = root.join("installed");
+        for path in [&source, &install] {
+            std::fs::create_dir(path).expect("component directory");
+        }
+        std::fs::write(
+            source.join("homeboy.json"),
+            r#"{"id":"service","deploy_strategy":"command","command_deploy":{"apply":"false"},"version_targets":[{"file":"VERSION","pattern":"([0-9.]+)"}]}"#,
+        )
+        .expect("write service config");
+        std::fs::write(source.join("VERSION"), "1.2.0\n").expect("source version");
+        homeboy_test_support::git::init(&source);
+        homeboy_test_support::git::commit_all(&source, "Service release");
+        homeboy_test_support::git::run(&source, &["tag", "v1.2.0"]);
+        project::save(&Project {
+            id: "site".into(),
+            server_id: Some("local".into()),
+            base_path: Some(root.display().to_string()),
+            components: vec![
+                ProjectComponentAttachment {
+                    id: "service".into(),
+                    local_path: source.display().to_string(),
+                    remote_path: Some(install.display().to_string()),
+                    ..Default::default()
+                },
+                attachment,
+            ],
+            ..Default::default()
+        })
+        .expect("save project");
+        install.join("VERSION")
+    }
+
+    #[test]
+    fn artifact_less_attachment_is_listed_without_failing_the_run() {
+        with_isolated_home(|home| {
+            let docs = home.path().join("docs");
+            std::fs::create_dir(&docs).expect("docs directory");
+            std::fs::write(docs.join("homeboy.json"), r#"{"id":"docs"}"#).expect("docs config");
+            let version = save_artifactless_project(
+                home.path(),
+                ProjectComponentAttachment {
+                    id: "docs".into(),
+                    local_path: docs.display().to_string(),
+                    ..Default::default()
+                },
+            );
+            for (check, installed, service_status) in [
+                (true, "1.0.0", Some("checked")),
+                (false, "1.0.0", Some("planned")),
+                (false, "1.2.0", None),
+            ] {
+                std::fs::write(&version, installed).expect("installed version");
+                let result = run(
+                    "site",
+                    &DeployConfig {
+                        check,
+                        outdated: !check,
+                        dry_run: !check,
+                        ..Default::default()
+                    },
+                )
+                .expect("project deploy result");
+                let row = result
+                    .results
+                    .iter()
+                    .find(|row| row.id == "docs")
+                    .expect("docs result");
+                assert_eq!(row.status, "skipped");
+                assert_eq!(row.skip_reason, Some(SkipReason::NotDeployable));
+                assert_eq!(
+                    row.skip_detail.as_deref(),
+                    Some("No artifact or deploy strategy is configured")
+                );
+                assert_eq!(result.exit_code(), 0);
+                assert_eq!(result.summary.skipped, 1);
+                assert_eq!(result.summary.total as usize, result.results.len());
+                assert_eq!(
+                    result
+                        .results
+                        .iter()
+                        .find(|row| row.id == "service")
+                        .map(|row| row.status.as_str()),
+                    service_status
+                );
+            }
+            let error = run(
+                "site",
+                &DeployConfig {
+                    check: true,
+                    component_ids: vec!["service".into(), "docs".into()],
+                    ..Default::default()
+                },
+            )
+            .expect_err("targeted check reports the non-deployable component");
+            assert!(
+                error.message.contains(
+                    "Requested components cannot be deployed: docs (No artifact or deploy strategy is configured)"
+                ),
+                "{error}"
+            );
+        });
+    }
+
+    #[test]
+    fn discarded_registry_deploy_settings_fail_the_run() {
+        with_isolated_home(|home| {
+            let registry = home.path().join(".config/homeboy/components");
+            std::fs::create_dir_all(&registry).expect("registry");
+            std::fs::write(
+                registry.join("tool.json"),
+                r#"{"remote_url":"https://github.com/example/tool","deploy_strategy":"command","command_deploy":{"apply":"false"}}"#,
+            ).expect("standalone config");
+            let _github = crate::test_support::OfflineGithub::with_binaries(
+                "#!/bin/sh\necho fixture-token\n",
+                "#!/bin/sh\ncat >/dev/null\nfor arg in \"$@\"; do last=\"$arg\"; done\ncase \"$last\" in\n  *git/matching-refs/tags/*) printf '[]\\n200' ;;\n  *releases/latest) printf '%s\\n200' '{\"tag_name\":\"v1.0.0\"}' ;;\n  */v1.0.0/homeboy.json) printf '%s\\n200' '{\"id\":\"tool\"}' ;;\n  *) printf '\\n404' ;;\nesac\n",
+            );
+            let version = save_artifactless_project(
+                home.path(),
+                ProjectComponentAttachment {
+                    id: "tool".into(),
+                    ..Default::default()
+                },
+            );
+            for (check, installed) in [(true, "1.0.0"), (false, "1.0.0"), (false, "1.2.0")] {
+                std::fs::write(&version, installed).expect("installed version");
+                let result = run(
+                    "site",
+                    &DeployConfig {
+                        check,
+                        outdated: !check,
+                        dry_run: !check,
+                        ..Default::default()
+                    },
+                )
+                .expect("scoped result, not an error");
+                let row = result
+                    .results
+                    .iter()
+                    .find(|row| row.id == "tool")
+                    .expect("tool result");
+                assert_eq!(row.status, "skipped");
+                assert_eq!(
+                    row.skip_reason,
+                    Some(SkipReason::Misconfigured),
+                    "{:?}",
+                    row.skip_detail
+                );
+                let detail = row.skip_detail.as_deref().expect("detail");
+                assert!(
+                    detail.contains("deploy_strategy, command_deploy"),
+                    "{detail}"
+                );
+                assert!(detail.contains("component_overrides"), "{detail}");
+                assert_eq!(result.summary.skipped, 1);
+                assert_eq!(result.summary.total as usize, result.results.len());
+                assert_eq!(result.exit_code(), 1);
+            }
+            let error = run(
+                "site",
+                &DeployConfig {
+                    component_ids: vec!["tool".into()],
+                    ..Default::default()
+                },
+            )
+            .expect_err("targeted deploy fails closed");
+            assert!(
+                error.message.contains("No deployable components found"),
+                "{error}"
+            );
+            assert!(error.message.contains("component_overrides"), "{error}");
+
+            let error = run(
+                "site",
+                &DeployConfig {
+                    check: true,
+                    component_ids: vec!["service".into(), "tool".into()],
+                    ..Default::default()
+                },
+            )
+            .expect_err("targeted check reports the discarded settings");
+            assert!(
+                error
+                    .message
+                    .contains("Requested components cannot be deployed: tool ("),
+                "{error}"
+            );
+            assert!(error.message.contains("component_overrides"), "{error}");
+
+            let multi = run_multi(
+                &["site".into()],
+                &["tool".into()],
+                &DeployConfig {
+                    check: true,
+                    ..Default::default()
+                },
+            )
+            .expect("targeted check with only unresolved components returns scoped results");
+            let [project] = multi.projects.as_slice() else {
+                panic!("expected one project result, got {:?}", multi.projects);
+            };
+            assert_eq!(project.status, "failed");
+            assert_eq!(multi.summary.failed, 1);
+            assert_eq!(
+                project.results[0].skip_reason,
+                Some(SkipReason::Misconfigured)
+            );
+            let error = project.error.as_deref().expect("project failure detail");
+            assert!(
+                error.contains("tool") && error.contains("component_overrides"),
+                "{error}"
+            );
         });
     }
 
