@@ -165,12 +165,111 @@ fn component_lint_gate_respects_opt_out_replay_and_existing_lint() {
             &["homeboy lint data-machine"][..],
             true,
             false,
-            &["homeboy lint data-machine"][..],
+            &[
+                "HOMEBOY_LINT_BASE=__HOMEBOY_COOK_BASE_SHA__ homeboy --placement local review lint data-machine --path . --changed-since __HOMEBOY_COOK_BASE_SHA__",
+                "homeboy lint data-machine",
+            ][..],
         ),
     ] {
         assert_eq!(
             cook_gates(argv, defaults, declares_lint, retained),
             expected
+        );
+    }
+}
+
+#[test]
+fn lint_gates_run_before_other_gates_by_default() {
+    let opaque = "homeboy review lint unrelated && cargo test";
+    let lint = "homeboy review lint explicit --changed-since=main";
+    let private_lint = "homeboy review lint private --changed-only";
+    let mut args = parse_cook(&[
+        "homeboy",
+        "agent-task",
+        "cook",
+        "--preview",
+        "--verify",
+        "cargo test",
+        "--verify",
+        "homeboy review lint plain",
+        "--verify",
+        opaque,
+        "--verify",
+        lint,
+        "--private-verify",
+        "make test",
+        "--private-verify",
+        private_lint,
+        "--verify-label",
+        "explicit lint=homeboy review lint explicit --changed-since=main",
+    ]);
+    args.gates.snapshot_file_inputs().unwrap();
+    let mut retained = parse_cook(&[
+        "homeboy",
+        "agent-task",
+        "cook",
+        "--verify",
+        "cargo test",
+        "--verify",
+        lint,
+        "--private-verify",
+        "make test",
+        "--private-verify",
+        private_lint,
+    ]);
+    super::apply_component_lint_gate(&mut retained, true, None).unwrap();
+    assert_eq!(retained.gates.verify, ["cargo test", lint]);
+    assert_eq!(retained.gates.private_verify, ["make test", private_lint]);
+
+    super::apply_component_lint_gate(&mut args, false, None).unwrap();
+    let scoped = "HOMEBOY_LINT_BASE=__HOMEBOY_COOK_BASE_SHA__ homeboy review lint plain --changed-since __HOMEBOY_COOK_BASE_SHA__";
+    assert_eq!(args.gates.verify, [scoped, lint, "cargo test", opaque]);
+    assert_eq!(args.gates.private_verify, [private_lint, "make test"]);
+    let preview = super::super::run_preview::cook_preview_resolved_request(
+        &args,
+        serde_json::Value::Null,
+        &[],
+        None,
+    );
+    let entries = preview["gates"]["entries"].as_array().unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .filter_map(|entry| entry["command"].as_str())
+            .collect::<Vec<_>>(),
+        [scoped, lint, "cargo test", opaque]
+    );
+    assert_eq!(entries[1]["label"], "explicit lint");
+    assert_eq!(entries[4]["visibility"], "private");
+    assert_eq!(entries[5]["visibility"], "private");
+}
+
+#[test]
+fn declared_order_keeps_the_callers_gate_order() {
+    let lint = "homeboy review lint explicit --changed-only";
+    for policy in ["declared-order", "continue-all"] {
+        let mut args = parse_cook(&[
+            "homeboy",
+            "agent-task",
+            "cook",
+            "--gate-execution-policy",
+            policy,
+            "--verify",
+            "cargo test",
+            "--verify",
+            lint,
+            "--private-verify",
+            "make test",
+            "--private-verify",
+            lint,
+        ]);
+        super::apply_component_lint_gate(&mut args, false, None).unwrap();
+        assert_eq!(args.gates.verify, ["cargo test", lint]);
+        assert_eq!(args.gates.private_verify, ["make test", lint]);
+        let gates: homeboy::agents::agent_task_gate::VerifyGateOptions = args.gates.clone().into();
+        assert_eq!(
+            serde_json::to_value(gates).unwrap()["execution_policy"],
+            policy.replace('-', "_")
         );
     }
 }
@@ -375,6 +474,9 @@ fn component_lint_gate_selects_changed_monorepo_sibling_at_gate_time() {
     let siblings = super::lint_components_in_checkout(&components[0], components.clone());
     assert_eq!(siblings.len(), 2);
     let gate = super::changed_component_lint_gate(&siblings, &base).unwrap();
+    assert!(homeboy::agents::agent_task_gate::lint_scope::is_lint_gate(
+        &gate
+    ));
     assert!(!gate.contains(dir.path().to_str().unwrap()));
     // A shell function stands in for homeboy and records exactly which
     // component/path was linted. Run with -e like a strict gate runner.

@@ -1,4 +1,4 @@
-//! Cook-base scoping for plain `homeboy review lint <component>` gates (#20317).
+//! Recognition and Cook-base scoping of `homeboy review lint` gates.
 //!
 //! CI lints a change differentially: only findings the change introduces fail.
 //! An unscoped `homeboy review lint <component>` gate lints the whole component,
@@ -6,7 +6,9 @@
 //! Cook as baseline-red even when the candidate added nothing. Cook therefore
 //! runs such a gate in the same differential form as its default lint gate.
 
+use regex::Regex;
 use sha2::{Digest, Sha256};
+use std::sync::LazyLock;
 
 use super::{AgentTaskGateInputSource, AgentTaskGateVisibility};
 
@@ -36,13 +38,42 @@ const GLOBAL_VALUE_FLAGS: &[&str] = &["--placement"];
 /// candidate changed.
 pub fn cook_scoped_lint_gate(program: &str) -> Option<String> {
     let program = program.trim();
-    // Shell syntax makes the program opaque; leave it exactly as written.
-    if program.contains([
-        ';', '&', '|', '<', '>', '(', ')', '$', '`', '\'', '"', '\\', '\n', '#', '*', '?', '=',
-    ]) {
+    if plain_lint_is_scoped(program)? || program.contains('\'') {
         return None;
     }
-    let tokens: Vec<&str> = program.split_whitespace().collect();
+    Some(format!(
+        "HOMEBOY_LINT_BASE={COOK_BASE_SHA_PLACEHOLDER} {program} --changed-since {COOK_BASE_SHA_PLACEHOLDER}"
+    ))
+}
+
+/// Only a single literal lint invocation or Cook's exact changed-component
+/// guard around lint invocations qualifies. Never infer intent from a substring
+/// in a caller's shell program.
+pub fn is_lint_gate(program: &str) -> bool {
+    let program = program.trim();
+    plain_lint_is_scoped(program).is_some() || is_changed_component_lint(program)
+}
+
+// Literal POSIX shell words, including the single-quote form emitted by
+// quote_args. No expansion, globbing, comments, or shell control syntax.
+const LITERAL_WORD: &str = r"(?:[a-zA-Z0-9_./:@%,+=-]+|'[^'\n]*'|\\')+";
+
+fn plain_lint_is_scoped(program: &str) -> Option<bool> {
+    static WORD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(&format!("^{LITERAL_WORD}")).unwrap());
+    let mut rest = program;
+    let mut tokens = Vec::new();
+    while !rest.is_empty() {
+        let word = WORD.find(rest)?;
+        tokens.push(word.as_str());
+        rest = &rest[word.end()..];
+        if !rest.is_empty() && !rest.starts_with([' ', '\t']) {
+            return None;
+        }
+        rest = rest.trim_start_matches([' ', '\t']);
+    }
+    let scoped_base = tokens.first()?.starts_with("HOMEBOY_LINT_BASE=");
+    let tokens = &tokens[usize::from(scoped_base)..];
     if tokens.first() != Some(&"homeboy") {
         return None;
     }
@@ -50,7 +81,7 @@ pub fn cook_scoped_lint_gate(program: &str) -> Option<String> {
     while let Some(token) = tokens.get(index) {
         if GLOBAL_VALUE_FLAGS.contains(token) {
             index += 2;
-        } else if token.starts_with("--") {
+        } else if token.starts_with("--") && *token != "--" {
             index += 1;
         } else {
             break;
@@ -63,15 +94,46 @@ pub fn cook_scoped_lint_gate(program: &str) -> Option<String> {
     if component.starts_with('-') {
         return None;
     }
-    if tokens
-        .iter()
-        .any(|token| *token == "--" || SCOPE_FLAGS.contains(token))
-    {
-        return None;
+    Some(
+        scoped_base
+            || tokens.iter().any(|token| {
+                let flag = token.split('=').next().unwrap_or(token);
+                flag == "--" || SCOPE_FLAGS.contains(&flag)
+            }),
+    )
+}
+
+fn is_changed_component_lint(program: &str) -> bool {
+    // Match the guard emitted by changed_path_guarded_gate, not arbitrary
+    // compound shell. The literal-word grammar keeps separators inside quoted
+    // values from being mistaken for control syntax.
+    static GUARD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r#"^if git --no-optional-locks diff --quiet --no-renames {LITERAL_WORD} -- {LITERAL_WORD}; then :; else changed=\$\?; if \[ "\$changed" -gt 1 \]; then exit "\$changed"; fi; (?P<lint>{LITERAL_WORD}(?: {LITERAL_WORD})*) \|\| exit \$\?; fi"#
+        )).unwrap()
+    });
+    let Some(mut rest) = program
+        .strip_prefix("( ")
+        .and_then(|s| s.strip_suffix(" )"))
+    else {
+        return false;
+    };
+    loop {
+        let Some(guard) = GUARD.captures(rest) else {
+            return false;
+        };
+        if plain_lint_is_scoped(&guard["lint"]) != Some(true) {
+            return false;
+        }
+        rest = &rest[guard.get(0).unwrap().end()..];
+        if rest.is_empty() {
+            return true;
+        }
+        let Some(next) = rest.strip_prefix("; ") else {
+            return false;
+        };
+        rest = next;
     }
-    Some(format!(
-        "HOMEBOY_LINT_BASE={COOK_BASE_SHA_PLACEHOLDER} {program} --changed-since {COOK_BASE_SHA_PLACEHOLDER}"
-    ))
 }
 
 /// Rewrite every plain lint gate in place to its Cook-base form and re-key the
@@ -131,6 +193,8 @@ mod tests {
                 "HOMEBOY_LINT_BASE=__HOMEBOY_COOK_BASE_SHA__ homeboy --placement local review lint c --path plugins/c --changed-since __HOMEBOY_COOK_BASE_SHA__",
             ),
         ] {
+            assert!(is_lint_gate(declared));
+            assert!(is_lint_gate(scoped));
             assert_eq!(cook_scoped_lint_gate(declared).as_deref(), Some(scoped));
             // The scoped form is a fixed point, so replays never rewrite twice.
             assert_eq!(cook_scoped_lint_gate(scoped), None);
@@ -144,7 +208,14 @@ mod tests {
             "homeboy review lint c --file src/a.php",
             "homeboy review lint c --glob src/x",
             "homeboy review lint c --changed-since=origin/main",
+            "homeboy review lint c --glob 'src/*.rs'",
             "homeboy review lint c -- --extra",
+            "HOMEBOY_LINT_BASE=main homeboy review lint c",
+        ] {
+            assert!(is_lint_gate(unchanged), "{unchanged}");
+            assert_eq!(cook_scoped_lint_gate(unchanged), None, "{unchanged}");
+        }
+        for opaque in [
             "homeboy review lint",
             "homeboy review lint --summary",
             "homeboy review test c",
@@ -152,9 +223,12 @@ mod tests {
             "cargo clippy",
             "homeboy review lint c && cargo test",
             "cd plugins/c && homeboy review lint c",
-            "HOMEBOY_LINT_BASE=main homeboy review lint c",
+            "homeboy review lint c > report.txt",
+            "homeboy review lint c --path $(pwd)",
+            "homeboy review lint c --path src/*.rs",
         ] {
-            assert_eq!(cook_scoped_lint_gate(unchanged), None, "{unchanged}");
+            assert!(!is_lint_gate(opaque), "{opaque}");
+            assert_eq!(cook_scoped_lint_gate(opaque), None, "{opaque}");
         }
     }
 }

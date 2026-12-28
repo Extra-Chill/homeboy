@@ -487,14 +487,15 @@ pub struct VerifyGateArgs {
         value_name = "POLICY"
     )]
     pub private_gate_reveal: AgentTaskGateRevealPolicy,
-    /// Gate scheduling policy: `ordered-fail-fast` (default) skips downstream
-    /// gates after the first failure; `continue-all` runs every declared gate.
+    /// Gate scheduling policy: `lint-first` (default) puts lint first and
+    /// still runs later lint gates after a failure. `declared-order` keeps
+    /// caller order and stops on failure; `continue-all` keeps order and runs all gates.
     #[arg(
         long = "gate-execution-policy",
-        default_value = "ordered-fail-fast",
+        default_value = "lint-first",
         value_name = "POLICY"
     )]
-    #[arg(value_parser = ["ordered-fail-fast", "continue-all"])]
+    #[arg(value_parser = ["lint-first", "declared-order", "continue-all"])]
     pub gate_execution_policy: String,
     /// Wall-clock timeout, in seconds, for each verification gate command
     /// (default 1800 = 30 min). A gate exceeding this fails. `None` when not
@@ -673,6 +674,14 @@ impl VerifyGateArgs {
         )
     }
 
+    pub(crate) fn execution_policy(&self) -> AgentTaskGateExecutionPolicy {
+        match self.gate_execution_policy.as_str() {
+            "continue-all" => AgentTaskGateExecutionPolicy::ContinueAll,
+            "declared-order" => AgentTaskGateExecutionPolicy::DeclaredOrder,
+            _ => AgentTaskGateExecutionPolicy::LintFirst,
+        }
+    }
+
     /// Whether this gate contract carries retained provenance from a
     /// Homeboy-generated replay. Such a contract was already resolved by the
     /// original controller, including component-declared gates or their
@@ -703,27 +712,6 @@ impl VerifyGateArgs {
         source.label = label;
         self.input_sources.push(source);
         self.verify.push(program);
-    }
-
-    /// Declare a controller-derived public gate ahead of every other gate, so
-    /// a cheap check produces evidence before long suites run (#19718).
-    pub(crate) fn prepend_changed_component_lint(
-        &mut self,
-        program: String,
-        label: Option<String>,
-    ) {
-        if self.verify.contains(&program) || self.private_verify.contains(&program) {
-            return;
-        }
-        let mut source = inline_gate_source(
-            &program,
-            AgentTaskGateVisibility::Visible,
-            AgentTaskGateRevealPolicy::FullEvidence,
-        );
-        source.source_kind = "homeboy-injected".to_string();
-        source.label = label;
-        self.input_sources.insert(0, source);
-        self.verify.insert(0, program);
     }
 
     /// Resolve file inputs while the controller invocation directory still owns
@@ -1040,6 +1028,7 @@ fn snapshot_gate_file(
 }
 impl From<VerifyGateArgs> for VerifyGateOptions {
     fn from(args: VerifyGateArgs) -> Self {
+        let execution_policy = args.execution_policy();
         let hydrate_dependencies = args.hydrates_dependencies();
         let gate_timeout_seconds = args.effective_gate_timeout_seconds();
         let gate_no_progress_timeout_seconds = args.effective_gate_no_progress_timeout_seconds();
@@ -1061,10 +1050,7 @@ impl From<VerifyGateArgs> for VerifyGateOptions {
             // Cook-only; the Cook builders set both from `CookOptionValues`.
             withhold_gate_output: false,
             moved_target: MovedTargetPolicy::default(),
-            execution_policy: match args.gate_execution_policy.as_str() {
-                "continue-all" => AgentTaskGateExecutionPolicy::ContinueAll,
-                _ => AgentTaskGateExecutionPolicy::OrderedFailFast,
-            },
+            execution_policy,
             gate_timeout_seconds,
             gate_heartbeat_interval_seconds: args.gate_heartbeat_interval_seconds,
             gate_no_progress_timeout_seconds,
