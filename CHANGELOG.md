@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.574.6] - 2026-12-28
+
+### Fixed
+- publish Homebrew formulas without downgrading the tap
+- share Composer downloads across isolated gates
+- resolve prefixed GitHub releases and honor Git commit markers
+- surface review lint passes in runs hotspots
+
 ## [0.574.5] - 2026-12-28
 
 ### Fixed
