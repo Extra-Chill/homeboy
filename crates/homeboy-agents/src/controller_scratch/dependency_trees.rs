@@ -219,8 +219,12 @@ pub(super) struct WorkspaceUses {
 
 impl WorkspaceUses {
     pub(super) fn read() -> Self {
+        Self::read_in_store(AgentTaskLifecycleStore::from_environment())
+    }
+
+    pub(super) fn read_in_store(store: Result<AgentTaskLifecycleStore>) -> Self {
         let mut plans = LiveCookPlans::default();
-        let cooks = AgentTaskLifecycleStore::from_environment().and_then(|store| {
+        let cooks = store.and_then(|store| {
             let uses = live_cook_use(&store, &mut plans)?;
             Ok((store, uses))
         });

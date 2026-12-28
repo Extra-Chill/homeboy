@@ -161,8 +161,13 @@ mod unix {
         let lease = directory(&lease_parent, lease_name)?;
         let workspace_name = workspace.file_name().ok_or(Errno::INVAL)?;
         let workspace = directory(&lease, workspace_name)?;
-        if !drain(&lease, Some(workspace_name.as_encoded_bytes()), deadline)?
-            || !drain(&workspace, Some(b".git"), deadline)?
+        let mut unlinked = false;
+        if !drain(
+            &lease,
+            Some(workspace_name.as_encoded_bytes()),
+            deadline,
+            &mut unlinked,
+        )? || !drain(&workspace, Some(b".git"), deadline, &mut unlinked)?
         {
             return Ok(false);
         }
@@ -172,9 +177,23 @@ mod unix {
         Ok(true)
     }
 
-    fn drain(dir: &OwnedFd, keep: Option<&[u8]>, deadline: Option<Instant>) -> Result<bool, Errno> {
+    fn drain(
+        dir: &OwnedFd,
+        keep: Option<&[u8]>,
+        deadline: Option<Instant>,
+        unlinked: &mut bool,
+    ) -> Result<bool, Errno> {
+        let stat = fs::fstat(dir)?;
+        let mode = Mode::from_raw_mode(stat.st_mode);
+        let owner_access = Mode::WUSR | Mode::XUSR;
+        // SAFETY: geteuid takes no arguments and has no memory preconditions.
+        if !mode.contains(owner_access) && stat.st_uid == unsafe { libc::geteuid() } {
+            fs::fchmod(dir, mode | owner_access)?;
+        }
         for entry in Dir::read_from(dir)? {
-            if deadline.is_some_and(|end| Instant::now() >= end) {
+            // Even with a spent budget, the first admitted lease must make
+            // progress. Count unlinks across both roots and all descendants.
+            if *unlinked && deadline.is_some_and(|end| Instant::now() >= end) {
                 return Ok(false);
             }
             let entry = entry?;
@@ -183,13 +202,15 @@ mod unix {
                 continue;
             }
             match fs::unlinkat(dir, name, AtFlags::empty()) {
-                Ok(()) | Err(Errno::NOENT) => {}
+                Ok(()) => *unlinked = true,
+                Err(Errno::NOENT) => {}
                 Err(Errno::ISDIR | Errno::PERM) => {
                     let child = directory(dir, name)?;
-                    if !drain(&child, None, deadline)? {
+                    if !drain(&child, None, deadline, unlinked)? {
                         return Ok(false);
                     }
                     fs::unlinkat(dir, name, AtFlags::REMOVEDIR)?;
+                    *unlinked = true;
                 }
                 Err(error) => return Err(error),
             }

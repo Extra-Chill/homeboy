@@ -1308,6 +1308,16 @@ fn cleanup_at_index(
     cursor: Option<&str>,
     deadline: Option<Instant>,
 ) -> Result<ControllerScratchCleanupOutput> {
+    // The fixture owns its scratch and recovery roots; read Cook ownership
+    // from the same isolated data root, not the gate runner's environment.
+    let data_root = index_path.parent().and_then(Path::parent).unwrap();
+    let read = || {
+        WorkspaceUses::read_in_store(Ok(
+            crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_data_root(
+                data_root.to_path_buf(),
+            ),
+        ))
+    };
     with_cleanup_lock(index_path, options.apply, deadline, || {
         cleanup_walk(
             index_path,
@@ -1316,7 +1326,10 @@ fn cleanup_at_index(
             options,
             cursor,
             deadline,
-            WorkspaceUseSource::default(),
+            WorkspaceUseSource {
+                read: &read,
+                now: &Instant::now,
+            },
         )
     })
 }
@@ -4835,8 +4848,6 @@ mod tests {
     /// other index write may fail on a full filesystem without ending the pass.
     #[test]
     fn a_full_filesystem_keeps_only_live_and_unrecorded_scratch() {
-        // Whole-lease cleanup reads live Cook evidence from the configured home.
-        let _home = homeboy_core::test_support::HomeGuard::new();
         let data_root = tempfile::tempdir().expect("data root");
         let (_observation_root, observation) = observation_store();
         let root = tempfile::tempdir().expect("root");
@@ -5107,19 +5118,52 @@ mod tests {
                 std::os::unix::fs::symlink(repo.path().join("missing"), registration).unwrap();
             }
 
+            let mut resume = None;
             if case == "complete" {
+                use std::os::unix::fs::PermissionsExt;
+
+                let read_only = workspace.join("node_modules/read-only");
+                fs::create_dir(&read_only).unwrap();
+                fs::write(read_only.join("vendored.php"), "dependency").unwrap();
+                fs::set_permissions(&read_only, fs::Permissions::from_mode(0o555)).unwrap();
+                let remaining_files = || {
+                    [
+                        ".gitignore",
+                        "history.txt",
+                        "node_modules/pkg",
+                        "node_modules/link",
+                        "node_modules/read-only/vendored.php",
+                    ]
+                    .iter()
+                    .filter(|path| fs::symlink_metadata(workspace.join(path)).is_ok())
+                    .count()
+                };
+                let before = remaining_files();
                 let paused = cleanup(options, None, Some(Instant::now())).unwrap();
                 assert_eq!(paused.applied_count, 0);
                 assert!(paused.next_cursor.is_some(), "the lease must be revisited");
+                assert!(allocation.path.is_dir());
                 assert!(workspace.join(".git").is_file());
+                let remaining = remaining_files();
+                assert!(
+                    remaining < before,
+                    "a spent budget must still unlink a file"
+                );
                 let mut live = read_index_at_unlocked(&index_path().unwrap()).unwrap();
                 live.resources[0].owner_pid = std::process::id();
                 write_index_at_unlocked(&index_path().unwrap(), &live).unwrap();
-                assert_eq!(cleanup(options, None, None).unwrap().applied_count, 0);
-                assert!(workspace.join("node_modules/pkg").is_file());
+                assert_eq!(
+                    cleanup(options, paused.next_cursor.as_deref(), None)
+                        .unwrap()
+                        .applied_count,
+                    0
+                );
+                assert_eq!(remaining_files(), remaining, "a live lease must not resume");
+                assert!(workspace.join(".git").is_file());
                 write_index_at_unlocked(&index_path().unwrap(), &index).unwrap();
+                resume = paused.next_cursor;
             }
-            let output = cleanup(options, None, None).unwrap();
+            let output = cleanup(options, resume.as_deref(), None).unwrap();
             assert_eq!(
                 output.applied_count,
                 usize::from(case == "complete"),
