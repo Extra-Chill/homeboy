@@ -3285,7 +3285,7 @@ fn wait_for_review_runner_capacity(
             "Review test Lab admission",
             substrate_wait::SUBSTRATE_WAIT_DEADLINE,
             || false,
-            |_, _| {},
+            |_, _, _| Ok(()),
             || {
                 let readiness = initial.take().map_or_else(|| refresh(Some(runner)), Ok)?;
                 match parsed_command_preflight::runner_capacity_error(

@@ -1245,18 +1245,43 @@ fn execute_through_substrate_waits_within(
             (policy.is_cancelled)() || policy.replaces_lab_runner(&request.runner_id)
         })
     };
+    const WAIT_LABEL: &str = "Lab gate execution";
     let mut never_spawned = Vec::new();
     let mut skewed = false;
     let accepted_job_unsettled = std::cell::Cell::new(false);
     loop {
+        let mut waiting_since = None;
         let error = match homeboy_core::substrate_wait::wait_through(
-            "Lab gate execution",
+            WAIT_LABEL,
             deadline,
             || cancelled() || accepted_job_unsettled.get(),
-            |error, _| {
+            |error, _, delay| {
+                if let Some(policy) = supervision {
+                    let now = chrono::Utc::now();
+                    let reason =
+                        homeboy_core::foreground_wait::WaitSubject::from_refusal(WAIT_LABEL, error)
+                            .reason
+                            .unwrap_or_else(|| error.code.as_str().to_owned());
+                    policy.before_submission_heartbeat(
+                        &super::AgentTaskGateLiveStatus {
+                            visibility: request.visibility,
+                            reveal_policy: request.reveal_policy,
+                            admission_wait: Some(super::GateAdmissionWait {
+                                waiting_for: reason,
+                                runner_id: Some(request.runner_id.clone()),
+                                waiting_since: Some(*waiting_since.get_or_insert(now)),
+                                next_check_at: now + delay,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                        "admission",
+                    )?;
+                }
                 if error.details["stage"] == "admission" {
                     active_transport().on_admission_wait(&request.runner_id, error);
                 }
+                Ok(())
             },
             || {
                 // While skewed, re-observe the runner build before spending
@@ -3453,6 +3478,48 @@ mod tests {
                     .load(std::sync::atomic::Ordering::SeqCst),
                 1
             );
+        });
+    }
+
+    #[test]
+    fn a_runner_wait_before_submission_reports_what_it_waits_for() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let root = tempfile::tempdir().unwrap();
+            let (transport, request) = outage_runner(root.path(), false);
+            let statuses = Arc::new(std::sync::Mutex::new(Vec::<
+                super::super::AgentTaskGateLiveStatus,
+            >::new()));
+            let observed = statuses.clone();
+            let mut supervision = super::super::VerifyGateOptions::default().declared_supervision();
+            supervision.on_heartbeat = Arc::new(move |status| {
+                let mut statuses = observed.lock().unwrap();
+                statuses.push(status.clone());
+                if statuses.len() == 2 {
+                    return Err(Error::internal_unexpected("heartbeat write failed"));
+                }
+                Ok(())
+            });
+            let error = execute_through_substrate_waits(root.path(), &request, Some(&supervision))
+                .expect_err("the heartbeat failure stops the wait");
+            assert_eq!(error.message, "heartbeat write failed");
+            assert_eq!(error.details["gate_disposition"], "cancelled");
+            assert_eq!(
+                transport
+                    .executions
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                0
+            );
+            let statuses = statuses.lock().unwrap();
+            let first = statuses[0].admission_wait.as_ref().unwrap();
+            let second = statuses[1].admission_wait.as_ref().unwrap();
+            for wait in [first, second] {
+                assert_eq!(wait.waiting_for, "not_connected");
+                assert_eq!(wait.runner_id.as_deref(), Some("outage-runner"));
+                assert!(wait.next_check_at > wait.waiting_since.unwrap());
+            }
+            assert_eq!(first.waiting_since, second.waiting_since);
+            assert!(second.next_check_at > first.next_check_at);
+            assert!(statuses.iter().all(|status| status.runner_job_id.is_none()));
         });
     }
 

@@ -988,6 +988,7 @@ pub(super) fn run_gate_argv_local(
                         visibility,
                         reveal_policy,
                         admission_wait: None,
+                        preparation_step: None,
                         elapsed_ms: heartbeat.elapsed.as_millis(),
                         queued_ms: Some(execution.queued.as_millis()),
                         runner_job_id: None,

@@ -57,7 +57,13 @@ fn gate_materialization_control_cancels_a_started_command() {
         // Allow spawn, then cancel at the first checkpoint while waiting.
         is_cancelled: Arc::new(move || checkpoints.fetch_add(1, Ordering::Relaxed) > 0),
     };
-    let control = gate_materialization_control(Some(&supervision));
+    let base =
+        crate::WorkspaceControl::before(Some(std::time::Instant::now() + LAB_GATE_SETUP_LIMIT));
+    let control = gate_materialization_control(
+        &base,
+        Some(&supervision),
+        AgentTaskGateLiveStatus::default(),
+    );
     assert!(control.deadline().is_some());
     let error = control
         .shell("exec sleep 60", "fixture transfer")
@@ -65,6 +71,64 @@ fn gate_materialization_control_cancels_a_started_command() {
         .unwrap_err();
     assert_eq!(error.details["workspace_sync"]["command_started"], true);
     assert_eq!(error.details["gate_disposition"], "cancelled");
+}
+
+#[test]
+fn preparing_a_lab_gate_reports_its_step() {
+    use homeboy_agents::agent_task_gate::{AgentTaskGateRevealPolicy, AgentTaskGateVisibility};
+    use std::time::Duration;
+
+    let statuses = Arc::new(std::sync::Mutex::new(Vec::<AgentTaskGateLiveStatus>::new()));
+    let observed = statuses.clone();
+    let supervision = GateSupervision {
+        timeout: Duration::from_secs(1),
+        no_progress_timeout: Duration::from_secs(1),
+        heartbeat_interval: Duration::from_secs(60),
+        on_spawn: Arc::new(|_, _| panic!("no command started")),
+        on_heartbeat: Arc::new(move |status| {
+            let mut observed = observed.lock().unwrap();
+            observed.push(status.clone());
+            if observed.len() == 2 {
+                return Err(Error::internal_unexpected("heartbeat write failed"));
+            }
+            Ok(())
+        }),
+        placement_override: Arc::new(|| None),
+        is_cancelled: Arc::new(|| false),
+    };
+    let base = crate::WorkspaceControl::default();
+    let step = |name: &str| {
+        gate_materialization_control(
+            &base,
+            Some(&supervision),
+            AgentTaskGateLiveStatus {
+                preparation_step: Some(name.into()),
+                visibility: AgentTaskGateVisibility::Private,
+                reveal_policy: AgentTaskGateRevealPolicy::SummaryOnly,
+                ..Default::default()
+            },
+        )
+    };
+    let resources = step("preparing resources");
+    resources.checkpoint().unwrap();
+    resources.clone().checkpoint().unwrap();
+    let error = step("transferring the candidate").checkpoint().unwrap_err();
+    assert_eq!(error.message, "heartbeat write failed");
+    assert_eq!(error.details["gate_disposition"], "cancelled");
+    let statuses = statuses.lock().unwrap();
+    assert_eq!(statuses.len(), 2);
+    assert_eq!(statuses[0].progress_detail(), "gate preparing resources");
+    assert_eq!(
+        statuses[1].progress_detail(),
+        "gate transferring the candidate"
+    );
+    for status in statuses.iter() {
+        assert_eq!(status.visibility, AgentTaskGateVisibility::Private);
+        assert!(status.admission_wait.is_none());
+        assert!(status.runner_job_id.is_none());
+        assert!(status.output_tail.is_empty());
+        assert!(!status.command_started);
+    }
 }
 
 fn metadata(remote_path: &str) -> serde_json::Value {

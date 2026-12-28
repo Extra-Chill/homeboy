@@ -167,7 +167,7 @@ pub(super) fn prepare_through_admission(
         "Cook Lab admission",
         wait_budget,
         || super::cook_spine::provider_lookup_cancelled(lifecycle, cook_id, run_id),
-        |error, _| {
+        |error, _, _| {
             waited = true;
             let _ = lifecycle.record_admission_wait(
                 run_id,
@@ -185,6 +185,7 @@ pub(super) fn prepare_through_admission(
                 1,
                 Some(&error.message),
             );
+            Ok(())
         },
         || dispatcher.prepare_for_cook(),
     );

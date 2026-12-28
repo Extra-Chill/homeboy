@@ -2982,6 +2982,56 @@ fn status_diagnose_and_the_deadline_enforcer_share_one_verdict() {
 }
 
 #[test]
+fn diagnose_names_lab_gate_preparation_without_suggesting_takeover() {
+    with_temp_home(|| {
+        let cook = "preparing-gate-cook";
+        let run = "preparing-gate-attempt-1";
+        persist_recipe_only_cook(cook, run);
+        let recipes =
+            homeboy::agents::agent_task_service::CookRecipeStore::from_current_data_root().unwrap();
+        let plan = recipes.load_recipe(cook).unwrap().attempts[0].plan.clone();
+        agent_task_lifecycle::submit_plan(&plan, Some(run)).unwrap();
+        agent_task_lifecycle::record_cook_attempt_in_store(&test_lifecycle_store(), cook, 1, run)
+            .unwrap();
+        let status = homeboy::agents::agent_task_gate::AgentTaskGateLiveStatus {
+            preparation_step: Some("transferring the candidate".into()),
+            ..Default::default()
+        };
+        agent_task_lifecycle::rewrite_record_for_test(run, |record| {
+            record.set_state_for_test(RunExecutionState::CandidateRecoverable);
+            record.set_cook_continuation_for_test(Some(
+                agent_task_lifecycle::CookContinuation::claimed_by_this_process_for_test(cook),
+            ));
+            let now = chrono::Utc::now();
+            let started = now - chrono::Duration::minutes(7);
+            record.set_promotion_progress_for_test(Some(
+                serde_json::from_value(json!({
+                    "phase": "gate", "active": true,
+                    "started_at": started.to_rfc3339(), "updated_at": now.to_rfc3339(),
+                    "detail": status.progress_detail(),
+                }))
+                .unwrap(),
+            ));
+        })
+        .unwrap();
+        let (diagnosis, _) = diagnose(DiagnoseArgs {
+            run_id: run.into(),
+            full: false,
+        })
+        .unwrap();
+        assert_eq!(diagnosis["diagnosis_outcome"], "cook_in_flight");
+        assert!(diagnosis["summary"]
+            .as_str()
+            .unwrap()
+            .contains("transferring the candidate"));
+        assert!(diagnosis["continuation_stall"].is_null());
+        let command = diagnosis["next_action"]["command"].as_str().unwrap();
+        assert!(command.contains(" status "), "{command}");
+        assert!(!command.contains("recover"), "{command}");
+    });
+}
+
+#[test]
 fn diagnose_names_an_over_budget_gate_hold_as_the_root_cause() {
     with_temp_home(|| {
         let cook = "gate-hold-cook";

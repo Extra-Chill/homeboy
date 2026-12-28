@@ -600,6 +600,7 @@ fn public_candidate_adoption_gate_progress_is_durable() {
                 ..Default::default()
             }),
             output_tail: "running output tail".to_string(),
+            preparation_step: None,
         },
     )
     .expect("persist periodic gate heartbeat");
@@ -679,6 +680,7 @@ fn private_candidate_adoption_gate_progress_is_redacted_before_persistence() {
                 ..Default::default()
             }),
             output_tail: "private output secret".to_string(),
+            preparation_step: None,
         },
     )
     .expect("persist policy-filtered heartbeat");

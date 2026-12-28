@@ -299,20 +299,43 @@ const _: () = assert!(
 
 /// Decides which supervisor heartbeats of one promotion persist: the first,
 /// one per [`PROMOTION_HEARTBEAT_PERSIST_INTERVAL`], and any that names a
-/// newly accepted runner job, so status still shows the job at once.
+/// newly accepted runner job or a change in pre-submission activity.
 #[derive(Debug, Default)]
 pub(crate) struct PromotionHeartbeatThrottle {
-    last: Option<(std::time::Instant, Option<String>)>,
+    last: Option<std::time::Instant>,
+    runner_job_id: Option<String>,
+    before_submission: Option<String>,
 }
 
 impl PromotionHeartbeatThrottle {
-    pub(crate) fn due(&mut self, runner_job_id: Option<&str>, now: std::time::Instant) -> bool {
-        let due = self.last.as_ref().is_none_or(|(at, job)| {
-            job.as_deref() != runner_job_id
-                || now.saturating_duration_since(*at) >= PROMOTION_HEARTBEAT_PERSIST_INTERVAL
-        });
+    fn due(
+        &mut self,
+        status: &crate::agent_task_gate::AgentTaskGateLiveStatus,
+        now: std::time::Instant,
+    ) -> bool {
+        let job = status.runner_job_id.as_deref();
+        let before_submission = job
+            .is_none()
+            .then(|| {
+                status.preparation_step.as_deref().or_else(|| {
+                    status
+                        .admission_wait
+                        .as_ref()
+                        .map(|wait| wait.waiting_for.as_str())
+                })
+            })
+            .flatten();
+        let due = job.is_some_and(|job| self.runner_job_id.as_deref() != Some(job))
+            || self.before_submission.as_deref() != before_submission
+            || self.last.is_none_or(|at| {
+                now.saturating_duration_since(at) >= PROMOTION_HEARTBEAT_PERSIST_INTERVAL
+            });
         if due {
-            self.last = Some((now, runner_job_id.map(str::to_string)));
+            self.last = Some(now);
+            if let Some(job) = job {
+                self.runner_job_id = Some(job.to_owned());
+            }
+            self.before_submission = before_submission.map(str::to_owned);
         }
         due
     }
@@ -349,7 +372,7 @@ pub(crate) fn durable_progress_gate_supervision(
             let due = throttle
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .due(status.runner_job_id.as_deref(), std::time::Instant::now());
+                .due(status, std::time::Instant::now());
             if !due {
                 return Ok(());
             }
@@ -461,7 +484,11 @@ fn write_promotion_progress_in_store(
                     phase: phase.to_owned(),
                     gate,
                     gate_position: position,
-                    runner_job_id: runner_job_id.map(str::to_owned),
+                    runner_job_id: runner_job_id.map(str::to_owned).or_else(|| {
+                        same_gate
+                            .filter(|_| !gate_started)
+                            .and_then(|p| p.runner_job_id.clone())
+                    }),
                     admission_wait: admission_wait.cloned(),
                     detail: detail.map(str::to_owned),
                     output_tail: output_tail.clone(),
@@ -565,7 +592,15 @@ fn observe_gate_runner_job(
         .unwrap_or_default();
     let carried = previous
         .and_then(|p| p.gate_runner_job.as_ref())
-        .filter(|job| job.gate == gate);
+        .filter(|job| job.gate.command == gate.command && job.gate.position == gate.position);
+    // A pre-submission heartbeat has no Lab run identity. Do not let it
+    // replace the identity or restart bookkeeping of an already observed job.
+    if !gate_started && runner_job_id.is_none() {
+        if let Some(job) = carried {
+            return (job.clone(), restarts, None);
+        }
+    }
+    let carried = carried.filter(|job| job.gate == gate);
     let old_job = carried.and_then(|job| job.job_id.as_deref());
     let attempt = carried.map_or(1, |job| job.attempt);
     let rerun = carried.is_some_and(|job| job.rerun || gate_started);
@@ -1194,7 +1229,11 @@ mod promotion_heartbeat_throttle_tests {
             (10 + interval - 1, Some("job-1"), false),
             (10 + interval, Some("job-1"), true),
         ] {
-            assert_eq!(throttle.due(job, tick(at)), due, "at {at}s job {job:?}");
+            let status = crate::agent_task_gate::AgentTaskGateLiveStatus {
+                runner_job_id: job.map(str::to_owned),
+                ..Default::default()
+            };
+            assert_eq!(throttle.due(&status, tick(at)), due, "at {at}s job {job:?}");
         }
     }
 }

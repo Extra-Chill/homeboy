@@ -10,7 +10,7 @@ use homeboy_agents::agent_task_gate::placement::{
     LabGateTransport, ReadyLabGateRunner, RunnerBuildSkew, DEPENDENCY_SETUP_TIMEOUT,
     LAB_GATE_SETUP_LIMIT, LAB_GATE_SETUP_NO_PROGRESS_LIMIT,
 };
-use homeboy_agents::agent_task_gate::GateSupervision;
+use homeboy_agents::agent_task_gate::{AgentTaskGateLiveStatus, GateSupervision};
 use homeboy_core::{Error, Result};
 
 use crate::lab::offload::metadata::{
@@ -868,22 +868,37 @@ fn materialize_gate_resources(
     )
 }
 
-fn gate_materialization_control(supervision: Option<&GateSupervision>) -> crate::WorkspaceControl {
-    let cancelled = supervision.map(|policy| policy.is_cancelled.clone());
-    crate::WorkspaceControl::before(Some(std::time::Instant::now() + LAB_GATE_SETUP_LIMIT))
-        .with_no_progress_timeout(LAB_GATE_SETUP_NO_PROGRESS_LIMIT)
-        .with_checkpoint_observer(Arc::new(move || {
-            if cancelled.as_ref().is_some_and(|cancelled| cancelled())
-                || homeboy_core::foreground_wait::stop_requested().is_some()
-            {
-                return Err(Error::new(
-                    homeboy_core::ErrorCode::InternalUnexpected,
-                    "Lab gate materialization cancelled",
-                    serde_json::json!({"gate_disposition": "cancelled", "stage": "materialization"}),
-                ));
+fn gate_materialization_control(
+    base: &crate::WorkspaceControl,
+    supervision: Option<&GateSupervision>,
+    status: AgentTaskGateLiveStatus,
+) -> crate::WorkspaceControl {
+    let supervision = supervision.cloned();
+    // A workspace fallback can check control again after an error. Once a
+    // heartbeat write fails, that check must still stop the materialization.
+    let heartbeat = std::sync::Mutex::new(Ok(None::<std::time::Instant>));
+    base.clone().with_checkpoint_observer(Arc::new(move || {
+        if gate_stop_requested(supervision.as_ref()) {
+            return Err(Error::new(
+                homeboy_core::ErrorCode::InternalUnexpected,
+                "Lab gate materialization cancelled",
+                serde_json::json!({"gate_disposition": "cancelled", "stage": "materialization"}),
+            ));
+        }
+        if let Some(policy) = &supervision {
+            let mut heartbeat = heartbeat
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let last = heartbeat.as_ref().map_err(Error::clone)?;
+            if last.is_none_or(|last| last.elapsed() >= policy.heartbeat_interval) {
+                *heartbeat = policy
+                    .before_submission_heartbeat(&status, "materialization")
+                    .map(|()| Some(std::time::Instant::now()));
+                heartbeat.as_ref().map_err(Error::clone)?;
             }
-            Ok(())
-        }))
+        }
+        Ok(())
+    }))
 }
 
 fn gate_materialization_error(mut error: Error) -> Error {
@@ -1143,7 +1158,24 @@ fn execute_owned(
         }
         advertised = Some(capabilities);
     }
-    let control = gate_materialization_control(supervision);
+    let base =
+        crate::WorkspaceControl::before(Some(std::time::Instant::now() + LAB_GATE_SETUP_LIMIT))
+            .with_no_progress_timeout(LAB_GATE_SETUP_NO_PROGRESS_LIMIT);
+    let step = |name| {
+        let control = gate_materialization_control(
+            &base,
+            supervision,
+            AgentTaskGateLiveStatus {
+                preparation_step: Some(String::from(name)),
+                visibility: request.visibility,
+                reveal_policy: request.reveal_policy,
+                ..Default::default()
+            },
+        );
+        control.checkpoint().map_err(gate_materialization_error)?;
+        Ok::<_, Error>(control)
+    };
+    step("preparing resources")?;
     let phase = gate_materialize_phase(request);
     let mut timer = homeboy_engine_primitives::phase_timing::PhaseTimer::current();
     let mut resource_timing = timer.clone().into_guard(format!("{phase}.resources"));
@@ -1178,6 +1210,7 @@ fn execute_owned(
         require_environment_features(&request.runner_id, &sealed.required_features, &advertised)?;
     }
     let sealed_provenance = sealed.provenance;
+    step("staging gate inputs")?;
     let input_store = timer.time(format!("{phase}.cache_hydration"), || {
         materialize_gate_inputs(&runner, &request.environment.data_inputs)
     })?;
@@ -1186,6 +1219,7 @@ fn execute_owned(
     std::fs::write(resource_root.join("resources.json"), b"{}")
         .map_err(|error| Error::internal_io(error.to_string(), None))?;
     let mut resources = sealed.inputs;
+    let control = step("transferring resources")?;
     let mut snapshot_workspace =
         materialize_gate_resources(&request.runner_id, &resource_root, run_id, phase, &control)
             .map_err(gate_materialization_error)?;
@@ -1206,6 +1240,7 @@ fn execute_owned(
             .to_string();
     }
     resource_timing.complete(false);
+    let control = step("transferring the candidate")?;
     let (mut candidate_workspace, _reuse) = workspace_reuse::select_candidate_workspace(
         request,
         cwd,
@@ -1214,6 +1249,7 @@ fn execute_owned(
         workspace_reuse::AgentStageWorkspace::of_current_attempt(),
     )
     .map_err(gate_candidate_materialization_error)?;
+    let control = step("preparing the gate request")?;
     let binary = runner.settings.homeboy_path.as_deref().ok_or_else(|| {
         Error::invalid_argument(
             "gate.runtime",
@@ -1352,7 +1388,7 @@ fn execute_owned(
     // The start fence is not written here: the daemon may queue this job for
     // capacity, and a queued job has started nothing. It is written once the
     // daemon admits the job (see `on_status` below, #18042).
-    control.checkpoint().map_err(gate_materialization_error)?;
+    step("submitting the gate")?;
     let output = match crate::exec_request(execution) {
         Ok((output, _)) => output,
         Err(error) => {
@@ -1586,6 +1622,7 @@ fn execute_owned(
                         }
                     }),
                     output_tail: String::new(),
+                    preparation_step: None,
                 };
                 if let Err(error) = (policy.on_heartbeat)(&status) {
                     *heartbeat_error.borrow_mut() = Some(error.clone());
@@ -2069,27 +2106,26 @@ pub(crate) fn download_gate_receipt(mut download: impl FnMut() -> Result<()>) ->
 #[cfg(test)]
 #[test]
 fn receipt_download_recovers_the_real_receipt_after_a_retryable_failure() {
-    use homeboy_agents::agent_task_gate::*;
+    use homeboy_agents::agent_task_gate::legacy_gate_argv;
+    use homeboy_agents::agent_task_promotion::AgentTaskPromotionCandidate;
+
     let root = tempfile::tempdir().unwrap();
-    let report = run_gate_command_with_supervision(
-        root.path(),
-        1,
-        "printf real-receipt",
-        AgentTaskGateVisibility::Visible,
-        AgentTaskGateRevealPolicy::FullEvidence,
-        None,
-        None,
-        &AgentTaskGateEnvironmentPolicy::default(),
-        &[],
-    )
+    // Receipt transfer starts after execution. Building the fixture by running
+    // a local gate makes this test wait on host admission before testing transfer.
+    let report = serde_json::from_value(serde_json::json!({
+        "id": "gate-1",
+        "status": "succeeded",
+        "command": legacy_gate_argv("printf real-receipt"),
+        "exit_code": 0,
+        "stdout": "real-receipt",
+    }))
     .unwrap();
     let receipt = LabGateReceipt {
         schema: "homeboy/lab-gate-receipt/v1".into(),
         request_sha256: "request".into(),
-        candidate: homeboy_agents::agent_task_promotion::candidate_fingerprint(
-            &root.path().display().to_string(),
-        )
-        .unwrap(),
+        candidate: AgentTaskPromotionCandidate::NonGit {
+            disposition: "not_a_git_worktree".into(),
+        },
         execution_context: serde_json::json!({}),
         report,
         readiness: None,

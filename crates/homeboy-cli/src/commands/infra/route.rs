@@ -3817,11 +3817,12 @@ fn await_controller_lab_admission(
         "Lab handoff",
         wait_budget,
         || false,
-        |error, _| {
+        |error, _, _| {
             if let Ok(store) = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment() {
                 wait.blocker = Some(error.message.clone());
                 let _ = store.record_admission_wait(run_id, Some(wait.clone()));
             }
+            Ok(())
         },
         || match dispatch(decision)? {
             Ok(LabRouteOutcome::RunLocal(route)) => {

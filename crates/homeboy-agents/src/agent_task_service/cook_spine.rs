@@ -3687,14 +3687,17 @@ pub(super) fn provider_lookup_cancelled(
 fn lookup_through_substrate_waits<T>(
     deadline: std::time::Duration,
     cancelled: impl Fn() -> bool,
-    on_wait: impl FnMut(&Error, std::time::Duration),
+    mut on_wait: impl FnMut(&Error, std::time::Duration),
     attempt: impl FnMut() -> Result<T>,
 ) -> Result<T> {
     homeboy_core::substrate_wait::wait_through(
         "Cook provider workspace lookup",
         deadline,
         cancelled,
-        on_wait,
+        |error, waited, _| {
+            on_wait(error, waited);
+            Ok(())
+        },
         attempt,
     )
 }
