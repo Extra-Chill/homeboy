@@ -2,17 +2,21 @@
 
 ## Cook gate execution
 
-For directly declared `cargo test`, Vitest, and Jest suite commands, Cook
-measures the pinned base before dispatch when it has a controller checkout.
-It reuses measurements for the same repository, commit, command, and gate
+Ordinary test gates do not delay provider dispatch. During promotion, Cook
+runs directly declared `cargo test`, Vitest, and Jest suite commands on the
+candidate first. A completed, comparable run with at least one passing test
+and no failures passes without consulting the base. With a pinned base and a
+controller checkout, Cook measures the base only if the candidate has failures
+or its result cannot be compared, including when no tests match.
+
+Cook reuses measurements for the same repository, commit, command, and gate
 environment. A partially failing base is comparable only when the report
-names all its failures. A refused run is `baseline_red` when a completed run
-names or counts failing tests, or the test runner reports that the suite could
-not build or load. An all-red suite still stops admission. If no tests match
-on the base, Cook caches an empty measurement and names the gate at admission.
-The candidate must add matching tests and pass them; a zero-test run fails even
-if the runner exits successfully. Gate evidence records `base_no_tests_matched`,
-and the PR verification text notes it for visible gates.
+names all its failures. An all-red base, or a refusal showing failures or a
+suite build or load failure, stops promotion as `baseline_red`. If no tests
+match on the measured base, Cook caches the empty measurement and records
+`base_no_tests_matched` in the gate evidence. If neither side matches any tests,
+Cook rejects the gate even if the runner exits successfully.
+
 Without evidence that the base is broken, a refused check is unmeasured:
 Cook stops as `blocked_environment` with a retryable `environment`
 classification. This includes gates that never ran or finished, dependency

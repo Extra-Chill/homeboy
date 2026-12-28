@@ -14,16 +14,13 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 
 const RECORDS: &str = "cook-test-base-v1";
-pub(crate) const PHASE: &str = "test_base_check";
 const BASELINE_RED: &str = "baseline_red";
 const ENVIRONMENT: &str = "environment";
 
-pub(super) fn stop_status(details: &serde_json::Value) -> Option<CookStatus> {
+pub(crate) fn stop_status(details: &serde_json::Value) -> Option<CookStatus> {
     match details["classification"].as_str()? {
         BASELINE_RED => Some(CookStatus::BaselineRed),
-        ENVIRONMENT if details["pre_execution_phase"] == PHASE => {
-            Some(CookStatus::BlockedEnvironment)
-        }
+        ENVIRONMENT => Some(CookStatus::BlockedEnvironment),
         _ => None,
     }
 }
@@ -37,7 +34,6 @@ fn unmeasured(index: usize, base: &str, cause: &str, mut error: Error) -> Error 
         error.details = serde_json::json!({});
     }
     error.details["classification"] = serde_json::json!(ENVIRONMENT);
-    error.details["pre_execution_phase"] = serde_json::json!(PHASE);
     error.with_retryable(true)
 }
 
@@ -188,7 +184,7 @@ pub(crate) fn measure(
     // This checkout is already pinned; do not rewrite the shared origin ref.
     environment.base_ref = None;
     // Promotion scopes changed-since gates to the candidate; a base sample
-    // scopes to the base itself, so admission and promotion share one record.
+    // scopes to the base itself, so comparisons share one record.
     environment
         .variables
         .insert("HOMEBOY_GATE_DIFF_HEAD".into(), base.to_string());
@@ -278,63 +274,6 @@ pub(crate) fn measure(
     Ok(failures)
 }
 
-pub(super) fn admit(store: &ObservationStore, options: &super::cook::CookRequest) -> Result<()> {
-    let (Some(base), Some(repo)) = (
-        super::cook_workspace::pinned_cook_base_sha(options),
-        options.workspace.source_worktree_path.as_deref(),
-    ) else {
-        return Ok(());
-    };
-    let gates = &options.gates;
-    let offset = usize::from(gates.test_execution_plan.is_some());
-    let commands = gates
-        .verify
-        .iter()
-        .map(|command| {
-            (
-                command,
-                AgentTaskGateVisibility::Visible,
-                AgentTaskGateRevealPolicy::FullEvidence,
-            )
-        })
-        .chain(gates.private_verify.iter().map(|command| {
-            (
-                command,
-                AgentTaskGateVisibility::Private,
-                gates.private_gate_reveal,
-            )
-        }));
-    crate::agent_task_promotion::with_gate_supervision(gates.declared_supervision(), || {
-        for (i, (command, visibility, reveal)) in commands.enumerate() {
-            let Some(runner) = runner(gates, command) else {
-                continue;
-            };
-            let index = i + offset + 1;
-            let measurement = measure(
-                store,
-                repo,
-                &base,
-                gates,
-                (index, command, runner),
-                (visibility, reveal),
-            )?;
-            if measurement.no_tests_matched() {
-                let name = if visibility == AgentTaskGateVisibility::Visible {
-                    crate::agent_task_gate::gate_label(command, &gates.input_sources).map(|label| {
-                        let label = homeboy_core::redaction::redact_string(&label);
-                        format!("gate-{index} ({})", label.replace(['\r', '\n'], " "))
-                    })
-                } else {
-                    None
-                }
-                .unwrap_or_else(|| format!("gate-{index}"));
-                eprintln!("Cook gate admission: {name} matched no tests on the base; the candidate must add and pass them.");
-            }
-        }
-        Ok(())
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -371,12 +310,4 @@ mod tests {
             }
         }
     }
-}
-
-pub(super) fn has_gates(gates: &VerifyGateOptions) -> bool {
-    gates
-        .verify
-        .iter()
-        .chain(&gates.private_verify)
-        .any(|command| runner(gates, command).is_some())
 }

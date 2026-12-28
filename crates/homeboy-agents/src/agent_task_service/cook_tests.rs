@@ -20026,28 +20026,22 @@ fn cook_dispatches_provider_without_running_non_test_gates_on_base() {
     });
 }
 
-#[test]
-fn cook_test_delta_admits_a_mixed_base_and_only_blocks_new_failures() {
-    struct EditFixture(bool);
-    impl AgentTaskExecutorAdapter for EditFixture {
-        fn execute(
-            &self,
-            request: AgentTaskRequest,
-            context: crate::agent_task_schedule::AgentTaskExecutionContext,
-        ) -> crate::agent_task::AgentTaskOutcome {
-            let root = std::path::Path::new(request.workspace.root.as_deref().unwrap());
-            std::fs::write(
-                root.join("tracked.txt"),
-                if self.0 {
-                    "regression\n"
-                } else {
-                    "candidate\n"
-                },
-            )
-            .unwrap();
-            ImmediateSuccessExecutor.execute(request, context)
-        }
+struct TestDeltaCandidate(&'static str);
+
+impl AgentTaskExecutorAdapter for TestDeltaCandidate {
+    fn execute(
+        &self,
+        request: AgentTaskRequest,
+        context: crate::agent_task_schedule::AgentTaskExecutionContext,
+    ) -> crate::agent_task::AgentTaskOutcome {
+        let root = std::path::Path::new(request.workspace.root.as_deref().unwrap());
+        std::fs::write(root.join("tracked.txt"), self.0).unwrap();
+        ImmediateSuccessExecutor.execute(request, context)
     }
+}
+
+#[test]
+fn cook_test_delta_compares_a_mixed_base_and_only_blocks_new_failures() {
     for regression in [false, true] {
         homeboy_core::test_support::with_isolated_home(|_| {
             let (repository, mut options, _) = repro_cook_fixture("cook-test-delta", "exit 1");
@@ -20082,7 +20076,11 @@ cargo() {
 cargo test"#.into()];
             let report = run_cook(CookContext::new(
                 options.clone(),
-                Arc::new(EditFixture(regression)),
+                Arc::new(TestDeltaCandidate(if regression {
+                    "regression\n"
+                } else {
+                    "candidate\n"
+                })),
             ))
             .unwrap();
             let promotion = report
@@ -20168,17 +20166,17 @@ fn base_check_is_red_only_when_the_base_is_shown_broken() {
         ),
     ] {
         homeboy_core::test_support::with_isolated_home(|_| {
-            let (_repo, mut options, dispatches) =
-                repro_cook_fixture("cook-test-delta-red", "exit 1");
+            let (_repo, mut options, _) = repro_cook_fixture("cook-test-delta-red", "exit 1");
             options.gates.repro.clear();
+            options.provider_transport.attempt_dispatcher = None;
             options.gates.hydrate_dependencies = false;
             options.gates.verify = vec![format!("cargo() {{ {output}; return 101; }}\ncargo test")];
             let run_id = options.identity.initial_run_id.clone();
-            let report = run_cook(CookContext::new(options, Arc::new(UnusedExecutor))).unwrap();
+            let report = run_cook(CookContext::new(options, Arc::new(TestDeltaCandidate("candidate\n")))).unwrap();
             assert_eq!(report.value.status, status, "{report:#?}");
             let stop = report.value.stop_reason.unwrap();
             let record = test_lifecycle_store().read_record(&run_id).unwrap();
-            let failure = record.runner_phase().failure();
+            let failure = &record.controller_failure().unwrap().diagnostic;
             let diagnostic = failure["message"].as_str().unwrap();
             for text in [reason, evidence, "exit code: 101", "gate output: /"] {
                 assert!(stop.contains(text), "missing {text:?}: {stop}");
@@ -20186,31 +20184,29 @@ fn base_check_is_red_only_when_the_base_is_shown_broken() {
             }
             assert_eq!(failure["retryable"] == true, retryable, "{failure}");
             assert_eq!(failure["details"]["classification"], if retryable { "environment" } else { "baseline_red" });
-            assert_eq!(dispatches.load(Ordering::SeqCst), 0);
         });
     }
 }
 
-/// An unmeasured base stops before dispatch and leaves no verdict to reuse on retry.
+/// An unmeasured base stops promotion and leaves no verdict to reuse.
 #[test]
-fn a_base_that_could_not_be_measured_is_not_red() {
+fn base_check_that_could_not_be_measured_is_not_red() {
     use serde_json::json;
     const RESOLVER_ERROR: &str =
         "Error: Could not resolve WordPress validation dependency 'data-machine'";
-    const PASS: &str = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s";
     for (case, cause) in [
         ("dependency", "fixture dependency setup refused"),
         ("structured", RESOLVER_ERROR),
         ("storage", "ran out of storage"),
     ] {
         homeboy_core::test_support::with_isolated_home(|home| {
-            let (repo, mut options, dispatches) =
+            let (repo, mut options, _) =
                 repro_cook_fixture("cook-test-baseline-unmeasured", "exit 1");
             options.gates.repro.clear();
-            options.retry_policy.max_attempts = 2;
+            options.provider_transport.attempt_dispatcher = None;
             options.gates.hydrate_dependencies = case == "dependency";
             if case == "dependency" {
-                let manifest = json!({"id":"fixture-deps", "deps":{"provider":"fixture", "commands":{"install":{"argv":["sh", "-c", "test -f \"$READY\" || { echo 'fixture dependency setup refused' >&2; exit 1; }"]}}}});
+                let manifest = json!({"id":"fixture-deps", "deps":{"provider":"fixture", "commands":{"install":{"argv":["sh", "-c", "! grep -q '^base$' tracked.txt || { echo 'fixture dependency setup refused' >&2; exit 1; }"]}}}});
                 let root = repo.path();
                 std::fs::write(root.join("homeboy.json"), manifest.to_string()).unwrap();
                 homeboy_test_support::git::run(root, &["add", "homeboy.json"]);
@@ -20220,12 +20216,12 @@ fn a_base_that_could_not_be_measured_is_not_red() {
                     &["checkout", "--detach", "main"],
                 );
             }
-            let ready = home.path().join("ready");
-            let runs = home.path().join("base-runs");
-            options.gates.gate_environment.variables.extend([
-                ("READY".into(), ready.display().to_string()),
-                ("BASE_RUNS".into(), runs.display().to_string()),
-            ]);
+            let runs = home.path().join("gate-runs");
+            options
+                .gates
+                .gate_environment
+                .variables
+                .insert("GATE_RUNS".into(), runs.display().to_string());
             let failure = match case {
                 "structured" => {
                     let output = json!({"data": {
@@ -20238,9 +20234,13 @@ fn a_base_that_could_not_be_measured_is_not_red() {
                 "storage" => "echo 'test fixture::writes ... FAILED'; echo 'test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out'; echo 'write failed: No space left on device (os error 28)' >&2; return 101".into(),
                 _ => "return 99".into(),
             };
-            options.gates.verify = vec![format!("cargo() {{ echo run >> \"$BASE_RUNS\"; if [ ! -f \"$READY\" ]; then {failure}; fi; echo '{PASS}'; }}\ncargo test")];
+            options.gates.verify = vec![format!("cargo() {{ tr -d '\\n' < tracked.txt >> \"$GATE_RUNS\"; echo >> \"$GATE_RUNS\"; if grep -q '^base$' tracked.txt; then {failure}; fi; echo 'test candidate ... FAILED'; echo 'test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out'; return 101; }}\ncargo test")];
             let run_id = options.identity.initial_run_id.clone();
-            let report = run_cook(CookContext::new(options, Arc::new(UnusedExecutor))).unwrap();
+            let report = run_cook(CookContext::new(
+                options,
+                Arc::new(TestDeltaCandidate("candidate\n")),
+            ))
+            .unwrap();
             assert_eq!(
                 report.value.status,
                 CookStatus::BlockedEnvironment,
@@ -20255,10 +20255,9 @@ fn a_base_that_could_not_be_measured_is_not_red() {
             if case == "storage" {
                 assert!(reason.contains("homeboy cleanup --apply"), "{reason}");
             }
-            assert_eq!(dispatches.load(Ordering::SeqCst), 0);
             let store = test_lifecycle_store();
             let record = store.read_record(&run_id).unwrap();
-            let failure = record.runner_phase().failure();
+            let failure = &record.controller_failure().unwrap().diagnostic;
             assert_eq!(failure["retryable"], true, "{case}: {failure}");
             assert_eq!(failure["details"]["classification"], "environment");
             let projected = crate::orchestration::run_from_current_environment(&run_id).unwrap();
@@ -20268,37 +20267,21 @@ fn a_base_that_could_not_be_measured_is_not_red() {
                     .contains(cause),
                 "{case}: {projected:#?}"
             );
-            let observations = store.open_observation_initialized().unwrap();
-            let measurements = || {
-                observations
-                    .coordination_records("cook-test-base-v1")
-                    .unwrap()
-            };
-            assert!(measurements().is_empty());
-            let recovery = crate::agent_task_service::plan_cook_recovery(&run_id).unwrap();
-            assert!(
-                matches!(recovery.step, CookRecoveryStep::Retry { .. }),
-                "{case}: {recovery:?}"
-            );
-
-            std::fs::write(ready, "ready").unwrap();
-            let retry = agent_task_lifecycle::retry(&run_id, None).unwrap();
-            let starts = Arc::new(AtomicUsize::new(0));
-            execute_reserved_retry_fixture(
-                &retry.run_id,
-                Arc::new(RecordingImmediateSuccessExecutor {
-                    starts: starts.clone(),
-                }),
-            );
-            assert_eq!(starts.load(Ordering::SeqCst), 1, "{case}");
+            assert!(store
+                .open_observation_initialized()
+                .unwrap()
+                .coordination_records("cook-test-base-v1")
+                .unwrap()
+                .is_empty());
             assert_eq!(
-                std::fs::read_to_string(runs).unwrap().lines().count(),
-                if case == "dependency" { 1 } else { 2 },
+                std::fs::read_to_string(runs).unwrap(),
+                if case == "dependency" {
+                    "candidate\n"
+                } else {
+                    "candidate\nbase\n"
+                },
                 "{case}"
             );
-            let measured = measurements();
-            assert_eq!(measured.len(), 1, "{case}");
-            assert_eq!(measured[0].payload["passed"], 1);
         });
     }
 }

@@ -3064,17 +3064,18 @@ fn run_promotion_gates_inner(
                         .source_worktree_path
                         .as_deref()
                         .unwrap_or(worktree_path);
-                    let baseline = test_base::measure(
-                        observation_store,
-                        repo,
-                        base,
-                        &options.gates,
-                        (index, command, runner),
-                        (visibility, reveal_policy),
-                    )?;
                     crate::agent_task_gate::test_delta::compare(
                         base,
-                        &baseline,
+                        || {
+                            test_base::measure(
+                                observation_store,
+                                repo,
+                                base,
+                                &options.gates,
+                                (index, command, runner),
+                                (visibility, reveal_policy),
+                            )
+                        },
                         runner,
                         run,
                         || promotion_cancellation()(),
@@ -3183,7 +3184,11 @@ fn gate_dispatch_outcome(
     reveal_policy: AgentTaskGateRevealPolicy,
 ) -> Result<crate::agent_task_gate::AgentTaskGateReport> {
     match result {
-        Err(error) if gate_error_did_not_execute(&error) => {
+        Err(error)
+            if crate::agent_task_service::cook_test_baseline::stop_status(&error.details)
+                .is_none()
+                && gate_error_did_not_execute(&error) =>
+        {
             homeboy_core::log_status!(
                 "warn",
                 "gate-{} did not execute ({}); preserving the applied candidate with the gate unavailable",
