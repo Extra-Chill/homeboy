@@ -16514,7 +16514,6 @@ fn operator_verified_incomplete_cook_publishes_complete() {
         let publish = |preflight, backend: &mut CaptureBackend| {
             test_publish_with_review_inputs(run_id, &request, preflight, backend)
         };
-        // Unrenderable evidence is refused before the immutable receipt is written.
         // Even valid operator evidence must not reserve the route if the
         // finalization engine refuses the durable candidate.
         let mut mismatched = promotion.clone();
@@ -16529,11 +16528,15 @@ fn operator_verified_incomplete_cook_publishes_complete() {
             .operator_acceptance
             .is_none());
         backend.synthetic_gate_proof = Some(promotion);
+        // Preflight accepts operator markup without recording acceptance or opening a PR.
         let markup = crate::agent_task_service::CookPublishRequest {
             evidence: Some("passed </details>".into()),
             ..Default::default()
         };
-        assert!(test_publish_with_review_inputs(run_id, &markup, false, &mut backend).is_err());
+        let preflight =
+            test_publish_with_review_inputs(run_id, &markup, true, &mut backend).unwrap();
+        assert_eq!(preflight["status"], "validated");
+        assert_eq!(backend.create_count, 0);
         assert!(test_lifecycle_store()
             .read_record(run_id)
             .unwrap()
@@ -16582,6 +16585,18 @@ fn operator_verified_incomplete_cook_publishes_complete() {
         );
         publish(false, &mut backend).unwrap();
         assert_eq!(backend.create_count, 1, "replay must not create another PR");
+
+        // Operator preflight echoes raw evidence, not a dossier. Render it using
+        // the same evidence builder as publication and the published dossier.
+        let mut dossier: crate::agent_task_review_dossier::AgentTaskReviewDossier =
+            serde_json::from_value(result["review_dossier"].clone()).unwrap();
+        dossier.evidence = super::super::cook_promotion::operator_acceptance_evidence(
+            preflight["evidence"].as_str().unwrap(),
+        );
+        let body =
+            crate::agent_task_review_dossier::render_review_dossier(&dossier, &Default::default());
+        assert!(body.contains("passed &lt;/details>"), "{body}");
+        assert!(!body.contains("passed </details>"), "{body}");
     });
 }
 
