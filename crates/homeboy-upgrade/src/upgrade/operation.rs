@@ -1113,10 +1113,12 @@ fn failure_from_error(error: &Error, elapsed_seconds: u64) -> Option<UpgradeOper
             .unwrap_or("failed")
             .to_string(),
         predicate,
-        cause: details
-            .get("cause")
-            .and_then(Value::as_str)
-            .map(super::execution::bounded_upgrade_cause),
+        cause: Some(super::execution::bounded_upgrade_cause(
+            details
+                .get("cause")
+                .and_then(Value::as_str)
+                .unwrap_or(&error.message),
+        )),
         elapsed_seconds,
         budget_ms: details
             .get("budget_ms")
@@ -1601,6 +1603,27 @@ mod tests {
                 persisted_after_first.metadata_json
             );
             drop(operation);
+        });
+    }
+
+    #[test]
+    fn typed_upgrade_failure_without_a_cause_reports_its_message() {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let message = "candidate could not be verified";
+            for explicit_cause in [None, Some("candidate version did not match")] {
+                let mut error = Error::internal_unexpected(message);
+                error.details["kind"] = json!("candidate_verification_failed");
+                if let Some(cause) = explicit_cause {
+                    error.details["cause"] = json!(cause);
+                }
+                let mut operation = UpgradeOperation::start_durable("homeboy upgrade").unwrap();
+                operation.finish_failed_durable(&error).unwrap();
+
+                let result_failure = &operation.metadata["failure"];
+                assert_eq!(result_failure["cause"], explicit_cause.unwrap_or(message));
+                let status = load_upgrade_operation_status(operation.id()).unwrap();
+                assert_eq!(json!(status.failure.unwrap()), *result_failure);
+            }
         });
     }
 

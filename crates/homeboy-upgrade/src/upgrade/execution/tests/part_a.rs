@@ -69,6 +69,52 @@ fn candidate_schema_query_admits_live_job_only_for_unchanged_schema() {
 }
 
 #[test]
+fn schema_change_refusal_names_blocking_work_and_how_to_inspect_it() {
+    use crate::upgrade::operation::{load_upgrade_operation_status, UpgradeOperation};
+    use homeboy_core::api_jobs::JobStore;
+
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let path = homeboy_core::paths::observation_db().unwrap();
+        let store = JobStore::open_without_reconciliation(&path).unwrap();
+        let job = store.create("controller.workflow");
+        let job_label = format!("{} ({})", job.id, job.operation);
+        let job_command = format!("homeboy daemon jobs show {}", job.id);
+        let run = "agent-task-example";
+        let run_command = format!("homeboy agent-task status {run}");
+
+        for count in [1, 8] {
+            let runs = std::iter::once(run.to_string())
+                .chain((1..count).map(|i| format!("agent-task-example-{i}")))
+                .collect::<Vec<_>>();
+            let jobs = JobStore::active_jobs_at_path(&path).unwrap();
+            let error = schema_change_admission(Some(33), runs.clone(), jobs).unwrap_err();
+            let mut live_work = runs;
+            live_work.push(job_label.clone());
+            assert_eq!(error.details["live_work"], serde_json::json!(live_work));
+
+            let mut operation = UpgradeOperation::start_durable("homeboy upgrade").unwrap();
+            operation.finish_failed_durable(&error).unwrap();
+            let failure = load_upgrade_operation_status(operation.id())
+                .unwrap()
+                .failure
+                .unwrap();
+            assert_eq!(failure.predicate, "schema_change");
+            let cause = failure.cause.unwrap();
+            assert!(cause.contains(run), "{cause}");
+            assert!(cause.contains(&job_label), "{cause}");
+            assert!(cause.contains("no binaries were replaced"), "{cause}");
+            assert!(failure.diagnostic_references.contains(&run_command));
+            if count == 1 {
+                assert!(failure.diagnostic_references.contains(&job_command));
+            } else {
+                assert_eq!(failure.diagnostic_references.len(), 8);
+                assert!(!failure.diagnostic_references.contains(&job_command));
+            }
+        }
+    });
+}
+
+#[test]
 fn unstructured_upgrade_cause_is_bounded_without_losing_full_evidence() {
     let detail = format!("installer failed: {}", "é".repeat(5000));
     let error = upgrade_failure_error(InstallMethod::Binary, &detail, None);

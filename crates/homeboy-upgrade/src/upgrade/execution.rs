@@ -743,21 +743,34 @@ fn ensure_candidate_schema(schema: Option<i64>) -> Result<()> {
     if store.exists && store.schema_version > 0 && schema == Some(store.schema_version) {
         return Ok(());
     }
-    let mut live = super::admission::with_controller_upgrade_admission(|provider| {
+    let agent_task_runs = super::admission::with_controller_upgrade_admission(|provider| {
         provider.non_terminal_work()
     })?;
-    live.extend(
-        homeboy_core::api_jobs::JobStore::active_jobs_at_path(Path::new(&store.path))?
-            .into_iter()
-            .map(|job| format!("{} ({})", job.id, job.operation)),
-    );
-    schema_change_admission(schema, live)
+    let jobs = homeboy_core::api_jobs::JobStore::active_jobs_at_path(Path::new(&store.path))?;
+    schema_change_admission(schema, agent_task_runs, jobs)
 }
 
-fn schema_change_admission(schema: Option<i64>, live: Vec<String>) -> Result<()> {
-    if live.is_empty() {
+fn schema_change_admission(
+    schema: Option<i64>,
+    agent_task_runs: Vec<String>,
+    jobs: Vec<homeboy_core::api_jobs::Job>,
+) -> Result<()> {
+    if agent_task_runs.is_empty() && jobs.is_empty() {
         return Ok(());
     }
+    let (live, diagnostic_references): (Vec<_>, Vec<_>) = agent_task_runs
+        .into_iter()
+        .map(|run| {
+            let command = format!("homeboy agent-task status {run}");
+            (run, command)
+        })
+        .chain(jobs.into_iter().map(|job| {
+            (
+                format!("{} ({})", job.id, job.operation),
+                format!("homeboy daemon jobs show {}", job.id),
+            )
+        }))
+        .unzip();
     let mut error =
         Error::validation_invalid_argument(
             "controller_upgrade",
@@ -771,6 +784,7 @@ fn schema_change_admission(schema: Option<i64>, live: Vec<String>) -> Result<()>
         );
     error.details["kind"] = serde_json::json!("schema_change");
     error.details["live_work"] = serde_json::json!(live);
+    error.details["diagnostic_references"] = serde_json::json!(diagnostic_references);
     Err(error)
 }
 

@@ -3288,6 +3288,7 @@ mod tests {
     /// A failed upgrade names its cause, or at least its typed predicate.
     #[test]
     fn upgrade_failure_summarizes_cause_then_predicate() {
+        let schema_cause = "observation schema change to 33 would hide live work: job-1 (controller.workflow); no binaries were replaced";
         for (failure, expected) in [
             (
                 json!({ "phase": "completed", "predicate": "runner_post_swap_verification",
@@ -3295,8 +3296,13 @@ mod tests {
                 "runner homeboy-lab: extension a8c-review sync failed",
             ),
             (
-                json!({ "phase": "failed", "predicate": "schema_change" }),
-                "schema_change",
+                json!({ "phase": "failed", "predicate": "schema_change", "cause": schema_cause,
+                        "diagnostic_references": ["homeboy daemon jobs show job-1"] }),
+                schema_cause,
+            ),
+            (
+                json!({ "phase": "failed", "predicate": "upgrade_terminal_failure" }),
+                "upgrade_terminal_failure",
             ),
         ] {
             let response = cli_response_for_json_result_for_identity(
