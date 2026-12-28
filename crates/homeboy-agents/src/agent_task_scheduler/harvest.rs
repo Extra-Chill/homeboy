@@ -118,16 +118,18 @@ fn harvest_candidate_commit_with_bundle(
             ),
         );
     let commit = Some(&commit);
-    let feedback_candidate = (running.request.metadata["cook_loop"]["kind"]
-        == "deterministic-gate-feedback")
-        .then(|| {
-            crate::agent_task_candidate_tree::cook_loop_candidate(&running.request).ok_or_else(
-                || HarvestError::CandidateTreeMismatch {
-                    message: "gate feedback has no immutable candidate".into(),
-                },
-            )
+    let feedback_candidate = crate::agent_task_candidate_tree::continues_from_recorded_candidate(
+        &running.request.metadata,
+        &running.request.inputs,
+    )
+    .then(|| {
+        crate::agent_task_candidate_tree::cook_loop_candidate(&running.request).ok_or_else(|| {
+            HarvestError::CandidateTreeMismatch {
+                message: "gate feedback has no immutable candidate".into(),
+            }
         })
-        .transpose()?;
+    })
+    .transpose()?;
     // A derived feedback checkout starts at the previous internal candidate,
     // but promotion still owns the original destination base. Flatten only
     // this continuation; ordinary harvest retains the provider's HEAD parent.
@@ -2420,6 +2422,124 @@ mod committed_harvest_tests {
             assert_eq!(report.status, AgentTaskPromotionStatus::Applied);
             assert!(!report.gate_results.is_empty());
             assert_eq!(git(&workspace, &["rev-parse", "HEAD"]), head);
+        });
+    }
+
+    #[test]
+    fn feedback_on_a_green_unpublished_candidate_promotes() {
+        use crate::agent_task_cook_loop::{evaluate_cook_loop, AgentTaskCookLoopOptions};
+        use crate::agent_task_promotion::{
+            promote, AgentTaskPromotionRequest, AgentTaskPromotionStatus,
+        };
+
+        homeboy_core::test_support::with_isolated_home(|home| {
+            let temp = tempfile::tempdir().unwrap();
+            let (workspace, base) = candidate_attempt_repo(temp.path());
+            let mut running =
+                committed_harvest_running_task(temp.path(), &workspace, None, base.clone());
+            let mut outcome = committed_harvest_preflight_outcome(running.task_id.clone());
+            outcome.status = AgentTaskOutcomeStatus::Succeeded;
+            std::fs::write(workspace.join("file.txt"), "candidate\n").unwrap();
+            harvest_candidate_commit_with_bundle(&mut outcome, &running, true).unwrap();
+            git(&workspace, &["reset", "--hard", &base]);
+
+            let promote_attempt = |plan_id: &str,
+                                   run_id: &str,
+                                   request: &AgentTaskRequest,
+                                   outcome: &AgentTaskOutcome| {
+                let plan = AgentTaskPlan::new(plan_id, vec![request.clone()]);
+                let run = crate::agent_task_lifecycle::submit_plan(&plan, Some(run_id)).unwrap();
+                promote(AgentTaskPromotionRequest {
+                    source: serde_json::to_string(outcome).unwrap(),
+                    source_run_id: Some(run.run_id),
+                    source_path: None,
+                    source_worktree_path: Some(workspace.clone()),
+                    base_ref: None,
+                    task_base_sha: Some(base.clone()),
+                    candidate_ref: None,
+                    to_worktree: workspace.display().to_string(),
+                    task_id: None,
+                    artifact_id: None,
+                    dry_run: false,
+                    gates: crate::agent_task_gate::VerifyGateOptions {
+                        verify: vec!["grep -qx candidate file.txt".into()],
+                        ..Default::default()
+                    },
+                    provider_invocation: None,
+                    repository_integrity_evidence: None,
+                })
+                .unwrap()
+            };
+            let first = promote_attempt("first-plan", "first-run", &running.request, &outcome);
+            assert_eq!(first.status, AgentTaskPromotionStatus::Applied);
+            assert!(!first.gate_results.is_empty());
+            assert_eq!(git(&workspace, &["rev-parse", "HEAD"]), base);
+            assert_eq!(
+                git(&workspace, &["diff", "--cached", "--name-only"]),
+                "file.txt"
+            );
+
+            let mut request = evaluate_cook_loop(AgentTaskCookLoopOptions {
+                source_request: running.request.clone(),
+                promotion_report: first.clone(),
+                attempt: 1,
+                max_attempts: 2,
+                source_run_id: Some("first-run".into()),
+                current_diff: String::new(),
+                review_form: None,
+                metadata: serde_json::json!({"pending_operator_feedback": true}),
+                previous_failure_set: None,
+            })
+            .follow_up_request
+            .expect("green Cook has pending feedback");
+            let baseline = crate::agent_task_service::materialize_follow_up_baseline_in_root(
+                &first,
+                home.path(),
+                "first-run",
+                &request.task_id,
+            )
+            .unwrap();
+            request.workspace.root = Some(baseline.path.display().to_string());
+            let preflight = prepare_committed_harvest(
+                &request,
+                Some(baseline.capability()),
+                &HarvestExecutionContext::default(),
+            )
+            .unwrap();
+            let scratch = tempfile::tempdir().unwrap();
+            let attempt = prepare_attempt_workspace(
+                &mut request,
+                preflight.base_sha.as_deref(),
+                preflight.candidate_baseline.as_ref(),
+                scratch.path(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_ne!(
+                attempt.base_sha(),
+                base,
+                "attempt starts on the internal baseline"
+            );
+            std::fs::write(attempt.root().join("feedback.txt"), "feedback\n").unwrap();
+            running.task_id = request.task_id.clone();
+            running.request = request;
+            running.task_base_sha = Some(attempt.base_sha().into());
+            running.run_id = Some("second-run".into());
+            running.attempt = 2;
+            let mut outcome = committed_harvest_preflight_outcome(running.task_id.clone());
+            outcome.status = AgentTaskOutcomeStatus::Succeeded;
+            harvest_candidate_commit_with_bundle(&mut outcome, &running, true).unwrap();
+
+            let second = promote_attempt("second-plan", "second-run", &running.request, &outcome);
+            assert_eq!(second.status, AgentTaskPromotionStatus::Applied);
+            let candidate = outcome.candidate.unwrap();
+            assert_eq!(candidate.base_sha, base);
+            assert_eq!(git(&workspace, &["rev-parse", "HEAD"]), base);
+            assert_eq!(git(&workspace, &["write-tree"]), candidate.tree_sha);
+            assert_eq!(
+                git(&workspace, &["diff", "--cached", "--name-only"]),
+                "feedback.txt\nfile.txt"
+            );
         });
     }
 

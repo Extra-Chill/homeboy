@@ -678,15 +678,17 @@ fn verified_clean_cook_baseline(
     // A clean source only supplies Git objects. Resume from the verified
     // immutable candidate in the detached attempt, even if source HEAD moved.
     // Harvest uses the recorded base; promotion still fences destination drift.
-    if request.metadata["cook_loop"]["kind"] != "deterministic-gate-feedback" {
+    if !crate::agent_task_candidate_tree::continues_from_recorded_candidate(
+        &request.metadata,
+        &request.inputs,
+    ) {
         return Ok(None);
     }
-    let Some(recorded) = request.inputs.pointer("/cook_loop/candidate_commit") else {
+    let Some(recorded) =
+        crate::agent_task_candidate_tree::cook_loop_candidate_value(&request.inputs)
+    else {
         return Ok(None);
     };
-    if recorded.is_null() {
-        return Ok(None);
-    }
     let candidate: crate::agent_task::AgentTaskCandidate = serde_json::from_value(recorded.clone())
         .map_err(|error| HarvestError::CandidateTreeMismatch {
             message: error.to_string(),
@@ -719,22 +721,11 @@ fn verified_gate_feedback_baseline(
     request: &AgentTaskRequest,
     status: &str,
 ) -> Result<crate::agent_task::AgentTaskCandidate, HarvestError> {
-    let cook_loop = request
-        .inputs
-        .get("cook_loop")
-        .and_then(serde_json::Value::as_object);
-    let is_gate_feedback = request
-        .metadata
-        .get("cook_loop")
-        .and_then(|value| value.get("kind"))
-        .and_then(serde_json::Value::as_str)
-        == Some("deterministic-gate-feedback");
-    let Some(cook_loop) = cook_loop else {
-        return Err(HarvestError::DirtyWorkspace {
-            status: status.to_string(),
-        });
-    };
-    if !is_gate_feedback {
+    if !crate::agent_task_candidate_tree::continues_from_recorded_candidate(
+        &request.metadata,
+        &request.inputs,
+    ) || !request.inputs["cook_loop"].is_object()
+    {
         return Err(HarvestError::DirtyWorkspace {
             status: status.to_string(),
         });
@@ -750,10 +741,7 @@ fn verified_gate_feedback_baseline(
         candidate.as_ref(),
     )
     .or_else(|error| {
-        if cook_loop
-            .get("candidate_commit")
-            .is_none_or(serde_json::Value::is_null)
-        {
+        if crate::agent_task_candidate_tree::cook_loop_candidate_value(&request.inputs).is_none() {
             return Err(error);
         }
         crate::agent_task_candidate_tree::current_workspace_candidate(root)

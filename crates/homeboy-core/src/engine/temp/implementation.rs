@@ -1,5 +1,6 @@
 //! Runtime-temp implementation behind the stable `engine::temp` facade.
 
+use crate::cleanup::tree_removal::{remove_tree, RemovalPolicy, TreeRemoval};
 use crate::error::{Error, Result};
 use crate::paths;
 use homeboy_engine_primitives::fs_index_lock::{FsIndexLock, FsIndexLockConfig};
@@ -309,8 +310,8 @@ pub struct RuntimeTempCleanupOptions<'a> {
     /// entries always retain `older_than_days` because their liveness is unknown.
     pub managed_older_than_days: Option<u64>,
     pub prefix: Option<&'a str>,
-    /// Reclaim candidates one pass may plan. Retained and protected entries
-    /// the walk passes to reach them do not count against it.
+    /// Candidate limit for a dry run, completed removal limit for an apply.
+    /// Retained, protected, and failed entries do not consume removal slots.
     pub limit: usize,
     pub run_max_bytes: u64,
     pub run_max_count: usize,
@@ -335,12 +336,8 @@ impl RuntimeTempCleanupOptions<'_> {
 
 #[derive(Debug)]
 struct ManagedRunInspection {
-    path: PathBuf,
-    name: String,
     owner: RuntimeRunOwner,
     age_seconds: u64,
-    size_bytes: u64,
-    allocated_bytes: u64,
     protection_reason: Option<String>,
     metadata_warning: Option<String>,
 }
@@ -413,20 +410,32 @@ impl Drop for RuntimeTempCleanupLock {
 }
 
 impl RuntimeTempCleanupLock {
-    /// Remove one entry the sweep decided to delete, taking the lock with it if
-    /// the filesystem was too full to take it up front.
+    #[cfg(test)]
     fn remove_entry(
         &self,
         path: &Path,
         metadata: &fs::Metadata,
         remover: RuntimeTempEntryRemover,
     ) -> std::io::Result<()> {
+        self.remove_bounded(path, metadata, remover, None, &mut TreeRemoval::default())
+    }
+
+    fn remove_bounded(
+        &self,
+        path: &Path,
+        metadata: &fs::Metadata,
+        remover: RuntimeTempEntryRemover,
+        deadline: Option<Instant>,
+        progress: &mut TreeRemoval,
+    ) -> std::io::Result<()> {
         let mut pending = self.pending.borrow_mut();
         let Some(owner) = pending.as_mut() else {
-            return remover(path, metadata);
+            return remover(path, deadline, progress);
         };
         owner.renew_lease();
-        if inode_free_lock::remove_entry_as_lock(&self.path, path, metadata, owner)? {
+        if inode_free_lock::remove_entry_as_lock(
+            &self.path, path, metadata, owner, deadline, progress,
+        )? {
             *pending = None;
         }
         Ok(())
@@ -968,11 +977,7 @@ mod owner_support {
     ) -> Option<String> {
         match read_run_owner(path) {
             Ok(current) => {
-                if current.owner_id != inspected.owner_id
-                    || current.run_id != inspected.run_id
-                    || current.invocation_ids != inspected.invocation_ids
-                    || current.state != inspected.state
-                {
+                if &current != inspected {
                     return Some("runtime run ownership changed after inspection".to_string());
                 }
                 if let Some(reason) = inspection_owner_protection(&current) {
@@ -986,8 +991,12 @@ mod owner_support {
                 }
             }
             Err(_)
-                if inspected.state == "corrupt" && age_seconds >= CORRUPT_OWNER_GRACE.as_secs() => {
-            }
+                if inspected.state == "corrupt"
+                    && fs::symlink_metadata(path)
+                        .and_then(|metadata| metadata.modified())
+                        .ok()
+                        .and_then(|modified| modified.elapsed().ok())
+                        .is_some_and(|age| age >= CORRUPT_OWNER_GRACE) => {}
             Err(_) => return Some("runtime run ownership changed after inspection".to_string()),
         }
         match runtime_temp_pin_state(path) {
@@ -1089,6 +1098,8 @@ pub struct RuntimeTempCleanupOutput {
     pub totals: CleanupSizeTotals,
     pub planned_count: usize,
     pub removed_count: usize,
+    /// Directory entries unlinked, including progress inside unfinished trees.
+    pub unlinked_count: u64,
     pub skipped_count: usize,
     pub planned_allocated_bytes: u64,
     pub removed_allocated_bytes: u64,
@@ -1097,6 +1108,18 @@ pub struct RuntimeTempCleanupOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
     pub rows: Vec<RuntimeTempCleanupRow>,
+}
+
+impl RuntimeTempCleanupOutput {
+    fn remaining_limit(&self, limit: usize) -> usize {
+        // Keep reporting failed attempts, but they don't consume a removal slot.
+        let used = if self.dry_run {
+            self.planned_count
+        } else {
+            self.removed_count
+        };
+        limit.max(1).saturating_sub(used)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1190,12 +1213,12 @@ fn runtime_temp_failure_presentation(
     })
 }
 
-type RuntimeTempEntryRemover = fn(&Path, &fs::Metadata) -> std::io::Result<()>;
+type RuntimeTempEntryRemover = fn(&Path, Option<Instant>, &mut TreeRemoval) -> std::io::Result<()>;
 
 pub fn cleanup_runtime_tmp_bounded(
     options: RuntimeTempCleanupOptions<'_>,
 ) -> Result<RuntimeTempCleanupOutput> {
-    cleanup_runtime_tmp_bounded_with_remover(options, remove_runtime_tmp_entry)
+    cleanup_runtime_tmp_bounded_with_remover(options, remove_runtime_tmp_tree)
 }
 
 /// Reap socket-safe invocation temp directories on the daemon's maintenance tick.
@@ -1346,9 +1369,16 @@ fn cleanup_runtime_tmp_bounded_with_remover(
     options: RuntimeTempCleanupOptions<'_>,
     remover: RuntimeTempEntryRemover,
 ) -> Result<RuntimeTempCleanupOutput> {
+    let resume = options
+        .cursor
+        .and_then(|cursor| serde_json::from_str::<RootResume>(cursor).ok());
+    let mut active = options;
+    if let Some(resume) = &resume {
+        active.cursor = resume.active.as_deref();
+    }
     let mut output = cleanup_runtime_tmp_root(
         runtime_root()?,
-        options,
+        active,
         remover,
         RootSweepScope::All,
         #[cfg(test)]
@@ -1361,15 +1391,17 @@ fn cleanup_runtime_tmp_bounded_with_remover(
     // actually accumulate. Not sweeping it would leak them permanently — the
     // #11125 failure mode, moved to a new root.
     if let Some(fallback) = socket_safe_fallback_root() {
-        // Candidates, not rows: retained runs walked past in the active root
-        // must not starve the fallback drain.
-        let remaining = options.limit.max(1).saturating_sub(output.planned_count);
-        // The row bound and wall-clock budget are shared with the active root
-        // so the aggregate sweep stays bounded; exhausting either defers the
-        // drain to the next invocation (#14221).
-        if remaining > 0 && !options.budget_spent() {
+        // Share the limit and deadline across roots. An applying pass that
+        // hasn't unlinked anything can still make progress in the fallback
+        // root even after its time is spent.
+        let remaining = output.remaining_limit(options.limit);
+        if remaining > 0
+            && (!options.budget_spent() || (options.apply && output.unlinked_count == 0))
+        {
             let mut fallback_options = options;
-            fallback_options.cursor = None;
+            fallback_options.cursor = resume
+                .as_ref()
+                .and_then(|resume| resume.fallback.as_deref());
             fallback_options.limit = remaining;
             let drained = cleanup_runtime_tmp_root(
                 fallback,
@@ -1384,13 +1416,34 @@ fn cleanup_runtime_tmp_bounded_with_remover(
                 #[cfg(test)]
                 || {},
             )?;
+            let fallback = drained.next_cursor.clone();
             merge_runtime_temp_cleanup(&mut output, drained);
+            if fallback.is_some() {
+                output.next_cursor = Some(RootResume::encode(output.next_cursor.take(), fallback));
+            }
         } else {
             output.has_more = true;
+            output.next_cursor = Some(RootResume::encode(
+                output.next_cursor.take(),
+                resume.and_then(|resume| resume.fallback),
+            ));
         }
     }
 
     Ok(output)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RootResume {
+    active: Option<String>,
+    fallback: Option<String>,
+}
+
+impl RootResume {
+    fn encode(active: Option<String>, fallback: Option<String>) -> String {
+        serde_json::to_string(&Self { active, fallback }).expect("serializable root cursor")
+    }
 }
 
 /// The socket-safe fallback root, when this host actually has bytes there.
@@ -1471,8 +1524,7 @@ enum RootSweepScope {
 ///
 /// Row order is preserved (active root first) and the reported
 /// `runtime_tmp_root` stays the active root, so the primary contract is
-/// unchanged. `next_cursor` also stays the active root's, because the
-/// fallback drain restarts each invocation and has no page to resume.
+/// unchanged. The caller combines the two roots' continuation cursors.
 fn merge_runtime_temp_cleanup(
     output: &mut RuntimeTempCleanupOutput,
     drained: RuntimeTempCleanupOutput,
@@ -1482,6 +1534,7 @@ fn merge_runtime_temp_cleanup(
     output.totals.removed_size_bytes += drained.totals.removed_size_bytes;
     output.planned_count += drained.planned_count;
     output.removed_count += drained.removed_count;
+    output.unlinked_count += drained.unlinked_count;
     output.skipped_count += drained.skipped_count;
     output.planned_allocated_bytes += drained.planned_allocated_bytes;
     output.removed_allocated_bytes += drained.removed_allocated_bytes;
@@ -1516,6 +1569,7 @@ fn cleanup_runtime_tmp_root(
         },
         planned_count: 0,
         removed_count: 0,
+        unlinked_count: 0,
         skipped_count: 0,
         planned_allocated_bytes: 0,
         removed_allocated_bytes: 0,
@@ -1525,592 +1579,550 @@ fn cleanup_runtime_tmp_root(
         rows: Vec::new(),
     };
 
-    let now = SystemTime::now();
-    let cutoff = now
+    let cutoff = SystemTime::now()
         .checked_sub(Duration::from_secs(
             options.older_than_days.saturating_mul(86_400),
         ))
         .unwrap_or(SystemTime::UNIX_EPOCH);
-
     let Some(listing) = read_existing(fs::read_dir(&root), || format!("read {}", root.display()))?
     else {
         return Ok(output);
     };
-    let mut entries = Vec::new();
-    for entry in listing {
-        if let Some(entry) = read_existing(entry, || format!("read entry in {}", root.display()))? {
-            entries.push(entry);
-        }
-    }
-    entries.sort_by_key(|entry| entry.file_name());
-
     let mut managed = Vec::new();
     let mut unmanaged = Vec::new();
-    for entry in entries {
+    for entry in listing {
+        let Some(entry) = read_existing(entry, || format!("read entry in {}", root.display()))?
+        else {
+            continue;
+        };
         let name = entry.file_name();
         if name == CLEANUP_LOCK_DIR || name == CLEANUP_LOCK_CLAIM.name {
             continue;
         }
+        let Some(metadata) = runtime_entry_metadata(&entry.path())? else {
+            continue;
+        };
         if name
             .to_str()
             .is_some_and(|name| name.starts_with(ALLOCATION_STAGING_PREFIX))
-        {
-            let fresh = entry
-                .metadata()
+            && metadata
+                .modified()
                 .ok()
-                .and_then(|metadata| metadata.modified().ok())
-                .and_then(|modified| SystemTime::now().duration_since(modified).ok())
-                .is_some_and(|age| age <= CLEANUP_LOCK_STALE_AFTER);
-            if fresh {
-                continue;
-            }
+                .and_then(|time| time.elapsed().ok())
+                .is_some_and(|age| age <= CLEANUP_LOCK_STALE_AFTER)
+        {
+            continue;
         }
-        if entry.path().join(RUN_OWNER_FILE).is_file() {
-            managed.push(entry);
+        let name = name.to_string_lossy().into_owned();
+        let path = entry.path();
+        if metadata.is_dir() && path.join(RUN_OWNER_FILE).is_file() {
+            managed.push((name, path));
         } else if scope == RootSweepScope::All {
-            unmanaged.push(entry);
+            unmanaged.push((name, path));
         }
     }
-
     #[cfg(test)]
     after_listing();
 
-    managed.sort_by(|left, right| {
-        unique_name_timestamp(&right.file_name().to_string_lossy())
-            .cmp(&unique_name_timestamp(&left.file_name().to_string_lossy()))
-            .then_with(|| right.file_name().cmp(&left.file_name()))
-    });
-    let (cursor_phase, cursor_name, mut retained_count, mut retained_bytes) = options
+    managed.sort_by(|left, right| managed_order(&left.0, &right.0));
+    unmanaged.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut cursor: SweepCursor = options
         .cursor
-        .and_then(parse_runtime_cursor)
-        .unwrap_or(("managed", None, 0, 0));
-    let start = if cursor_phase == "unmanaged" {
-        managed.len()
-    } else {
-        cursor_name
-            .as_deref()
-            .and_then(|cursor| {
-                let cursor_timestamp = unique_name_timestamp(cursor);
-                managed.iter().position(|entry| {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    let timestamp = unique_name_timestamp(&name);
-                    timestamp < cursor_timestamp
-                        || (timestamp == cursor_timestamp && name.as_str() < cursor)
-                })
-            })
-            .unwrap_or(0)
+        .and_then(|value| serde_json::from_str(value).ok())
+        .unwrap_or_default();
+    let first = usize::from(cursor.unmanaged_first);
+    let lists = [&managed, &unmanaged, &managed];
+    let mut sweep = RuntimeSweep {
+        root: &root,
+        options,
+        cutoff,
+        lock: &lock,
+        remover,
+        output: &mut output,
     };
-    // The walk stays newest-first: count and byte retention keep the *newest*
-    // failed runs, so `retained_count`/`retained_bytes` must accrue in that
-    // order. What `limit` bounds is reclaim candidates, not the retained runs
-    // the walk has to pass to reach them. Bounding inspection instead let a
-    // steady stream of fresh runs fill every page: each pass inspected the
-    // newest `limit` entries, all retained, and never reached the old
-    // reclaimable backlog behind them (`planned_count: 0` over 290 GB). The
-    // retained runs walked past are themselves bounded by the count and byte
-    // budgets, and the deadline bounds the rest.
-    let limit = options.limit.max(1);
-    let mut next = start;
-    let mut managed_has_more = false;
-    let mut page_last_name = None;
-    let mut managed_candidates = 0usize;
-    let mut managed_decisions = Vec::new();
-    while next < managed.len() && managed_candidates < limit && !managed_has_more {
-        // The first page always runs so a spent budget still makes progress.
-        if next > start && options.budget_spent() {
+    // Only the failed-run retention lane needs to measure before deciding.
+    // Alternate priority between the other lanes across passes, even when
+    // a single candidate takes the whole slice or the candidate limit is one.
+    let mut quick_exhausted = true;
+    for index in [first, 1 - first, FAILED_RUNS] {
+        if index == FAILED_RUNS && options.apply && !quick_exhausted {
             break;
         }
-        // Each entry yields at most one candidate, so sizing the page to the
-        // remaining candidate budget keeps the pass within `limit`.
-        let page_end = next
-            .saturating_add(limit - managed_candidates)
-            .min(managed.len());
-        page_last_name = Some(
-            managed[page_end - 1]
-                .file_name()
-                .to_string_lossy()
-                .to_string(),
-        );
-        let page = &managed[next..page_end];
-        next = page_end;
-
-        let mut managed_inspections = Vec::new();
-        for entry in page {
-            // Planning reads only the owner record and pin for every entry; the
-            // recursive storage walk below is skipped for size-independent
-            // candidates and bounded by the budget for the rest (#14221, #15724).
-            lock.heartbeat()?;
-            let path = entry.path();
-            let Some(metadata) = runtime_entry_metadata(&path)? else {
-                continue;
-            };
-            let name = entry.file_name().to_string_lossy().to_string();
-            if options
-                .prefix
-                .is_some_and(|prefix| !managed_entry_matches_prefix(&path, &name, prefix))
-            {
-                output.skipped_count += 1;
-                output
-                    .rows
-                    .push(skip_row(path, name, "entry does not match prefix"));
-                continue;
-            }
-            if metadata.file_type().is_symlink()
-                || !metadata.is_dir()
-                || !path_is_within_root(&path, &root)
-            {
-                output.skipped_count += 1;
-                output.rows.push(skip_row(
-                    path,
-                    name,
-                    "managed run path is not a safe directory",
-                ));
-                continue;
-            }
-            let (owner, metadata_warning) = match read_run_owner(&path) {
-                Ok(owner) => (owner, None),
-                Err(error) => {
-                    // Keep quarantining bad owner records on surviving directories.
-                    if runtime_entry_metadata(&path)?.is_none() {
-                        continue;
-                    }
-                    let modified = metadata.modified().unwrap_or(SystemTime::now());
-                    let age = SystemTime::now()
-                        .duration_since(modified)
-                        .unwrap_or_default();
-                    let owner = RuntimeRunOwner {
-                        schema: RUN_OWNER_SCHEMA.to_string(),
-                        owner_id: format!("corrupt:{name}"),
-                        owner_pid: 0,
-                        linux_starttime_ticks: None,
-                        process_start_identity: None,
-                        run_id: None,
-                        invocation_ids: Vec::new(),
-                        state: "corrupt".to_string(),
-                        created_at: chrono::DateTime::<chrono::Utc>::from(modified).to_rfc3339(),
-                        completed_at: None,
-                        reason: Some(error.message.clone()),
-                        producer: None,
-                        placement: None,
-                        allocation_prefix: None,
-                        scratch: None,
-                    };
-                    let warning = format!("owner metadata is corrupt: {}", error.message);
-                    if age < CORRUPT_OWNER_GRACE {
-                        let Some(storage) = path_storage_measure(&path)? else {
-                            continue;
-                        };
-                        managed_inspections.push(ManagedRunInspection {
-                            path: path.clone(),
-                            name,
-                            owner,
-                            age_seconds: age.as_secs(),
-                            size_bytes: storage.logical_bytes,
-                            allocated_bytes: storage.allocated_bytes,
-                            protection_reason: Some(format!(
-                                "{warning}; protected during {}s quarantine grace",
-                                CORRUPT_OWNER_GRACE.as_secs()
-                            )),
-                            metadata_warning: Some(warning),
-                        });
-                        continue;
-                    }
-                    (owner, Some(warning))
-                }
-            };
-            let age_seconds = owner
-                .completed_at
-                .as_deref()
-                .unwrap_or(&owner.created_at)
-                .parse::<chrono::DateTime<chrono::Utc>>()
-                .ok()
-                .map(|time| {
-                    chrono::Utc::now()
-                        .signed_duration_since(time)
-                        .num_seconds()
-                        .max(0) as u64
-                })
-                .unwrap_or(0);
-            let lifecycle_protection = inspection_owner_protection(&owner);
-            #[cfg(unix)]
-            let lifecycle_protection = lifecycle_protection.or_else(|| {
-                if shared_cache::is_cache(&owner) {
-                    shared_cache::try_cleanup_lease(&path).err()
-                } else {
-                    None
-                }
-            });
-            let pin_state = runtime_temp_pin_state(&path);
-            let protection_reason = lifecycle_protection.or_else(|| match pin_state {
-                RuntimeTempPinState::Active(pid) => {
-                    Some(format!("runtime temp pin owner PID {pid} is running"))
-                }
-                RuntimeTempPinState::Malformed(reason)
-                    if age_seconds < CORRUPT_OWNER_GRACE.as_secs() =>
-                {
-                    Some(format!("{reason}; protected during quarantine grace"))
-                }
-                RuntimeTempPinState::Malformed(_) => None,
-                RuntimeTempPinState::Dead | RuntimeTempPinState::Absent
-                    if owner.state == "active" && owner_process_identity_matches(&owner) =>
-                {
-                    Some(format!(
-                        "runtime run owner PID {} is running",
-                        owner.owner_pid
-                    ))
-                }
-                RuntimeTempPinState::Dead | RuntimeTempPinState::Absent => None,
-            });
-            // Terminal and age-expired entries are removable independently of
-            // their size. Do not let a large tree delay discovering later cleanup
-            // candidates; size is measured below only for retained-byte accounting.
-            let age_expired = age_seconds
-                >= options
-                    .managed_older_than_days
-                    .unwrap_or(options.older_than_days)
-                    .saturating_mul(86_400);
-            let size_independent_candidate = metadata_warning.is_some()
-                || owner.state == "succeeded"
-                || owner.scratch.is_some()
-                || age_expired;
-            // A protected entry's size is reported, never decided on, so a
-            // spent budget skips its walk instead of measuring every live tree
-            // left on the page.
-            let storage = if (protection_reason.is_some() || !size_independent_candidate)
-                && !options.budget_spent()
-            {
-                let Some(storage) = path_storage_measure(&path)? else {
-                    continue;
-                };
-                storage
-            } else {
-                if protection_reason.is_none()
-                    && !size_independent_candidate
-                    && options.budget_spent()
-                {
-                    managed_has_more = true;
-                }
-                StorageMeasure {
-                    logical_bytes: 0,
-                    allocated_bytes: 0,
-                }
-            };
-            managed_inspections.push(ManagedRunInspection {
-                path: path.clone(),
-                name,
-                owner,
-                age_seconds,
-                size_bytes: storage.logical_bytes,
-                allocated_bytes: storage.allocated_bytes,
-                protection_reason,
-                metadata_warning,
-            });
-        }
-
-        managed_inspections.sort_by(|left, right| {
-            left.age_seconds
-                .cmp(&right.age_seconds)
-                .then_with(|| left.path.cmp(&right.path))
-        });
-        for inspection in managed_inspections {
-            let managed_older_than_days = options
-                .managed_older_than_days
-                .unwrap_or(options.older_than_days);
-            let age_expired =
-                inspection.age_seconds >= managed_older_than_days.saturating_mul(86_400);
-            let exceeds_count = retained_count >= options.run_max_count;
-            let exceeds_bytes =
-                retained_bytes.saturating_add(inspection.size_bytes) > options.run_max_bytes;
-            // An unprotected scratch lease has passed its TTL unpinned.
-            let scratch_expired = inspection.owner.scratch.is_some();
-            let eligible = inspection.metadata_warning.is_some()
-                || inspection.owner.state == "succeeded"
-                || scratch_expired
-                || age_expired
-                || exceeds_count
-                || exceeds_bytes;
-            let eligibility_reason = if inspection.protection_reason.is_some() || !eligible {
-                None
-            } else if let Some(warning) = inspection.metadata_warning.as_deref() {
-                Some(format!("{warning}; quarantine grace expired"))
-            } else if inspection.owner.state == "succeeded" {
-                Some("successful run teardown is complete".to_string())
-            } else if scratch_expired {
-                Some("scratch allocation passed its TTL unpinned".to_string())
-            } else if age_expired {
-                Some("failed or interrupted run exceeded age retention".to_string())
-            } else if exceeds_count {
-                Some("failed or interrupted run exceeded count retention".to_string())
-            } else {
-                Some("failed or interrupted run exceeded byte retention".to_string())
-            };
-            if inspection.protection_reason.is_none() && eligibility_reason.is_none() {
-                retained_count += 1;
-                retained_bytes = retained_bytes.saturating_add(inspection.size_bytes);
-            }
-            if eligibility_reason.is_some() {
-                managed_candidates += 1;
-            }
-            managed_decisions.push((inspection, eligibility_reason));
-        }
-    }
-    if next < managed.len() {
-        managed_has_more = true;
-    }
-    // Candidate-first, oldest-first rows: bounded presentations surface what
-    // the pass plans to reclaim before the retained runs it walked past.
-    managed_decisions.sort_by(|left, right| {
-        right
-            .1
-            .is_some()
-            .cmp(&left.1.is_some())
-            .then_with(|| right.0.age_seconds.cmp(&left.0.age_seconds))
-            .then_with(|| left.0.path.cmp(&right.0.path))
-    });
-    for (inspection, eligibility_reason) in managed_decisions {
-        // Removal is the phase that actually reclaims bytes, so a spent budget
-        // stops it rather than abandoning the rows it already applied.
-        if options.apply && options.budget_spent() {
-            managed_has_more = true;
-            break;
-        }
-        lock.heartbeat()?;
-        output.totals.inspected_count += 1;
-        let mut row = RuntimeTempCleanupRow {
-            path: inspection.path.display().to_string(),
-            name: inspection.name,
-            action: "skip".to_string(),
-            reason: String::new(),
-            size_bytes: inspection.size_bytes,
-            allocated_bytes: inspection.allocated_bytes,
-            verified_reclaimed_bytes: 0,
-            owner_id: Some(inspection.owner.owner_id.clone()),
-            owner_pid: Some(inspection.owner.owner_pid),
-            owner_state: Some(inspection.owner.state.clone()),
-            producer: inspection.owner.producer.clone(),
-            run_id: inspection.owner.run_id.clone(),
-            age_seconds: Some(inspection.age_seconds),
-            protection_reason: inspection.protection_reason.clone(),
-        };
-        if let Some(reason) = inspection.protection_reason {
-            row.reason = reason;
-            output.skipped_count += 1;
-        } else if let Some(reason) = eligibility_reason {
-            // Hold the exclusive cache lease through removal, not just inspection.
-            #[cfg(unix)]
-            let _cache_lease = if options.apply && shared_cache::is_cache(&inspection.owner) {
-                match shared_cache::try_cleanup_lease(&inspection.path) {
-                    Ok(lease) => Some(lease),
-                    Err(protection) => {
-                        row.reason = protection.clone();
-                        row.protection_reason = Some(protection);
-                        output.skipped_count += 1;
-                        output.rows.push(row);
-                        continue;
-                    }
-                }
-            } else {
-                None
-            };
-            if options.apply {
-                if let Some(protection) = managed_deletion_protection(
-                    &inspection.path,
-                    &inspection.owner,
-                    inspection.age_seconds,
-                ) {
-                    row.reason = protection.clone();
-                    row.protection_reason = Some(protection);
-                    output.skipped_count += 1;
-                    output.rows.push(row);
-                    continue;
-                }
-            }
-            row.action = if options.apply { "removed" } else { "remove" }.to_string();
-            row.reason = reason;
-            output.planned_count += 1;
-            let mut measured_size = inspection.size_bytes;
-            let mut measured_allocated = inspection.allocated_bytes;
-            if options.apply {
-                if measured_size == 0 && inspection.path.exists() {
-                    if let Ok(Some(storage)) = path_storage_measure(&inspection.path) {
-                        measured_size = storage.logical_bytes;
-                        measured_allocated = storage.allocated_bytes;
-                        row.size_bytes = measured_size;
-                        row.allocated_bytes = measured_allocated;
-                    }
-                }
-                output.totals.planned_size_bytes += measured_size;
-                output.planned_allocated_bytes += measured_allocated;
-                let available_before = filesystem_available_bytes(&inspection.path);
-                let metadata = match ignore_missing(fs::symlink_metadata(&inspection.path)) {
-                    Ok(Some(metadata)) => metadata,
-                    Ok(None) => {
-                        output.planned_count -= 1;
-                        output.totals.planned_size_bytes -= measured_size;
-                        output.planned_allocated_bytes -= measured_allocated;
-                        continue;
-                    }
-                    Err(error) => {
-                        record_removal_failure(&mut row, &inspection.path, &error);
-                        output.rows.push(row);
-                        continue;
-                    }
-                };
-                if let Err(error) = lock.remove_entry(&inspection.path, &metadata, remover) {
-                    record_removal_failure(&mut row, &inspection.path, &error);
-                    output.rows.push(row);
-                    continue;
-                }
-                if !inspection.path.exists() {
-                    let verified = verified_reclaimed_bytes(
-                        available_before,
-                        filesystem_available_bytes(&inspection.path),
-                        measured_allocated,
-                    );
-                    output.removed_count += 1;
-                    output.totals.removed_size_bytes += measured_size;
-                    output.removed_allocated_bytes += measured_allocated;
-                    output.verified_reclaimed_bytes += verified;
-                    row.verified_reclaimed_bytes = verified;
-                }
-            } else {
-                output.totals.planned_size_bytes += measured_size;
-                output.planned_allocated_bytes += measured_allocated;
-            }
-        } else {
-            row.reason = "failed run evidence is within bounded retention".to_string();
-            row.protection_reason = Some(row.reason.clone());
-            output.skipped_count += 1;
-        }
-        output.rows.push(row);
-    }
-
-    let unmanaged_len = unmanaged.len();
-    let unmanaged_start = if managed_has_more {
-        unmanaged_len
-    } else if cursor_phase == "unmanaged" {
-        cursor_name
-            .as_deref()
-            .and_then(|cursor| {
-                unmanaged
-                    .iter()
-                    .position(|entry| entry.file_name().to_string_lossy().as_ref() > cursor)
-            })
-            .unwrap_or(unmanaged_len)
-    } else {
-        0
-    };
-    // Same bound as the managed walk: `limit` caps reclaim candidates, so
-    // fresh strays the walk passes cannot starve the old ones behind them.
-    let mut unmanaged_next = unmanaged_start;
-    let mut unmanaged_resume = if cursor_phase == "unmanaged" {
-        cursor_name.clone()
-    } else {
-        None
-    };
-    for entry in unmanaged.iter().skip(unmanaged_start) {
-        if output.planned_count >= limit || options.budget_spent() {
-            break;
-        }
-        lock.heartbeat()?;
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
-        unmanaged_next += 1;
-        unmanaged_resume = Some(name.clone());
-        let Some(metadata) = runtime_entry_metadata(&path)? else {
+        let lane = &mut cursor.lanes[index];
+        if lane.done {
             continue;
+        }
+        let order = if index == UNMANAGED {
+            str::cmp
+        } else {
+            managed_order
         };
-        output.totals.inspected_count += 1;
-        let mut row = RuntimeTempCleanupRow {
-            path: path.display().to_string(),
-            name: name.clone(),
-            action: "skip".to_string(),
-            reason: String::new(),
-            size_bytes: 0,
-            allocated_bytes: 0,
-            verified_reclaimed_bytes: 0,
-            owner_id: None,
-            owner_pid: None,
-            owner_state: None,
-            producer: None,
-            run_id: None,
-            age_seconds: None,
-            protection_reason: None,
-        };
+        let start = lists[index].partition_point(|(name, _)| {
+            lane.after
+                .as_deref()
+                .is_some_and(|after| !order(name, after).is_gt())
+        });
+        let mut reached_end = true;
+        for (name, path) in &lists[index][start..] {
+            if sweep.output.remaining_limit(options.limit) == 0
+                || (options.budget_spent()
+                    && if options.apply {
+                        sweep.output.unlinked_count != 0
+                    } else {
+                        sweep.output.planned_count != 0
+                    })
+            {
+                reached_end = false;
+                break;
+            }
+            match sweep.visit(index, name, path, lane)? {
+                Visit::Advance => lane.after = Some(name.clone()),
+                Visit::Pause => {
+                    reached_end = false;
+                    break;
+                }
+            }
+        }
+        quick_exhausted &= reached_end;
+        lane.done = reached_end;
+    }
+    cursor.unmanaged_first = !cursor.unmanaged_first;
+    output.has_more = cursor.lanes.iter().any(|lane| !lane.done);
+    if output.has_more {
+        output.next_cursor =
+            Some(serde_json::to_string(&cursor).expect("serializable sweep cursor"));
+    }
+    output.rows.sort_by(|left, right| {
+        (left.action == "skip")
+            .cmp(&(right.action == "skip"))
+            .then_with(|| right.age_seconds.cmp(&left.age_seconds))
+            .then_with(|| left.path.cmp(&right.path))
+    });
+    Ok(output)
+}
 
-        if options
+const UNMANAGED: usize = 1;
+const FAILED_RUNS: usize = 2;
+
+#[derive(Default, Serialize, Deserialize)]
+struct SweepCursor {
+    unmanaged_first: bool,
+    lanes: [SweepLane; 3],
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct SweepLane {
+    after: Option<String>,
+    done: bool,
+    retained_count: usize,
+    retained_bytes: u64,
+    // Shrinking a failed run must not turn its in-flight eviction into
+    // retained evidence on the next pass. A changed owner is assessed anew.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    partial: Option<PartialEviction>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PartialEviction {
+    name: String,
+    owner_id: String,
+    max_bytes: u64,
+}
+
+impl SweepLane {
+    fn resumes_byte_eviction(&self, name: &str, owner_id: &str, max_bytes: u64) -> bool {
+        self.partial.as_ref().is_some_and(|partial| {
+            partial.name == name && partial.owner_id == owner_id && partial.max_bytes == max_bytes
+        })
+    }
+}
+
+fn managed_order(left: &str, right: &str) -> std::cmp::Ordering {
+    unique_name_timestamp(right)
+        .cmp(&unique_name_timestamp(left))
+        .then_with(|| right.cmp(left))
+}
+
+enum Visit {
+    Advance,
+    Pause,
+}
+
+struct RuntimeSweep<'a> {
+    root: &'a Path,
+    options: RuntimeTempCleanupOptions<'a>,
+    cutoff: SystemTime,
+    lock: &'a RuntimeTempCleanupLock,
+    remover: RuntimeTempEntryRemover,
+    output: &'a mut RuntimeTempCleanupOutput,
+}
+
+impl RuntimeSweep<'_> {
+    fn visit(
+        &mut self,
+        lane: usize,
+        name: &str,
+        path: &Path,
+        retained: &mut SweepLane,
+    ) -> Result<Visit> {
+        let Some(metadata) = runtime_entry_metadata(path)? else {
+            return Ok(Visit::Advance);
+        };
+        // The failed-run lane skips everything already handled by the quick lane.
+        let mut row = skip_row(path);
+        let mut owner = None;
+        let mut reason = None;
+        if metadata.file_type().is_symlink() || !path_is_within_root(path, self.root) {
+            if lane == FAILED_RUNS {
+                return Ok(Visit::Advance);
+            }
+            row.reason = "entry is not a safe runtime tmp path".into();
+        } else if lane == UNMANAGED {
+            row.reason = self
+                .unmanaged_protection(name, path, &metadata)
+                .unwrap_or_default();
+            if row.reason.is_empty() {
+                reason = Some("runtime tmp entry is eligible".into());
+            }
+        } else if !metadata.is_dir()
+            || self
+                .options
+                .prefix
+                .is_some_and(|prefix| !managed_entry_matches_prefix(path, name, prefix))
+        {
+            if lane == FAILED_RUNS {
+                return Ok(Visit::Advance);
+            }
+            row.reason = "entry does not match prefix or is not a safe managed directory".into();
+        } else {
+            let Some(inspection) = inspect_managed(path, name, &metadata)? else {
+                return Ok(Visit::Advance);
+            };
+            row.owner_id = Some(inspection.owner.owner_id.clone());
+            row.owner_pid = Some(inspection.owner.owner_pid);
+            row.owner_state = Some(inspection.owner.state.clone());
+            row.producer = inspection.owner.producer.clone();
+            row.run_id = inspection.owner.run_id.clone();
+            row.age_seconds = Some(inspection.age_seconds);
+            let quick = inspection.eligibility(self.output.managed_older_than_days);
+            let needs_retention = quick.is_none() && inspection.protection_reason.is_none();
+            if needs_retention != (lane == FAILED_RUNS) {
+                return Ok(Visit::Advance);
+            }
+            if let Some(protection) = &inspection.protection_reason {
+                row.reason = protection.clone();
+                row.protection_reason = Some(protection.clone());
+            } else if lane == FAILED_RUNS {
+                if retained.retained_count >= self.options.run_max_count {
+                    reason = Some("failed or interrupted run exceeded count retention".into());
+                } else {
+                    let resume = self.options.apply
+                        && retained.resumes_byte_eviction(
+                            name,
+                            &inspection.owner.owner_id,
+                            self.options.run_max_bytes,
+                        );
+                    if !resume {
+                        if !self.options.apply && self.options.budget_spent() {
+                            return Ok(Visit::Pause);
+                        }
+                        self.measure(path, &mut row)?;
+                    }
+                    if resume
+                        || retained.retained_bytes.saturating_add(row.size_bytes)
+                            > self.options.run_max_bytes
+                    {
+                        reason = Some("failed or interrupted run exceeded byte retention".into());
+                    } else {
+                        retained.retained_count += 1;
+                        retained.retained_bytes =
+                            retained.retained_bytes.saturating_add(row.size_bytes);
+                        row.reason = "failed run evidence is within bounded retention".into();
+                        row.protection_reason = Some(row.reason.clone());
+                    }
+                }
+            } else {
+                reason = quick;
+            }
+            owner = Some(inspection);
+        }
+        self.output.totals.inspected_count += 1;
+        let report_size = if lane == FAILED_RUNS {
+            retained.retained_count >= self.options.run_max_count && reason.is_some()
+        } else {
+            reason.is_some() || owner.is_some()
+        };
+        if !self.options.apply && report_size {
+            self.measure(path, &mut row)?;
+        }
+        let outcome = if let Some(reason) = reason {
+            let exceeds_bytes = reason == "failed or interrupted run exceeded byte retention";
+            row.reason = reason;
+            let outcome = self.reclaim(path, name, owner.as_ref(), &mut row)?;
+            if exceeds_bytes && matches!(outcome, Visit::Pause) {
+                if let Some(owner_id) = &row.owner_id {
+                    retained.partial = Some(PartialEviction {
+                        name: name.into(),
+                        owner_id: owner_id.clone(),
+                        max_bytes: self.options.run_max_bytes,
+                    });
+                }
+            }
+            outcome
+        } else {
+            self.output.skipped_count += 1;
+            Visit::Advance
+        };
+        self.output.rows.push(row);
+        Ok(outcome)
+    }
+
+    fn measure(&self, path: &Path, row: &mut RuntimeTempCleanupRow) -> Result<()> {
+        if let Some(storage) = path_storage_measure(path)? {
+            row.size_bytes = storage.logical_bytes;
+            row.allocated_bytes = storage.allocated_bytes;
+        }
+        Ok(())
+    }
+
+    fn unmanaged_protection(
+        &self,
+        name: &str,
+        path: &Path,
+        metadata: &fs::Metadata,
+    ) -> Option<String> {
+        if self
+            .options
             .prefix
             .is_some_and(|prefix| !name.starts_with(prefix))
         {
-            row.reason = "entry does not match prefix".to_string();
-            output.skipped_count += 1;
-        } else if metadata.file_type().is_symlink() {
-            row.reason = "entry is a symlink".to_string();
-            output.skipped_count += 1;
-        } else if !path_is_within_root(&path, &root) {
-            row.reason = "entry path is outside runtime tmp root".to_string();
-            output.skipped_count += 1;
-        } else if metadata.is_dir() {
-            match runtime_temp_pin_state(&path) {
-                RuntimeTempPinState::Active(owner_pid) => {
-                    row.reason = format!("runtime temp pin owner PID {owner_pid} is running");
-                    output.skipped_count += 1;
+            return Some("entry does not match prefix".into());
+        }
+        if metadata.is_dir() {
+            if path.join(RUN_OWNER_FILE).is_file() {
+                return Some("entry acquired a runtime run owner".into());
+            }
+            match runtime_temp_pin_state(path) {
+                RuntimeTempPinState::Active(pid) => {
+                    return Some(format!("runtime temp pin owner PID {pid} is running"))
                 }
-                RuntimeTempPinState::Malformed(reason) => {
-                    row.reason = reason;
-                    output.skipped_count += 1;
+                RuntimeTempPinState::Malformed(reason) => return Some(reason),
+                RuntimeTempPinState::Dead | RuntimeTempPinState::Absent => {}
+            }
+        }
+        if metadata
+            .modified()
+            .is_ok_and(|modified| modified > self.cutoff)
+        {
+            return Some("entry is newer than retention cutoff".into());
+        }
+        None
+    }
+
+    fn reclaim(
+        &mut self,
+        path: &Path,
+        name: &str,
+        owner: Option<&ManagedRunInspection>,
+        row: &mut RuntimeTempCleanupRow,
+    ) -> Result<Visit> {
+        let mut outcome = Visit::Advance;
+        row.action = "remove".into();
+        if self.options.apply {
+            self.lock.heartbeat()?;
+            let Some(metadata) = runtime_entry_metadata(path)? else {
+                return Ok(Visit::Advance);
+            };
+            if metadata.file_type().is_symlink()
+                || !path_is_within_root(path, self.root)
+                || (owner.is_some() && !metadata.is_dir())
+            {
+                row.action = "skip".into();
+                row.reason = "runtime tmp path changed after inspection".into();
+                self.output.skipped_count += 1;
+                return Ok(Visit::Advance);
+            }
+            #[cfg(unix)]
+            let cache_lease = owner
+                .filter(|inspection| shared_cache::is_cache(&inspection.owner))
+                .map(|_| shared_cache::try_cleanup_lease(path))
+                .transpose();
+            #[cfg(unix)]
+            let _cache_lease = match cache_lease {
+                Ok(lease) => lease,
+                Err(protection) => return Ok(self.protect(row, protection)),
+            };
+            let available_before = filesystem_available_bytes(path);
+            let protection = match owner {
+                Some(inspection) => {
+                    managed_deletion_protection(path, &inspection.owner, inspection.age_seconds)
                 }
-                RuntimeTempPinState::Dead | RuntimeTempPinState::Absent => {
-                    if !cleanup_runtime_tmp_entry(
-                        &path,
-                        &metadata,
-                        cutoff,
-                        options.apply,
-                        &mut row,
-                        &mut output,
-                        &lock,
-                        remover,
-                    )? {
-                        continue;
-                    }
+                None => self.unmanaged_protection(name, path, &metadata),
+            };
+            if let Some(protection) = protection {
+                return Ok(self.protect(row, protection));
+            }
+            let mut progress = TreeRemoval::default();
+            let result = self.lock.remove_bounded(
+                path,
+                &metadata,
+                self.remover,
+                self.options.deadline,
+                &mut progress,
+            );
+            row.size_bytes = progress.bytes;
+            row.allocated_bytes = progress.allocated;
+            row.verified_reclaimed_bytes = verified_reclaimed_bytes(
+                available_before,
+                filesystem_available_bytes(path),
+                progress.allocated,
+            );
+            self.output.unlinked_count += progress.unlinked;
+            self.output.totals.removed_size_bytes += progress.bytes;
+            self.output.removed_allocated_bytes += progress.allocated;
+            self.output.verified_reclaimed_bytes += row.verified_reclaimed_bytes;
+            match result {
+                Err(error) => {
+                    // Retry I/O failures on the next full sweep, not at the
+                    // head of every page. A paused removal still holds its place.
+                    record_removal_failure(row, path, &error);
+                }
+                Ok(()) if progress.complete => {
+                    row.action = "removed".into();
+                    self.output.removed_count += 1;
+                }
+                Ok(()) => {
+                    row.action = "partial".into();
+                    outcome = Visit::Pause;
                 }
             }
-        } else if metadata.modified().is_ok_and(|modified| modified > cutoff) {
-            row.reason = "entry is newer than retention cutoff".to_string();
-            output.skipped_count += 1;
-        } else if !cleanup_runtime_tmp_entry(
-            &path,
-            &metadata,
-            cutoff,
-            options.apply,
-            &mut row,
-            &mut output,
-            &lock,
-            remover,
-        )? {
-            continue;
         }
-
-        output.rows.push(row);
+        self.output.planned_count += 1;
+        self.output.totals.planned_size_bytes += row.size_bytes;
+        self.output.planned_allocated_bytes += row.allocated_bytes;
+        Ok(outcome)
     }
 
-    // A truncated unmanaged walk resumes after the last entry it reached.
-    let unmanaged_has_more = unmanaged_next < unmanaged_len;
-    if managed_has_more {
-        output.has_more = true;
-        output.next_cursor = page_last_name
-            .map(|name| format_runtime_cursor("managed", &name, retained_count, retained_bytes));
-    } else if unmanaged_has_more {
-        output.has_more = true;
-        output.next_cursor = Some(format_runtime_cursor(
-            "unmanaged",
-            unmanaged_resume.as_deref().unwrap_or(""),
-            retained_count,
-            retained_bytes,
-        ));
+    fn protect(&mut self, row: &mut RuntimeTempCleanupRow, protection: String) -> Visit {
+        row.action = "skip".into();
+        row.reason = protection.clone();
+        row.protection_reason = Some(protection);
+        self.output.skipped_count += 1;
+        Visit::Advance
     }
+}
 
-    Ok(output)
+impl ManagedRunInspection {
+    fn eligibility(&self, days: u64) -> Option<String> {
+        if let Some(warning) = &self.metadata_warning {
+            Some(format!("{warning}; quarantine grace expired"))
+        } else if self.owner.state == "succeeded" {
+            Some("successful run teardown is complete".into())
+        } else if self.owner.scratch.is_some() {
+            Some("scratch allocation passed its TTL unpinned".into())
+        } else if self.age_seconds >= days.saturating_mul(86_400) {
+            Some("failed or interrupted run exceeded age retention".into())
+        } else {
+            None
+        }
+    }
+}
+
+fn inspect_managed(
+    path: &Path,
+    name: &str,
+    metadata: &fs::Metadata,
+) -> Result<Option<ManagedRunInspection>> {
+    let (owner, metadata_warning) = match read_run_owner(path) {
+        Ok(owner) => (owner, None),
+        Err(error) => {
+            // Keep quarantining bad owner records on surviving directories.
+            if runtime_entry_metadata(path)?.is_none() {
+                return Ok(None);
+            }
+            let modified = metadata.modified().unwrap_or(SystemTime::now());
+            let age = SystemTime::now()
+                .duration_since(modified)
+                .unwrap_or_default();
+            let owner = RuntimeRunOwner {
+                schema: RUN_OWNER_SCHEMA.to_string(),
+                owner_id: format!("corrupt:{name}"),
+                owner_pid: 0,
+                linux_starttime_ticks: None,
+                process_start_identity: None,
+                run_id: None,
+                invocation_ids: Vec::new(),
+                state: "corrupt".to_string(),
+                created_at: chrono::DateTime::<chrono::Utc>::from(modified).to_rfc3339(),
+                completed_at: None,
+                reason: Some(error.message.clone()),
+                producer: None,
+                placement: None,
+                allocation_prefix: None,
+                scratch: None,
+            };
+            let warning = format!("owner metadata is corrupt: {}", error.message);
+            if age < CORRUPT_OWNER_GRACE {
+                return Ok(Some(ManagedRunInspection {
+                    owner,
+                    age_seconds: age.as_secs(),
+                    protection_reason: Some(format!(
+                        "{warning}; protected during {}s quarantine grace",
+                        CORRUPT_OWNER_GRACE.as_secs()
+                    )),
+                    metadata_warning: Some(warning),
+                }));
+            }
+            (owner, Some(warning))
+        }
+    };
+    let age_seconds = owner
+        .completed_at
+        .as_deref()
+        .unwrap_or(&owner.created_at)
+        .parse::<chrono::DateTime<chrono::Utc>>()
+        .ok()
+        .map(|time| {
+            chrono::Utc::now()
+                .signed_duration_since(time)
+                .num_seconds()
+                .max(0) as u64
+        })
+        .unwrap_or(0);
+    let lifecycle_protection = inspection_owner_protection(&owner);
+    #[cfg(unix)]
+    let lifecycle_protection = lifecycle_protection.or_else(|| {
+        if shared_cache::is_cache(&owner) {
+            shared_cache::try_cleanup_lease(path).err()
+        } else {
+            None
+        }
+    });
+    let pin_state = runtime_temp_pin_state(path);
+    let protection_reason = lifecycle_protection.or_else(|| match pin_state {
+        RuntimeTempPinState::Active(pid) => {
+            Some(format!("runtime temp pin owner PID {pid} is running"))
+        }
+        RuntimeTempPinState::Malformed(reason) if age_seconds < CORRUPT_OWNER_GRACE.as_secs() => {
+            Some(format!("{reason}; protected during quarantine grace"))
+        }
+        RuntimeTempPinState::Malformed(_) => None,
+        RuntimeTempPinState::Dead | RuntimeTempPinState::Absent
+            if owner.state == "active" && owner_process_identity_matches(&owner) =>
+        {
+            Some(format!(
+                "runtime run owner PID {} is running",
+                owner.owner_pid
+            ))
+        }
+        RuntimeTempPinState::Dead | RuntimeTempPinState::Absent => None,
+    });
+    Ok(Some(ManagedRunInspection {
+        owner,
+        age_seconds,
+        protection_reason,
+        metadata_warning,
+    }))
 }
 
 mod cleanup_support {
@@ -2144,33 +2156,16 @@ mod cleanup_support {
             .unwrap_or(0)
     }
 
-    pub(super) fn format_runtime_cursor(
-        phase: &str,
-        name: &str,
-        retained_count: usize,
-        retained_bytes: u64,
-    ) -> String {
-        format!("{phase}|{name}|{retained_count}|{retained_bytes}")
-    }
-
-    pub(super) fn parse_runtime_cursor(cursor: &str) -> Option<(&str, Option<String>, usize, u64)> {
-        let mut fields = cursor.rsplitn(4, '|');
-        let retained_bytes = fields.next()?.parse().ok()?;
-        let retained_count = fields.next()?.parse().ok()?;
-        let name = fields.next()?.to_string();
-        let phase = fields.next().unwrap_or("managed");
-        if !matches!(phase, "managed" | "unmanaged") {
-            return None;
-        }
-        Some((phase, Some(name), retained_count, retained_bytes))
-    }
-
-    pub(super) fn skip_row(path: PathBuf, name: String, reason: &str) -> RuntimeTempCleanupRow {
+    pub(super) fn skip_row(path: &Path) -> RuntimeTempCleanupRow {
         RuntimeTempCleanupRow {
             path: path.display().to_string(),
-            name,
+            name: path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
             action: "skip".to_string(),
-            reason: reason.to_string(),
+            reason: String::new(),
             size_bytes: 0,
             allocated_bytes: 0,
             verified_reclaimed_bytes: 0,
@@ -2180,7 +2175,7 @@ mod cleanup_support {
             producer: None,
             run_id: None,
             age_seconds: None,
-            protection_reason: Some(reason.to_string()),
+            protection_reason: None,
         }
     }
 
@@ -2496,88 +2491,6 @@ mod cleanup_support {
         })
     }
 
-    pub(super) fn cleanup_runtime_tmp_entry(
-        path: &Path,
-        metadata: &fs::Metadata,
-        cutoff: SystemTime,
-        apply: bool,
-        row: &mut RuntimeTempCleanupRow,
-        output: &mut RuntimeTempCleanupOutput,
-        lock: &RuntimeTempCleanupLock,
-        remover: RuntimeTempEntryRemover,
-    ) -> Result<bool> {
-        if metadata.modified().is_ok_and(|modified| modified > cutoff) {
-            row.reason = "entry is newer than retention cutoff".to_string();
-            output.skipped_count += 1;
-            return Ok(true);
-        }
-
-        let Some(storage) = path_storage_measure(path)? else {
-            return Ok(false);
-        };
-        row.action = if apply { "removed" } else { "remove" }.to_string();
-        row.reason = "runtime tmp entry is eligible".to_string();
-        row.size_bytes = storage.logical_bytes;
-        row.allocated_bytes = storage.allocated_bytes;
-        output.planned_count += 1;
-        output.totals.planned_size_bytes += row.size_bytes;
-        output.planned_allocated_bytes += row.allocated_bytes;
-        if apply {
-            if metadata.is_dir() {
-                match runtime_temp_pin_state(path) {
-                    RuntimeTempPinState::Active(pid) => {
-                        row.action = "skip".to_string();
-                        row.reason = format!("runtime temp pin owner PID {pid} is running");
-                        row.protection_reason = Some(row.reason.clone());
-                        output.planned_count = output.planned_count.saturating_sub(1);
-                        output.totals.planned_size_bytes = output
-                            .totals
-                            .planned_size_bytes
-                            .saturating_sub(row.size_bytes);
-                        output.planned_allocated_bytes = output
-                            .planned_allocated_bytes
-                            .saturating_sub(row.allocated_bytes);
-                        output.skipped_count += 1;
-                        return Ok(true);
-                    }
-                    RuntimeTempPinState::Malformed(reason) => {
-                        row.action = "skip".to_string();
-                        row.reason = reason;
-                        row.protection_reason = Some(row.reason.clone());
-                        output.planned_count = output.planned_count.saturating_sub(1);
-                        output.totals.planned_size_bytes = output
-                            .totals
-                            .planned_size_bytes
-                            .saturating_sub(row.size_bytes);
-                        output.planned_allocated_bytes = output
-                            .planned_allocated_bytes
-                            .saturating_sub(row.allocated_bytes);
-                        output.skipped_count += 1;
-                        return Ok(true);
-                    }
-                    RuntimeTempPinState::Dead | RuntimeTempPinState::Absent => {}
-                }
-            }
-            let available_before = filesystem_available_bytes(path);
-            if let Err(error) = lock.remove_entry(path, metadata, remover) {
-                record_removal_failure(row, path, &error);
-                return Ok(true);
-            }
-            if !path.exists() {
-                row.verified_reclaimed_bytes = verified_reclaimed_bytes(
-                    available_before,
-                    filesystem_available_bytes(path),
-                    row.allocated_bytes,
-                );
-                output.removed_count += 1;
-                output.totals.removed_size_bytes += row.size_bytes;
-                output.removed_allocated_bytes += row.allocated_bytes;
-                output.verified_reclaimed_bytes += row.verified_reclaimed_bytes;
-            }
-        }
-        Ok(true)
-    }
-
     pub(super) fn path_is_within_root(path: &Path, root: &Path) -> bool {
         if path
             .components()
@@ -2590,51 +2503,39 @@ mod cleanup_support {
         candidate.starts_with(root)
     }
 
-    pub(super) fn remove_runtime_tmp_entry(
-        path: &Path,
-        metadata: &fs::Metadata,
-    ) -> std::io::Result<()> {
-        if !metadata.is_dir() {
-            return fs::remove_file(path);
-        }
-        remove_runtime_tmp_contents(path, false)?;
-        fs::remove_dir(path)
+    pub(super) fn remove_runtime_tmp_entry(path: &Path, _: &fs::Metadata) -> std::io::Result<()> {
+        remove_runtime_tmp_tree(path, None, &mut TreeRemoval::default())
     }
 
-    // Keep the owner record discoverable until all payload deletions succeed.
-    // The inode-starved sweep also keeps the cleanup lock it wrote in the entry.
-    pub(super) fn remove_runtime_tmp_contents(
+    pub(super) fn remove_runtime_tmp_tree(
         path: &Path,
-        keep_cleanup_lock: bool,
+        deadline: Option<Instant>,
+        progress: &mut TreeRemoval,
     ) -> std::io::Result<()> {
-        for entry in fs::read_dir(path)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if name == RUN_OWNER_FILE || (keep_cleanup_lock && name == CLEANUP_LOCK_OWNER_FILE) {
-                continue;
-            }
-            remove_runtime_tmp_child(&entry.path(), entry.file_type()?.is_dir())?;
-        }
-        let owner = path.join(RUN_OWNER_FILE);
-        if let Some(metadata) = ignore_missing(fs::symlink_metadata(&owner))? {
-            remove_runtime_tmp_child(&owner, metadata.is_dir())?;
-        }
-        Ok(())
+        remove_tree(path, runtime_removal_policy(deadline), progress)
     }
 
-    fn remove_runtime_tmp_child(path: &Path, is_dir: bool) -> std::io::Result<()> {
-        #[cfg(test)]
+    pub(super) fn runtime_removal_policy(deadline: Option<Instant>) -> RemovalPolicy<'static> {
+        RemovalPolicy {
+            deadline,
+            last: Some(std::ffi::OsStr::new(RUN_OWNER_FILE)),
+            preserve_mtime: true,
+            #[cfg(test)]
+            before_unlink: Some(check_blocked_removal),
+            ..Default::default()
+        }
+    }
+
+    #[cfg(test)]
+    fn check_blocked_removal(path: &Path) -> std::io::Result<()> {
         if BLOCKED_REMOVAL.with(|blocked| {
-            let mut blocked = blocked.borrow_mut();
-            blocked.take_if(|entry| entry == path).is_some()
+            blocked
+                .borrow_mut()
+                .take_if(|entry| entry == path)
+                .is_some()
         }) {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }
-        ignore_missing(if is_dir {
-            fs::remove_dir_all(path)
-        } else {
-            fs::remove_file(path)
-        })?;
         Ok(())
     }
 
@@ -3107,19 +3008,20 @@ mod tests {
 
             let mut options = bounded_options(true, Some("homeboy-removal-failure"));
             options.older_than_days = 0;
-            let output = cleanup_runtime_tmp_bounded_with_remover(options, |path, metadata| {
-                if path.file_name().is_some_and(|name| {
-                    name.to_string_lossy()
-                        .starts_with("homeboy-removal-failure-a")
-                }) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "injected deterministic removal failure",
-                    ));
-                }
-                remove_runtime_tmp_entry(path, metadata)
-            })
-            .expect("partial cleanup succeeds");
+            let output =
+                cleanup_runtime_tmp_bounded_with_remover(options, |path, deadline, progress| {
+                    if path.file_name().is_some_and(|name| {
+                        name.to_string_lossy()
+                            .starts_with("homeboy-removal-failure-a")
+                    }) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "injected deterministic removal failure",
+                        ));
+                    }
+                    remove_runtime_tmp_tree(path, deadline, progress)
+                })
+                .expect("partial cleanup succeeds");
 
             assert_eq!(output.planned_count, 2);
             assert_eq!(output.removed_count, 1);

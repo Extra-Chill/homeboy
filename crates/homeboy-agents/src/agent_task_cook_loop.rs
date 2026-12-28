@@ -629,7 +629,7 @@ fn build_follow_up_request(
         &mut request,
         json!({
             "cook_loop": {
-                "kind": "deterministic-gate-feedback",
+                "kind": crate::agent_task_candidate_tree::GATE_FEEDBACK_KIND,
                 "attempt": next_attempt,
                 "previous_attempt": options.attempt,
                 "max_attempts": options.max_attempts,
@@ -754,6 +754,7 @@ fn build_operator_feedback_follow_up_request(
         "changed_files": options.promotion_report.changed_files,
         "candidate": options.promotion_report.candidate,
         "current_diff": options.current_diff,
+        "candidate_commit": options.promotion_report.provenance.get("candidate_commit"),
         "operator_feedback": true,
         "remediation_scope": remediation_scope(options, Vec::new()),
     });
@@ -2809,18 +2810,18 @@ mod tests {
     }
 
     #[test]
-    fn pending_operator_feedback_turns_a_green_candidate_into_a_feedback_attempt() {
-        // #17611: feedback on a green (or published) candidate is new work for
-        // the same Cook, while budget remains; without budget it publishes.
+    fn operator_feedback_records_the_candidate_it_continues() {
+        // Feedback on a green, unpublished candidate starts a continuation
+        // while budget remains; without budget the Cook can publish.
+        let mut promotion = promotion_report(AgentTaskPromotionStatus::Applied, vec![green_gate()]);
+        let candidate = promotion.candidate.clone().unwrap();
+        promotion.provenance["candidate_commit"] = json!(candidate);
         for (max_attempts, pending, follow_up) in
             [(2, true, true), (1, true, false), (2, false, false)]
         {
             let report = evaluate_cook_loop(AgentTaskCookLoopOptions {
                 source_request: source_request(),
-                promotion_report: promotion_report(
-                    AgentTaskPromotionStatus::Applied,
-                    vec![green_gate()],
-                ),
+                promotion_report: promotion.clone(),
                 attempt: 1,
                 max_attempts,
                 source_run_id: Some("run-feedback".to_string()),
@@ -2839,6 +2840,10 @@ mod tests {
                 assert_eq!(request.workspace.mode, AgentTaskWorkspaceMode::Existing);
                 assert_eq!(request.metadata["cook_loop"]["kind"], "operator-feedback");
                 assert_eq!(request.inputs["cook_loop"]["operator_feedback"], true);
+                assert_eq!(
+                    request.inputs["cook_loop"]["candidate_commit"],
+                    json!(candidate)
+                );
             } else {
                 assert_eq!(report.status, AgentTaskCookLoopStatus::GreenCompleted);
             }

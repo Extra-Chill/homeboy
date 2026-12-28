@@ -1648,6 +1648,8 @@ fn cook_cargo_gates_skip_fmt_and_reuse_check_without_seeding() {
                     .to_string();
                 homeboy_core::test_support::EnvVarGuard::set("RUSTUP_TOOLCHAIN", channel)
             });
+            let _cargo_color =
+                homeboy_core::test_support::EnvVarGuard::set("CARGO_TERM_COLOR", "never");
             configure_fixture_cargo_capacity();
             let temp = tempfile::tempdir().unwrap();
             let modified = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);

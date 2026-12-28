@@ -1543,22 +1543,16 @@ fn remove_store_if_unleased(
     }
 }
 
-/// How many idle shared Cargo target stores to keep besides the ones an
-/// acquisition is using. Each is a full Cargo target (1-3 GB for Homeboy
-/// itself), one per compatibility identity and one per released run, so the
-/// store otherwise grew until reserve admission refused work
-/// (Extra-Chill/homeboy#15474). Mirrors
-/// the Rust gate cache bound from #15447.
-const SHARED_CARGO_TARGET_RETAINED_STORES: usize = 2;
-
 /// Best-effort bounded retention after a shared store is acquired. An
 /// eviction failure never fails the acquisition.
 fn retain_recent_shared_cargo_targets(root: &Path, current: &[&Path]) {
     let retention = crate::defaults::load_config().retention;
+    // Budget for one repository's gate slots and warm base cache.
+    let keep = gate_pool::POOL_SLOTS + 1;
     if let Err(error) = evict_stale_shared_cargo_targets(
         root,
         current,
-        SHARED_CARGO_TARGET_RETAINED_STORES,
+        keep,
         SystemTime::now(),
         Duration::from_secs(retention.shared_store_lease_seconds),
     ) {
@@ -1570,8 +1564,9 @@ fn retain_recent_shared_cargo_targets(root: &Path, current: &[&Path]) {
     }
 }
 
-/// Remove all but the `keep` most recently used idle stores under `root`,
-/// never one in `current`. Recency is the `.homeboy-last-used-ms` sidecar
+/// Remove idle single-use stores and all but the `keep` most recently used
+/// idle reusable stores under `root`, never one in `current`.
+/// Recency is the `.homeboy-last-used-ms` sidecar
 /// written on every acquire and final release; the directory mtime is
 /// unusable because opening `.homeboy-lock` creates or touches an entry in it.
 ///
@@ -1595,7 +1590,7 @@ fn evict_stale_shared_cargo_targets(
 ) -> Result<Vec<PathBuf>> {
     let entries =
         fs::read_dir(root).map_err(|error| io_error(error, "list shared Cargo target root"))?;
-    let mut active_owners = Vec::new();
+    let mut active_run_bases = Vec::new();
     let mut idle = Vec::new();
     for entry in entries.filter_map(|entry| entry.ok()) {
         let path = entry.path();
@@ -1609,34 +1604,38 @@ fn evict_stale_shared_cargo_targets(
         // Cargo output (Extra-Chill/homeboy#16187): those bytes are
         // Homeboy-owned and evictable when the store is idle. A lifecycle-only
         // registration, or one whose contents cannot be measured, is kept.
-        if !sidecar_absent(&path, EXPLICIT_TARGET_FILE)
-            && !matches!(path_size(&path), Ok(bytes) if bytes > 0)
-        {
+        let explicit = !sidecar_absent(&path, EXPLICIT_TARGET_FILE);
+        if explicit && !matches!(path_size(&path), Ok(bytes) if bytes > 0) {
             continue;
         }
         let Some(last_used_unix_ms) = last_used(&path) else {
             continue;
         };
+        let owner = read_owner(&path);
+        let run_base = owner
+            .as_deref()
+            .filter(|_| !explicit)
+            .and_then(run_base_owner);
         // An unreadable lock is treated as held: never evict on doubt.
         if store_is_active(&path, now, lease_ttl).unwrap_or(true) {
-            active_owners.extend(read_owner(&path));
+            active_run_bases.extend(run_base.map(str::to_owned));
             continue;
         }
         if current.iter().any(|used| *used == path.as_path()) {
             continue;
         }
-        idle.push((last_used_unix_ms, path));
+        let single_use = run_base.is_some();
+        idle.push((last_used_unix_ms, path, owner, single_use));
     }
     idle.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut reusable_budget = keep;
     let mut removed = Vec::new();
-    for (_, path) in idle.into_iter().skip(keep) {
-        let feeds_active_run = read_owner(&path).is_some_and(|owner| {
-            let prefix = format!("{owner}:run:");
-            active_owners
-                .iter()
-                .any(|active| active.starts_with(&prefix))
-        });
-        if feeds_active_run {
+    for (_, path, owner, single_use) in idle {
+        if !single_use && reusable_budget > 0 {
+            reusable_budget -= 1;
+            continue;
+        }
+        if owner.is_some_and(|owner| active_run_bases.contains(&owner)) {
             continue;
         }
         if matches!(
@@ -1647,6 +1646,18 @@ fn evict_stale_shared_cargo_targets(
         }
     }
     Ok(removed)
+}
+
+/// Isolated gates and run-private managed builds share the recorded owner
+/// suffix `:run:<pid>:<started>:<sequence>`.
+fn run_base_owner(owner: &str) -> Option<&str> {
+    let (base, suffix) = owner.rsplit_once(":run:")?;
+    let (pid, rest) = suffix.split_once(':')?;
+    let (started, sequence) = rest.split_once(':')?;
+    pid.parse::<u32>().ok()?;
+    started.parse::<u128>().ok()?;
+    sequence.parse::<u64>().ok()?;
+    Some(base)
 }
 
 fn inventory(
@@ -2638,6 +2649,42 @@ mod tests {
             assert!(kept.is_dir(), "{} was removed", kept.display());
         }
         assert!(!old.exists() && !older.exists());
+    }
+
+    #[test]
+    fn finished_single_use_targets_do_not_evict_the_warm_gate_pool() {
+        let root = TempDir::new().unwrap();
+        let now = SystemTime::now();
+        let warm_age = Duration::from_secs(100);
+        let recent_age = Duration::from_secs(10);
+        let warm = [
+            "agent-task-gate:gate-pool-v2:identity:0",
+            "agent-task-gate:gate-pool-v2:identity:1",
+            "agent-task:identity",
+        ]
+        .map(|owner| store(root.path(), owner, 1, warm_age, now));
+        let finished = ["agent-task-gate:run:1:2:3", "agent-task:identity:run:1:2:4"]
+            .map(|owner| store(root.path(), owner, 1, recent_age, now));
+        let active =
+            acquire_shared_cargo_target_in(root.path(), "agent-task-gate:run:1:2:5", now).unwrap();
+        fs::remove_file(active.target_dir().join(LEASE_FILE)).unwrap();
+        let fresh = store(root.path(), "agent-task-gate:run:1:2:6", 1, recent_age, now);
+        fs::write(fresh.join(LEASE_FILE), b"lease").unwrap();
+
+        retain_recent_shared_cargo_targets(root.path(), &[]);
+
+        for path in &warm {
+            assert!(path.is_dir(), "warm store {} was removed", path.display());
+        }
+        for path in &finished {
+            assert!(
+                !path.exists(),
+                "finished run {} was retained",
+                path.display()
+            );
+        }
+        assert!(active.target_dir().is_dir(), "locked run was removed");
+        assert!(fresh.is_dir(), "run with a fresh lease was removed");
     }
 
     /// A leased store, and a base store whose run-private store is leased,

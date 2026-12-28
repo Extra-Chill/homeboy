@@ -106,6 +106,8 @@ fn has_reclamation_backlog(row: &CleanupInventoryCategory) -> bool {
     row.applied_count > 0
         || row.reclaimed_bytes > 0
         || row.reclaimed_inodes.unwrap_or_default() > 0
+        || (row.category == "runtime_tmp"
+            && row.output["unlinked_count"].as_u64().unwrap_or_default() > 0)
         || trees["removed_count"].as_u64().unwrap_or_default() > 0
 }
 
@@ -454,9 +456,7 @@ mod tests {
                 )
                 .unwrap()
                 .unwrap();
-                pass.category_cursor("runtime_tmp")
-                    .expect("saved runtime cursor")
-                    .to_owned()
+                pass.category_cursor("runtime_tmp").map(str::to_owned)
             };
 
             register_storage_maintenance();
@@ -466,21 +466,33 @@ mod tests {
                 })
             };
 
-            // The runtime share is smaller than its reporting headroom:
-            // a bounded inventory with no removals saves the start of the walk.
+            // A spent slice can look for a candidate, but fresh entries must
+            // not trigger a prompt retry.
             let idle = reclaim(Duration::from_secs(4));
             idle.health.unwrap();
             assert!(!idle.backlog);
             let idle_cursor = read_cursor();
             assert!(entries.iter().all(|path| path.exists()));
 
+            // Unlinking an empty file counts as progress even though the
+            // directory is still present and no logical bytes were reclaimed.
+            let leaf = entries[0].join("empty");
+            std::fs::File::create(&leaf).unwrap();
             for path in &entries {
                 age_directory(path);
             }
+            let partial = reclaim(Duration::from_secs(4));
+            partial.health.unwrap();
+            assert!(partial.backlog);
+            assert!(!leaf.exists());
+            assert!(entries[0].exists());
+
             let productive = reclaim(Duration::from_secs(60));
             productive.health.unwrap();
             assert!(productive.backlog);
-            assert_ne!(read_cursor(), idle_cursor);
+            let productive_cursor = read_cursor();
+            assert!(productive_cursor.is_some());
+            assert_ne!(productive_cursor, idle_cursor);
             assert!(!entries[0].exists());
             assert!(entries[limit].exists(), "next page must still have work");
         });

@@ -4,6 +4,19 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.574.8] - 2026-12-28
+
+### Fixed
+- allow clean merges with documentation-only overlap
+- preserve warm Cargo targets when single-use runs finish
+- stop publication when operator feedback is pending
+
+## [0.574.7] - 2026-12-28
+
+### Fixed
+- promote unpublished feedback on the original base
+- report artifact-less attachments and discarded deploy settings
+
 ## [0.574.6] - 2026-12-28
 
 ### Fixed

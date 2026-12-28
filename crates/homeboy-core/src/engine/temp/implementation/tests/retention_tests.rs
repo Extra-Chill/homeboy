@@ -22,7 +22,7 @@ fn runtime_tmp_entry_removed_during_the_scan_does_not_fail_the_pass() {
                 older_than_days: 0,
                 ..bounded_options(true, None)
             },
-            remove_runtime_tmp_entry,
+            remove_runtime_tmp_tree,
             RootSweepScope::All,
             || {
                 fs::remove_dir_all(&managed_gone).expect("concurrent managed deletion");
@@ -85,6 +85,204 @@ fn short_budget_plans_succeeded_dead_owners_after_expensive_retained_entries() {
             );
         }
     });
+}
+
+#[test]
+fn spent_runtime_tmp_passes_reclaim_both_backlogs() {
+    for limit in [1, 8] {
+        with_isolated_home(|_| {
+            let root = owned_runtime_tmp_root();
+            env::set_var(runtime_tmpdir_env(), root.path());
+            let (live, _pin) = managed_run_temp_dir("live-runtime").expect("live run");
+            let scratch = |purpose, ttl| {
+                PathBuf::from(
+                    scratch::allocate_scratch("retention-test", purpose, ttl)
+                        .unwrap()
+                        .path,
+                )
+            };
+            let unexpired = scratch("live scratch", Duration::from_secs(3600));
+            let late = scratch(
+                "scratch that expires between sweeps",
+                Duration::from_secs(3600),
+            );
+            let expired = scratch("expired scratch", Duration::ZERO);
+            let mut owner = read_run_owner(&expired).unwrap();
+            owner.scratch.as_mut().unwrap().expires_at = "2000-01-01T00:00:00Z".into();
+            write_run_owner(&expired, &owner).unwrap();
+            let stray = |name| {
+                let path = root.path().join(name);
+                fs::create_dir(&path).unwrap();
+                path
+            };
+            let blocked = stray("stray-0");
+            let blocked_file = blocked.join("payload");
+            fs::write(&blocked_file, b"blocked").unwrap();
+            fs::File::open(&blocked)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH)
+                .unwrap();
+            let old_tree = stray("stray-a");
+            let old_small = stray("stray-b");
+            let nested = old_tree.join("vendor");
+            fs::create_dir(&nested).unwrap();
+            for index in 0..4 {
+                fs::write(nested.join(format!("payload-{index}")), b"vendored").unwrap();
+            }
+            #[cfg(unix)]
+            let _restore_mode = {
+                use std::os::unix::fs::PermissionsExt;
+
+                struct RestoreMode<'a>(&'a Path);
+                impl Drop for RestoreMode<'_> {
+                    fn drop(&mut self) {
+                        let _ = fs::set_permissions(self.0, fs::Permissions::from_mode(0o755));
+                    }
+                }
+                fs::set_permissions(&nested, fs::Permissions::from_mode(0o555)).unwrap();
+                RestoreMode(&nested)
+            };
+            let cases = [
+                (&live, 8, false, false),
+                (&unexpired, 8, false, false),
+                (&expired, 96, true, false),
+                (&old_tree, 8, true, true),
+                (&old_small, 1, true, true),
+            ];
+            for (path, files, _, unmanaged) in cases {
+                for index in 0..files {
+                    fs::write(path.join(format!("payload-{index}")), b"keep or reclaim").unwrap();
+                }
+                if unmanaged {
+                    fs::File::open(path)
+                        .unwrap()
+                        .set_modified(SystemTime::UNIX_EPOCH)
+                        .unwrap();
+                }
+            }
+
+            let remaining = || {
+                cases
+                    .iter()
+                    .filter(|(_, _, eligible, _)| *eligible)
+                    .map(|(path, _, _, _)| {
+                        fs::read_dir(path).map_or(0, |entries| 1 + entries.count())
+                    })
+                    .sum::<usize>()
+                    + fs::read_dir(&nested).map_or(0, |entries| entries.count())
+            };
+            let mut cursor = None;
+            let mut saw_failure = false;
+            let mut saw_partial = false;
+            let mut saw_unmanaged_progress_during_scratch = false;
+            for _ in 0..160 {
+                let mut options = bounded_options(true, None);
+                options.limit = limit;
+                options.deadline = Some(Instant::now());
+                options.cursor = cursor.as_deref();
+                let before = remaining();
+                // Re-arm the one-shot seam so the first unmanaged entry can
+                // fail on every pass, even when the test is run as root.
+                BLOCKED_REMOVAL.with(|slot| slot.replace(Some(blocked_file.clone())));
+                let output = cleanup_runtime_tmp_bounded(options);
+                BLOCKED_REMOVAL.with(|slot| slot.take());
+                let output = output.expect("bounded sweep");
+                if before != 0 {
+                    assert!(remaining() < before, "a spent applying pass stalled");
+                }
+                if expired.exists() {
+                    assert!(expired.join(RUN_OWNER_FILE).is_file());
+                    saw_unmanaged_progress_during_scratch |= !old_small.exists();
+                }
+                for row in &output.rows {
+                    if row.path == blocked.to_string_lossy() {
+                        assert_eq!(row.action, "failed");
+                        saw_failure = true;
+                    }
+                    if row.path == expired.to_string_lossy() && row.action == "partial" {
+                        saw_partial = true;
+                    }
+                    if [&live, &unexpired]
+                        .iter()
+                        .any(|path| row.path == path.to_string_lossy())
+                    {
+                        assert_eq!(row.action, "skip");
+                        assert_eq!(row.size_bytes, 0);
+                        assert_eq!(row.allocated_bytes, 0);
+                    }
+                }
+                cursor = output.next_cursor;
+                if !output.has_more {
+                    break;
+                }
+                assert!(cursor.is_some(), "an unfinished sweep must be resumable");
+            }
+            assert!(saw_failure, "the sweep must encounter the blocked entry");
+            assert!(
+                cursor.is_none(),
+                "a removal error must not strand the sweep"
+            );
+            assert!(blocked_file.is_file());
+            assert!(!nested.exists(), "the read-only subtree was not reclaimed");
+            assert!(
+                saw_partial,
+                "a spent pass must not remove the whole scratch tree"
+            );
+            assert!(
+                saw_unmanaged_progress_during_scratch,
+                "the scratch backlog starved unmanaged entries"
+            );
+            for (path, files, eligible, _) in cases {
+                if eligible {
+                    assert!(!path.exists(), "not reclaimed: {}", path.display());
+                } else {
+                    assert!(path.join(RUN_OWNER_FILE).is_file());
+                    for index in 0..files {
+                        assert!(path.join(format!("payload-{index}")).is_file());
+                    }
+                }
+            }
+
+            // Let a managed entry expire after its lane finished. A later
+            // sweep must both reclaim it and retry the still-blocked entry.
+            let mut owner = read_run_owner(&late).unwrap();
+            owner.scratch.as_mut().unwrap().expires_at = "2000-01-01T00:00:00Z".into();
+            write_run_owner(&late, &owner).unwrap();
+            let mut retried_failure = false;
+            for _ in 0..4 {
+                let mut options = bounded_options(true, None);
+                options.limit = limit;
+                options.deadline = Some(Instant::now());
+                options.cursor = cursor.as_deref();
+                BLOCKED_REMOVAL.with(|slot| slot.replace(Some(blocked_file.clone())));
+                let output = cleanup_runtime_tmp_bounded(options);
+                BLOCKED_REMOVAL.with(|slot| slot.take());
+                let output = output.expect("next bounded sweep");
+                retried_failure |= output
+                    .rows
+                    .iter()
+                    .any(|row| row.path == blocked.to_string_lossy() && row.action == "failed");
+                cursor = output.next_cursor;
+                if !output.has_more {
+                    break;
+                }
+            }
+            assert!(
+                !late.exists(),
+                "an unmanaged failure starved managed cleanup"
+            );
+            assert!(retried_failure, "a fresh sweep must retry removal failures");
+            assert!(blocked_file.is_file());
+            assert!(cursor.is_none());
+
+            // Once the simulated failure is gone, that retry can succeed.
+            let mut options = bounded_options(true, None);
+            options.limit = limit;
+            let output = cleanup_runtime_tmp_bounded(options).expect("fresh sweep");
+            assert_eq!(output.removed_count, 1);
+            assert!(!blocked.exists());
+        });
+    }
 }
 
 #[test]
@@ -1200,7 +1398,7 @@ fn cleanup_reclaims_expired_entries_and_keeps_live_ones_without_a_free_inode() {
 #[test]
 fn a_cleaner_without_a_free_inode_and_an_ordinary_one_exclude_each_other() {
     use super::super::cleanup_support::{
-        acquire_cleanup_lock_with_policy, remove_runtime_tmp_entry,
+        acquire_cleanup_lock_with_policy, remove_runtime_tmp_tree,
     };
     use super::super::inode_free_lock::test_seam::exhaust_inodes;
 
@@ -1221,7 +1419,7 @@ fn a_cleaner_without_a_free_inode_and_an_ordinary_one_exclude_each_other() {
     // An ordinary cleaner got there first: the starved one deletes nothing.
     let ordinary = acquire("test.ordinary").expect("ordinary lock");
     let refused = starved
-        .remove_entry(&entry, &metadata, remove_runtime_tmp_entry)
+        .remove_entry(&entry, &metadata, remove_runtime_tmp_tree)
         .expect_err("the lock is held");
     assert_eq!(refused.kind(), std::io::ErrorKind::AlreadyExists);
     assert!(entry.join("a").exists() && entry.join("b").exists());
@@ -1238,7 +1436,7 @@ fn a_cleaner_without_a_free_inode_and_an_ordinary_one_exclude_each_other() {
     // The starved cleaner takes it with its first removal and then holds it.
     let exhausted = exhaust_inodes(1);
     starved
-        .remove_entry(&entry, &metadata, remove_runtime_tmp_entry)
+        .remove_entry(&entry, &metadata, remove_runtime_tmp_tree)
         .expect("remove as lock");
     drop(exhausted);
     assert!(!entry.exists());
