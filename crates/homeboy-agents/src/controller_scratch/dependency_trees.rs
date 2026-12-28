@@ -219,8 +219,12 @@ pub(super) struct WorkspaceUses {
 
 impl WorkspaceUses {
     pub(super) fn read() -> Self {
+        Self::read_in_store(AgentTaskLifecycleStore::from_environment())
+    }
+
+    pub(super) fn read_in_store(store: Result<AgentTaskLifecycleStore>) -> Self {
         let mut plans = LiveCookPlans::default();
-        let cooks = AgentTaskLifecycleStore::from_environment().and_then(|store| {
+        let cooks = store.and_then(|store| {
             let uses = live_cook_use(&store, &mut plans)?;
             Ok((store, uses))
         });
@@ -360,6 +364,16 @@ pub(super) fn reclaim(
         )?
         .is_none()
         {
+            continue;
+        }
+        // Only whole-lease cleanup can reclaim a worktree whose Git
+        // registration is gone. An hourly tree retry cannot restore it.
+        if super::orphaned_worktree::workspace(resource).is_some() {
+            if options.apply && resource.dependency_trees.is_some() {
+                let mut updated = resource.clone();
+                updated.dependency_trees = None;
+                update_resource(index_path, resource, &updated)?;
+            }
             continue;
         }
         if let Some(retry) = state.retry.as_ref().filter(|retry| {

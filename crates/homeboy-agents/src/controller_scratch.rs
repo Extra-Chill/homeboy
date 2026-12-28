@@ -12,6 +12,7 @@ use homeboy_core::{git, paths, Error, Result};
 use homeboy_error::posix_quote_arg;
 
 mod dependency_trees;
+mod orphaned_worktree;
 use dependency_trees::WorkspaceUses;
 pub use dependency_trees::{
     DependencyTree, DependencyTreeReport, DependencyTreeState, RetainedDependencyTree,
@@ -1307,6 +1308,16 @@ fn cleanup_at_index(
     cursor: Option<&str>,
     deadline: Option<Instant>,
 ) -> Result<ControllerScratchCleanupOutput> {
+    // The fixture owns its scratch and recovery roots; read Cook ownership
+    // from the same isolated data root, not the gate runner's environment.
+    let data_root = index_path.parent().and_then(Path::parent).unwrap();
+    let read = || {
+        WorkspaceUses::read_in_store(Ok(
+            crate::agent_task_lifecycle::AgentTaskLifecycleStore::from_data_root(
+                data_root.to_path_buf(),
+            ),
+        ))
+    };
     with_cleanup_lock(index_path, options.apply, deadline, || {
         cleanup_walk(
             index_path,
@@ -1315,7 +1326,10 @@ fn cleanup_at_index(
             options,
             cursor,
             deadline,
-            WorkspaceUseSource::default(),
+            WorkspaceUseSource {
+                read: &read,
+                now: &Instant::now,
+            },
         )
     })
 }
@@ -1418,7 +1432,7 @@ fn cleanup_walk(
     let recovery_cursor = cursor.and_then(|value| value.strip_prefix(RECOVERY_CURSOR_PREFIX));
     let tree_phase = cursor.is_some_and(|value| value.starts_with(TREE_CURSOR_PREFIX));
     let lease_cursor = cursor
-        .filter(|_| recovery_cursor.is_none() && !tree_phase)
+        .filter(|cursor| *cursor != LEASE_START_CURSOR && recovery_cursor.is_none() && !tree_phase)
         .map(|cursor| {
             LeasePosition::parse(cursor).ok_or_else(|| {
                 Error::validation_invalid_argument(
@@ -1462,6 +1476,7 @@ fn cleanup_walk(
     let mut default_policy_eligible_bytes: u64 = 0;
     let now = chrono::Utc::now();
     let mut eligible = Vec::new();
+    let mut orphaned_candidates = std::collections::HashSet::new();
     // Leases whose bytes are already gone but whose Git registration is not.
     // Nothing else in this function can see them: the loop below skips a
     // missing path entirely, so a registration deleted behind Git stayed
@@ -1516,8 +1531,9 @@ fn cleanup_walk(
                 stranded.push(position);
             }
         }
-        let retry_recovery = !resource.ephemeral
-            && !recovery_evidence_is_current(resource)
+        let orphaned = orphaned_worktree::workspace(resource).is_some();
+        let retry_recovery = !orphaned
+            && !resource.ephemeral
             && cleanup_lifecycle_block_reason(
                 observation,
                 resource,
@@ -1527,7 +1543,9 @@ fn cleanup_walk(
                 recovery.released_min_age_for(resource),
             )?
             .is_none()
-            && terminal_recovery_inputs_established(resource, &path);
+            && (resource.git_worktree.is_none() || git_safety_path(resource, &path).is_some())
+            && terminal_recovery_inputs_established(resource, &path)
+            && !recovery_evidence_is_current(resource);
         let mut unrecorded_recovery = None;
         if retry_recovery && options.apply {
             let resource = &mut index.resources[position];
@@ -1570,7 +1588,43 @@ fn cleanup_walk(
                 git::run_git(&workspace, &["ls-files", "--stage"], "git ls-files --stage")
                     .is_ok_and(|staged| !staged.lines().any(|line| line.starts_with("160000 ")))
             });
-        let reason = if unrecorded_recovery.is_some() {
+        let mut early_reclaim = false;
+        let reason = if orphaned {
+            // This worktree cannot be compared to Git or recovered again.
+            // Only complete, verified artifacts can shorten its window.
+            let guard = cleanup_lifecycle_block_reason(
+                observation,
+                resource,
+                &path,
+                now,
+                Some(0),
+                Duration::ZERO,
+            )?
+            .or_else(|| {
+                workspace_uses
+                    .get_or_insert_with(workspace_use.read)
+                    .block_reason(resource)
+                    .map(str::to_string)
+            });
+            if guard.is_some() {
+                guard
+            } else {
+                let retention = cleanup_lifecycle_block_reason(
+                    observation,
+                    resource,
+                    &path,
+                    now,
+                    options.retention_override_seconds,
+                    recovery.released_min_age_for(resource),
+                )?;
+                early_reclaim = retention.is_some() && complete_recovery_artifacts(resource);
+                if early_reclaim {
+                    None
+                } else {
+                    retention
+                }
+            }
+        } else if unrecorded_recovery.is_some() {
             unrecorded_recovery
         } else if recovery_pending {
             None
@@ -1638,14 +1692,19 @@ fn cleanup_walk(
         // every other guard has already passed, so default-eligibility reduces
         // to the default retention window still being expired.
         let owning_run = observation.get_run(&resource.run_id)?;
-        if resource_retention_window_expired(
-            resource,
-            owning_run.as_ref(),
-            &path,
-            now,
-            recovery.released_min_age_for(resource),
-        ) {
+        if early_reclaim
+            || resource_retention_window_expired(
+                resource,
+                owning_run.as_ref(),
+                &path,
+                now,
+                recovery.released_min_age_for(resource),
+            )
+        {
             default_policy_eligible_bytes += size_bytes.unwrap_or(0);
+        }
+        if orphaned {
+            orphaned_candidates.insert(resource.lease_id.clone());
         }
         eligible.push(ControllerScratchCandidate {
             path: resource.path.clone(),
@@ -1655,7 +1714,9 @@ fn cleanup_walk(
             inodes,
             owner_pid: resource.owner_pid,
             lease_id: resource.lease_id.clone(),
-            reason: if recovery_pending {
+            reason: if early_reclaim {
+                ORPHANED_WORKTREE_REASON.to_string()
+            } else if recovery_pending {
                 "recovery will be re-evaluated on apply".to_string()
             } else if resource.lifecycle_state == "interrupted"
                 && !homeboy_engine_primitives::command::process_is_running(resource.owner_pid)
@@ -1708,6 +1769,16 @@ fn cleanup_walk(
     let mut removal_error = None;
     // Never reuse the eligibility walk's observation at the removal boundary.
     let mut removal_workspace_uses: Option<(Instant, WorkspaceUses)> = None;
+    let resume_before = |candidate: &ControllerScratchCandidate| {
+        let digest = sha256(candidate.path.as_bytes());
+        ordered
+            .iter()
+            .position(|(lease, _)| lease.digest == digest)
+            .and_then(|position| position.checked_sub(1))
+            .map(|position| ordered[position].0.cursor())
+            .or_else(|| cursor.map(str::to_string))
+            .or_else(|| Some(LEASE_START_CURSOR.to_string()))
+    };
     for (attempted, candidate) in mutation_candidates.iter().enumerate() {
         // Like the walk, always make progress: the first admitted candidate
         // is removed even when the budget is already spent.
@@ -1715,13 +1786,7 @@ fn cleanup_walk(
             // Resume just before the first unremoved candidate so the next
             // pass revisits it rather than walking past it. The walk began
             // after `cursor`, which is therefore the fallback.
-            let digest = sha256(candidate.path.as_bytes());
-            next_cursor = ordered
-                .iter()
-                .position(|(lease, _)| lease.digest == digest)
-                .and_then(|position| position.checked_sub(1))
-                .map(|position| ordered[position].0.cursor())
-                .or_else(|| cursor.map(str::to_string));
+            next_cursor = resume_before(candidate);
             has_more = true;
             break;
         }
@@ -1755,8 +1820,17 @@ fn cleanup_walk(
                 now,
                 options.retention_override_seconds,
                 released_min_age,
+                deadline,
+                orphaned_candidates
+                    .contains(&candidate.lease_id)
+                    .then_some((index_path, workspace_use.read)),
             );
             match removal {
+                Ok(ScratchRemoval::Paused) => {
+                    next_cursor = resume_before(candidate);
+                    has_more = true;
+                    break;
+                }
                 Err(error) => {
                     removal_error = Some(error);
                     break;
@@ -2407,6 +2481,13 @@ fn cleanup_block_reason_with_observation(
                 )));
             }
             Some(_) => {}
+            None if resource.git_worktree.as_ref().is_some_and(|registration| {
+                !matches!(fs::symlink_metadata(&registration.path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+            }) => {
+                return Ok(Some(
+                    "recorded Git worktree could not be verified".to_string(),
+                ));
+            }
             None if resource.plan_id.is_empty() => {
                 return Ok(Some(
                     "resource has no explicit authoritative Git checkout".to_string(),
@@ -2532,10 +2613,12 @@ fn retention_expired(
 /// rather than as an anonymous "changed or disappeared".
 enum ScratchRemoval {
     Removed,
+    Paused,
     Skipped(String),
 }
 
 const REMOVAL_RACE_REASON: &str = "resource changed or disappeared before deletion";
+const ORPHANED_WORKTREE_REASON: &str = "Git worktree registration is gone and recovery is complete";
 
 fn remove_candidate_from_index(
     index: &ControllerScratchIndex,
@@ -2545,6 +2628,8 @@ fn remove_candidate_from_index(
     now: chrono::DateTime<chrono::Utc>,
     retention_override_seconds: Option<i64>,
     released_min_age: std::time::Duration,
+    deadline: Option<Instant>,
+    orphaned_boundary: Option<(&Path, &dyn Fn() -> WorkspaceUses)>,
 ) -> Result<ScratchRemoval> {
     let Some(position) = index.resources.iter().position(|resource| {
         resource.lease_id == candidate.lease_id
@@ -2553,15 +2638,75 @@ fn remove_candidate_from_index(
     }) else {
         return Ok(ScratchRemoval::Skipped(REMOVAL_RACE_REASON.to_string()));
     };
-    let path = PathBuf::from(&index.resources[position].path);
+    let resource = &index.resources[position];
+    let path = Path::new(&resource.path);
+    if let Some((index_path, read_workspace_uses)) = orphaned_boundary {
+        let Some(workspace) = orphaned_worktree::workspace(resource) else {
+            return Ok(ScratchRemoval::Skipped(REMOVAL_RACE_REASON.to_string()));
+        };
+        if cleanup_lifecycle_block_reason(
+            observation,
+            resource,
+            path,
+            now,
+            Some(0),
+            Duration::ZERO,
+        )?
+        .is_some()
+        {
+            return Ok(ScratchRemoval::Skipped(REMOVAL_RACE_REASON.to_string()));
+        }
+        if cleanup_lifecycle_block_reason(
+            observation,
+            resource,
+            path,
+            now,
+            retention_override_seconds,
+            released_min_age,
+        )?
+        .is_some()
+            && !complete_recovery_artifacts(resource)
+        {
+            return Ok(ScratchRemoval::Skipped(REMOVAL_RACE_REASON.to_string()));
+        }
+        if let Some(reason) = read_workspace_uses().block_reason(resource) {
+            return Ok(ScratchRemoval::Skipped(reason.to_string()));
+        }
+        // Hashing and reading current workspace users can take time. Do not
+        // authorize a changed lease with evidence gathered from an older row.
+        if !read_index_at_unlocked(index_path)?
+            .resources
+            .iter()
+            .any(|row| row == resource)
+            || cleanup_lifecycle_block_reason(
+                observation,
+                resource,
+                path,
+                chrono::Utc::now(),
+                Some(0),
+                Duration::ZERO,
+            )?
+            .is_some()
+            || orphaned_worktree::workspace(resource).is_none()
+        {
+            return Ok(ScratchRemoval::Skipped(REMOVAL_RACE_REASON.to_string()));
+        }
+        return match orphaned_worktree::remove(path, workspace, deadline) {
+            Ok(true) => Ok(ScratchRemoval::Removed),
+            Ok(false) => Ok(ScratchRemoval::Paused),
+            Err(error) => Ok(ScratchRemoval::Skipped(format!(
+                "orphaned Git worktree could not be removed: {error}"
+            ))),
+        };
+    }
     // Re-validate with the SAME retention override used for eligibility, so a
     // candidate that qualified under `--older-than-days` is not spuriously
     // re-blocked here (which would leave it un-deleted forever).
     if !path.exists()
         || cleanup_block_reason_with_observation(
             observation,
-            &index.resources[position],
-            &path,
+            resource,
+            path,
             now,
             retention_override_seconds,
             released_min_age,
@@ -2570,18 +2715,18 @@ fn remove_candidate_from_index(
     {
         return Ok(ScratchRemoval::Skipped(REMOVAL_RACE_REASON.to_string()));
     }
-    if let Some(reason) = workspace_uses.block_reason(&index.resources[position]) {
+    if let Some(reason) = workspace_uses.block_reason(resource) {
         return Ok(ScratchRemoval::Skipped(reason.to_string()));
     }
     // Git first. A registered worktree deleted behind Git leaves a live
     // registration in a shared repository that nothing reaps (#10568).
-    if let Some(reason) = unregister_scratch_git_worktrees(&path) {
+    if let Some(reason) = unregister_scratch_git_worktrees(path) {
         return Ok(ScratchRemoval::Skipped(reason));
     }
     // `git worktree remove` already deleted the worktree; the enclosing lease
     // directory can still hold provider scratch beside it.
     if path.exists() {
-        fs::remove_dir_all(&path).map_err(|error| {
+        fs::remove_dir_all(path).map_err(|error| {
             Error::internal_io(
                 error.to_string(),
                 Some(format!("remove {}", path.display())),
@@ -3283,6 +3428,42 @@ fn head_is_remote_reachable(workspace: &Path, head: &str) -> Result<bool> {
     Ok(unreachable.trim() == "0")
 }
 
+fn recovery_artifact_matches(
+    artifact: &serde_json::Value,
+    digest: impl FnOnce(&Path) -> Option<String>,
+) -> bool {
+    artifact["path"]
+        .as_str()
+        .zip(artifact["sha256"].as_str())
+        .is_some_and(|(path, expected)| digest(Path::new(path)).as_deref() == Some(expected))
+}
+
+fn complete_recovery_artifacts(resource: &ControllerScratchResource) -> bool {
+    let Some(recovery) = resource
+        .terminal_evidence
+        .as_ref()
+        .and_then(|evidence| evidence.get("workspace_recovery"))
+        .filter(|recovery| recovery["state"] == "recovered" && recovery["partial"] == false)
+    else {
+        return false;
+    };
+    recovery_artifact_matches(&recovery["patch"], |path| {
+        orphaned_worktree::evidence_digest(resource, path)
+    }) && [
+        "/candidate_patch",
+        "/commits_patch",
+        "/bundle",
+        "/omitted_untracked/list",
+    ]
+    .into_iter()
+    .filter_map(|pointer| recovery.pointer(pointer))
+    .all(|artifact| {
+        recovery_artifact_matches(artifact, |path| {
+            orphaned_worktree::evidence_digest(resource, path)
+        })
+    })
+}
+
 /// Whether the recorded recovery still describes this checkout exactly, so the
 /// checkout holds nothing the recovery does not. Accepts every recovery form:
 /// a bundle of the commits, a HEAD reachable from a remote-tracking ref, or a
@@ -3309,24 +3490,13 @@ fn recovered_workspace_matches(resource: &ControllerScratchResource, workspace: 
     };
     for key in ["candidate_patch", "commits_patch"] {
         if let Some(artifact) = recovery.get(key) {
-            let valid = artifact["path"]
-                .as_str()
-                .zip(artifact["sha256"].as_str())
-                .is_some_and(|(path, expected)| {
-                    file_sha256(Path::new(path)).ok().as_deref() == Some(expected)
-                });
-            if !valid {
+            if !recovery_artifact_matches(artifact, |path| file_sha256(path).ok()) {
                 return false;
             }
         }
     }
     let commits_preserved = match recovery.get("bundle") {
-        Some(_) => match (field("/bundle/path"), field("/bundle/sha256")) {
-            (Some(path), Some(expected)) => {
-                file_sha256(Path::new(path)).ok().as_deref() == Some(expected)
-            }
-            _ => false,
-        },
+        Some(artifact) => recovery_artifact_matches(artifact, |path| file_sha256(path).ok()),
         // A remote-tracking ref can be pruned after recovery, so reachability
         // is proved again rather than trusted from the record.
         None if recovery["head_remote_reachable"] == true => {
@@ -3374,6 +3544,7 @@ fn recovered_workspace_matches(resource: &ControllerScratchResource, workspace: 
 use homeboy_engine_primitives::content_hash::{sha256_file as file_sha256, sha256_hex as sha256};
 
 const LEASE_CURSOR_PREFIX: &str = "controller-scratch:";
+const LEASE_START_CURSOR: &str = "controller-scratch:start";
 const RECOVERY_CURSOR_PREFIX: &str = "controller-scratch-recovery:";
 const TREE_CURSOR_PREFIX: &str = "controller-scratch-trees:";
 
@@ -3417,7 +3588,8 @@ fn read_walk_position(index_path: &Path) -> Option<String> {
     fs::read_to_string(walk_position_path(index_path))
         .ok()
         .filter(|cursor| {
-            cursor.starts_with(RECOVERY_CURSOR_PREFIX)
+            cursor == LEASE_START_CURSOR
+                || cursor.starts_with(RECOVERY_CURSOR_PREFIX)
                 || cursor.starts_with(TREE_CURSOR_PREFIX)
                 || LeasePosition::parse(cursor).is_some()
         })
@@ -4676,8 +4848,6 @@ mod tests {
     /// other index write may fail on a full filesystem without ending the pass.
     #[test]
     fn a_full_filesystem_keeps_only_live_and_unrecorded_scratch() {
-        // Whole-lease cleanup reads live Cook evidence from the configured home.
-        let _home = homeboy_core::test_support::HomeGuard::new();
         let data_root = tempfile::tempdir().expect("data root");
         let (_observation_root, observation) = observation_store();
         let root = tempfile::tempdir().expect("root");
@@ -4852,6 +5022,185 @@ mod tests {
         let base = homeboy_test_support::git::output(&workspace, &["rev-parse", "HEAD"]);
         record_attempt_workspace(&allocation, &workspace, &base).expect("record attempt");
         (allocation, workspace, base)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn public_cleanup_reclaims_orphaned_source_checkout_only_with_complete_evidence() {
+        let context = homeboy_core::test_support::HermeticTestContext::new();
+        let _home = homeboy_core::test_support::HomeGuard::new();
+        let roots = context.path_roots();
+        let options = ControllerScratchCleanupOptions {
+            apply: true,
+            limit: 10,
+            full: true,
+            retention_override_seconds: None,
+        };
+        for case in [
+            "complete",
+            "tampered",
+            "missing",
+            "no-hash",
+            "partial",
+            "owner",
+            "source",
+            "wrong-pointer",
+            "registration-symlink",
+        ] {
+            let repo = tempfile::tempdir().unwrap();
+            let (allocation, workspace, _) = recorded_attempt(roots.data(), repo.path(), case);
+            // Preserve a real candidate commit, including its bundle, before
+            // the Lab source checkout is removed. Keep disposable output too.
+            fs::write(workspace.join(".gitignore"), "node_modules/\n").unwrap();
+            fs::write(workspace.join("history.txt"), "candidate\n").unwrap();
+            run_git(&workspace, &["add", "."]);
+            run_git(
+                &workspace,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "-m",
+                    "candidate",
+                ],
+            );
+            fs::create_dir(workspace.join("node_modules")).unwrap();
+            fs::write(workspace.join("node_modules/pkg"), "dependency").unwrap();
+            let outside = repo.path().join("keep");
+            fs::write(&outside, "do not follow").unwrap();
+            std::os::unix::fs::symlink(&outside, workspace.join("node_modules/link")).unwrap();
+
+            let mut index = read_index_at(roots.data());
+            let row = index
+                .resources
+                .iter_mut()
+                .find(|row| row.lease_id == allocation.lease_id)
+                .unwrap();
+            row.lifecycle_state = if case == "source" {
+                "released"
+            } else {
+                "interrupted"
+            }
+            .to_string();
+            row.finalized_at = Some(chrono::Utc::now().to_rfc3339());
+            row.owner_pid = if case == "owner" {
+                std::process::id()
+            } else {
+                u32::MAX
+            };
+            let mut evidence =
+                recover_authoritative_workspace(row, &paths::artifact_root().unwrap());
+            assert_eq!(evidence["state"], "recovered", "{case}: {evidence}");
+            assert_eq!(evidence["partial"], false);
+            let bundle = PathBuf::from(evidence["bundle"]["path"].as_str().unwrap());
+            match case {
+                "tampered" => fs::write(&bundle, "corrupted").unwrap(),
+                "missing" => fs::remove_file(&bundle).unwrap(),
+                "no-hash" => {
+                    evidence["bundle"].as_object_mut().unwrap().remove("sha256");
+                }
+                "partial" => evidence["partial"] = serde_json::json!(true),
+                _ => {}
+            }
+            row.terminal_evidence = Some(serde_json::json!({"workspace_recovery": evidence}));
+            let registration = PathBuf::from(&row.git_worktree.as_ref().unwrap().registration);
+            write_index_at_unlocked(&index_path().unwrap(), &index).unwrap();
+            if case != "source" {
+                fs::remove_dir_all(repo.path().join("source")).unwrap();
+            }
+            if case == "wrong-pointer" {
+                fs::write(workspace.join(".git"), "gitdir: /not-this-registration\n").unwrap();
+            }
+            if case == "registration-symlink" {
+                fs::create_dir_all(registration.parent().unwrap()).unwrap();
+                std::os::unix::fs::symlink(repo.path().join("missing"), registration).unwrap();
+            }
+
+            let mut resume = None;
+            if case == "complete" {
+                use std::os::unix::fs::PermissionsExt;
+
+                let read_only = workspace.join("node_modules/read-only");
+                fs::create_dir(&read_only).unwrap();
+                fs::write(read_only.join("vendored.php"), "dependency").unwrap();
+                fs::set_permissions(&read_only, fs::Permissions::from_mode(0o555)).unwrap();
+                let remaining_files = || {
+                    [
+                        ".gitignore",
+                        "history.txt",
+                        "node_modules/pkg",
+                        "node_modules/link",
+                        "node_modules/read-only/vendored.php",
+                    ]
+                    .iter()
+                    .filter(|path| fs::symlink_metadata(workspace.join(path)).is_ok())
+                    .count()
+                };
+                let before = remaining_files();
+                let paused = cleanup(options, None, Some(Instant::now())).unwrap();
+                assert_eq!(paused.applied_count, 0);
+                assert!(paused.next_cursor.is_some(), "the lease must be revisited");
+                assert!(allocation.path.is_dir());
+                assert!(workspace.join(".git").is_file());
+                let remaining = remaining_files();
+                assert!(
+                    remaining < before,
+                    "a spent budget must still unlink a file"
+                );
+                let mut live = read_index_at_unlocked(&index_path().unwrap()).unwrap();
+                live.resources[0].owner_pid = std::process::id();
+                write_index_at_unlocked(&index_path().unwrap(), &live).unwrap();
+                assert_eq!(
+                    cleanup(options, paused.next_cursor.as_deref(), None)
+                        .unwrap()
+                        .applied_count,
+                    0
+                );
+                assert_eq!(remaining_files(), remaining, "a live lease must not resume");
+                assert!(workspace.join(".git").is_file());
+                write_index_at_unlocked(&index_path().unwrap(), &index).unwrap();
+                resume = paused.next_cursor;
+            }
+            let output = cleanup(options, resume.as_deref(), None).unwrap();
+            assert_eq!(
+                output.applied_count,
+                usize::from(case == "complete"),
+                "{case}: {:?}",
+                output.skipped
+            );
+            assert_eq!(allocation.path.exists(), case != "complete", "{case}");
+            assert!(outside.is_file(), "{case}: followed a dependency symlink");
+            if case == "complete" {
+                assert!(bundle.is_file(), "the evidence must outlive the lease");
+            } else if case != "source" {
+                assert!(workspace.join("node_modules/pkg").is_file(), "{case}");
+                if !matches!(case, "wrong-pointer" | "registration-symlink") {
+                    let retained = read_index_at_unlocked(&index_path().unwrap()).unwrap();
+                    assert!(
+                        retained.resources[0].dependency_trees.is_none(),
+                        "{case}: scheduled a tree retry"
+                    );
+                }
+            }
+            // Each case is a separate pass with no previous cases to revisit.
+            write_index_at_unlocked(
+                &index_path().unwrap(),
+                &ControllerScratchIndex {
+                    schema: schema(),
+                    resources: Vec::new(),
+                },
+            )
+            .unwrap();
+            write_index_at(
+                roots.data(),
+                &ControllerScratchIndex {
+                    schema: schema(),
+                    resources: Vec::new(),
+                },
+            );
+        }
     }
 
     /// #18395: a terminal attempt with commits, a tracked edit and a large
@@ -6048,6 +6397,8 @@ mod tests {
 
     #[test]
     fn short_deadline_reclaims_oldest_lease_without_sizing_and_resumes() {
+        // Workspace-use guards also consult the environment's Cook store.
+        let _home = homeboy_core::test_support::HomeGuard::new();
         let data_root = tempfile::tempdir().expect("data root");
         let (_observation_root, observation) = observation_store();
         let root = tempfile::tempdir().expect("scratch root");
@@ -6303,6 +6654,8 @@ mod tests {
                 chrono::Utc::now(),
                 None,
                 Duration::ZERO,
+                None,
+                None,
             )
             .expect("remove"),
             ScratchRemoval::Skipped(reason) if reason == REMOVAL_RACE_REASON
@@ -6706,6 +7059,8 @@ mod tests {
     /// `.git/worktrees/<id>` entry after every reclaimed attempt.
     #[test]
     fn cleanup_unregisters_a_linked_attempt_worktree_instead_of_stranding_it() {
+        // Workspace-use guards also consult the environment's Cook store.
+        let _home = homeboy_core::test_support::HomeGuard::new();
         let data_root = tempfile::tempdir().expect("data root");
         let (_observation_root, observation) = observation_store();
         let root = tempfile::tempdir().expect("root");
