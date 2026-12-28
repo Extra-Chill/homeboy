@@ -141,6 +141,7 @@ mod platform {
                 }
             }
         }
+        allow_owner_unlink(&fd)?;
         let child_policy = RemovalPolicy {
             last: None,
             keep: None,
@@ -165,6 +166,18 @@ mod platform {
         }
         // Finalize the root with its owner: do not pause between the two.
         Ok(true)
+    }
+
+    fn allow_owner_unlink(fd: impl AsFd) -> io::Result<()> {
+        // Vendored trees can contain read-only directories. Only repair an
+        // owned directory, on the same no-follow descriptor used for deletion.
+        let stat = fs::fstat(&fd)?;
+        let mode = Mode::from_raw_mode(stat.st_mode);
+        let needed = Mode::WUSR | Mode::XUSR;
+        if !mode.contains(needed) && stat.st_uid == unsafe { libc::geteuid() } {
+            fs::fchmod(fd, mode | needed)?;
+        }
+        Ok(())
     }
 
     fn unlink(

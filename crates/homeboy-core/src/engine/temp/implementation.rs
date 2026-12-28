@@ -310,8 +310,8 @@ pub struct RuntimeTempCleanupOptions<'a> {
     /// entries always retain `older_than_days` because their liveness is unknown.
     pub managed_older_than_days: Option<u64>,
     pub prefix: Option<&'a str>,
-    /// Reclaim candidates one pass may plan. Retained and protected entries
-    /// the walk passes to reach them do not count against it.
+    /// Candidate limit for a dry run, completed removal limit for an apply.
+    /// Retained, protected, and failed entries do not consume removal slots.
     pub limit: usize,
     pub run_max_bytes: u64,
     pub run_max_count: usize,
@@ -1110,6 +1110,18 @@ pub struct RuntimeTempCleanupOutput {
     pub rows: Vec<RuntimeTempCleanupRow>,
 }
 
+impl RuntimeTempCleanupOutput {
+    fn remaining_limit(&self, limit: usize) -> usize {
+        // Keep reporting failed attempts, but they don't consume a removal slot.
+        let used = if self.dry_run {
+            self.planned_count
+        } else {
+            self.removed_count
+        };
+        limit.max(1).saturating_sub(used)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeTempCleanupRow {
     pub path: String,
@@ -1379,14 +1391,12 @@ fn cleanup_runtime_tmp_bounded_with_remover(
     // actually accumulate. Not sweeping it would leak them permanently — the
     // #11125 failure mode, moved to a new root.
     if let Some(fallback) = socket_safe_fallback_root() {
-        // Candidates, not rows: retained runs walked past in the active root
-        // must not starve the fallback drain.
-        let remaining = options.limit.max(1).saturating_sub(output.planned_count);
-        // The row bound and wall-clock budget are shared with the active root
-        // so the aggregate sweep stays bounded; exhausting either defers the
-        // drain to the next invocation (#14221).
+        // Share the limit and deadline across roots. An applying pass that
+        // hasn't unlinked anything can still make progress in the fallback
+        // root even after its time is spent.
+        let remaining = output.remaining_limit(options.limit);
         if remaining > 0
-            && (!options.budget_spent() || (options.apply && output.planned_count == 0))
+            && (!options.budget_spent() || (options.apply && output.unlinked_count == 0))
         {
             let mut fallback_options = options;
             fallback_options.cursor = resume
@@ -1655,7 +1665,7 @@ fn cleanup_runtime_tmp_root(
         let mut checkpoint_blocked = false;
         let mut reached_end = true;
         for (name, path) in &lists[index][start..] {
-            if sweep.output.planned_count >= options.limit.max(1)
+            if sweep.output.remaining_limit(options.limit) == 0
                 || (options.budget_spent()
                     && if options.apply {
                         sweep.output.unlinked_count != 0
@@ -1859,7 +1869,7 @@ impl RuntimeSweep<'_> {
             let exceeds_bytes = reason == "failed or interrupted run exceeded byte retention";
             row.reason = reason;
             let outcome = self.reclaim(path, name, owner.as_ref(), &mut row)?;
-            if exceeds_bytes && matches!(row.action.as_str(), "partial" | "failed") {
+            if exceeds_bytes && matches!(outcome, Visit::Pause) {
                 if let Some(owner_id) = &row.owner_id {
                     retained.partial = Some(PartialEviction {
                         name: name.into(),
@@ -1983,8 +1993,9 @@ impl RuntimeSweep<'_> {
             self.output.verified_reclaimed_bytes += row.verified_reclaimed_bytes;
             match result {
                 Err(error) => {
+                    // Retry I/O failures on the next full sweep, not at the
+                    // head of every page. A paused removal still holds its place.
                     record_removal_failure(row, path, &error);
-                    outcome = Visit::Retry;
                 }
                 Ok(()) if progress.complete => {
                     row.action = "removed".into();
