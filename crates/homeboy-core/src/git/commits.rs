@@ -1069,7 +1069,7 @@ pub(crate) fn get_commit_files(path: &str, commit_hash: &str) -> Result<Vec<Stri
 
 /// Check if a file path is considered a docs file.
 /// Returns true for *.md files and files in docs/ directories.
-fn is_docs_file(file_path: &str) -> bool {
+pub fn is_docs_file(file_path: &str) -> bool {
     // Check file extension
     for ext in DOCS_FILE_EXTENSIONS {
         if file_path.ends_with(ext) {
