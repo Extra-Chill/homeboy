@@ -34,6 +34,7 @@ NORMAL_JOBS = {
     "binary",
     "plan",
     "candidate",
+    "candidate-test-build",
     "baseline",
     "candidate-test-plan",
     "candidate-test-shards",
@@ -43,7 +44,7 @@ NORMAL_JOBS = {
     "policy",
 }
 CANCELLATION_GUARDED_JOBS = NORMAL_JOBS - {"binary", "plan"}
-NON_TEST_MATRIX_JOBS = {"candidate", "baseline", "reconcile"}
+VERDICT_MATRIX_JOBS = {"baseline", "reconcile"}
 PERMISSION_LEVELS = {"none": 0, "read": 1, "write": 2}
 
 
@@ -151,7 +152,7 @@ plan_outputs = callee["jobs"]["plan"].get("outputs", {})
 if plan_outputs.get("non-test-commands-enabled") != "${{ steps.plan.outputs.non-test-commands-enabled }}":
     fail("plan does not expose its non-test command decision")
 
-for job_name in NON_TEST_MATRIX_JOBS:
+for job_name in VERDICT_MATRIX_JOBS:
     job = callee["jobs"][job_name]
     strategy_matrix = job.get("strategy", {}).get("matrix", "")
     if "fromJson(needs.plan.outputs.matrix)" not in strategy_matrix:
@@ -174,6 +175,7 @@ def run_plan(commands, test_shards):
                 "COMMANDS": commands,
                 "BASELINE_COMMANDS": "auto",
                 "TEST_SHARDS": test_shards,
+                "TEST_BUILD_COMMAND": "",
                 "GITHUB_OUTPUT": str(output_path),
             }
         )
