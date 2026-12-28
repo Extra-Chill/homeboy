@@ -24,15 +24,6 @@ pub(super) fn execute_action_implementation(
     payload: Option<&serde_json::Value>,
 ) -> Result<ActionExecution> {
     let extension = load_extension(extension_id)?;
-    homeboy_extension_contract::validate_core_compatibility(
-        "extension",
-        extension_id,
-        extension
-            .requires
-            .as_ref()
-            .and_then(|requires| requires.homeboy.as_deref()),
-        homeboy_core::extension::lifecycle::read_source_revision(extension_id),
-    )?;
 
     if extension.actions.is_empty() {
         return Err(Error::validation_invalid_argument(

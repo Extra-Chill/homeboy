@@ -7,7 +7,12 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use homeboy_error::{ActionSafety, ExecutableAction};
-use homeboy_extension_contract::ExtensionManifest;
+use homeboy_extension_contract::{
+    core_compat::{
+        core_incompatible_error, evaluate_core_compatibility_for_version, installed_homeboy_version,
+    },
+    ExtensionManifest,
+};
 
 mod api;
 mod manifest;
@@ -53,8 +58,8 @@ pub struct ExtensionManifestFailure {
     pub id: String,
     pub path: PathBuf,
     pub manifest_path: PathBuf,
-    pub category: &'static str,
-    pub diagnostic: &'static str,
+    pub category: String,
+    pub diagnostic: String,
     pub symlink_target: Option<PathBuf>,
 }
 
@@ -76,7 +81,7 @@ pub fn load_extension_in_root(config_root: &Path, id: &str) -> Result<ExtensionM
     }
 
     let extension_dir = paths::extension_in_root(config_root, id);
-    load_extension_at(id, &extension_dir).map_err(|failure| manifest_failure_error(&failure))
+    load_extension_at(id, &extension_dir)
 }
 
 /// Ambient sibling of [`load_extension_in_root`]: resolves the process config
@@ -91,7 +96,7 @@ pub fn load_extension_from_dir(extension_dir: &Path) -> Result<ExtensionManifest
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| Error::internal_io("Extension path has no file name".to_string(), None))?;
-    load_extension_at(id, extension_dir).map_err(|failure| manifest_failure_error(&failure))
+    load_extension_at(id, extension_dir)
 }
 
 /// Load a manifest from an injected config root when one is supplied, and from
@@ -127,11 +132,16 @@ pub fn load_all_extensions() -> Result<Vec<ExtensionManifest>> {
 /// Discover every installed extension directory, including manifests that are
 /// malformed or incompatible with this Homeboy version.
 pub fn discover_extensions() -> Vec<DiscoveredExtension> {
+    discover_extensions_for_version(&installed_homeboy_version())
+}
+
+/// Inspect manifests against the controller version selected for an upgrade.
+pub fn discover_extensions_for_version(version: &str) -> Vec<DiscoveredExtension> {
     let Ok(extensions_dir) = paths::extensions() else {
         return Vec::new();
     };
 
-    discover_extensions_at(&extensions_dir).unwrap_or_default()
+    discover_extensions_at(&extensions_dir, version).unwrap_or_default()
 }
 
 /// The installed extensions notification admission and delivery match against.
@@ -185,7 +195,7 @@ pub(crate) fn load_notification_catalog() -> Result<NotificationCatalog> {
             &format!("cannot resolve catalog root: {}", error.message),
         )
     })?;
-    let discovered = discover_extensions_at(&root)
+    let discovered = discover_extensions_at(&root, &installed_homeboy_version())
         .map_err(|error| notification_catalog_error(Some(&root), &error.to_string()))?;
     let mut manifests = Vec::new();
     let mut invalid = Vec::new();
@@ -219,7 +229,10 @@ pub(crate) fn notification_catalog_error(root: Option<&Path>, diagnostic: &str) 
     )
 }
 
-fn discover_extensions_at(extensions_dir: &Path) -> std::io::Result<Vec<DiscoveredExtension>> {
+fn discover_extensions_at(
+    extensions_dir: &Path,
+    version: &str,
+) -> std::io::Result<Vec<DiscoveredExtension>> {
     let entries = match std::fs::read_dir(extensions_dir) {
         Ok(entries) => entries,
         // A fresh home has no installed extensions yet.
@@ -237,7 +250,7 @@ fn discover_extensions_at(extensions_dir: &Path) -> std::io::Result<Vec<Discover
                 .file_name()
                 .is_some_and(|name| shared_asset_roots.contains(name))
         })
-        .filter_map(discover_extension_entry)
+        .filter_map(|path| discover_extension_entry(path, version))
         .collect::<Vec<_>>();
     extensions
         .sort_by(|left, right| discovered_extension_id(left).cmp(discovered_extension_id(right)));
@@ -286,7 +299,7 @@ fn shared_asset_roots_from_manifest(manifest: &Path) -> Vec<std::ffi::OsString> 
         .collect()
 }
 
-fn discover_extension_entry(path: PathBuf) -> Option<DiscoveredExtension> {
+fn discover_extension_entry(path: PathBuf, version: &str) -> Option<DiscoveredExtension> {
     let id = path.file_name()?.to_string_lossy().to_string();
     // Dot-prefixed entries are metadata or updater scratch dirs, never extensions.
     if id.starts_with('.') {
@@ -299,8 +312,8 @@ fn discover_extension_entry(path: PathBuf) -> Option<DiscoveredExtension> {
             manifest_path: path.join(format!("{id}.json")),
             id,
             path,
-            category: "target_missing",
-            diagnostic: "The linked extension target does not exist.",
+            category: "target_missing".into(),
+            diagnostic: "The linked extension target does not exist.".into(),
             symlink_target: target,
         }));
     }
@@ -308,10 +321,23 @@ fn discover_extension_entry(path: PathBuf) -> Option<DiscoveredExtension> {
         return None;
     }
 
-    match load_extension_at(&id, &path) {
-        Ok(manifest) => Some(DiscoveredExtension::Valid(Box::new(manifest))),
-        Err(failure) => Some(DiscoveredExtension::Invalid(*failure)),
-    }
+    Some(match read_manifest(&id, &path, version) {
+        Ok(manifest) => DiscoveredExtension::Valid(Box::new(manifest)),
+        Err(error) => DiscoveredExtension::Invalid(ExtensionManifestFailure {
+            manifest_path: path.join(format!("{id}.json")),
+            id,
+            path,
+            category: error.details["category"]
+                .as_str()
+                .unwrap_or("manifest_compatibility_invalid")
+                .into(),
+            diagnostic: error.details["diagnostic"]
+                .as_str()
+                .unwrap_or(&error.message)
+                .into(),
+            symlink_target: None,
+        }),
+    })
 }
 
 fn discovered_extension_id(extension: &DiscoveredExtension) -> &str {
@@ -321,81 +347,78 @@ fn discovered_extension_id(extension: &DiscoveredExtension) -> &str {
     }
 }
 
-fn load_extension_at(
-    id: &str,
-    extension_dir: &Path,
-) -> std::result::Result<ExtensionManifest, Box<ExtensionManifestFailure>> {
+pub(crate) fn load_extension_at(id: &str, extension_dir: &Path) -> Result<ExtensionManifest> {
+    read_manifest(id, extension_dir, &installed_homeboy_version())
+}
+
+fn read_manifest(id: &str, extension_dir: &Path, version: &str) -> Result<ExtensionManifest> {
     let manifest_path = extension_dir.join(format!("{id}.json"));
-    let content = std::fs::read_to_string(&manifest_path).map_err(|_| {
-        Box::new(ExtensionManifestFailure {
-            id: id.to_string(),
-            path: extension_dir.to_path_buf(),
-            manifest_path: manifest_path.clone(),
-            category: if manifest_path.exists() {
-                "manifest_unreadable"
-            } else {
-                "manifest_missing"
-            },
-            diagnostic: if manifest_path.exists() {
-                "The extension manifest could not be read."
-            } else {
-                "The extension manifest is missing."
-            },
-            symlink_target: None,
-        })
+    let failure = |category, diagnostic: &str| {
+        Error::new(
+            ErrorCode::ConfigInvalidValue,
+            format!("Extension '{id}' has an invalid manifest: {diagnostic}"),
+            serde_json::json!({
+                "id": id,
+                "path": extension_dir,
+                "manifest_path": manifest_path,
+                "category": category,
+                "diagnostic": diagnostic,
+            }),
+        )
+        .with_hint(format!(
+            "Repair the manifest at {} and run homeboy extension show {id} again.",
+            manifest_path.display()
+        ))
+    };
+    // Discovery uses the safe diagnostic; direct load errors include the parser's reason.
+    let parse_failure = |category, diagnostic, reason: serde_json::Error| {
+        let mut error = failure(category, diagnostic);
+        error.message = format!(
+            "Homeboy {version} could not read the manifest for extension '{id}': {reason}. The extension may need a newer Homeboy."
+        );
+        error
+    };
+    let content = std::fs::read_to_string(&manifest_path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            failure("manifest_missing", "The extension manifest is missing.")
+        } else {
+            failure(
+                "manifest_unreadable",
+                "The extension manifest could not be read.",
+            )
+        }
     })?;
-    let value: serde_json::Value = serde_json::from_str(&content).map_err(|_| {
-        Box::new(ExtensionManifestFailure {
-            id: id.to_string(),
-            path: extension_dir.to_path_buf(),
-            manifest_path: manifest_path.clone(),
-            category: "manifest_json_malformed",
-            diagnostic: "The extension manifest contains malformed JSON.",
-            symlink_target: None,
-        })
+    let value: serde_json::Value = serde_json::from_str(&content).map_err(|reason| {
+        parse_failure(
+            "manifest_json_malformed",
+            "The extension manifest contains malformed JSON.",
+            reason,
+        )
     })?;
-    let mut manifest: ExtensionManifest = serde_json::from_value(value).map_err(|_| {
-        Box::new(ExtensionManifestFailure {
-            id: id.to_string(),
-            path: extension_dir.to_path_buf(),
-            manifest_path: manifest_path.clone(),
-            category: "manifest_deserialize_incompatible",
-            diagnostic: "The extension manifest does not match the supported schema.",
-            symlink_target: None,
-        })
+    let constraint = value["requires"]["homeboy"].as_str();
+    let mut report = evaluate_core_compatibility_for_version(constraint, None, version)?;
+    if report.status == "incompatible" {
+        report.source_revision = super::lifecycle::read_source_revision_at(extension_dir);
+        let mut error = core_incompatible_error("extension", id, report);
+        error.details["category"] = "controller_version_incompatible".into();
+        return Err(error);
+    }
+    let mut manifest: ExtensionManifest = serde_json::from_value(value).map_err(|reason| {
+        parse_failure(
+            "manifest_deserialize_incompatible",
+            "The extension manifest does not match the supported schema.",
+            reason,
+        )
     })?;
     manifest.id = id.to_string();
     manifest.validate_notification_transports().map_err(|_| {
-        Box::new(ExtensionManifestFailure {
-            id: id.to_string(),
-            path: extension_dir.to_path_buf(),
-            manifest_path,
-            category: "manifest_validation_incompatible",
-            diagnostic: "The extension manifest contains unsupported configuration.",
-            symlink_target: None,
-        })
+        failure(
+            "manifest_validation_incompatible",
+            "The extension manifest contains unsupported configuration.",
+        )
     })?;
     manifest.extension_path = Some(extension_dir.to_string_lossy().to_string());
     Ok(manifest)
-}
-
-fn manifest_failure_error(failure: &ExtensionManifestFailure) -> Error {
-    Error::new(
-        ErrorCode::ConfigInvalidValue,
-        format!("Extension '{}' has an invalid manifest", failure.id),
-        serde_json::json!({
-            "id": failure.id,
-            "path": failure.path,
-            "manifest_path": failure.manifest_path,
-            "category": failure.category,
-            "diagnostic": failure.diagnostic,
-        }),
-    )
-    .with_hint(format!(
-        "Repair the manifest at {} and run homeboy extension show {} again.",
-        failure.manifest_path.display(),
-        failure.id
-    ))
 }
 
 fn broken_extension_link_in_root(config_root: &Path, id: &str) -> Option<BrokenExtensionLink> {
@@ -613,13 +636,13 @@ mod tests {
     }
 
     #[test]
-    fn discovery_reports_deserialize_incompatible_notification_transport() {
+    fn an_undeclared_unknown_field_names_the_installed_homeboy() {
         crate::test_support::with_isolated_home(|_| {
             let extension_dir = paths::extensions().unwrap().join("deserialize");
             std::fs::create_dir_all(&extension_dir).unwrap();
             std::fs::write(
                 extension_dir.join("deserialize.json"),
-                r#"{"name":"Fixture","version":"1.0.0","notification_transports":[{"id":"notify","command":"secret-command"}]}"#,
+                r#"{"name":"Fixture","version":"1.0.0","notification_transports":[{"future_field":true}]}"#,
             )
             .unwrap();
 
@@ -632,7 +655,42 @@ mod tests {
                 failure.diagnostic,
                 "The extension manifest does not match the supported schema."
             );
-            assert!(!failure.diagnostic.contains("secret-command"));
+            let error = load_extension("deserialize").unwrap_err();
+            assert!(error.message.contains(&installed_homeboy_version()));
+            assert!(error.message.contains("unknown field `future_field`"));
+            assert!(error.message.contains("may need a newer Homeboy"));
+        });
+    }
+
+    #[test]
+    fn a_too_old_homeboy_is_named_before_an_unknown_field() {
+        crate::test_support::with_isolated_home(|home| {
+            let source = home.path().join("source");
+            let installed = paths::extensions().unwrap().join("future");
+            std::fs::create_dir_all(&source).unwrap();
+            std::fs::write(
+                source.join("future.json"),
+                r#"{"name":"Fixture","version":"1.0.0","requires":{"homeboy":">=999.0.0"},"notification_transports":[{"future_field":true}]}"#,
+            )
+            .unwrap();
+            let install_error =
+                super::super::lifecycle::install(source.to_str().unwrap(), Some("future"))
+                    .unwrap_err();
+            assert!(!installed.exists());
+            std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+            std::fs::rename(source, installed).unwrap();
+            let errors = [load_extension("future").unwrap_err(), install_error];
+            for error in errors {
+                assert_eq!(error.details["problem"], "homeboy_core.incompatible");
+                assert_eq!(error.details["diagnostic"]["requires_homeboy"], ">=999.0.0");
+                assert!(error.message.contains(&installed_homeboy_version()));
+                assert!(!error.message.contains("future_field"));
+            }
+            let discovered = discover_extensions();
+            assert!(
+                matches!(&discovered[..], [DiscoveredExtension::Invalid(failure)]
+                if failure.category == "controller_version_incompatible")
+            );
         });
     }
 

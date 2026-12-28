@@ -88,6 +88,13 @@ jobs:
           fetch-depth: 0
           token: ${{ steps.app-token.outputs.token || github.token }}
 
+      - name: Check manifest with published Homeboy
+        if: steps.select.outputs.run == 'true' && matrix.path != 'desktop'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMPONENT: ${{ matrix.path }}
+        run: bash .github/extension-release-compatibility.sh check "$COMPONENT"
+
       - uses: Extra-Chill/homeboy-action@v2
         if: steps.select.outputs.run == 'true'
         with:

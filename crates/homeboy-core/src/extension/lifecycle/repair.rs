@@ -1,6 +1,7 @@
 use super::is_git_url;
-use homeboy_core::config::{self, from_str};
+use homeboy_core::config;
 use homeboy_core::error::{Error, Result};
+use homeboy_core::extension::catalog::load_extension_at;
 use homeboy_core::git;
 use homeboy_core::paths;
 use homeboy_engine_primitives::local_files;
@@ -11,7 +12,6 @@ use super::{
     derive_id_from_url, install_linked_shared_assets, rename_dir, resolve_cloned_extension,
     slugify_id, write_requested_source_ref, write_source_metadata,
 };
-use homeboy_extension_contract::ExtensionManifest;
 
 const REPLACE_CLONE_TEMP_PREFIX: &str = ".replace-clone-tmp";
 
@@ -344,9 +344,7 @@ pub(super) fn replace_from_path(
         super::install_sources::local_extension_id(source_path, &source, id_override)?;
     config::check_id_collision(&extension_id, "extension")?;
     let source = super::install_sources::resolve_local_extension(&source, &extension_id)?;
-    let manifest_path = super::manifest_path_for_extension(&source, &extension_id);
-    let _manifest: ExtensionManifest =
-        from_str(&local_files::LocalFs::new().read(&manifest_path)?)?;
+    load_extension_at(&extension_id, &source)?;
 
     let extension_dir = paths::extension(&extension_id)?;
     if !path_exists_or_symlink(&extension_dir) {

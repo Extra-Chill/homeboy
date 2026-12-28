@@ -160,19 +160,7 @@ pub fn update(
         }
         let new_revision = git::head_sha(&extension_dir);
         write_source_metadata(&extension_dir, &source_url, new_revision.clone());
-        let refreshed = (|| {
-            let manifest = load_extension(extension_id)?;
-            homeboy_extension_contract::validate_core_compatibility(
-                "extension",
-                extension_id,
-                manifest
-                    .requires
-                    .as_ref()
-                    .and_then(|requires| requires.homeboy.as_deref()),
-                new_revision.clone(),
-            )?;
-            run_setup_if_configured(extension_id)
-        })();
+        let refreshed = run_setup_if_configured(extension_id);
         if let Err(error) = refreshed {
             return Err(compensate_or_preserve_dirty(
                 error,
@@ -517,19 +505,7 @@ fn update_extracted_extension(
         return Err(err);
     }
 
-    let refreshed = (|| {
-        let manifest = load_extension(extension_id)?;
-        homeboy_extension_contract::validate_core_compatibility(
-            "extension",
-            extension_id,
-            manifest
-                .requires
-                .as_ref()
-                .and_then(|requires| requires.homeboy.as_deref()),
-            source_revision.clone(),
-        )?;
-        run_setup_if_configured(extension_id)
-    })();
+    let refreshed = run_setup_if_configured(extension_id);
     if let Err(err) = refreshed {
         let _ = std::fs::remove_dir_all(extension_dir);
         let _ = rename_dir(&backup_dir, extension_dir);
@@ -770,16 +746,6 @@ fn refresh_linked_extension_install(
     extension_dir: &Path,
 ) -> Result<()> {
     install_linked_shared_assets(source_dir, extension_dir)?;
-    let manifest = load_extension(extension_id)?;
-    homeboy_extension_contract::validate_core_compatibility(
-        "extension",
-        extension_id,
-        manifest
-            .requires
-            .as_ref()
-            .and_then(|requires| requires.homeboy.as_deref()),
-        git::short_head_revision(source_dir),
-    )?;
     run_setup_if_configured(extension_id)
 }
 
