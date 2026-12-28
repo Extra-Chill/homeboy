@@ -31,9 +31,7 @@ validate_extension_input
 #   - the extension manifest exists and Homeboy's recorded revision, when
 #     present, still equals the marker's commit.
 # Anything else, including any error while checking, falls back to a core
-# `homeboy extension refresh`. Branch refs, an empty ref and the legacy-source
-# fallback never reuse.
-EXTENSION_REUSE_ALLOWED="${EXTENSION_REUSE_ALLOWED:-true}"
+# `homeboy extension refresh`. Branch refs and an empty ref never reuse.
 
 extensions_root() {
   local config_root="${HOMEBOY_CONFIG_ROOT:-}"
@@ -140,7 +138,6 @@ cached_install_reusable() {
   local current_commit
   local resolved
 
-  [ "${EXTENSION_REUSE_ALLOWED}" = "true" ] || return 1
   [ -n "${ref}" ] || return 1
 
   source="$(normalize_source "${EXTENSION_SOURCE}")"
@@ -226,55 +223,46 @@ if [[ "$(homeboy extension refresh --help 2>/dev/null || true)" == *--skip-setup
   refresh_setup_flags=(--skip-setup)
 fi
 
-# The extensions moved into extensions/ of Extra-Chill/homeboy
-# (Extra-Chill/homeboy#16783). The old repository is frozen but still serves
-# what it always did. Two kinds of caller can only install from it:
-#   - callers pinning `extension-ref` to a homeboy-extensions commit SHA, which
-#     does not exist in the monorepo's rewritten history, and
-#   - callers pinning a Homeboy release that predates nested extension roots.
-# For them, an install from the default monorepo source that fails is retried
-# from the frozen repository, with a warning to move the pin.
-MONOREPO_EXTENSION_SOURCE="https://github.com/Extra-Chill/homeboy"
-LEGACY_EXTENSION_SOURCE="https://github.com/Extra-Chill/homeboy-extensions"
-
-install_requested_extensions() {
-  echo "Installing extensions from ${EXTENSION_SOURCE}${EXTENSION_REF:+ at ${EXTENSION_REF}}..."
-  while IFS= read -r extension_id; do
-    provision_extension "${extension_id}"
-  done <<< "${ids}"
-  echo "Extensions installed successfully"
+# An unresolved GitHub lookup (network, auth, rate limit, etc.) is not proof
+# of absence. Require GitHub's commit-specific 422, not a generic HTTP error.
+monorepo_commit_missing() {
+  local ref="$1" response
+  local headers=(-H 'Accept: application/vnd.github+json')
+  [[ "${ref}" =~ ^[0-9a-fA-F]{7,40}$ ]] || return 1
+  if [ -n "${GH_TOKEN:-}" ]; then
+    headers+=(-H "Authorization: Bearer ${GH_TOKEN}")
+  fi
+  response="$(curl --disable --silent --max-time 10 --write-out $'\n%{http_code}' "${headers[@]}" \
+    "https://api.github.com/repos/Extra-Chill/homeboy/commits/${ref}")" || return 1
+  [[ "${response##*$'\n'}" == 422 ]] || return 1
+  jq -e --arg message "No commit found for SHA: ${ref}" '.message == $message' \
+    <<< "${response%$'\n'*}" >/dev/null 2>&1
 }
 
-is_monorepo_extension_source() {
-  local source="${1%/}"
-  source="${source%.git}"
-  [ "${source}" = "${MONOREPO_EXTENSION_SOURCE}" ]
+select_extension_source() {
+  [ "$(normalize_source "${EXTENSION_SOURCE}")" = "https://github.com/Extra-Chill/homeboy" ] || return 0
+  local version legacy_source="https://github.com/Extra-Chill/homeboy-extensions"
+  version="$(homeboy --version 2>/dev/null)" || version=''
+  # Nested extension roots landed in 33e943094fb9e35b2c52a84522d034fa76d86571
+  # and first shipped in v0.438.0. Allow the CLI's optional build suffix.
+  if [[ "${version}" =~ ^homeboy\ 0\.([0-9]{1,3})\.[0-9]+([+][0-9A-Za-z.-]+)?$ ]] &&
+    (( 10#${BASH_REMATCH[1]} < 438 )); then
+    echo "::warning::${version} predates nested extension roots; installing from the frozen ${legacy_source}. Pin Homeboy to 0.438.0 or newer and use an extension-ref from Extra-Chill/homeboy."
+  elif monorepo_commit_missing "${EXTENSION_REF}"; then
+    echo "::warning::Commit ${EXTENSION_REF} was not found in Extra-Chill/homeboy; installing from the frozen ${legacy_source}. Pin extension-ref to a ref in Extra-Chill/homeboy (e.g. wordpress-vX.Y.Z)."
+  else
+    return 0
+  fi
+  EXTENSION_SOURCE="${legacy_source}"
 }
 
 ids="$(requested_extension_ids)"
-if is_monorepo_extension_source "${EXTENSION_SOURCE}"; then
-  # errexit is ignored inside an `if` condition, so run the attempt as a plain
-  # subshell with errexit on and read its status afterwards.
-  set +e
-  (set -e; install_requested_extensions)
-  monorepo_install_status=$?
-  set -e
-  if [ "${monorepo_install_status}" -ne 0 ]; then
-    # A resolved extension reached runtime setup. Changing repositories cannot
-    # repair that timeout and would replace its evidence with a second attempt.
-    if [ -n "${HOMEBOY_EXTENSION_SETUP_RESULT_FILE:-}" ] && jq -e '
-      .schema == "homeboy/extension-setup-result/v1" and .status == "timeout"
-    ' "${HOMEBOY_EXTENSION_SETUP_RESULT_FILE}" >/dev/null 2>&1; then
-      exit "${monorepo_install_status}"
-    fi
-    echo "::warning::Installing extensions from ${EXTENSION_SOURCE}${EXTENSION_REF:+ at ${EXTENSION_REF}} failed; retrying from the frozen ${LEGACY_EXTENSION_SOURCE}. Pin extension-ref to a ref in Extra-Chill/homeboy (e.g. wordpress-vX.Y.Z) and a Homeboy release with nested extension roots to drop this fallback (Extra-Chill/homeboy#16783)."
-    EXTENSION_SOURCE="${LEGACY_EXTENSION_SOURCE}"
-    EXTENSION_REUSE_ALLOWED=false
-    install_requested_extensions
-  fi
-else
-  install_requested_extensions
-fi
+select_extension_source
+echo "Installing extensions from ${EXTENSION_SOURCE}${EXTENSION_REF:+ at ${EXTENSION_REF}}..."
+while IFS= read -r extension_id; do
+  provision_extension "${extension_id}"
+done <<< "${ids}"
+echo "Extensions installed successfully"
 
 # Publish where the toolchain landed.
 #

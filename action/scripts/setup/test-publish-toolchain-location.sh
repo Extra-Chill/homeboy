@@ -43,6 +43,7 @@ run_publish() {
   (
     set -euo pipefail
     export HOME="${home}"
+    unset HOMEBOY_CONFIG_ROOT
     export GITHUB_ENV="${env_file}"
     export GITHUB_PATH="${path_file}"
     export EXTENSION_INPUT="${ext_input}"
