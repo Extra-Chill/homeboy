@@ -14,15 +14,21 @@ pub(super) fn http_json(url: &str) -> Result<serde_json::Value> {
 }
 
 fn http_json_with_timeout(url: &str, timeout: std::time::Duration) -> Result<serde_json::Value> {
-    let github = reqwest::Url::parse(url)
-        .map_err(release_io_error)?
-        .host_str()
-        == Some("api.github.com");
+    let url = reqwest::Url::parse(url).map_err(release_io_error)?;
+    let github = url.host_str() == Some("api.github.com");
     #[cfg(test)]
-    let url = TEST_BASE
-        .with(|base| base.borrow().clone())
-        .unwrap_or_else(|| url.to_string());
-    let headers = release_headers(url.as_ref(), |name| std::env::var(name).ok())?;
+    let url = TEST_BASE.with(|base| {
+        base.borrow().as_ref().map_or_else(
+            || url.clone(),
+            |base| {
+                let mut target = reqwest::Url::parse(base).unwrap();
+                target.set_path(url.path());
+                target.set_query(url.query());
+                target
+            },
+        )
+    });
+    let headers = release_headers(url.as_str(), |name| std::env::var(name).ok())?;
     let result = reqwest::blocking::Client::builder()
         .timeout(timeout)
         .user_agent("homeboy")
@@ -163,6 +169,7 @@ pub(super) fn resolve_stack_source(
     }
     let (version, tag) = if let Some(repo) = &source.github_release {
         let mut url = format!("https://api.github.com/repos/{repo}/releases?per_page=100");
+        let tag_prefix = (!source.prefix.is_empty()).then(|| format!("{}-v", source.prefix));
         let mut candidates = Vec::new();
         let mut page = 1;
         let deadline = std::time::Instant::now() + STACK_OUTDATED_RESOLVE_TIMEOUT;
@@ -184,7 +191,12 @@ pub(super) fn resolve_stack_source(
                 let Some(tag) = release["tag_name"].as_str() else {
                     continue;
                 };
-                let Ok(version) = semver::Version::parse(tag.strip_prefix('v').unwrap_or(tag))
+                let version = match &tag_prefix {
+                    Some(prefix) => tag.strip_prefix(prefix),
+                    None => Some(tag.strip_prefix('v').unwrap_or(tag)),
+                };
+                let Some(version) =
+                    version.and_then(|version| semver::Version::parse(version).ok())
                 else {
                     continue;
                 };
