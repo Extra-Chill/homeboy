@@ -224,112 +224,47 @@ impl RunnerFileTransfer {
         )
     }
 
-    /// Upload gate data using its independent data-sized cap, retaining evidence limits.
-    pub(crate) fn upload_gate_input(
+    pub(crate) fn gate_input_store_hit(&self, remote: &str, digest: &str, directory: bool) -> bool {
+        let script = gate_input_script(remote, digest, directory, false);
+        self.client
+            .execute_with_timeout(&script, crate::gate_transport::GATE_INPUT_TRANSFER_TIMEOUT)
+            .success
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn publish_gate_input(
         &self,
-        local: &str,
+        local: &std::path::Path,
         remote: &str,
         digest: &str,
-        size: u64,
-    ) -> Result<()> {
-        let limit = caller_data_limit_bytes();
-        if size > limit {
-            return Err(Error::invalid_argument(
-                "gate_input",
-                format!("input exceeds {limit} bytes ({CALLER_DATA_LIMIT_SETTING})"),
-            ));
-        }
-        let snapshot = private_bounded_snapshot(local, digest, size)?;
-        self.publish_private_snapshot(
-            snapshot.path(),
-            remote,
-            digest,
-            size,
-            "gate input upload",
-            "gate input publish",
-        )
-    }
-
-    pub(crate) fn gate_input_store_hit(&self, remote: &str) -> bool {
-        self.client
-            .execute(&format!(
-                "test -f {}",
-                posix_quote_arg(&format!("{remote}.complete"))
-            ))
-            .success
-    }
-
-    /// List a gate input snapshot as the runner holds it: one record per
-    /// regular file (relative path, `sha256:<hex>`, size), hashed on the
-    /// runner. A file snapshot is one record with an empty relative path.
-    /// Links and special files, or a missing path, fail the listing.
-    pub(crate) fn gate_input_records(&self, remote: &str) -> Result<Vec<(String, String, u64)>> {
-        let script = format!(
-            r#"p={path}
-hash() {{ (sha256sum < "$1" 2>/dev/null || shasum -a 256 < "$1") | awk '{{print $1}}'; }}
-if test -L "$p"; then echo 'gate input is a link' >&2; exit 3; fi
-if test -f "$p"; then printf '%s\t%s\t\n' "$(hash "$p")" "$(wc -c < "$p" | tr -d ' ')"; exit 0; fi
-test -d "$p" || {{ echo 'gate input is missing' >&2; exit 4; }}
-cd -- "$p" || exit 4
-if find . ! -type f ! -type d -print | grep -q .; then echo 'gate input holds a link or special file' >&2; exit 5; fi
-find . -type f -print | while IFS= read -r f; do
-  printf '%s\t%s\t%s\n' "$(hash "$f")" "$(wc -c < "$f" | tr -d ' ')" "${{f#./}}"
-done"#,
-            path = posix_quote_arg(remote),
-        );
-        let output = self.client.execute(&script);
-        if !output.success {
-            return Err(self.operation_error("list gate input", remote, &output));
-        }
-        output
-            .stdout
-            .lines()
-            .filter(|line| !line.is_empty())
-            .map(|line| {
-                let mut fields = line.splitn(3, '\t');
-                let digest = fields.next().unwrap_or_default();
-                let size = fields.next().and_then(|size| size.parse::<u64>().ok());
-                match (size, fields.next()) {
-                    (Some(size), Some(relative)) if !digest.is_empty() => {
-                        Ok((relative.to_string(), format!("sha256:{digest}"), size))
-                    }
-                    _ => Err(self.operation_error("list gate input", remote, &output)),
+        directory: bool,
+    ) -> Result<bool> {
+        let script = gate_input_script(remote, digest, directory, true);
+        crate::workspace::pipe(
+            |writer| {
+                let mut archive = tar::Builder::new(writer);
+                archive.follow_symlinks(false);
+                let result = if directory {
+                    archive.append_dir_all("input", local)
+                } else {
+                    archive.append_path_with_name(local, "input")
+                };
+                result.and_then(|()| archive.finish()).map_err(|error| {
+                    Error::from_io_error(&error, Some("archive gate input".into()))
+                })
+            },
+            |reader| {
+                let output = self.client.execute_with_stream_and_timeout(
+                    &script,
+                    reader,
+                    crate::gate_transport::GATE_INPUT_TRANSFER_TIMEOUT,
+                );
+                if !output.success {
+                    return Err(self.operation_error("publish gate input", remote, &output));
                 }
-            })
-            .collect()
-    }
-
-    /// Seal a verified staged snapshot read-only and rename it onto `remote`.
-    /// Returns false when another snapshot already holds `remote`; the rename
-    /// never merges into or overwrites an existing tree.
-    pub(crate) fn publish_gate_input(&self, staged: &str, remote: &str) -> bool {
-        let (staged, remote) = (posix_quote_arg(staged), posix_quote_arg(remote));
-        self.client
-            .execute(&format!(
-                "chmod -R a-w {staged} && if mv --version >/dev/null 2>&1; then mv -T -- {staged} {remote}; else test ! -e {remote} && mv -- {staged} {remote}; fi"
-            ))
-            .success
-    }
-
-    /// Record that `remote` holds a verified snapshot.
-    pub(crate) fn mark_gate_input_complete(&self, remote: &str) -> Result<()> {
-        let result = self.client.execute(&format!(
-            "touch {}",
-            posix_quote_arg(&format!("{remote}.complete"))
-        ));
-        if !result.success {
-            return Err(self.operation_error("mark gate input complete", remote, &result));
-        }
-        Ok(())
-    }
-
-    /// Remove a gate input snapshot and its completion marker, best effort.
-    pub(crate) fn discard_gate_input(&self, remote: &str) {
-        let quoted = posix_quote_arg(remote);
-        let _ = self.client.execute(&format!(
-            "rm -f -- {}; chmod -R u+w -- {quoted} 2>/dev/null; rm -rf -- {quoted}",
-            posix_quote_arg(&format!("{remote}.complete"))
-        ));
+                Ok(output.stdout.trim() == "hit")
+            },
+        )
     }
 
     fn publish_private_snapshot(
@@ -484,6 +419,82 @@ done"#,
             Some((output.exit_code, output.timed_out, output.observation)),
         )
     }
+}
+
+// Use the same digest lock as the gate process and the local sweeper. An
+// SSH process owns it for the entire stage/publish mutation, including tar.
+fn gate_input_script(remote: &str, digest: &str, directory: bool, publish: bool) -> String {
+    let action = if publish {
+        r#"if hit; then cat >/dev/null; echo hit; exit 0; fi
+stage=$(mktemp -d "$parent/.staging-XXXXXXXX")
+tar -xf - -C "$stage"
+verify "$stage/input"
+# A corrupt old copy must not be merged with the verified replacement.
+rm -f -- "$p.complete"
+if [ -e "$p" ] || [ -L "$p" ]; then
+    # Moving a read-only directory between parents can require write access
+    # to update its parent link. Only do this under the exclusive lease.
+    if [ ! -L "$p" ] && [ -d "$p" ]; then chmod u+w -- "$p"; fi
+    mv -- "$p" "$stage/discarded"
+fi
+if [ -d "$stage/input" ]; then chmod u+w -- "$stage/input"; fi
+mv -- "$stage/input" "$p"
+chmod -R a-w -- "$p"
+stamp
+if [ -e "$stage/discarded" ] || [ -L "$stage/discarded" ]; then
+    mv -- "$stage" "$bucket/~expired-${stage##*.staging-}"
+else
+    rmdir -- "$stage"
+fi
+"#
+    } else {
+        "hit"
+    };
+    format!(
+        r#"set -eu
+umask 077
+p={path}
+parent=${{p%/*}}
+bucket=${{parent%/*}}
+lock="$bucket/.locks/${{parent##*/}}"
+mkdir -p -- "$bucket/.locks"
+[ ! -L "$lock" ] || exit 1
+[ ! -e "$lock" ] || [ -f "$lock" ] || exit 1
+exec 9<>"$lock"
+flock -w 60 {mode} 9
+hash() {{ (sha256sum < "$1" 2>/dev/null || shasum -a 256 < "$1") | awk '{{print $1}}'; }}
+verify() (
+    [ ! -L "$1" ] || exit 1
+    if [ {directory} = no ]; then
+        [ -f "$1" ] && [ "$(hash "$1")" = {digest} ]
+    else
+        set -e
+        cd -- "$1" || exit 1
+        [ -z "$(find . ! -type f ! -type d -print)" ] || exit 1
+        got=$(find . -type f -print | LC_ALL=C sort | while IFS= read -r f; do
+            sum=$(hash "$f")
+            size=$(wc -c < "$f" | tr -d '[:space:]')
+            printf '%s\nsha256:%s\n%s\000' "${{f#./}}" "$sum" "$size"
+        done | (sha256sum 2>/dev/null || shasum -a 256) | awk '{{print $1}}')
+        [ "$got" = {digest} ]
+    fi
+)
+stamp() {{
+    mark=$(mktemp "$parent/.staging-XXXXXXXX") && mv -f -- "$mark" "$p.complete"
+}}
+hit() {{ [ ! -L "$parent" ] && [ -f "$p.complete" ] && verify "$p" && stamp; }}
+{setup}
+{action}"#,
+        path = posix_quote_arg(remote),
+        mode = if publish { "-x" } else { "-s" },
+        directory = if directory { "yes" } else { "no" },
+        digest = posix_quote_arg(digest.strip_prefix("sha256:").unwrap_or(digest)),
+        setup = if publish {
+            "[ ! -L \"$parent\" ]; mkdir -p -- \"$parent\""
+        } else {
+            ""
+        },
+    )
 }
 
 fn retryable_private_upload(output: &CommandOutput) -> bool {

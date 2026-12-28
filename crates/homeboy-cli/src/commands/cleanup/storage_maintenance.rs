@@ -34,9 +34,10 @@ use super::{
 ///
 /// Task worktrees are operator work: like automatic retention, the daemon
 /// never reclaims them unattended.
-pub(super) const DAEMON_MAINTENANCE_CATEGORIES: [CleanupCategoryArg; 4] = [
+pub(super) const DAEMON_MAINTENANCE_CATEGORIES: [CleanupCategoryArg; 5] = [
     CleanupCategoryArg::RuntimeTmp,
     CleanupCategoryArg::TerminalRuns,
+    CleanupCategoryArg::GateInputs,
     CleanupCategoryArg::RemoteLabWorkspaces,
     CleanupCategoryArg::ControllerScratch,
 ];
@@ -278,6 +279,7 @@ mod tests {
             CleanupCategoryArg::ControllerScratch,
             CleanupCategoryArg::RuntimeTmp,
             CleanupCategoryArg::TerminalRuns,
+            CleanupCategoryArg::GateInputs,
             // Needs a connected runner to exercise end to end; its presence in
             // the plan is what puts `_lab_workspaces/*` on the cadence.
             CleanupCategoryArg::RemoteLabWorkspaces,
@@ -290,7 +292,7 @@ mod tests {
                 cleanup_category_metadata(category).category
             ));
         }
-        assert_eq!(DAEMON_MAINTENANCE_CATEGORIES.len(), 4);
+        assert_eq!(DAEMON_MAINTENANCE_CATEGORIES.len(), 5);
         assert!(!DAEMON_MAINTENANCE_CATEGORIES.contains(&CleanupCategoryArg::TaskWorktrees));
         assert!(!reclaimed_by_daemon("task_worktrees"));
     }
@@ -601,6 +603,162 @@ mod tests {
                     .unwrap(),
         })
         .unwrap();
+    }
+
+    #[test]
+    fn gate_inputs_cleanup_expires_idle_inputs_and_continues_past_failure() {
+        use homeboy::agents::agent_task_gate::data_inputs::{self, GateInput};
+        use std::fs;
+
+        homeboy::test_support::with_isolated_home(|home| {
+            let root = data_inputs::store_root().unwrap();
+            let source = home.path().join("source");
+            fs::create_dir(&source).unwrap();
+            let mut leases = Vec::new();
+            let mut cases = Vec::new();
+            for (name, kept) in [
+                ("recently reused", true),
+                ("shared lease", true),
+                ("interrupted copy", false),
+                ("unreadable stamp", true),
+                ("expired fixture", false),
+                ("broken lock", true),
+                ("expired after broken lock", false),
+            ] {
+                let (store, input, path) = if name == "expired fixture" {
+                    fs::write(source.join("file"), name).unwrap();
+                    let (digest, size_bytes, directory) = data_inputs::inspect(&source).unwrap();
+                    let input = GateInput {
+                        id: name.into(),
+                        source: String::new(),
+                        env: "DATA".into(),
+                        digest,
+                        size_bytes,
+                        directory,
+                    };
+                    let store = root.join("provider-fixtures");
+                    input.materialize(&source, &store).unwrap();
+                    let path = input.path_in(&store).unwrap();
+                    (store, input, path)
+                } else {
+                    // Fixed names put the failing item first in the files bucket.
+                    let hex = if name == "broken lock" {
+                        "0".repeat(64)
+                    } else {
+                        format!("{:064x}", cases.len() + 1)
+                    };
+                    let input = GateInput {
+                        id: name.into(),
+                        source: String::new(),
+                        env: "DATA".into(),
+                        digest: format!("sha256:{hex}"),
+                        size_bytes: 0,
+                        directory: false,
+                    };
+                    let path = input.path_in(&root).unwrap();
+                    (root.clone(), input, path)
+                };
+                let parent = path.parent().unwrap();
+                fs::create_dir_all(parent).unwrap();
+                let probe = if name == "interrupted copy" {
+                    let stage = parent.join(".staging-interrupted");
+                    fs::create_dir(&stage).unwrap();
+                    fs::write(stage.join("partial"), "partial").unwrap();
+                    stage
+                } else {
+                    if !path.exists() {
+                        fs::write(&path, "").unwrap();
+                    }
+                    let stamp = parent.join("input.complete");
+                    if name == "unreadable stamp" {
+                        fs::create_dir(stamp).unwrap();
+                        age_directory(&path);
+                    } else {
+                        fs::write(&stamp, "").unwrap();
+                        age_directory(&stamp);
+                    }
+                    path.clone()
+                };
+                match name {
+                    "recently reused" | "shared lease" => {
+                        // These fixtures need a real digest for the open/materialize path.
+                        fs::write(source.join("file"), name).unwrap();
+                        let (digest, size_bytes, directory) =
+                            data_inputs::inspect(&source).unwrap();
+                        let input = GateInput {
+                            digest,
+                            size_bytes,
+                            directory,
+                            ..input
+                        };
+                        input.materialize(&source, &store).unwrap();
+                        let (verified, lease) = input.open(&store).unwrap();
+                        let stamp = verified.with_file_name("input.complete");
+                        age_directory(&stamp);
+                        if name == "shared lease" {
+                            leases.push(lease);
+                        } else {
+                            drop(lease);
+                            assert!(input.materialize(&source, &store).unwrap());
+                        }
+                        fs::remove_dir_all(parent).unwrap();
+                        cases.push((name, verified, kept));
+                        continue;
+                    }
+                    "broken lock" => {
+                        fs::create_dir_all(
+                            parent
+                                .parent()
+                                .unwrap()
+                                .join(".locks")
+                                .join(parent.file_name().unwrap()),
+                        )
+                        .unwrap();
+                    }
+                    _ => {}
+                }
+                cases.push((name, probe, kept));
+            }
+
+            let cleanup = |apply| {
+                super::super::run(
+                    CleanupArgs {
+                        apply,
+                        include: vec![CleanupCategoryArg::GateInputs],
+                        exclude: Vec::new(),
+                        include_untagged: false,
+                        older_than_days: Some(0),
+                        runtime_tmp_managed_older_than_days: None,
+                        limit: None,
+                        full: true,
+                        cursor: None,
+                        command: None,
+                    },
+                    homeboy::cli_surface::Placement::Local,
+                )
+                .unwrap()
+                .0
+            };
+            let dry = cleanup(false);
+            assert_eq!(dry["categories"][0]["candidate_count"], 3, "{dry}");
+            assert!(cases.iter().all(|(_, path, _)| path.exists()));
+            let applied = cleanup(true);
+            let row = &applied["categories"][0];
+            assert_eq!(row["applied_count"], 3, "{applied}");
+            assert_eq!(row["output"]["failures"].as_array().unwrap().len(), 1);
+            for (name, path, kept) in cases {
+                assert_eq!(path.exists(), kept, "{name}");
+                if kept && path.is_dir() {
+                    assert!(std::process::Command::new("chmod")
+                        .args(["-R", "u+w"])
+                        .arg(path)
+                        .status()
+                        .unwrap()
+                        .success());
+                }
+            }
+            drop(leases);
+        });
     }
 
     fn age_directory(path: &std::path::Path) {

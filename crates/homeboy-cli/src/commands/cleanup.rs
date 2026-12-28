@@ -43,8 +43,11 @@ use super::CmdResult;
 mod cook_baselines;
 #[cfg(test)]
 mod disk_reclaim_tests;
+mod gate_inputs;
 mod retention_output;
 mod storage_maintenance;
+
+use gate_inputs::gate_inputs_category;
 pub(crate) use storage_maintenance::register_storage_maintenance;
 
 const CLEANUP_CATEGORY_CHILD_ENV: &str = "HOMEBOY_INTERNAL_CLEANUP_CATEGORY_CHILD";
@@ -174,7 +177,11 @@ const AUTOMATIC_RETENTION_CATEGORIES: [CleanupCategoryArg; 11] = [
     dead_code,
     reason = "Partition table asserted by every_cleanup_category_is_either_swept_unattended_or_held_out_with_a_reason."
 )]
-const AUTOMATIC_RETENTION_OUT_OF_SCOPE: [(CleanupCategoryArg, &str); 5] = [
+const AUTOMATIC_RETENTION_OUT_OF_SCOPE: [(CleanupCategoryArg, &str); 6] = [
+    (
+        CleanupCategoryArg::GateInputs,
+        "reclaimed by the daemon's bounded storage maintenance pass",
+    ),
     (
         CleanupCategoryArg::RunnerDownloads,
         "may hold inputs a running job still needs",
@@ -1886,6 +1893,13 @@ const TERMINAL_RUNS_METADATA: CleanupInventoryCategoryMetadata = CleanupInventor
     apply_command: "homeboy cleanup --include terminal-runs --apply",
 };
 
+const GATE_INPUTS_METADATA: CleanupInventoryCategoryMetadata = CleanupInventoryCategoryMetadata {
+    category: "gate_inputs",
+    include_arg: "gate-inputs",
+    dry_run_command: "homeboy cleanup --include gate-inputs",
+    apply_command: "homeboy cleanup --include gate-inputs --apply",
+};
+
 /// Crash residue under the artifact root that no database row can describe.
 /// This is the only artifact-root cleanup that is not row-driven, so it is
 /// scoped to the two name families a single private constructor owns rather
@@ -2391,11 +2405,12 @@ fn observe_cleanup<T>(
 }
 
 /// The order an aggregate sweep visits its categories in.
-const CLEANUP_CATEGORY_ORDER: [CleanupCategoryArg; 16] = [
+const CLEANUP_CATEGORY_ORDER: [CleanupCategoryArg; 17] = [
     CleanupCategoryArg::CookBaselines,
     CleanupCategoryArg::RepoArtifacts,
     CleanupCategoryArg::TaskWorktrees,
     CleanupCategoryArg::TerminalRuns,
+    CleanupCategoryArg::GateInputs,
     CleanupCategoryArg::PersistedRunArtifacts,
     CleanupCategoryArg::OrphanedArtifactBytes,
     CleanupCategoryArg::RunnerDownloads,
@@ -2416,6 +2431,7 @@ fn cleanup_category_metadata(category: CleanupCategoryArg) -> CleanupInventoryCa
         CleanupCategoryArg::TaskWorktrees => TASK_WORKTREES_METADATA,
         CleanupCategoryArg::CookBaselines => COOK_BASELINES_METADATA,
         CleanupCategoryArg::TerminalRuns => TERMINAL_RUNS_METADATA,
+        CleanupCategoryArg::GateInputs => GATE_INPUTS_METADATA,
         CleanupCategoryArg::PersistedRunArtifacts => PERSISTED_RUN_ARTIFACTS_METADATA,
         CleanupCategoryArg::OrphanedArtifactBytes => ORPHANED_ARTIFACT_BYTES_METADATA,
         CleanupCategoryArg::RunnerDownloads => RUNNER_DOWNLOADS_METADATA,
@@ -2772,6 +2788,18 @@ fn run_cleanup_category(
                     }
                     Ok(vec![category])
                 },
+            );
+        }
+
+        CleanupCategoryArg::GateInputs => {
+            isolate_cleanup_category_bounded(
+                categories,
+                GATE_INPUTS_METADATA,
+                apply,
+                &args,
+                deadline,
+                CleanupCategoryCommandOverrides::default(),
+                || gate_inputs_category(policy, &args, cleanup_category_action_deadline(deadline)),
             );
         }
 
@@ -3423,6 +3451,7 @@ fn cleanup_category_arg_name(category: &CleanupCategoryArg) -> &'static str {
         CleanupCategoryArg::TaskWorktrees => "task-worktrees",
         CleanupCategoryArg::CookBaselines => "cook-baselines",
         CleanupCategoryArg::TerminalRuns => "terminal-runs",
+        CleanupCategoryArg::GateInputs => "gate-inputs",
         CleanupCategoryArg::PersistedRunArtifacts => "persisted-run-artifacts",
         CleanupCategoryArg::OrphanedArtifactBytes => "orphaned-artifact-bytes",
         CleanupCategoryArg::RunnerDownloads => "runner-downloads",

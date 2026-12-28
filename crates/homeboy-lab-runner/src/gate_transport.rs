@@ -1002,8 +1002,7 @@ pub(crate) fn materialize_gate_inputs(
     if runner.kind == crate::RunnerKind::Local {
         let mut evidence = Vec::new();
         for input in inputs {
-            let local = input.path_in(&local_root)?;
-            input.verify(&local)?;
+            let (local, _lease) = input.open(&local_root)?;
             let hit = input.materialize(&local, Path::new(&root))?;
             evidence.push(serde_json::json!({"id":input.id,"digest":input.digest,"size_bytes":input.size_bytes,"store_hit":hit}));
         }
@@ -1012,98 +1011,39 @@ pub(crate) fn materialize_gate_inputs(
     let transfer = crate::transport::RunnerFileTransfer::for_runner(runner)?;
     let mut evidence = Vec::new();
     for input in inputs {
-        let local = input.path_in(&local_root)?;
-        input.verify(&local)?;
+        let (local, _lease) = input.open(&local_root)?;
         let store_hit = materialize_remote_gate_input(&transfer, input, &local, Path::new(&root))?;
         evidence.push(serde_json::json!({"id":input.id,"digest":input.digest,"size_bytes":input.size_bytes,"store_hit":store_hit}));
     }
     Ok(Some((root, evidence)))
 }
 
-/// Publish one admitted input on a remote runner; true on a verified store hit.
-///
-/// The upload lands in a private staging path beside the final one, is
-/// verified by hashing it on the runner, and is renamed into place before the
-/// completion marker is written, so an interrupted or concurrent upload is
-/// never visible under the final path. A store hit (or a tree another
-/// uploader published first) is reused only after it verifies; one that fails
-/// verification is discarded and replaced.
+pub(crate) const GATE_INPUT_TRANSFER_TIMEOUT: std::time::Duration = LAB_GATE_SETUP_LIMIT;
+
+/// A hit only needs a shared lock, even while a gate is reading this digest.
 fn materialize_remote_gate_input(
     transfer: &crate::transport::RunnerFileTransfer,
     input: &homeboy_agents::agent_task_gate::data_inputs::GateInput,
     local: &Path,
     root: &Path,
 ) -> Result<bool> {
-    fn upload(
-        transfer: &crate::transport::RunnerFileTransfer,
-        local: &Path,
-        remote: &Path,
-    ) -> Result<()> {
-        let meta = std::fs::symlink_metadata(local)
-            .map_err(|e| Error::internal_io(e.to_string(), None))?;
-        if meta.is_dir() {
-            transfer.ensure_directory(&remote.display().to_string())?;
-            for entry in
-                std::fs::read_dir(local).map_err(|e| Error::internal_io(e.to_string(), None))?
-            {
-                let entry = entry.map_err(|e| Error::internal_io(e.to_string(), None))?;
-                upload(transfer, &entry.path(), &remote.join(entry.file_name()))?;
-            }
-        } else {
-            let digest = homeboy_engine_primitives::content_hash::sha256_file(local)?;
-            transfer.upload_gate_input(
-                &local.display().to_string(),
-                &remote.display().to_string(),
-                &digest,
-                meta.len(),
-            )?;
-        }
-        Ok(())
-    }
-    let verified = |path: &str| {
-        transfer
-            .gate_input_records(path)
-            .and_then(|records| input.verify_records(records))
-    };
     let destination = input.path_in(root)?;
-    let remote = destination.display().to_string();
-    if transfer.gate_input_store_hit(&remote) {
-        match verified(&remote) {
-            Ok(()) => {
-                eprintln!("gate input {}: store hit ({})", input.id, input.digest);
-                return Ok(true);
-            }
-            Err(error) => {
-                eprintln!(
-                    "gate input {}: discarding store copy that failed verification: {}",
-                    input.id, error.message
-                );
-                transfer.discard_gate_input(&remote);
-            }
-        }
+    let remote = destination.to_string_lossy();
+    if transfer.gate_input_store_hit(&remote, &input.digest, input.directory) {
+        return Ok(true);
     }
-    let parent = destination.parent().unwrap();
-    transfer.ensure_private_directory(&parent.display().to_string())?;
-    let staged = parent
-        .join(format!(".staging-{}", uuid::Uuid::new_v4()))
-        .display()
-        .to_string();
-    let published = (|| {
-        upload(transfer, local, Path::new(&staged))?;
-        verified(&staged)?;
-        // A snapshot already at the final path (another uploader won the
-        // race, or a copy from before staging existed) is reused once it
-        // verifies; a bad one is discarded and the rename retried once.
-        for _ in 0..2 {
-            if transfer.publish_gate_input(&staged, &remote) || verified(&remote).is_ok() {
-                return transfer.mark_gate_input_complete(&remote);
-            }
-            transfer.discard_gate_input(&remote);
-        }
-        verified(&remote).and_then(|()| transfer.mark_gate_input_complete(&remote))
-    })();
-    transfer.discard_gate_input(&staged);
-    published.map(|()| false)
+    #[cfg(unix)]
+    {
+        transfer.publish_gate_input(local, &remote, &input.digest, input.directory)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = local;
+        Err(Error::invalid_argument(
+            "gate_input",
+            "remote gate input transfer requires Unix",
+        ))
+    }
 }
 
 fn observe_gate_runner_capabilities(

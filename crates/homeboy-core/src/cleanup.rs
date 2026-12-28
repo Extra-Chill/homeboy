@@ -14,6 +14,24 @@ use crate::error::{ActionSafety, CapacityReserveDetails, ExecutableAction};
 use crate::observation::disk_budget::disk_budget;
 use crate::{git, Error, Result};
 
+/// List UTF-8 entry names after a cleanup cursor, in name order. Missing
+/// directories and symlink roots are not cleanup inventory.
+pub fn entry_names_after(root: &Path, after: Option<&str>) -> Result<Vec<String>> {
+    if !fs::symlink_metadata(root).is_ok_and(|metadata| metadata.is_dir()) {
+        return Ok(Vec::new());
+    }
+    let entries = fs::read_dir(root).map_err(|error| {
+        Error::internal_io(error.to_string(), Some(format!("read {}", root.display())))
+    })?;
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| after.is_none_or(|after| name.as_str() > after))
+        .collect();
+    names.sort_unstable();
+    Ok(names)
+}
+
 mod cargo_targets;
 pub use cargo_targets::{
     acquire_gate_cargo_target, acquire_isolated_cargo_target, acquire_managed_cargo_target,

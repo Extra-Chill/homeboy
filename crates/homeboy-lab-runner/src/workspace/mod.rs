@@ -15,6 +15,8 @@ mod provenance;
 mod pull;
 mod snapshot;
 mod sync;
+#[cfg(unix)]
+pub(crate) use sync::pipe;
 mod types;
 mod util;
 pub(crate) use util::ssh_client_for_runner;

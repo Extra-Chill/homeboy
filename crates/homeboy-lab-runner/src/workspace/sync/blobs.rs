@@ -266,7 +266,7 @@ impl<F: FnMut(u64)> Read for VerifiedReader<'_, F> {
 /// The producer writes directly to the consumer, with no archive or source
 /// staging copy. Dropping either side breaks the pipe and joins its peer.
 #[cfg(unix)]
-pub(in crate::workspace) fn pipe<T: Send>(
+pub(crate) fn pipe<T: Send>(
     produce: impl FnOnce(fs::File) -> Result<()> + Send,
     consume: impl FnOnce(fs::File) -> Result<T>,
 ) -> Result<T> {
