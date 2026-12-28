@@ -2,6 +2,11 @@
 
 All notable changes to Homeboy Action will be documented in this file.
 
+## [2.32.4] - 2026-12-28
+
+### Fixed
+- let Candidate Test build its own Homeboy binary
+
 ## [2.32.3] - 2026-12-28
 
 ### Fixed
