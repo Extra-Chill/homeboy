@@ -4942,6 +4942,44 @@ fn diagnose_prioritizes_the_current_gate_denial_after_a_repaired_controller_fail
 
         // The repaired continuation applied its candidate, then a later gate
         // denial became the durable lifecycle authority.
+        let continuation = |stage| agent_task_lifecycle::CookContinuation {
+            work: Some(agent_task_lifecycle::CookContinuationWork {
+                cook_id: cook_id.into(),
+                stage,
+                retries: 0,
+                generation: 0,
+                verified_rearms: 0,
+            }),
+            scheduler: None,
+        };
+        let diagnose_attempt = || {
+            let (diagnosis, exit) = diagnose(DiagnoseArgs {
+                run_id: run_id.into(),
+                full: true,
+            })
+            .unwrap();
+            assert_eq!(exit, 0);
+            diagnosis
+        };
+        agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
+            record.set_cook_continuation_for_test(Some(continuation(
+                agent_task_lifecycle::CookContinuationStage::Cancelled {
+                    stopped_worker: None,
+                },
+            )));
+        })
+        .unwrap();
+        assert_eq!(
+            diagnose_attempt()["root_cause"]["class"],
+            "agent_task.cook_continuation_cancelled"
+        );
+        // Delivery recovery settles the old continuation without rearming it.
+        agent_task_lifecycle::rewrite_record_for_test(run_id, |record| {
+            record.set_cook_continuation_for_test(Some(continuation(
+                agent_task_lifecycle::CookContinuationStage::Completed,
+            )));
+        })
+        .unwrap();
         agent_task_lifecycle::record_promotion(
             run_id,
             json!({
@@ -4964,13 +5002,7 @@ fn diagnose_prioritizes_the_current_gate_denial_after_a_repaired_controller_fail
         )
         .expect("persist gate failure");
 
-        let (diagnosis, exit_code) = diagnose(DiagnoseArgs {
-            run_id: run_id.to_string(),
-            full: true,
-        })
-        .expect("diagnose current lifecycle denial");
-
-        assert_eq!(exit_code, 0);
+        let diagnosis = diagnose_attempt();
         assert_eq!(
             diagnosis["root_cause"]["class"],
             "agent_task.promotion_gate_failed"

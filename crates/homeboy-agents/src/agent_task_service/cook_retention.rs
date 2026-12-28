@@ -92,6 +92,7 @@ fn attempt_ended(data_root: &Path, record: &AgentTaskRunRecord) -> bool {
         observe_continuation_state(record, cook_id),
         Ok(CookContinuationState::Absent
             | CookContinuationState::Failed
+            | CookContinuationState::Cancelled
             | CookContinuationState::Completed)
     ) && matches!(
         CookRecipeStore::for_lifecycle_store(&lifecycle).cook_driver_held(cook_id),

@@ -469,6 +469,9 @@ pub(super) fn run_publication_gates(
         ],
         "materialize publication candidate",
     )?;
+    if options.reverification.is_some() {
+        lifecycle_store.supersede_continuation_cancellation(&options.run_id)?;
+    }
     // Read surfaces report the live driver as re-verifying, never as a
     // publication that was not attempted (#20562).
     crate::agent_task_lifecycle::begin_publication_reverification_in_store(

@@ -658,8 +658,9 @@ pub(crate) fn attempt_diagnostic(record: &AgentTaskRunRecord) -> String {
         .ok()
         .and_then(|state| state.as_str().map(str::to_string))
         .unwrap_or_else(|| "terminal".into());
-    let recorded = outcome
-        .map(str::to_string)
+    let recorded = record
+        .cook_continuation_cancellation()
+        .or_else(|| outcome.map(str::to_string))
         .or(recorded)
         .or_else(|| {
             record

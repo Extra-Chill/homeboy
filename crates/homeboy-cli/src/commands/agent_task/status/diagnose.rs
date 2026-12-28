@@ -198,6 +198,7 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     if let Some(diagnostic) = build_skew.clone() {
         nested_reasons.insert(0, diagnostic);
     }
+    let cancellation = record.cook_continuation_cancellation();
     let gate_failure = recorded_gate_failure(&record);
     nested_reasons.extend(gate_failure.as_ref().map(gate_failure_diagnostic));
     let mut ranked_reasons = ranked_diagnostics(nested_reasons);
@@ -295,6 +296,18 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
                     .unwrap_or_else(|| "waiting for admission".into()),
                 source: "admission".into(),
                 data: wait.clone(),
+            },
+        );
+    }
+    if let Some(message) = cancellation {
+        ranked_reasons.insert(
+            0,
+            CollectedDiagnostic {
+                task_id: record.run_id.clone(),
+                class: "agent_task.cook_continuation_cancelled".into(),
+                message,
+                source: "cook_continuation".into(),
+                data: Value::Null,
             },
         );
     }
@@ -1232,6 +1245,10 @@ fn recorded_gate_failure_summaries(record: &AgentTaskRunRecord) -> Vec<Value> {
 
 /// The retained gate failure, read under the Cook's mission cancellation fence.
 fn recorded_gate_failure(record: &AgentTaskRunRecord) -> Option<Value> {
+    // Keep the gate evidence, but do not project it as the current stop reason.
+    if record.cook_continuation_cancellation().is_some() {
+        return None;
+    }
     let report = agent_task_service::recorded_promotion_report(record.cook_delivery())
         .ok()
         .flatten()?;

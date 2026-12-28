@@ -1605,6 +1605,10 @@ impl AgentTaskRunRecord {
         self.cook_continuation()?.work.as_ref()
     }
 
+    pub fn cook_continuation_cancellation(&self) -> Option<String> {
+        self.cook_continuation_work()?.stage.cancellation_message()
+    }
+
     /// Store the continuation
     /// [`super::AgentTaskLifecycleStore::advance_cook_continuation`] decided.
     /// An empty continuation is not stored.

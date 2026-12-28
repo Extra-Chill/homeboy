@@ -2844,11 +2844,21 @@ pub fn claim_cook_terminal_notification_in_store(
     cook_id: &str,
     delivered_by: &str,
 ) -> Result<bool> {
-    if cook_id.trim().is_empty()
-        || lifecycle_store
-            .read_cook_index(cook_id)
-            .is_ok_and(|index| index.cancellation_fence.is_some())
-    {
+    if cook_id.trim().is_empty() {
+        return Ok(false);
+    }
+    // The mission fence prevents new automatic work. It does not silence
+    // the result of explicit delivery recovery that settled the continuation.
+    if lifecycle_store.read_cook_index(cook_id).is_ok_and(|index| {
+        index.cancellation_fence.is_some()
+            && !lifecycle_store
+                .read_record(&index.latest_run_id)
+                .is_ok_and(|record| {
+                    record
+                        .cook_continuation_work()
+                        .is_some_and(|work| work.stage == super::CookContinuationStage::Completed)
+                })
+    }) {
         return Ok(false);
     }
     lifecycle_store.claim_cook_notification(
