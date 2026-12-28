@@ -4,6 +4,15 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.572.0] - 2026-12-28
+
+### Added
+- run lint gates before tests and report all lint findings together
+- let self-pinning themes opt in to the release layout
+
+### Fixed
+- release only after published Homeboy can read the manifest
+
 ## [0.571.3] - 2026-12-28
 
 ### Fixed
