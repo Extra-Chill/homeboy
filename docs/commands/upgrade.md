@@ -59,6 +59,10 @@ Both outcomes report connected-daemon drift (`stale_daemon`) and the observed ru
 
 If runner binary convergence fails, there is no follow-up service restart. A zero exit from `refresh-homeboy` is not sufficient: the refresh must verify the daemon, and after service handoff the same unit must be observed active and running the target version. A selected runner that does not converge makes the command exit nonzero even if `upgraded: true` records a successful controller replacement.
 
+If runner preflight stops a controller upgrade, the summary and persisted
+failure name the runner and its reason. The controller is left unchanged. Fix
+the reported problem on the runner, then run `homeboy upgrade` again.
+
 Controller upgrades install the verified binary, stop the resident daemon by
 its exact lease, and start the installed binary in the same state directory.
 Startup recovery resumes in-flight work; upgrades do not drain, cancel, or

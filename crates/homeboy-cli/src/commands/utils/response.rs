@@ -1291,17 +1291,22 @@ fn upgrade_runner_convergence_diagnostics(
         .filter(|message| !message.trim().is_empty())
         .unwrap_or("Upgrade did not converge")
         .to_string();
-    let causes = data["runners_skipped"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|runner| runner["detail"].as_str())
-        .take(4)
-        .collect::<Vec<_>>();
-    let message = if causes.is_empty() {
+    // The preflight result already attributes the cause to the failing runner.
+    let message = if runner_preflight_refused {
         message
     } else {
-        format!("{message}: {}", causes.join("; "))
+        let causes = data["runners_skipped"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|runner| runner["detail"].as_str())
+            .take(4)
+            .collect::<Vec<_>>();
+        if causes.is_empty() {
+            message
+        } else {
+            format!("{message}: {}", causes.join("; "))
+        }
     };
     let runners = data
         .get("runners_updated")
@@ -1340,8 +1345,12 @@ fn upgrade_runner_convergence_diagnostics(
                 .flatten()
                 .filter_map(Value::as_str)
                 .map(move |command| {
-                    CommandNextAction::new(format!("repair {runner_id}"), command)
-                        .with_kind(CommandNextActionKind::Repair)
+                    let label = if runner_preflight_refused {
+                        format!("retry the upgrade after fixing {runner_id}")
+                    } else {
+                        format!("repair {runner_id}")
+                    };
+                    CommandNextAction::new(label, command).with_kind(CommandNextActionKind::Repair)
                 })
         })
         .take(4)

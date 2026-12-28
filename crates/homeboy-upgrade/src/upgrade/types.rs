@@ -172,8 +172,9 @@ impl RunnerServiceBinaryEntry {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) const RUNNER_PREFLIGHT_FAILED: &str = "runner_preflight_failed";
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpgradeResult {
     pub command: String,
     /// GitHub credential source: `env`, `gh_cli`, or `none`.
@@ -290,7 +291,7 @@ impl UpgradeResult {
                             component.status.as_str(),
                             "failed"
                                 | "partial"
-                                | "runner_preflight_failed"
+                                | RUNNER_PREFLIGHT_FAILED
                                 | "extension_preflight_failed"
                                 | "interrupted"
                         )
@@ -442,6 +443,25 @@ pub struct RunnerUpgradeEntry {
     pub readopted_jobs: usize,
     pub exit_code: i32,
     pub detail: String,
+}
+
+impl RunnerUpgradeEntry {
+    pub(super) fn failure_cause(&self, default_reason: &str) -> String {
+        let extension = self.extensions_failed.first().map(|extension| {
+            let detail = extension
+                .detail
+                .as_deref()
+                .and_then(|detail| detail.lines().next())
+                .unwrap_or("failed");
+            format!("extension {} {detail}", extension.extension_id)
+        });
+        let reason = extension
+            .as_deref()
+            .or(self.path_drift.as_deref())
+            .or_else(|| (!self.detail.trim().is_empty()).then_some(self.detail.as_str()))
+            .unwrap_or(default_reason);
+        format!("runner {}: {reason}", self.runner_id)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
