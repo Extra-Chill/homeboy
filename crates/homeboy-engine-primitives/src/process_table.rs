@@ -310,8 +310,11 @@ pub(crate) fn macos_identity_snapshot() -> io::Result<Vec<ProcessRow>> {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn macos_process_is_running(pid: u32) -> bool {
-    // A zombie can be returned as SZOMB or be absent from the BSD info lookup.
-    macos_bsd_info(pid as libc::pid_t).is_some_and(|info| info.pbi_status != libc::SZOMB)
+    // A zombie can be returned as SZOMB or reported as ESRCH.
+    match macos_bsd_info(pid as libc::pid_t) {
+        Some(info) => info.pbi_status != libc::SZOMB,
+        None => io::Error::last_os_error().raw_os_error() == Some(libc::EPERM),
+    }
 }
 
 #[cfg(target_os = "macos")]

@@ -521,9 +521,8 @@ pub fn process_group_is_running(pgid: u32) -> std::result::Result<bool, String> 
 
 /// Whether a PID still names a process that can execute work.
 ///
-/// macOS requires a live libproc entry. On other Unix platforms, a
-/// permission-denied signal probe still establishes existence; Linux excludes
-/// known zombies.
+/// On Unix, a permission-denied lookup or signal probe still establishes
+/// existence. On macOS and Linux, zombies do not count as running.
 pub fn process_is_running(pid: u32) -> bool {
     if pid == 0 || pid > i32::MAX as u32 {
         return false;
