@@ -32,7 +32,11 @@ The plan-only probe checks the runner's object cache and whether origin advertis
 the exact base to that runner. The estimated bundle or delta size uses Git's
 on-disk object sizes, and the time uses the runner's last observed large-bundle
 transfer-and-apply rate (or 1 MB/s until measured). An advertised base is not a
-reason to omit the controller upload for a controller-routed checkout.
+reason to omit the controller upload for a controller-routed checkout. If the
+runner inventory cannot be read, preview reports `transfer: "unknown"`, null
+`estimated_bytes` and `estimated_seconds`, and a `runner_inventory_unavailable`
+reason with the redacted error. This estimate does not refuse the Cook or change
+its placement.
 
 For an unpinned `--placement auto` Cook, an estimated upload over 180 seconds
 prefers local execution when host policy and capacity permit it. Otherwise Cook

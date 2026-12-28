@@ -1085,6 +1085,11 @@ fn render_cook_preview_summary(payload: &Value) -> Option<String> {
             lines.push(format!(
                 "Lab materialization ({runner}, {transfer}): about {bytes} bytes, {seconds} s at {rate} B/s ({rate_source}); base cache: {cached}; origin: {advertised}"
             ));
+        } else if cost["transfer"] == "unknown" {
+            let reason = cost["reason"].as_str().unwrap_or("no reason reported");
+            lines.push(format!(
+                "Lab materialization: transfer size unknown ({reason})"
+            ));
         } else {
             lines.push("Lab materialization: estimate unavailable".to_string());
         }
@@ -2796,7 +2801,7 @@ mod tests {
 
     #[test]
     fn cook_preview_summary_renders_the_terminal_preview_payload() {
-        let payload = json!({
+        let mut payload = json!({
             "schema": "homeboy/agent-task-cook-preview/v1",
             "resolved": {
                 "placement": { "requested": "local" },
@@ -2811,6 +2816,17 @@ mod tests {
             render_agent_task_summary(AgentTaskSummaryKind::Cook, &payload),
             Some("Cook preview\nPlacement: local\nProvider: fixture\nModel: test-model\nDestination: /tmp/worktree\nGates: 1 public, 2 private\nReplay: homeboy agent-task cook --backend fixture\n".to_string())
         );
+
+        payload["resolved"]["placement"]["materialization_estimate"] = json!({
+            "transfer": "unknown",
+            "estimated_bytes": null,
+            "estimated_seconds": null,
+            "reason": "runner_inventory_unavailable: fixture probe failed",
+        });
+        let summary = render_agent_task_summary(AgentTaskSummaryKind::Cook, &payload).unwrap();
+        assert!(summary.contains(
+            "Lab materialization: transfer size unknown (runner_inventory_unavailable: fixture probe failed)"
+        ));
     }
 
     #[test]
