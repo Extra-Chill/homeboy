@@ -844,6 +844,7 @@ mod tests {
                         slowest_gate_phase: Some(AgentTaskGatePhase {
                             name: "acceptance".to_string(),
                             elapsed_ms: 216_000,
+                            read_at: None,
                         }),
                         finalize_ms: Some(266_000),
                         phase_totals_ms: [
