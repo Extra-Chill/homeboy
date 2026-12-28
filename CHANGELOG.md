@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.571.1] - 2026-12-28
+
+### Fixed
+- expire unused gate inputs
+
 ## [0.571.0] - 2026-12-28
 
 ### Added
