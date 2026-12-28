@@ -398,11 +398,12 @@ fn complete_without_controller_replacement(
         operation_id: None,
         release_prefetch: None,
     };
+    let served_by_managed_peer =
+        converge_resident_daemon_after_controller_reconciliation(&completion)?;
     if !completion.superseded {
         result.extension_skips.extend(orphan_extension_warnings());
-        report_host_runner_service(&mut result);
+        report_host_runner_service(&mut result, served_by_managed_peer);
     }
-    converge_resident_daemon_after_controller_reconciliation(&completion)?;
     if completion.superseded {
         invalidate_superseded_evidence(&mut result);
     }
@@ -907,7 +908,8 @@ fn run_controller_upgrade_with_operation(
                 restart_resident_services_after_reconciliation(completion_superseded, || {
                     restart_resident_services_after_swap(success, skip_services)
                 });
-            converge_resident_daemon_after_controller_reconciliation(&completion)?;
+            let served_by_managed_peer =
+                converge_resident_daemon_after_controller_reconciliation(&completion)?;
 
             let runner_disposition = runner_convergence_disposition(
                 runner_completion_is_skipped(upgrade_completed, completion_superseded),
@@ -1013,7 +1015,7 @@ fn run_controller_upgrade_with_operation(
             };
             if !completion_superseded {
                 result.extension_skips.extend(orphan_extension_warnings());
-                report_host_runner_service(&mut result);
+                report_host_runner_service(&mut result, served_by_managed_peer);
             }
             if completion_superseded {
                 invalidate_superseded_evidence(&mut result);
@@ -2143,18 +2145,19 @@ const INSTALLED_DAEMON_START_WAIT: Duration = Duration::from_secs(45);
 /// After an on-disk swap this process can still be the previous generation.
 /// In-process `daemon ensure-running` then admits against that generation and reports a
 /// Lab Cook timeout for a daemon that already matches the installed binary.
+/// Returns whether a managed peer is serving the store instead of a local daemon.
 fn converge_resident_daemon_after_controller_reconciliation(
     completion: &ControllerCompletionIdentity,
-) -> Result<()> {
+) -> Result<bool> {
     #[cfg(test)]
     if TEST_SKIP_DAEMON_CONVERGENCE.get() {
-        return Ok(());
+        return Ok(false);
     }
     if completion.superseded {
-        return Ok(());
+        return Ok(false);
     }
     let Some(installed_identity) = completion.build_identity.as_deref() else {
-        return homeboy_core::daemon::converge_current_build_daemon();
+        return homeboy_core::daemon::converge_current_build_daemon().map(|()| false);
     };
     let invoking = build_identity::current().display;
     let status = homeboy_core::daemon::read_status()?;
@@ -2169,26 +2172,33 @@ fn converge_resident_daemon_after_controller_reconciliation(
         status.running,
         daemon_identity,
         status.freshness.lease_id.as_deref().is_some(),
+        homeboy_core::daemon::managed_store_peer,
     ) {
-        PromotedDaemonStart::InProcess => homeboy_core::daemon::converge_current_build_daemon(),
-        PromotedDaemonStart::AlreadyInstalled => Ok(()),
-        PromotedDaemonStart::MissingLease => Err(upgrade_daemon_start_error(
-            "the stale resident daemon has no exact lease identity to stop safely",
-        )),
+        PromotedDaemonStart::InProcess => {
+            homeboy_core::daemon::converge_current_build_daemon()?;
+        }
+        PromotedDaemonStart::AlreadyInstalled => {}
+        PromotedDaemonStart::ServedByManagedPeer => return Ok(true),
+        PromotedDaemonStart::MissingLease => {
+            return Err(upgrade_daemon_start_error(
+                "the stale resident daemon has no exact lease identity to stop safely",
+            ));
+        }
         PromotedDaemonStart::InstalledBinary => {
-            start_installed_daemon(installed_identity, None).map(|_| ())
+            start_installed_daemon(installed_identity, None)?;
         }
         PromotedDaemonStart::RestartInstalledBinary => {
-            start_installed_daemon(installed_identity, status.freshness.lease_id.as_deref())
-                .map(|_| ())
+            start_installed_daemon(installed_identity, status.freshness.lease_id.as_deref())?;
         }
     }
+    Ok(false)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PromotedDaemonStart {
     InProcess,
     AlreadyInstalled,
+    ServedByManagedPeer,
     InstalledBinary,
     RestartInstalledBinary,
     MissingLease,
@@ -2200,7 +2210,11 @@ fn promoted_daemon_start(
     daemon_running: bool,
     daemon_identity: Option<&str>,
     has_lease: bool,
+    managed_store_peer: impl FnOnce() -> Option<String>,
 ) -> PromotedDaemonStart {
+    if !daemon_running && managed_store_peer().is_some() {
+        return PromotedDaemonStart::ServedByManagedPeer;
+    }
     if invoking_identity == installed_identity
         && (!daemon_running || daemon_identity == Some(installed_identity))
     {
@@ -2272,12 +2286,32 @@ pub fn start_installed_daemon(
         INSTALLED_DAEMON_START_WAIT,
         "installed controller daemon ensure-running",
     )?;
-    if output.status.success() && installed_daemon_matches(installed_identity) {
-        return Ok(true);
+    if !output.status.success() {
+        let redaction = homeboy_core::redaction::RedactionPolicy::default();
+        let mut cause = format!("daemon ensure-running failed ({})", output.status);
+        for (stream, bytes) in [("stderr", output.stderr), ("stdout", output.stdout)] {
+            let text = String::from_utf8_lossy(&bytes);
+            if !text.trim().is_empty() {
+                // Redact before truncating so a cut cannot expose part of a secret.
+                let redacted = match serde_json::from_str(text.trim()) {
+                    Ok(value) => redaction.redact_json(&value).to_string(),
+                    Err(_) => redaction.redact_env_value(text.trim()),
+                };
+                let excerpt = homeboy_engine_primitives::text::truncate_bytes(&redacted, 1024, "…");
+                cause.push_str(&format!("; {stream}: {excerpt}"));
+            }
+        }
+        return Err(Error::internal_unexpected(format!(
+            "installed controller {cause}"
+        )));
     }
-    Err(Error::internal_unexpected(
-        "installed controller daemon ensure-running did not admit a lease for the promoted binary",
-    ))
+    if !installed_daemon_matches(installed_identity) {
+        return Err(Error::internal_unexpected(format!(
+            "installed controller daemon ensure-running returned {} without admitting a lease for the promoted binary",
+            output.status
+        )));
+    }
+    Ok(true)
 }
 
 fn installed_daemon_matches(installed_identity: &str) -> bool {
@@ -2293,8 +2327,10 @@ fn installed_daemon_matches(installed_identity: &str) -> bool {
 
 /// Report a stale runner service hosted on this machine without restarting it.
 /// Report the explicit controller-side refresh that can converge it (#18550).
-fn report_host_runner_service(result: &mut UpgradeResult) {
-    if result.runner_convergence != Some(RunnerConvergenceDisposition::Skipped) {
+fn report_host_runner_service(result: &mut UpgradeResult, served_by_managed_peer: bool) {
+    if !served_by_managed_peer
+        && result.runner_convergence != Some(RunnerConvergenceDisposition::Skipped)
+    {
         return;
     }
     let Some(version) = result.new_version.as_deref() else {
@@ -5442,9 +5478,10 @@ mod promoted_daemon_tests {
     const NEW: &str = "homeboy 0.391.2+new";
 
     #[test]
-    fn promoted_daemon_start_matches_resident_identity_and_lease() {
-        // (invoking identity, resident running, resident identity, exact lease)
-        for (invoking, running, resident, lease, expected) in [
+    fn upgrade_starts_no_daemon_beside_a_service_managed_store_peer() {
+        // (invoking identity, resident running, resident identity, exact lease,
+        // decision without a managed peer, decision with one)
+        for (invoking, running, resident, lease, without_peer, with_peer) in [
             // A stale resident with the exact lease restarts from the installed
             // binary, whichever binary invokes; live jobs re-arm their resume.
             (
@@ -5453,6 +5490,7 @@ mod promoted_daemon_tests {
                 Some(OLD),
                 true,
                 PromotedDaemonStart::RestartInstalledBinary,
+                PromotedDaemonStart::RestartInstalledBinary,
             ),
             (
                 NEW,
@@ -5460,13 +5498,24 @@ mod promoted_daemon_tests {
                 Some(OLD),
                 true,
                 PromotedDaemonStart::RestartInstalledBinary,
+                PromotedDaemonStart::RestartInstalledBinary,
             ),
+            // A dead lease can still name a build, but it is not a resident.
             (
                 OLD,
                 false,
+                Some(OLD),
+                true,
+                PromotedDaemonStart::InstalledBinary,
+                PromotedDaemonStart::ServedByManagedPeer,
+            ),
+            (
+                NEW,
+                false,
                 None,
                 false,
-                PromotedDaemonStart::InstalledBinary,
+                PromotedDaemonStart::InProcess,
+                PromotedDaemonStart::ServedByManagedPeer,
             ),
             (
                 OLD,
@@ -5474,21 +5523,38 @@ mod promoted_daemon_tests {
                 Some(NEW),
                 true,
                 PromotedDaemonStart::AlreadyInstalled,
+                PromotedDaemonStart::AlreadyInstalled,
             ),
-            (NEW, true, Some(NEW), true, PromotedDaemonStart::InProcess),
+            (
+                NEW,
+                true,
+                Some(NEW),
+                true,
+                PromotedDaemonStart::InProcess,
+                PromotedDaemonStart::InProcess,
+            ),
             (
                 OLD,
                 true,
                 Some(OLD),
                 false,
                 PromotedDaemonStart::MissingLease,
+                PromotedDaemonStart::MissingLease,
             ),
         ] {
-            assert_eq!(
-                promoted_daemon_start(invoking, NEW, running, resident, lease),
-                expected,
-                "{invoking} {running} {resident:?} {lease}"
-            );
+            for (managed, expected) in [(false, without_peer), (true, with_peer)] {
+                let consulted = std::cell::Cell::new(false);
+                let decision =
+                    promoted_daemon_start(invoking, NEW, running, resident, lease, || {
+                        consulted.set(true);
+                        managed.then(|| "homeboy-runner.service serves this store".to_string())
+                    });
+                assert_eq!(
+                    decision, expected,
+                    "{invoking} {running} {resident:?} {lease} {managed}"
+                );
+                assert_eq!(consulted.get(), !running);
+            }
         }
     }
 }
@@ -5499,6 +5565,51 @@ mod installed_controller_phase_tests {
     use super::*;
     use homeboy_test_support::write_executable;
     use serde_json::json;
+
+    #[test]
+    fn failed_installed_daemon_start_reports_its_cause() {
+        use homeboy_core::test_support::{with_isolated_home, EnvVarGuard};
+
+        with_isolated_home(|home| {
+            // Keep git and other tools visible to tests running concurrently.
+            let _path = EnvVarGuard::set(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    home.path().display(),
+                    std::env::var("PATH").unwrap()
+                ),
+            );
+            let binary = home.path().join("homeboy");
+            write_executable(
+                &binary,
+                &format!(
+                    "#!/bin/sh\n[ \"$*\" = 'daemon ensure-running' ] || exit 2\nprintf '%s\\n' 'refusing to start fixture API_TOKEN=fixture-secret-123' >&2\nprintf '%s' '{}'\nexit 42\n",
+                    json!({"api_key": "fixture-json-secret-456", "summary": "é".repeat(1024)}),
+                ),
+                0o755,
+            )
+            .unwrap();
+
+            let error = start_installed_daemon("homeboy 99.0.0", None).unwrap_err();
+            assert!(error.message.contains("exit status: 42"), "{error}");
+            assert!(
+                error.message.contains("refusing to start fixture"),
+                "{error}"
+            );
+            assert!(error.message.contains("API_TOKEN=[REDACTED]"), "{error}");
+            assert!(
+                error.message.contains(r#""api_key":"[REDACTED]""#),
+                "{error}"
+            );
+            for secret in ["fixture-secret-123", "fixture-json-secret-456"] {
+                assert!(!error.to_string().contains(secret));
+                assert!(!error.details.to_string().contains(secret));
+            }
+            assert!(error.message.ends_with('…'), "{error}");
+            assert!(error.message.len() < 1500, "{error}");
+        });
+    }
 
     fn extension_result(skipped_details: serde_json::Value) -> serde_json::Value {
         json!({"data": {
