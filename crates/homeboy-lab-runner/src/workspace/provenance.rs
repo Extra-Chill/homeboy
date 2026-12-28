@@ -1881,6 +1881,30 @@ mod tests {
         let pins =
             crate::lab_workspaces::agent_task_plan_workspace_base_pins(&args, controller.path())
                 .unwrap();
+        let mut feedback = plan.clone();
+        feedback.tasks[0].metadata["cook_loop"]["kind"] = serde_json::json!("operator-feedback");
+        let mut feedback_args = args.clone();
+        feedback_args[4] = serde_json::to_string(&feedback).unwrap();
+        assert_eq!(
+            crate::lab_workspaces::agent_task_plan_workspace_base_pins(
+                &feedback_args,
+                controller.path()
+            )
+            .unwrap(),
+            pins,
+        );
+        feedback.tasks[0].inputs["cook_loop"]
+            .as_object_mut()
+            .unwrap()
+            .remove("candidate_commit");
+        feedback_args[4] = serde_json::to_string(&feedback).unwrap();
+        assert!(crate::lab_workspaces::agent_task_plan_workspace_base_pins(
+            &feedback_args,
+            controller.path()
+        )
+        .unwrap()
+        .is_empty());
+
         let synced = crate::sync_workspace(
             "candidate-runner",
             crate::RunnerWorkspaceSyncOptions {

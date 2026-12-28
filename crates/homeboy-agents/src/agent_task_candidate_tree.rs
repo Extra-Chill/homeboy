@@ -19,9 +19,36 @@ pub(crate) fn validate_gate_feedback_candidate_baseline(
     Ok(candidate.clone())
 }
 
-/// The immutable candidate a gate-feedback request continues from.
+pub(crate) const GATE_FEEDBACK_KIND: &str = "deterministic-gate-feedback";
+
+/// Whether this follow-up requires a recorded candidate. Gate fixes always
+/// require one; operator feedback after publication starts from the PR head.
+pub fn continues_from_recorded_candidate(
+    metadata: &serde_json::Value,
+    inputs: &serde_json::Value,
+) -> bool {
+    match metadata
+        .pointer("/cook_loop/kind")
+        .and_then(serde_json::Value::as_str)
+    {
+        Some(GATE_FEEDBACK_KIND) => true,
+        Some(crate::agent_task_cook_loop::OPERATOR_FEEDBACK_KIND) => {
+            cook_loop_candidate_value(inputs).is_some()
+        }
+        _ => false,
+    }
+}
+
+/// The recorded candidate before validation, also read by Lab plan staging.
+pub fn cook_loop_candidate_value(inputs: &serde_json::Value) -> Option<&serde_json::Value> {
+    inputs
+        .pointer("/cook_loop/candidate_commit")
+        .filter(|value| !value.is_null())
+}
+
+/// The immutable candidate a feedback request continues from.
 pub(crate) fn cook_loop_candidate(request: &AgentTaskRequest) -> Option<AgentTaskCandidate> {
-    AgentTaskCandidate::deserialize(request.inputs.pointer("/cook_loop/candidate_commit")?).ok()
+    AgentTaskCandidate::deserialize(cook_loop_candidate_value(&request.inputs)?).ok()
 }
 
 pub(crate) fn validate_immutable_candidate_tree(root: &Path, candidate_sha: &str) -> Result<()> {

@@ -161,12 +161,15 @@ pub(crate) fn materialize_initial_candidate_baseline(
             ]),
         ));
     }
-    let gate_feedback =
-        plan.tasks[0].metadata["cook_loop"]["kind"] == "deterministic-gate-feedback";
-    if gate_feedback {
+    let task = &plan.tasks[0];
+    let continues_candidate = crate::agent_task_candidate_tree::continues_from_recorded_candidate(
+        &task.metadata,
+        &task.inputs,
+    );
+    if continues_candidate {
         crate::agent_task_candidate_tree::validate_gate_feedback_candidate_baseline(
             source_root,
-            crate::agent_task_candidate_tree::cook_loop_candidate(&plan.tasks[0]).as_ref(),
+            crate::agent_task_candidate_tree::cook_loop_candidate(task).as_ref(),
         )?;
     }
     let base = run_git_trimmed(source_root, &["rev-parse", "HEAD"])?;
@@ -240,10 +243,10 @@ pub(crate) fn materialize_initial_candidate_baseline(
             source_task_id: task_id.to_string(),
             bound_task_id: task_id.to_string(),
             parent_snapshot: None,
-            // A gate retry adopts an authenticated failed candidate, not an
-            // initial user-supplied dirty workspace. Lab uses this distinction
+            // A feedback continuation adopts an authenticated candidate, not
+            // an initial user-supplied dirty workspace. Lab uses this distinction
             // to admit the clean derived checkout for the bound retry task.
-            preexisting_candidate: !gate_feedback,
+            preexisting_candidate: !continues_candidate,
             baseline_admission: None,
         },
     }))
