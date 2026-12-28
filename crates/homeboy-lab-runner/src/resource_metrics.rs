@@ -41,7 +41,10 @@ const PROCESS_COUNT_CEILING_PER_CORE: u64 = 32;
 #[cfg(any(target_os = "linux", test))]
 const PROCESS_COUNT_CEILING_FLOOR: u64 = 256;
 
+mod durable_output;
 mod job_cgroup;
+
+use durable_output::DurableOutput;
 
 use job_cgroup::JobCgroup;
 
@@ -156,7 +159,6 @@ pub(crate) fn measured_command_output(
     let pid = child.id();
     let collector = ResourceMetricsCollector::start(
         pid,
-        started,
         None,
         None,
         resolved_resource_guard_limits(concurrency_limit),
@@ -209,7 +211,6 @@ pub(crate) fn measured_command_output_until_cancelled_with_progress(
             is_cancelled,
             progress_sink,
             require_child_identity_acknowledgement,
-            stdout_line_observer,
             child_started,
             concurrency_limit,
             admitted,
@@ -249,8 +250,7 @@ pub(crate) fn measured_command_output_until_cancelled_with_progress(
     let guard_violation = Arc::new(Mutex::new(None));
     let collector = ResourceMetricsCollector::start(
         pid,
-        started,
-        progress_sink,
+        progress_sink.map(|sink| (CommandHeartbeat::new(pid, started, Duration::ZERO), sink)),
         Some(Arc::clone(&guard_violation)),
         guard_limits,
         job_cgroup.clone(),
@@ -297,7 +297,6 @@ fn durable_command_output_until_cancelled(
     mut is_cancelled: impl FnMut() -> bool,
     progress_sink: Option<RunnerCommandProgressSink>,
     require_child_identity_acknowledgement: bool,
-    stdout_line_observer: Option<StdoutLineObserver>,
     child_started: Option<homeboy_core::daemon::runner_exec_driver::ExecChildStarted>,
     concurrency_limit: Option<usize>,
     admitted: Option<Arc<JobCgroup>>,
@@ -313,12 +312,17 @@ fn durable_command_output_until_cancelled(
     if let Some(job) = &job_cgroup {
         job.join_before_exec(command);
     }
-    let stream_sink = progress_sink.clone();
     let started = Instant::now();
+    if progress_sink.is_some() {
+        DurableOutput::initialize_position(dir);
+    }
     let (child, identity) = runner_exec_job::spawn(command)
         .map_err(|error| runner_command_spawn_error(command, &error))?;
     let mut child = homeboy_core::child_reaper::ReapingChild::from(child);
     let pid = identity.pid;
+    let mut follower = progress_sink
+        .as_ref()
+        .map(|sink| DurableOutput::start(dir, pid, started, Arc::clone(sink)));
     if let Err(error) = acknowledge_child(
         identity,
         started,
@@ -333,22 +337,14 @@ fn durable_command_output_until_cancelled(
     let guard_violation = Arc::new(Mutex::new(None));
     let collector = ResourceMetricsCollector::start(
         pid,
-        started,
-        progress_sink,
+        None,
         Some(Arc::clone(&guard_violation)),
         guard_limits,
         job_cgroup.clone(),
     );
-    let mut follower = LineFollower::new(runner_exec_job::stdout_path(dir));
-    let mut stdout_stream = LineFollower::new(runner_exec_job::stdout_path(dir));
-    let mut stderr_stream = LineFollower::new(runner_exec_job::stderr_path(dir));
     let status = loop {
-        if let Some(sink) = &stream_sink {
-            stdout_stream.poll_stream(sink, false, false);
-            stderr_stream.poll_stream(sink, true, false);
-        }
-        if let Some(observer) = &stdout_line_observer {
-            follower.poll(observer.as_ref());
+        if let Some(follower) = &mut follower {
+            follower.poll(false, job_cgroup.as_deref());
         }
         if collector.ready_to_reap(pid) {
             if let Some(status) = child.try_wait().map_err(wait_error)? {
@@ -369,12 +365,8 @@ fn durable_command_output_until_cancelled(
     if job_cgroup.is_none() {
         let _ = terminate_remaining_process_group(pid);
     }
-    if let Some(observer) = &stdout_line_observer {
-        follower.poll(observer.as_ref());
-    }
-    if let Some(sink) = &stream_sink {
-        stdout_stream.poll_stream(sink, false, true);
-        stderr_stream.poll_stream(sink, true, true);
+    if let Some(follower) = &mut follower {
+        follower.poll(true, job_cgroup.as_deref());
     }
     let (stdout, mut stderr, capture) = runner_exec_job::read_output(dir)?;
     let metrics = collector.finish(started.elapsed());
@@ -410,75 +402,42 @@ fn append_leftover_evidence(job: Option<&JobCgroup>, stderr: &mut Vec<u8>) {
 }
 
 const DURABLE_POLL_INTERVAL: Duration = Duration::from_millis(50);
-const MAX_FOLLOWED_LINE_BYTES: usize = 1024 * 1024;
-
-/// Observes complete lines as they are appended to an output file.
-struct LineFollower {
-    path: PathBuf,
-    offset: u64,
-    pending: Vec<u8>,
+pub(crate) fn follow_adopted_output(
+    dir: &Path,
+    pid: u32,
+    elapsed: Duration,
+    cgroup: Option<Arc<JobCgroup>>,
+    sink: RunnerCommandProgressSink,
+) -> homeboy_core::daemon::runner_exec_driver::ExecOutputPoll {
+    let mut follower = DurableOutput::resume(dir, pid, elapsed, sink);
+    Box::new(move |finished| follower.poll(finished, cgroup.as_deref()))
 }
 
-impl LineFollower {
-    fn new(path: PathBuf) -> Self {
+struct CommandHeartbeat {
+    pid: u32,
+    started: Instant,
+    elapsed: Duration,
+    last: Instant,
+}
+
+impl CommandHeartbeat {
+    fn new(pid: u32, started: Instant, elapsed: Duration) -> Self {
         Self {
-            path,
-            offset: 0,
-            pending: Vec::new(),
+            pid,
+            started,
+            elapsed,
+            last: Instant::now(),
         }
     }
 
-    // Preserve newlines and final fragments, buffering lines for redaction.
-    fn poll_stream(&mut self, sink: &RunnerCommandProgressSink, stderr: bool, finished: bool) {
-        use std::io::{Read as _, Seek as _};
-        let Ok(mut file) = std::fs::File::open(&self.path) else {
-            return;
-        };
-        let mut appended = Vec::new();
-        if file.seek(std::io::SeekFrom::Start(self.offset)).is_err()
-            || file.read_to_end(&mut appended).is_err()
-        {
-            return;
-        }
-        self.offset += appended.len() as u64;
-        self.pending.extend_from_slice(&appended);
-        let end = if finished {
-            self.pending.len()
-        } else {
-            self.pending
-                .iter()
-                .rposition(|b| *b == b'\n')
-                .map(|n| n + 1)
-                .unwrap_or(0)
-        };
-        if end > 0 {
-            let bytes: Vec<_> = self.pending.drain(..end).collect();
-            let _ = sink(
-                serde_json::json!({"phase": "command_output", "stderr": stderr, "text": String::from_utf8_lossy(&bytes)}),
-            );
-        }
-    }
-
-    fn poll(&mut self, observer: &(dyn Fn(&str) + Send + Sync)) {
-        use std::io::{Read as _, Seek as _};
-        let Ok(mut file) = std::fs::File::open(&self.path) else {
-            return;
-        };
-        let mut appended = Vec::new();
-        if file.seek(std::io::SeekFrom::Start(self.offset)).is_err()
-            || file.read_to_end(&mut appended).is_err()
-        {
-            return;
-        }
-        self.offset += appended.len() as u64;
-        self.pending.extend_from_slice(&appended);
-        while let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
-            let line: Vec<u8> = self.pending.drain(..=end).collect();
-            let line = String::from_utf8_lossy(&line[..end]);
-            observer(line.trim_end_matches('\r'));
-        }
-        if self.pending.len() > MAX_FOLLOWED_LINE_BYTES {
-            self.pending.clear();
+    fn poll(&mut self, sink: &RunnerCommandProgressSink, cgroup: Option<&JobCgroup>) {
+        if self.last.elapsed() >= HEARTBEAT_INTERVAL {
+            let _ = sink(runner_command_heartbeat_data(
+                self.elapsed.saturating_add(self.started.elapsed()),
+                self.pid,
+                process_tree_resource_summary(self.pid, cgroup),
+            ));
+            self.last = Instant::now();
         }
     }
 }
@@ -798,8 +757,7 @@ struct ResourceMetricsCollector {
 impl ResourceMetricsCollector {
     fn start(
         root_pid: u32,
-        started: Instant,
-        progress_sink: Option<RunnerCommandProgressSink>,
+        mut heartbeat: Option<(CommandHeartbeat, RunnerCommandProgressSink)>,
         guard_violation: Option<SharedGuardViolation>,
         guard_limits: Option<RunnerResourceGuardLimits>,
         job_cgroup: Option<Arc<JobCgroup>>,
@@ -809,7 +767,7 @@ impl ResourceMetricsCollector {
         let cgroup_memory = job_cgroup
             .is_none()
             .then(|| CgroupMemoryCollector::start(root_pid));
-        if !supported && progress_sink.is_none() {
+        if !supported && heartbeat.is_none() {
             return Self {
                 supported,
                 stop: None,
@@ -834,7 +792,6 @@ impl ResourceMetricsCollector {
         let thread_guard_limits = guard_limits.clone();
         let thread_guard_violation = guard_violation.clone();
         let thread_job_cgroup = job_cgroup.clone();
-        let mut last_heartbeat = Instant::now();
         // The sampler stops on an explicit stop or when the collector is
         // dropped (sender disconnected), so it never outlives its collector.
         let handle = thread::spawn(move || {
@@ -846,15 +803,8 @@ impl ResourceMetricsCollector {
                     thread_guard_violation.as_ref(),
                     thread_guard_limits.as_ref(),
                 );
-                if let Some(progress) = progress_sink.as_ref() {
-                    if last_heartbeat.elapsed() >= HEARTBEAT_INTERVAL {
-                        let _ = progress(runner_command_heartbeat_data(
-                            started.elapsed(),
-                            root_pid,
-                            process_tree_resource_summary(root_pid, thread_job_cgroup.as_deref()),
-                        ));
-                        last_heartbeat = Instant::now();
-                    }
+                if let Some((heartbeat, sink)) = &mut heartbeat {
+                    heartbeat.poll(sink, thread_job_cgroup.as_deref());
                 }
             });
         });
@@ -1632,28 +1582,6 @@ fn clock_ticks_per_second() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn stream_follower_preserves_newlines_and_terminal_fragment_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("stdout");
-        std::fs::write(&path, b"first\r\npartial").unwrap();
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let recorded = events.clone();
-        let sink: RunnerCommandProgressSink = Arc::new(move |value| {
-            recorded.lock().unwrap().push(value);
-            Ok(())
-        });
-        let mut follower = LineFollower::new(path);
-        follower.poll_stream(&sink, false, false);
-        assert_eq!(events.lock().unwrap()[0]["text"], "first\r\n");
-        follower.poll_stream(&sink, false, true);
-        follower.poll_stream(&sink, false, true);
-        let events = events.lock().unwrap();
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[1]["text"], "partial");
-        assert_eq!(events[1]["stderr"], false);
-    }
-
     #[test]
     fn sampler_loop_ends_when_the_collector_is_dropped() {
         let (stop, stop_rx) = std::sync::mpsc::channel::<()>();

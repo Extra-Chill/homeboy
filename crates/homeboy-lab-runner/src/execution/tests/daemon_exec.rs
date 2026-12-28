@@ -11,6 +11,9 @@ use homeboy_core::daemon::route_with_body;
 use homeboy_core::observation::ObservationStore;
 use homeboy_core::test_support::{direct_exec_body, HomeGuard};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod adopted_output;
+
 use crate::runner_staging_operation::SourceArtifactTransfer;
 use crate::runner_staging_store::RemoteRunnerStagingRequest;
 

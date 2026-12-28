@@ -5,12 +5,14 @@
 //! keeping runner types (`Runner`, `PreparedRunnerProcess`, `ProcessOutput`)
 //! inside the runner layer while the daemon sees only slim core types.
 
+use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::Value;
 
 use homeboy_core::daemon::runner_exec_driver::{
-    DaemonExecOutput, ExecCancellationProbe, ExecChildStarted, ExecProgressSink,
+    DaemonExecOutput, ExecCancellationProbe, ExecChildStarted, ExecOutputPoll, ExecProgressSink,
     PreparedDaemonExec, PreparedDaemonExecRequest, RunnerExecDriver, RunnerExecPrepareRequest,
 };
 use homeboy_core::error::Result;
@@ -80,6 +82,19 @@ impl RunnerExecDriver for RunnerDaemonExecDriver {
                 workspace,
             }),
         )
+    }
+
+    fn follow_adopted_output(
+        &self,
+        dir: &Path,
+        pid: u32,
+        elapsed: Duration,
+        cgroup: Option<Arc<homeboy_core::job_cgroup::JobCgroup>>,
+        sink: ExecProgressSink,
+    ) -> Option<ExecOutputPoll> {
+        Some(super::resource_metrics::follow_adopted_output(
+            dir, pid, elapsed, cgroup, sink,
+        ))
     }
 
     fn execute(

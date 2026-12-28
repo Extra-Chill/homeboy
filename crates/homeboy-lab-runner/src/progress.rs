@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 use homeboy_core::redaction::RedactionPolicy;
 
-pub(crate) const RUNNER_PROGRESS_LINE_PREFIX: &str = "HOMEBOY_RUNNER_PROGRESS ";
+pub(crate) use homeboy_core::daemon::runner_exec_job::PROGRESS_LINE_PREFIX as RUNNER_PROGRESS_LINE_PREFIX;
 pub(crate) const RUNNER_PROGRESS_SCHEMA: &str = "homeboy/runner-progress/v1";
 pub(crate) const PROMOTION_PROGRESS_FRAME_SCHEMA: &str = "homeboy/promotion-progress-frame/v1";
 
@@ -30,6 +30,11 @@ pub(crate) fn parse_child_progress_line(
     env: &HashMap<String, String>,
     secret_env_names: &[String],
 ) -> Option<Value> {
+    let value = decode_child_progress_line(line)?;
+    Some(redact_progress_value(value, env, secret_env_names))
+}
+
+pub(crate) fn decode_child_progress_line(line: &str) -> Option<Value> {
     let payload = line.strip_prefix(RUNNER_PROGRESS_LINE_PREFIX)?;
     let envelope: ChildProgressEnvelope = serde_json::from_str(payload).ok()?;
     if envelope.schema != RUNNER_PROGRESS_SCHEMA
@@ -54,29 +59,22 @@ pub(crate) fn parse_child_progress_line(
         return None;
     }
 
-    let value = json!({
+    Some(json!({
         "schema": RUNNER_PROGRESS_SCHEMA,
         "phase": envelope.phase,
         "current_item": envelope.current_item,
         "completed": envelope.completed,
         "total": envelope.total,
         "metadata": envelope.metadata,
-    });
-    Some(redact_progress_value(value, env, secret_env_names))
+    }))
 }
 
 /// Protocol frames are control data, not command output. Only remove a line
 /// after it passed the same strict parser used for durable progress events.
-pub(crate) fn remove_child_progress_lines(
-    stdout: &str,
-    env: &HashMap<String, String>,
-    secret_env_names: &[String],
-) -> String {
+pub(crate) fn remove_child_progress_lines(stdout: &str) -> String {
     stdout
         .split_inclusive('\n')
-        .filter(|line| {
-            parse_child_progress_line(line.trim_end_matches('\n'), env, secret_env_names).is_none()
-        })
+        .filter(|line| decode_child_progress_line(line.trim_end_matches('\n')).is_none())
         .collect()
 }
 
@@ -96,31 +94,50 @@ fn redact_progress_value(
         })
         .collect::<Vec<_>>();
     secrets.sort_by_key(|value| std::cmp::Reverse(value.len()));
-    redact_progress_strings(policy.redact_json(&value), &secrets, policy.replacement())
+    redact_child_progress(value, &|text| {
+        secrets.iter().fold(text.to_string(), |text, secret| {
+            text.replace(secret, policy.replacement())
+        })
+    })
 }
 
-fn redact_progress_strings(value: Value, secrets: &[&str], replacement: &str) -> Value {
-    match value {
-        Value::String(mut value) => {
-            for secret in secrets {
-                value = value.replace(secret, replacement);
+/// Mask decoded strings before applying the general policy, so JSON escaping
+/// or policy replacements cannot hide a secret from the matcher.
+pub(crate) fn redact_child_progress(mut value: Value, mask: &dyn Fn(&str) -> String) -> Value {
+    fn mask_metadata(value: &mut Value, mask: &dyn Fn(&str) -> String, policy: &RedactionPolicy) {
+        match value {
+            Value::String(text) => *text = mask(text),
+            Value::Array(items) => {
+                for item in items {
+                    mask_metadata(item, mask, policy);
+                }
             }
-            Value::String(value)
+            Value::Object(fields) => {
+                *fields = std::mem::take(fields)
+                    .into_iter()
+                    .map(|(key, mut value)| {
+                        if policy.is_sensitive_key(&key) || policy.is_sensitive_header(&key) {
+                            value = Value::String(policy.replacement().to_string());
+                        } else {
+                            mask_metadata(&mut value, mask, policy);
+                        }
+                        (mask(&key), value)
+                    })
+                    .collect();
+            }
+            _ => {}
         }
-        Value::Array(values) => Value::Array(
-            values
-                .into_iter()
-                .map(|value| redact_progress_strings(value, secrets, replacement))
-                .collect(),
-        ),
-        Value::Object(values) => Value::Object(
-            values
-                .into_iter()
-                .map(|(key, value)| (key, redact_progress_strings(value, secrets, replacement)))
-                .collect(),
-        ),
-        value => value,
     }
+
+    let policy = RedactionPolicy::default();
+    if let Some(fields) = value.as_object_mut() {
+        for (key, value) in fields {
+            if key != "schema" {
+                mask_metadata(value, mask, &policy);
+            }
+        }
+    }
+    policy.redact_json(&value)
 }
 
 #[cfg(test)]
@@ -163,14 +180,13 @@ mod tests {
 
     #[test]
     fn removes_only_valid_protocol_frames_from_terminal_stdout() {
-        let env = HashMap::new();
         let frame = format!(
             "{RUNNER_PROGRESS_LINE_PREFIX}{{\"schema\":\"{RUNNER_PROGRESS_SCHEMA}\",\"phase\":\"promotion\",\"metadata\":{{\"promotion\":{{\"schema\":\"{PROMOTION_PROGRESS_FRAME_SCHEMA}\",\"message\":\"promotion progress\"}}}}}}\n"
         );
         let stdout = format!("{frame}result\n{RUNNER_PROGRESS_LINE_PREFIX}not-json\n");
 
         assert_eq!(
-            remove_child_progress_lines(&stdout, &env, &[]),
+            remove_child_progress_lines(&stdout),
             format!("result\n{RUNNER_PROGRESS_LINE_PREFIX}not-json\n")
         );
     }

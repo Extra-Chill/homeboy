@@ -269,8 +269,11 @@ controller jobs, a starting daemon reconciles every active job in its scope
 whose lease is not its own:
 
 - staged direct `runner.exec` jobs are requeued under the new lease;
-- runner children with a verified start identity are re-adopted, and retained
-  results are settled;
+- runner children with a verified start identity are re-adopted without
+  restarting the child. Progress, command output, and heartbeats resume while
+  it runs, and retained results are settled. Without the redaction record,
+  only heartbeats resume. The original daemon's heartbeat-only stall timeout
+  and sampled resource guard do not resume;
 - resumable controller jobs resume through their drivers;
 - jobs the successor cannot continue fail with a durable cause. Failure to
   verify a process does not authorize signaling it.

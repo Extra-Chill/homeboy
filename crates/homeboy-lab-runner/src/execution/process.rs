@@ -2016,38 +2016,21 @@ pub(super) fn command_output_until_cancelled_with_progress(
         Option<Arc<homeboy_core::job_cgroup::JobCgroup>>,
     ),
 ) -> Result<ProcessOutput> {
-    let stdout_line_observer = progress_sink.as_ref().map(|sink| {
-        let sink = Arc::clone(sink);
-        let env = env.clone();
-        let secret_env_names = secret_env_names.to_vec();
-        Arc::new(move |line: &str| {
-            if let Some(progress) =
-                crate::progress::parse_child_progress_line(line, &env, &secret_env_names)
-            {
-                let _ = sink(progress);
-            }
-        }) as StdoutLineObserver
-    });
-    let progress_sink = progress_sink.map(|sink| {
-        let env = env.clone();
-        let secret_env_names = secret_env_names.to_vec();
-        Arc::new(move |mut data: serde_json::Value| {
-            if data["phase"] == "command_output" {
-                if let Some(text) = data["text"].as_str() {
-                    data["text"] = serde_json::Value::String(
-                        super::redaction::redact_runner_exec_streams(
-                            text.to_string(),
-                            String::new(),
-                            &env,
-                            &secret_env_names,
-                        )
-                        .0,
-                    );
+    let stdout_line_observer = progress_sink
+        .as_ref()
+        .filter(|_| containment.0.is_none())
+        .map(|sink| {
+            let sink = Arc::clone(sink);
+            let env = env.clone();
+            let secret_env_names = secret_env_names.to_vec();
+            Arc::new(move |line: &str| {
+                if let Some(progress) =
+                    crate::progress::parse_child_progress_line(line, &env, &secret_env_names)
+                {
+                    let _ = sink(progress);
                 }
-            }
-            sink(data)
-        }) as RunnerCommandProgressSink
-    });
+            }) as StdoutLineObserver
+        });
     let measured = measured_command_output_until_cancelled_with_progress(
         command,
         is_cancelled,
@@ -2060,11 +2043,9 @@ pub(super) fn command_output_until_cancelled_with_progress(
     )?;
     let output = measured.output;
     Ok(ProcessOutput {
-        stdout: crate::progress::remove_child_progress_lines(
-            &String::from_utf8_lossy(&output.stdout),
-            env,
-            secret_env_names,
-        ),
+        stdout: crate::progress::remove_child_progress_lines(&String::from_utf8_lossy(
+            &output.stdout,
+        )),
         stderr: String::from_utf8_lossy(&output.stderr).to_string(),
         exit_code: output.status.code().unwrap_or(1),
         metrics: Some(measured.metrics),
