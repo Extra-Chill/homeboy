@@ -72,32 +72,29 @@ function releaseLayout(source = phpSource()) {
 function render(text) {
 	const source = phpSource();
 	const afterSwitch = `"after_switch_command": ${JSON.stringify(afterSwitchCommand(source))}`;
-	const layout = `"release_layout": ${JSON.stringify(releaseLayout(source))}`;
 	const probe = `"direct_install_probe_command": ${JSON.stringify(directInstallProbeCommand())}`;
-	let next = text.replace(
+	const next = text.replace(
 		/^(\s*)(?:"direct_install_probe_command": "(?:[^"\\]|\\.)*",\n\s*)?"after_switch_command": "(?:[^"\\]|\\.)*"/gm,
 		(_, indent) => `${indent}${probe},\n${indent}${afterSwitch}`
 	);
-	next = next.replace(/"release_layout": \{"release_root_dir"(?:[^"}]|"(?:[^"\\]|\\.)*")*\}/g, layout);
-	// Insert release_layout after the plugins policy's after_switch_command
-	// when it lacks one. Themes stay in place: WordPress core and themes
-	// include theme files through the unresolved get_template_directory()
-	// path, so PHP's per-path realpath cache could resolve different theme
-	// files to different releases for up to realpath_cache_ttl after a flip.
-	// Plugins are included once through WP_PLUGIN_DIR and then via the
-	// resolved __DIR__, so a request stays on one release.
-	next = next
+	return next
 		.split(/(?="path_pattern": )/)
-		.map((chunk) =>
-			chunk.startsWith('"path_pattern": "/wp-content/plugins/"')
-				? chunk.replace(
-					/^(\s*)("after_switch_command": "(?:[^"\\]|\\.)*",)\n(?!\s*"release_layout")/m,
-					(_, indent, line) => `${indent}${line}\n${indent}${layout},\n`
-				)
-				: chunk
-		)
+		.map((chunk) => {
+			const match = chunk.match(/^"path_pattern": "\/wp-content\/(plugins|themes)\/"/);
+			if (!match) {
+				return chunk;
+			}
+			const layout = releaseLayout(source);
+			if (match[1] === 'themes') {
+				// Unpinned theme paths can resolve to different releases in one request.
+				layout.requires_component_setting = 'theme_pins_release_directory';
+			}
+			return chunk.replace(
+				/^(\s*)("after_switch_command": "(?:[^"\\]|\\.)*",)\n(?:[ \t]*"release_layout": .*?,\n)?/m,
+				(_, indent, line) => `${indent}${line}\n${indent}"release_layout": ${JSON.stringify(layout)},\n`
+			);
+		})
 		.join('');
-	return next;
 }
 
 module.exports = { afterSwitchCommand, preconditionCommand, releaseLayout, render, MANIFEST };
