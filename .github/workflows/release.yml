@@ -1467,11 +1467,8 @@ jobs:
           fi
           echo "::notice::Release ${RELEASE_TAG} contains every planned asset."
 
-      # A tag left without a release (for example, a build whose hosted runner
-      # was never acquired) is recovered by the documented tag dispatch. Only a
-      # push run dispatches it here, once. If that recovery also gets no runner,
-      # the hourly sweep in release-integrity.yml dispatches another; any other
-      # failure waits for a person to inspect. This run stays red either way.
+      # A push run dispatches one recovery without classifying the failure.
+      # This run stays red even if the dispatch succeeds.
       - name: Dispatch tag recovery
         if: ${{ failure() && inputs.release_tag == '' }}
         env:
@@ -1479,6 +1476,24 @@ jobs:
         run: |
           gh workflow run release.yml --repo "${GITHUB_REPOSITORY}" --ref "${RELEASE_BRANCH}" -f release_tag="${RELEASE_TAG}"
           echo "::warning::Dispatched recovery for ${RELEASE_TAG}: gh run list --workflow release.yml --event workflow_dispatch"
+
+      # Recovery runs use the same runner-shortage check as the scheduled sweep.
+      # Fetch just that script from the default branch after verification; old
+      # release tags may predate it.
+      - name: Check out release recovery script
+        id: recovery-script
+        if: ${{ failure() && !cancelled() && inputs.release_tag != '' }}
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: release-recovery
+          sparse-checkout: /.github/release-tag-recovery.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Retry a recovery that got no runner
+        if: ${{ failure() && !cancelled() && steps.recovery-script.outcome == 'success' }}
+        run: bash release-recovery/.github/release-tag-recovery.sh "${GITHUB_RUN_ID}"
 
   # A complete remote inventory proves that every archive was uploaded. It does
   # not prove that the consumer resolver selects this release rather than

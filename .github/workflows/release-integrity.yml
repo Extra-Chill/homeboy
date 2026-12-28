@@ -37,8 +37,8 @@ on:
     # guards is worse than the hole it closes.
     types: [published, released]
   schedule:
-    # Hourly. `latest` is what `homeboy upgrade` resolves, so the window in
-    # which a broken release can strand every controller is bounded by this.
+    # Request a sweep at minute 17 of each hour. GitHub may delay or skip
+    # scheduled runs, so this does not bound how long an issue can go unnoticed.
     - cron: '17 * * * *'
   workflow_dispatch:
     inputs:
