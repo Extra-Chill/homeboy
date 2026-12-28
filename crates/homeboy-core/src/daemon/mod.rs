@@ -106,7 +106,7 @@ pub use lifetime::ExecutableIdentity;
 /// resident launch. See `lifetime::launch_idle_timeout`.
 pub use lifetime::IDLE_TIMEOUT_ENV as DAEMON_IDLE_TIMEOUT_ENV;
 use patch_capture::{capture_baseline, capture_patch_report};
-pub use service_manager::DaemonServiceManager;
+pub use service_manager::{managed_store_peer, DaemonServiceManager};
 #[cfg(feature = "test-support")]
 pub use shutdown_deadline::SHUTDOWN_GRACE_MS_TEST_ENV;
 pub use shutdown_deadline::{arm_shutdown_deadline, SHUTDOWN_GRACE};

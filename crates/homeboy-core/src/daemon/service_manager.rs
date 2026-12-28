@@ -84,7 +84,7 @@ pub(super) fn manager_restarts(state_dir: &std::path::Path) -> bool {
 
 /// The service-managed daemon that already serves this store, described for
 /// an operator. While one exists, no other daemon is spawned on the store.
-pub(super) fn managed_store_peer() -> Option<String> {
+pub fn managed_store_peer() -> Option<String> {
     describe_first_managed_peer(&store_peers())
 }
 
@@ -118,15 +118,10 @@ pub(super) fn client_store_peer(peers: &[StorePeer]) -> Option<(u32, &Path)> {
     }
 }
 
-fn refuse_managed_peer_spawn(peers: &[StorePeer]) -> Result<()> {
-    match describe_first_managed_peer(peers) {
-        Some(peer) => Err(managed_peer_refusal(&peer)),
-        None => Ok(()),
-    }
-}
-
 pub(super) fn refuse_managed_spawn() -> Result<()> {
-    refuse_managed_peer_spawn(&store_peers())?;
+    if let Some(peer) = managed_store_peer() {
+        return Err(managed_peer_refusal(&peer));
+    }
     let path = crate::paths::daemon_state_file()?.with_file_name(OWNER_FILE);
     match std::fs::read_to_string(&path) {
         Ok(manager) => Err(crate::error::Error::internal_unexpected(format!(
@@ -200,7 +195,8 @@ mod tests {
                 expected.map(|dir| (21, Path::new(dir))),
                 "{case}"
             );
-            let refusal = refuse_managed_peer_spawn(peers).err();
+            let refusal =
+                describe_first_managed_peer(peers).map(|peer| managed_peer_refusal(&peer));
             assert_eq!(refusal.is_some(), *blocks_spawn, "{case}");
             if let Some(error) = refusal {
                 assert!(error.to_string().contains("refusing to spawn"), "{case}");
