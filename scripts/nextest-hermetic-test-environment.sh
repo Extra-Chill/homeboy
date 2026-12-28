@@ -2,12 +2,8 @@
 use strict;
 use warnings;
 use Cwd qw(abs_path);
-use Fcntl qw(O_CREAT O_EXCL O_WRONLY);
-use File::Basename qw(dirname);
-use File::Path qw(make_path);
-use File::Temp qw(tempdir);
-use IO::Handle;
-use POSIX qw(setsid WNOHANG EINTR EAGAIN _exit);
+use Fcntl qw(F_GETFL F_SETFL O_NONBLOCK O_CREAT O_EXCL O_WRONLY);
+use POSIX qw(setsid WNOHANG EINTR EAGAIN EEXIST _exit);
 use Time::HiRes qw(time);
 
 sub exec_quietly {
@@ -45,6 +41,16 @@ sub hermetic_exec_probe {
     return run_quietly($probe);
 }
 
+sub ensure_directory {
+    my ($path) = @_;
+    return if -d $path;
+    # All setup paths are absolute. Create ancestors before their children.
+    my ($parent) = $path =~ m{^(.+)/[^/]+\z};
+    ensure_directory($parent) if defined $parent;
+    return if mkdir($path, 0777) || ($! == EEXIST && -d $path);
+    die "cannot create directory $path: $!\n";
+}
+
 sub setup_tempdir {
     # Prefer disk-backed scratch over shared tmpfs, and canonical system roots
     # over a caller TMPDIR that the outer invocation may own and clean up.
@@ -58,14 +64,21 @@ sub setup_tempdir {
     if (!defined $parent) {
         # Last resort only: walking up from a temp workspace in target/ can
         # find the real checkout instead of staying isolated (#12377).
-        my $workspace = abs_path(dirname($0) . "/..")
+        my ($script_dir) = $0 =~ m{^(.*/)[^/]+\z};
+        my $workspace = abs_path(($script_dir // "./") . "..")
             or die "cannot resolve the workspace: $!\n";
         $parent = "$workspace/target/.test-tmp";
         $ENV{HOMEBOY_TEST_TMP_SOURCE} = "in_tree";
     }
     $parent .= "/.homeboy-test-tmp";
-    make_path($parent);
-    my $tmpdir = tempdir("run.XXXXXX", DIR => $parent);
+    ensure_directory($parent);
+    my $tmpdir;
+    while (1) {
+        $tmpdir = sprintf "%s/run.%06x%06x", $parent, rand(0x1000000), rand(0x1000000);
+        # Claim the name atomically; never use another run's directory.
+        last if mkdir($tmpdir, 0700);
+        die "cannot create directory $tmpdir: $!\n" unless $! == EEXIST;
+    }
     # All three spellings must name the same private root.
     @ENV{qw(TMPDIR TMP TEMP)} = ($tmpdir) x 3;
 }
@@ -115,9 +128,16 @@ sub setup_environment {
         XDG_RUNTIME_DIR => "$home/run",
     );
     @ENV{keys %xdg} = values %xdg;
-    make_path(values %xdg);
+    ensure_directory($_) for values %xdg;
     chmod(0700, $home, $xdg{XDG_RUNTIME_DIR}) == 2 or die "private home permissions: $!\n";
     setup_git_config();
+}
+
+sub set_nonblocking {
+    my ($pipe) = @_;
+    my $flags = fcntl($pipe, F_GETFL, 0);
+    defined($flags) && fcntl($pipe, F_SETFL, $flags | O_NONBLOCK)
+        or die "cannot set nonblocking pipe: $!\n";
 }
 
 # Cargo's runner is the last parent guaranteed to receive cancellation. Use
@@ -157,7 +177,7 @@ sub run_test {
         exec @ARGV or die "exec: $!\n";
     }
     close $output_writer;
-    $output->blocking(0);
+    set_nonblocking($output);
     my $remove_tree = sub {
         my ($tree) = @_;
         run_quietly("rm", "-rf", "--", $tree);
@@ -287,7 +307,7 @@ sub run_test {
         alarm $timeout_seconds;
     }
     pipe(my $wake, my $waker) or die "pipe: $!\n";
-    $_->blocking(0) for $wake, $waker;
+    set_nonblocking($_) for $wake, $waker;
     $SIG{CHLD} = sub { syswrite $waker, "x" };
     # A reader that goes away is a failed write below, which cleans up first.
     $SIG{PIPE} = "IGNORE";

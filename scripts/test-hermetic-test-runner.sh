@@ -75,7 +75,7 @@ for helper in dirname id mktemp env cut grep mkdir chmod; do
         "$(command -v sh)" "$helper" "$scratch/helper-calls" "$real" > "$scratch/bin/$helper"
 done
 chmod +x "$scratch/bin/"*
-PATH="$scratch/bin:$PATH" run_bounded /bin/true
+PATH="$scratch/bin:$PATH" run_bounded true
 if [ -s "$scratch/helper-calls" ]; then
     echo "runner started setup helpers:" >&2
     cat "$scratch/helper-calls" >&2
