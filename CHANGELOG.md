@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.572.2] - 2026-12-28
+
+### Fixed
+- report Lab gate progress before runner submission
+- keep reporting progress after daemon restart
+
 ## [0.572.1] - 2026-12-28
 
 ### Fixed
