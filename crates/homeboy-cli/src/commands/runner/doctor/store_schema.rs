@@ -1,6 +1,7 @@
 use super::types::RunnerCheck;
 use super::{checks, common, RunnerSession, SshClient};
 use homeboy::core::error::posix_quote_arg;
+use homeboy_lab_runner::DaemonGetEnvelope;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -26,35 +27,18 @@ pub(super) fn probe(
     session: &RunnerSession,
     homeboy_command: &str,
 ) -> RunnerCheck {
-    // Ask the live daemon for the actual database path. Neither the controller's
-    // filename nor the SSH login's data-root environment necessarily matches it.
     let timeout = client
         .remaining_probe_budget()
         .unwrap_or(Duration::from_secs(3));
-    let Some(path) = (|| {
-        if timeout.is_zero() {
-            return None;
+    let path = match resolve_store_path(runner_id, session.local_url.as_deref(), timeout) {
+        Ok(path) => path,
+        Err((reason, remediation)) => {
+            return checks::warning(
+                CHECK,
+                format!("Could not resolve the runner daemon's observation store: {reason}"),
+                Some(remediation),
+            );
         }
-        let url = session.local_url.as_deref()?;
-        let response = reqwest::blocking::Client::builder()
-            .no_proxy()
-            .timeout(timeout.min(Duration::from_secs(3)))
-            .build()
-            .ok()?
-            .get(format!("{}/config/paths", url.trim_end_matches('/')))
-            .send()
-            .ok()?
-            .error_for_status()
-            .ok()?
-            .json::<serde_json::Value>()
-            .ok()?;
-        response.get("daemon_jobs")?.as_str().map(str::to_owned)
-    })() else {
-        return checks::warning(
-            CHECK,
-            "Could not resolve the runner daemon's observation store".to_string(),
-            None,
-        );
     };
 
     let Some(recorded) = common::remote_line(client, &recorded_schema_command(&path))
@@ -85,6 +69,79 @@ pub(super) fn probe(
         daemon,
         binary_schema(homeboy_command),
     )
+}
+
+fn resolve_store_path(
+    runner_id: &str,
+    local_url: Option<&str>,
+    timeout: Duration,
+) -> Result<String, (String, String)> {
+    if timeout.is_zero() {
+        return Err((
+            "no probe time left".to_string(),
+            "Rerun doctor once the runner is responsive so earlier probes leave time for the store check".to_string(),
+        ));
+    }
+    let reconnect = || {
+        format!(
+            "Run `homeboy runner connect {}` to restore the daemon tunnel, then rerun doctor",
+            posix_quote_arg(runner_id)
+        )
+    };
+    let url = local_url.ok_or_else(|| ("no local daemon URL".to_string(), reconnect()))?;
+    let request_failed = |error: reqwest::Error| {
+        let mut reason = error.to_string();
+        let mut source = std::error::Error::source(&error);
+        while let Some(cause) = source {
+            reason.push_str(": ");
+            reason.push_str(&cause.to_string());
+            source = cause.source();
+        }
+        (
+            format!("GET /config/paths request failed: {reason}"),
+            reconnect(),
+        )
+    };
+    // Neither the controller's filename nor the SSH login's data root
+    // necessarily matches the store the live daemon has open.
+    let response = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(timeout.min(Duration::from_secs(3)))
+        .build()
+        .map_err(request_failed)?
+        .get(format!("{}/config/paths", url.trim_end_matches('/')))
+        .send()
+        .map_err(request_failed)?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err((
+            format!("GET /config/paths returned HTTP {status}"),
+            "Check the runner daemon logs for the /config/paths error, then rerun doctor"
+                .to_string(),
+        ));
+    }
+    let inspect_reply =
+        || "Verify that the runner daemon's GET /config/paths returns data.daemon_jobs".to_string();
+    let reply = response.json::<DaemonGetEnvelope>().map_err(|error| {
+        (
+            format!("could not read the /config/paths reply: {error}"),
+            inspect_reply(),
+        )
+    })?;
+    reply
+        .data
+        .and_then(|data| {
+            data.get("daemon_jobs")?
+                .as_str()
+                .filter(|path| !path.is_empty())
+                .map(str::to_owned)
+        })
+        .ok_or_else(|| {
+            (
+                "the /config/paths reply has no data.daemon_jobs path".to_string(),
+                inspect_reply(),
+            )
+        })
 }
 
 fn recorded_schema_command(path: &str) -> String {
@@ -180,6 +237,104 @@ fn compare(
 mod tests {
     use super::*;
     use crate::commands::runner::doctor::RunnerDoctorStatus;
+    use homeboy::core::{daemon, paths};
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn store_path_is_read_from_the_daemons_config_paths_reply() {
+        crate::test_support::with_isolated_home(|home| {
+            let data_root = home.path().join(".local/share/homeboy");
+            let _data =
+                crate::test_support::EnvVarGuard::set(paths::HOMEBOY_DATA_DIR_ENV, &data_root);
+            let _state = crate::test_support::EnvVarGuard::set(
+                paths::DAEMON_STATE_DIR_ENV,
+                home.path().join(".config/homeboy/runner-daemons/host"),
+            );
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let daemon =
+                std::thread::spawn(move || daemon::serve_listener_for_requests(listener, 1));
+            let path = resolve_store_path("lab", Some(&url), Duration::from_secs(3));
+            daemon
+                .join()
+                .unwrap()
+                .expect("serve the real /config/paths route");
+            assert_eq!(
+                path.unwrap(),
+                data_root
+                    .join(paths::OBSERVATION_DB_FILENAME)
+                    .to_str()
+                    .unwrap()
+            );
+        });
+    }
+
+    #[test]
+    fn an_unresolved_store_path_names_the_step_that_failed() {
+        let assert_warning =
+            |result: Result<String, (String, String)>, message: &str, remediation: &str| {
+                let (reason, hint) = result.unwrap_err();
+                assert!(reason.contains(message), "{reason}");
+                assert!(hint.contains(remediation), "{hint}");
+            };
+        let timeout = Duration::from_secs(3);
+        assert_warning(
+            resolve_store_path("lab", None, Duration::ZERO),
+            "no probe time left",
+            "Rerun doctor",
+        );
+        assert_warning(
+            resolve_store_path("lab", None, timeout),
+            "no local daemon URL",
+            "runner connect lab",
+        );
+        // The kernel never assigns port zero to a listening socket.
+        assert_warning(
+            resolve_store_path("lab", Some("http://127.0.0.1:0"), timeout),
+            "request failed: error sending request",
+            "runner connect lab",
+        );
+        for (status, body, message, remediation) in [
+            (
+                "503 Service Unavailable",
+                "not JSON",
+                "returned HTTP 503",
+                "Check the runner daemon logs",
+            ),
+            (
+                "200 OK",
+                r#"{"success":true,"data":{},"daemon_jobs":"/wrong.sqlite"}"#,
+                "reply has no data.daemon_jobs path",
+                "returns data.daemon_jobs",
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(timeout)).unwrap();
+                let mut reader = BufReader::new(stream);
+                for line in (&mut reader).lines() {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            });
+            assert_warning(
+                resolve_store_path("lab", Some(&url), timeout),
+                message,
+                remediation,
+            );
+            server.join().unwrap();
+        }
+    }
 
     fn recorded() -> Recorded {
         Recorded {

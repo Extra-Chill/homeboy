@@ -271,8 +271,10 @@ and non-blocking `warn` reports exit `0`. The command has no report-only mode.
 
 For a connected SSH runner, `homeboy.store_schema` compares the schema recorded
 in the daemon's observation store with the running daemon executable and the
-configured `homeboy_path` (or `homeboy` on PATH). The probe reads the database
-without migrating it, using `sqlite3` or Python 3 on the runner. A confirmed
+configured `homeboy_path` (or `homeboy` on PATH). Doctor uses the store path
+reported by the live daemon and warns with the failed step and a suggested fix
+if it cannot resolve that path. The probe reads the database without migrating
+it, using `sqlite3` or Python 3 on the runner. A confirmed
 mismatch fails the check and points to `homeboy runner refresh-homeboy`. The
 check also warns with the name of each trigger on Homeboy's tables that this
 Homeboy version does not declare; a current release drops those when a new
