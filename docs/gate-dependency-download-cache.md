@@ -1,17 +1,23 @@
 # Gate dependency download caches and credentials
 
-## npm in isolated gates
+## npm and Composer in isolated gates
 
-On Unix runners, an executing gate with an isolated HOME gets
-`npm_config_cache=~/.npm`. npm expands this against the gate's HOME, where only
-`.npm/_cacache` points to Homeboy's shared download store. The `_npx` installs,
-logs, and `.npmrc` stay private by default; the runner's own `~/.npm` is not used.
-This works for npm invoked directly by a gate, even without a dependency adapter.
-An explicit gate cache setting overrides this default.
+On Unix runners, executing gates with an isolated HOME get shared download
+stores for npm and Composer, even without a dependency adapter. Both tools
+expand the literal `~/` in their cache setting against the gate's own HOME, so
+the setting does not include a runner or attempt path.
 
-The shared store lives under the runner's runtime-temp root. The existing
-`runtime-tmp` cleanup category reclaims an idle store according to its retention
-policy, and does not remove it while a gate or its dependency setup is using it.
+- npm gets `npm_config_cache=~/.npm`. Only `.npm/_cacache` points to the shared
+  store; `_npx` installs, logs, and `.npmrc` stay private by default.
+- Composer gets `COMPOSER_CACHE_DIR=~/.composer-cache`, which overrides a
+  project's `config.cache-dir`. This links only Composer's download cache;
+  Composer's home, `auth.json`, and the project's `vendor/` are not shared by
+  this mapping.
+
+An explicit gate cache mapping overrides either default. The two stores live
+under the runner's runtime-temp root. The existing `runtime-tmp` cleanup
+category reclaims idle stores according to its retention policy and does not
+remove them while a gate or its dependency setup holds a lease.
 
 ## Adapter-declared download caches
 
@@ -45,9 +51,9 @@ An explicit `--gate-env` or `--gate-env-from` value for the declared variable wi
 Gate-setup outcomes record the effective mapping in `download_cache`, including
 on install failure. Without isolation or without a declaration, behavior is
 unchanged. Lab gates also receive the setup's cache mappings unless the gate
-already declares one. The automatic npm mapping above is recreated for the gate's
-own HOME rather than carried over from setup. Neither mapping modifies the
-controller's process environment.
+already declares one. The automatic npm and Composer mappings above are
+recreated for the gate's own HOME rather than carried over from setup. Neither
+mapping modifies the controller's process environment.
 
 Extension dependency scripts can return `download_cache` in their
 `install-command` response using the same `{ "env": "…" }` declaration. An isolated

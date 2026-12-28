@@ -28,7 +28,7 @@ pub(super) struct SelectedGateEnvironment {
     pub(super) _lookup_root: Option<tempfile::TempDir>,
     pub(super) _input_leases: Vec<File>,
     #[cfg(unix)]
-    pub(super) _npm_cache: Option<homeboy_core::engine::temp::SharedRuntimeCache>,
+    pub(super) _download_caches: Vec<homeboy_core::engine::temp::SharedRuntimeCache>,
     pub(super) _rust_overlay: Option<tempfile::TempDir>,
 }
 

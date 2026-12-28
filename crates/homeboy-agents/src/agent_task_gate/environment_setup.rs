@@ -1,5 +1,7 @@
 use super::*;
 
+#[cfg(unix)]
+use homeboy_core::engine::temp::SharedRuntimeCache;
 use homeboy_core::engine::temp::WorkloadScratch;
 
 /// The gate environment for destination dependency setup. Setup runs under
@@ -249,18 +251,15 @@ pub(super) fn select_gate_environment(
         input_leases.push(lease);
     }
     #[cfg(unix)]
-    let npm_cache = if executes_workload && !matches!(verdict::injected_data_root(), Some(None)) {
-        isolated_home
-            .as_deref()
-            .map(|home| configure_npm_cache(home, &mut values, &mut report))
-            .transpose()?
-            .flatten()
-    } else {
-        None
+    let download_caches = match isolated_home.as_deref() {
+        Some(home) if executes_workload && !matches!(verdict::injected_data_root(), Some(None)) => {
+            configure_download_caches(home, &mut values, &mut report)?
+        }
+        _ => Vec::new(),
     };
     Ok(SelectedGateEnvironment {
         #[cfg(unix)]
-        _npm_cache: npm_cache,
+        _download_caches: download_caches,
         report,
         values,
         hydrate_rust_cache: policy.hydrate_rust_cache,
@@ -281,35 +280,76 @@ pub(super) fn select_gate_environment(
     })
 }
 
+pub(super) const NPM_CACHE_ENV: &str = "npm_config_cache";
+pub(super) const COMPOSER_CACHE_ENV: &str = "COMPOSER_CACHE_DIR";
 pub(super) const PRIVATE_NPM_CACHE: &str = "~/.npm";
+pub(super) const PRIVATE_COMPOSER_CACHE: &str = "~/.composer-cache";
 
 #[cfg(unix)]
-fn configure_npm_cache(
+fn configure_download_caches(
     home: &Path,
     values: &mut BTreeMap<String, String>,
     report: &mut AgentTaskGateEnvironment,
-) -> Result<Option<homeboy_core::engine::temp::SharedRuntimeCache>> {
-    const CACHE: &str = "npm_config_cache";
-    // An explicit gate mapping still wins, including npm's uppercase spelling.
-    if values.keys().any(|name| name.eq_ignore_ascii_case(CACHE)) {
-        return Ok(None);
+) -> Result<Vec<SharedRuntimeCache>> {
+    let mut leases = Vec::new();
+    // Use the resolved values so explicit mappings win regardless of source.
+    for (name, setting, store, link) in [
+        // Keep npm's executable installs and logs outside the shared store.
+        (
+            NPM_CACHE_ENV,
+            PRIVATE_NPM_CACHE,
+            "gate-npm",
+            ".npm/_cacache",
+        ),
+        // Composer separates its download cache from its home and vendor dir.
+        (
+            COMPOSER_CACHE_ENV,
+            PRIVATE_COMPOSER_CACHE,
+            "gate-composer",
+            ".composer-cache",
+        ),
+    ] {
+        if values.contains_key(name)
+            || (name == NPM_CACHE_ENV && values.keys().any(|key| key.eq_ignore_ascii_case(name)))
+        {
+            continue;
+        }
+        let link = home.join(link);
+        let cache = SharedRuntimeCache::acquire(store)?;
+        fs::create_dir_all(link.parent().expect("cache link has a parent"))
+            .and_then(|()| std::os::unix::fs::symlink(cache.path().canonicalize()?, &link))
+            .map_err(|error| {
+                Error::from_io_error(&error, Some(format!("link {}", link.display())))
+            })?;
+        if name == NPM_CACHE_ENV {
+            sanitize_npm_environment(home, values, report);
+        }
+        // Both tools expand ~/ against HOME (Composer via Platform::expandPath).
+        // Keep the literal setting in the environment and evidence.
+        set_isolated_environment_variable(report, values, name, setting.into());
+        leases.push(cache);
     }
-    // npm derives _npx and _logs from its cache setting, so sharing that
-    // directory would share executable installs and logs. Share only cacache.
-    let cache = homeboy_core::engine::temp::SharedRuntimeCache::acquire("gate-npm")?;
-    let private = home.join(".npm");
-    let link = private.join("_cacache");
-    fs::create_dir(&private)
-        .and_then(|()| std::os::unix::fs::symlink(cache.path().canonicalize()?, &link))
-        .map_err(|error| Error::from_io_error(&error, Some(format!("link {}", link.display()))))?;
+    Ok(leases)
+}
+
+#[cfg(unix)]
+fn sanitize_npm_environment(
+    home: &Path,
+    values: &BTreeMap<String, String>,
+    report: &mut AgentTaskGateEnvironment,
+) {
+    // Let npm default logs and userconfig to private locations; dependency
+    // hydration may still inject an explicitly declared userconfig for auth.
     for (name, fallback) in [
-        (CACHE, PathBuf::from(PRIVATE_NPM_CACHE)),
-        ("npm_config_logs_dir", private.join("_logs")),
+        (NPM_CACHE_ENV, PathBuf::from(PRIVATE_NPM_CACHE)),
+        ("npm_config_logs_dir", home.join(".npm/_logs")),
         ("npm_config_userconfig", home.join(".npmrc")),
     ] {
         if !values.keys().any(|key| key.eq_ignore_ascii_case(name)) {
             for key in std::env::vars_os().filter_map(|(key, _)| key.into_string().ok()) {
-                if key.eq_ignore_ascii_case(name) && !(name == CACHE && key == CACHE) {
+                if key.eq_ignore_ascii_case(name)
+                    && !(name == NPM_CACHE_ENV && key == NPM_CACHE_ENV)
+                {
                     report.sanitized.push(AgentTaskGateEnvironmentVariable {
                         name: key,
                         value: fallback.display().to_string(),
@@ -318,11 +358,6 @@ fn configure_npm_cache(
             }
         }
     }
-    // Let npm default logs and userconfig to private locations; dependency
-    // hydration may still inject an explicitly declared userconfig for auth.
-    // npm expands ~/ against HOME, keeping the cache envelope per-gate.
-    set_isolated_environment_variable(report, values, CACHE, PRIVATE_NPM_CACHE.into());
-    Ok(Some(cache))
 }
 
 /// Homeboy-managed browser cache under the runner HOME. Checked before the
