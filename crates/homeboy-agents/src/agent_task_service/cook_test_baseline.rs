@@ -1,9 +1,9 @@
 //! Cached, immutable base measurements for Cook's directly declared test suites.
 
 use crate::agent_task_gate::{
-    test_delta::{TestFailures, TestRunner, NO_TESTS_MATCHED},
-    AgentTaskGateReport, AgentTaskGateRevealPolicy, AgentTaskGateStatus, AgentTaskGateTermination,
-    AgentTaskGateVisibility, VerifyGateOptions,
+    failure_excerpt::short_output_tail,
+    test_delta::{TestFailures, TestRunRefusal, TestRunner},
+    AgentTaskGateReport, AgentTaskGateRevealPolicy, AgentTaskGateVisibility, VerifyGateOptions,
 };
 use homeboy_core::observation::{
     store::coordination::{ExpectedRevision, RecordWrite},
@@ -41,45 +41,6 @@ fn unmeasured(index: usize, base: &str, cause: &str, mut error: Error) -> Error 
     error.with_retryable(true)
 }
 
-fn unmeasured_report(report: &AgentTaskGateReport) -> Option<Error> {
-    if report.storage_unavailable() {
-        return Some(Error::storage_exhausted(
-            "the test command ran out of storage",
-            None,
-        ));
-    }
-    if !report.environment_unavailable()
-        && matches!(
-            report.status,
-            AgentTaskGateStatus::Succeeded | AgentTaskGateStatus::Failed
-        )
-        && report.termination == AgentTaskGateTermination::Completed
-        && report.signal.is_none()
-    {
-        return None;
-    }
-    let revealed = report.visibility != AgentTaskGateVisibility::Private
-        || report.reveal_policy == AgentTaskGateRevealPolicy::FullEvidence;
-    let diagnostic = report
-        .lab_receipt
-        .as_ref()
-        .and_then(|receipt| receipt.get("diagnostic"));
-    let summary = revealed
-        .then(|| {
-            diagnostic
-                .and_then(|diagnostic| diagnostic["message"].as_str())
-                .or_else(|| {
-                    report
-                        .failure_evidence
-                        .as_ref()
-                        .map(|evidence| evidence.summary.as_str())
-                })
-        })
-        .flatten()
-        .unwrap_or("the test gate did not reach a verdict");
-    Some(Error::internal_io(summary, None))
-}
-
 pub(crate) fn runner(gates: &VerifyGateOptions, command: &str) -> Option<TestRunner> {
     if gates.linked_components.is_some() || gates.repro.iter().any(|repro| repro == command) {
         return None;
@@ -87,42 +48,136 @@ pub(crate) fn runner(gates: &VerifyGateOptions, command: &str) -> Option<TestRun
     TestRunner::for_command(command)
 }
 
-/// What a refused base run leaves to look at: its failing tests when the output
-/// names them and the gate may reveal them, otherwise where the output is stored.
-fn refusal_evidence(runner: TestRunner, report: &AgentTaskGateReport) -> String {
+/// The visible evidence is shared by the error and its durable diagnostic.
+fn refusal_evidence(
+    report: &AgentTaskGateReport,
+    ids: &std::collections::BTreeSet<String>,
+    revealed: bool,
+) -> String {
+    use std::fmt::Write;
+
     const MAX_NAMES: usize = 10;
+    let mut evidence = String::new();
+    let receipt = report.lab_receipt.as_ref();
+    if revealed {
+        let _ = write!(evidence, "; exit code: {}", report.exit_code);
+        if let Some(job) = receipt.and_then(|receipt| {
+            receipt["job_id"].as_str().or_else(|| {
+                receipt
+                    .pointer("/execution_context/context/runner_job_id")?
+                    .as_str()
+            })
+        }) {
+            let _ = write!(evidence, "; runner job: {job}");
+        }
+    }
+    if let Some(artifact) = receipt.and_then(|receipt| receipt["artifact_ref"].as_str()) {
+        let _ = write!(evidence, "; gate output: {artifact}");
+    } else if let Some(verdict) = &report.verdict {
+        let _ = write!(evidence, "; gate output: {}", verdict.original_run);
+        if let Some(runner) = &report.environment.lab_runner {
+            let _ = write!(evidence, " on {runner}");
+        }
+    }
+    if revealed {
+        if ids.is_empty() {
+            let tail = short_output_tail(&report.stdout, &report.stderr);
+            if !tail.is_empty() {
+                let _ = write!(evidence, "; output tail:\n{tail}");
+            }
+        } else {
+            let names = ids
+                .iter()
+                .take(MAX_NAMES)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = write!(evidence, "; failing tests: {names}");
+            if ids.len() > MAX_NAMES {
+                let _ = write!(evidence, " and {} more", ids.len() - MAX_NAMES);
+            }
+        }
+    }
+    homeboy_core::redaction::redact_string(&evidence)
+}
+
+fn checked_failures(
+    index: usize,
+    base: &str,
+    command: &str,
+    runner: TestRunner,
+    report: &AgentTaskGateReport,
+) -> Result<TestFailures> {
     let revealed = report.visibility != AgentTaskGateVisibility::Private
         || report.reveal_policy == AgentTaskGateRevealPolicy::FullEvidence;
-    let ids = runner.parse(report).ids;
-    if revealed && !ids.is_empty() {
-        let names = ids
-            .iter()
-            .take(MAX_NAMES)
-            .map(|id| homeboy_core::redaction::redact_string(id))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let more = match ids.len().saturating_sub(MAX_NAMES) {
-            0 => String::new(),
-            more => format!(" and {more} more"),
-        };
-        return format!("; failing tests: {names}{more}");
-    }
-    let artifact = report
-        .lab_receipt
-        .as_ref()
-        .and_then(|receipt| receipt["artifact_ref"].as_str());
-    match (artifact, &report.verdict) {
-        (Some(artifact), _) => format!("; gate output: {artifact}"),
-        (None, Some(verdict)) => {
-            let host = report
-                .environment
-                .lab_runner
-                .as_ref()
-                .map_or_else(String::new, |runner| format!(" on {runner}"));
-            format!("; gate output: {}{host}", verdict.original_run)
+    let storage = report.storage_unavailable();
+    let (red, reason, failures) = match runner.failures(report) {
+        result if storage => (
+            false,
+            "the test command ran out of storage".to_owned(),
+            result.unwrap_or_else(|_| runner.parse(report)),
+        ),
+        Ok(failures) if !failures.ids.is_empty() && failures.passed == 0 => {
+            (true, "whole test suite is red".to_owned(), failures)
         }
-        (None, None) => String::new(),
+        Ok(failures) => return Ok(failures),
+        Err(refusal) => {
+            let failures = runner.parse(report);
+            let red = refusal.shows_broken_base(&failures);
+            let reason = match refusal {
+                TestRunRefusal::NoTestsMatched
+                    if report.visibility == AgentTaskGateVisibility::Visible =>
+                {
+                    format!(
+                        "{refusal}: `{}`",
+                        homeboy_core::redaction::redact_string(command)
+                    )
+                }
+                TestRunRefusal::NoTestsMatched => refusal.to_string(),
+                _ if !revealed => {
+                    "the private test gate did not establish a comparable result".to_owned()
+                }
+                _ => refusal.to_string(),
+            };
+            (red, reason, failures)
+        }
+    };
+    let evidence = refusal_evidence(report, &failures.ids, revealed);
+    if red {
+        let mut error = Error::invalid_argument(
+            "verify",
+            format!("gate-{index} is baseline_red on {base}: {reason}{evidence}"),
+        );
+        error.details["classification"] = serde_json::json!(BASELINE_RED);
+        return Err(error);
     }
+    let diagnostic = revealed
+        .then(|| {
+            report
+                .lab_receipt
+                .as_ref()
+                .and_then(|receipt| receipt["diagnostic"]["message"].as_str())
+                .or_else(|| {
+                    report
+                        .failure_evidence
+                        .as_ref()
+                        .map(|evidence| evidence.summary.as_str())
+                })
+        })
+        .flatten();
+    let error = if storage {
+        Error::storage_exhausted(format!("{reason}{evidence}"), None)
+    } else {
+        let diagnostic = diagnostic.map_or_else(String::new, |text| format!("; {text}"));
+        let message =
+            homeboy_core::redaction::redact_string(&format!("{reason}{diagnostic}{evidence}"));
+        Error::new(
+            homeboy_core::ErrorCode::InternalIoError,
+            message,
+            serde_json::json!({}),
+        )
+    };
+    Err(unmeasured(index, base, "test gate unavailable", error))
 }
 
 pub(crate) fn measure(
@@ -181,14 +236,6 @@ pub(crate) fn measure(
         return serde_json::from_value(record.payload)
             .map_err(|error| Error::internal_json(error.to_string(), None));
     }
-    let red = |reason: &str| {
-        let mut error = Error::invalid_argument(
-            "verify",
-            format!("gate-{index} is baseline_red on {base}: {reason}"),
-        );
-        error.details["classification"] = serde_json::json!(BASELINE_RED);
-        error
-    };
     let failures = super::cook_repro::with_detached_base_checkout(repo, base, |workspace| {
         super::cook_repro::hydrate_base_workspace(
             workspace,
@@ -214,23 +261,7 @@ pub(crate) fn measure(
                 &environment,
                 &gates.gate_package_artifacts,
             )?;
-            if let Some(error) = unmeasured_report(&report) {
-                return Err(unmeasured(index, base, "test gate unavailable", error));
-            }
-            let refuse =
-                |reason: &str| red(&format!("{reason}{}", refusal_evidence(runner, &report)));
-            let failures = runner.failures(&report).map_err(|reason| {
-                if reason == NO_TESTS_MATCHED && visibility == AgentTaskGateVisibility::Visible {
-                    let command = homeboy_core::redaction::redact_string(command);
-                    red(&format!("{reason}: `{command}`"))
-                } else {
-                    refuse(reason)
-                }
-            })?;
-            if !failures.ids.is_empty() && failures.passed == 0 {
-                return Err(refuse("whole test suite is red"));
-            }
-            Ok(failures)
+            checked_failures(index, base, command, runner, &report)
         })();
         run_dir.finish(observed.is_ok());
         observed
@@ -299,6 +330,44 @@ pub(super) fn admit(store: &ObservationStore, options: &super::cook::CookRequest
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_private_base_check_does_not_reveal_its_output() {
+        for stdout in [
+            "test private_test_name ... FAILED\nprivate_output",
+            "test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\nprivate_output",
+        ] {
+            let mut report = AgentTaskGateReport::new(
+                "gate-1",
+                vec!["private_command".into()],
+                101,
+                stdout,
+                "private_stderr",
+                None,
+                AgentTaskGateVisibility::Private,
+                AgentTaskGateRevealPolicy::NoDetail,
+                Default::default(),
+            );
+            report.lab_receipt = Some(serde_json::json!({
+                "artifact_ref": "homeboy://run/test/artifact/output",
+                "job_id": "private_job",
+                "diagnostic": {"message": "private_diagnostic"}
+            }));
+            let error = checked_failures(1, "base", "private_command", TestRunner::Cargo, &report)
+                .unwrap_err();
+            assert_eq!(stop_status(&error.details), Some(CookStatus::BaselineRed));
+            let serialized = format!("{} {}", error.message, error.details);
+            assert!(serialized.contains("homeboy://run/test/artifact/output"));
+            for hidden in ["private_test_name", "private_output", "private_stderr", "private_command", "private_job", "private_diagnostic", "101", "counted 3"] {
+                assert!(!serialized.contains(hidden), "{serialized}");
+            }
+        }
+    }
 }
 
 pub(super) fn has_gates(gates: &VerifyGateOptions) -> bool {

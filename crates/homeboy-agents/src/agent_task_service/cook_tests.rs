@@ -20135,15 +20135,35 @@ cargo test"#.into()];
 }
 
 #[test]
-fn cook_test_delta_stops_before_dispatch_when_base_is_not_comparable() {
-    for (output, reason) in [
+fn base_check_is_red_only_when_the_base_is_shown_broken() {
+    for (output, reason, evidence, status, retryable) in [
         (
             "echo 'error: could not compile fixture' >&2",
-            "no complete parseable test identities; gate output: /",
+            "the test suite did not build or set up",
+            "output tail:\nerror: could not compile fixture",
+            CookStatus::BaselineRed,
+            false,
         ),
         (
-            "echo 'FAIL fixture.test.ts > only test'; echo 'Tests 1 failed (1)'",
-            "whole test suite is red; failing tests: fixture.test.ts > only test",
+            "echo 'test fixture::only_test ... FAILED'; echo 'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'",
+            "whole test suite is red",
+            "failing tests: fixture::only_test",
+            CookStatus::BaselineRed,
+            false,
+        ),
+        (
+            "echo 'test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'",
+            "counted 2 failures but named 0",
+            "output tail:",
+            CookStatus::BaselineRed,
+            false,
+        ),
+        (
+            "echo 'error: unexpected fixture diagnostic' >&2",
+            "the test output did not establish a comparable result",
+            "output tail:\nerror: unexpected fixture diagnostic",
+            CookStatus::BlockedEnvironment,
+            true,
         ),
     ] {
         homeboy_core::test_support::with_isolated_home(|_| {
@@ -20151,10 +20171,20 @@ fn cook_test_delta_stops_before_dispatch_when_base_is_not_comparable() {
                 repro_cook_fixture("cook-test-delta-red", "exit 1");
             options.gates.repro.clear();
             options.gates.hydrate_dependencies = false;
-            options.gates.verify = vec![format!("vitest() {{ {output}; return 1; }}\nvitest run")];
+            options.gates.verify = vec![format!("cargo() {{ {output}; return 101; }}\ncargo test")];
+            let run_id = options.identity.initial_run_id.clone();
             let report = run_cook(CookContext::new(options, Arc::new(UnusedExecutor))).unwrap();
-            assert_eq!(report.value.status.as_str(), "baseline_red", "{report:#?}");
-            assert!(report.value.stop_reason.unwrap().contains(reason));
+            assert_eq!(report.value.status, status, "{report:#?}");
+            let stop = report.value.stop_reason.unwrap();
+            let record = test_lifecycle_store().read_record(&run_id).unwrap();
+            let failure = record.runner_phase().failure();
+            let diagnostic = failure["message"].as_str().unwrap();
+            for text in [reason, evidence, "exit code: 101", "gate output: /"] {
+                assert!(stop.contains(text), "missing {text:?}: {stop}");
+                assert!(diagnostic.contains(text), "missing {text:?}: {diagnostic}");
+            }
+            assert_eq!(failure["retryable"] == true, retryable, "{failure}");
+            assert_eq!(failure["details"]["classification"], if retryable { "environment" } else { "baseline_red" });
             assert_eq!(dispatches.load(Ordering::SeqCst), 0);
         });
     }
@@ -20299,7 +20329,6 @@ fn cook_test_delta_names_the_command_whose_filter_matched_no_tests() {
                 "{reason}"
             );
             assert!(reason.contains(command), "{reason}");
-            assert!(!reason.contains("compile/setup failure"), "{reason}");
             assert_eq!(dispatches.load(Ordering::SeqCst), 0);
         });
     }

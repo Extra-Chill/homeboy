@@ -6,10 +6,56 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::sync::LazyLock;
+use std::{fmt, sync::LazyLock};
 
-/// A run whose harness reported that nothing was selected.
-pub(crate) const NO_TESTS_MATCHED: &str = "the test filter matched no tests";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TestRunRefusal {
+    DidNotFinish,
+    GateSetupFailed,
+    DidNotExecute,
+    OutputTruncated,
+    NoTestsMatched,
+    SuiteSetupFailed,
+    FailureCountMismatch { reported: u64, named: usize },
+    PassedWithoutCountedTests,
+    UnrecognizedResult,
+}
+
+impl fmt::Display for TestRunRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::DidNotFinish => "test execution did not finish",
+            Self::GateSetupFailed => "gate setup or workspace verification failed",
+            Self::DidNotExecute => "test gate did not execute",
+            Self::OutputTruncated => {
+                "test output was truncated; failure identities may be incomplete"
+            }
+            Self::NoTestsMatched => "the test filter matched no tests",
+            Self::SuiteSetupFailed => "the test suite did not build or set up",
+            Self::FailureCountMismatch { reported, named } => {
+                return write!(
+                    f,
+                    "the test output counted {reported} failures but named {named}"
+                );
+            }
+            Self::PassedWithoutCountedTests => {
+                "the test command passed without reporting any counted tests"
+            }
+            Self::UnrecognizedResult => "the test output did not establish a comparable result",
+        })
+    }
+}
+
+impl TestRunRefusal {
+    pub(crate) fn shows_broken_base(self, failures: &TestFailures) -> bool {
+        match self {
+            Self::DidNotFinish | Self::GateSetupFailed | Self::DidNotExecute => false,
+            // Empty filters retain their existing admission status.
+            Self::NoTestsMatched | Self::SuiteSetupFailed => true,
+            _ => failures.failed > 0 || !failures.ids.is_empty() || failures.suite_setup_failed,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum TestRunner {
@@ -55,35 +101,45 @@ impl TestRunner {
     pub(crate) fn failures(
         self,
         report: &AgentTaskGateReport,
-    ) -> Result<TestFailures, &'static str> {
+    ) -> Result<TestFailures, TestRunRefusal> {
+        use TestRunRefusal::*;
         if report.termination != AgentTaskGateTermination::Completed || report.signal.is_some() {
-            return Err("test execution did not finish");
+            return Err(DidNotFinish);
         }
         if report.environment_unavailable() || report.workspace_mutation.is_some() {
-            return Err("gate setup or workspace verification failed");
+            return Err(GateSetupFailed);
         }
         let succeeded = report.status == AgentTaskGateStatus::Succeeded && report.exit_code == 0;
         if !succeeded && report.status != AgentTaskGateStatus::Failed {
-            return Err("test gate did not execute");
+            return Err(DidNotExecute);
         }
         if report.capture.stdout.truncated || report.capture.stderr.truncated {
-            return Err("test output was truncated; failure identities may be incomplete");
+            return Err(OutputTruncated);
         }
         let failures = self.parse(report);
         if succeeded && failures.failed == 0 && failures.passed > 0 {
             return Ok(failures);
         }
         if failures.reported && !failures.incomplete && !failures.selected_any() {
-            return Err(NO_TESTS_MATCHED);
+            return Err(NoTestsMatched);
         }
-        if succeeded
-            || failures.incomplete
-            || failures.ids.is_empty()
-            || failures.ids.len() as u64 != failures.failed
-        {
-            return Err("compile/setup failure or no complete parseable test identities");
+        let named = failures.ids.len();
+        if !succeeded && !failures.incomplete && named > 0 && named as u64 == failures.failed {
+            return Ok(failures);
         }
-        Ok(failures)
+        if !succeeded && failures.suite_setup_failed {
+            return Err(SuiteSetupFailed);
+        }
+        if named as u64 != failures.failed {
+            return Err(FailureCountMismatch {
+                reported: failures.failed,
+                named,
+            });
+        }
+        if succeeded && failures.failed == 0 {
+            return Err(PassedWithoutCountedTests);
+        }
+        Err(UnrecognizedResult)
     }
 
     /// Whatever the output names, comparable or not.
@@ -115,6 +171,7 @@ impl TestRunner {
                     // Tests and their children print `error:` lines too. Cargo
                     // prints its own verdict last, so the last one decides.
                     if line.starts_with("error:") {
+                        failures.suite_setup_failed = line.starts_with("error: could not compile ");
                         failures.incomplete = match CARGO_FAILED_TARGETS.captures(line) {
                             // A target that crashed has no failed summary.
                             Some(targets) => targets[1]
@@ -160,8 +217,12 @@ impl TestRunner {
                             }
                         }
                     }
-                    if matches!(self, Self::Vitest) && line.contains("Unhandled Errors") {
-                        failures.incomplete = true;
+                    if matches!(self, Self::Vitest) {
+                        if line.contains("Unhandled Errors") {
+                            failures.incomplete = true;
+                        }
+                        failures.suite_setup_failed |=
+                            line.starts_with("failed to load config from ");
                     }
                     if matches!(self, Self::Jest) {
                         if let (Some(file), Some(id)) = (suite.as_deref(), line.strip_prefix('●'))
@@ -171,6 +232,7 @@ impl TestRunner {
                                 failures.ids.insert(format!("{file} > {id}"));
                             } else {
                                 failures.incomplete = true;
+                                failures.suite_setup_failed |= id == "Test suite failed to run";
                             }
                         }
                     }
@@ -189,7 +251,7 @@ static JEST_DURATION: LazyLock<regex::Regex> =
 static JS_COUNT: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"(\d+) (passed|failed)\b").unwrap());
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct TestFailures {
     pub(crate) ids: BTreeSet<String>,
     pub(crate) passed: u64,
@@ -200,6 +262,8 @@ pub(crate) struct TestFailures {
     ignored: u64,
     #[serde(skip)]
     incomplete: bool,
+    #[serde(skip)]
+    suite_setup_failed: bool,
     /// The harness reported a result: with nothing selected, an empty filter.
     #[serde(skip)]
     reported: bool,
@@ -380,6 +444,23 @@ mod tests {
                 expected.map(|ids| ids.into_iter().map(String::from).collect()),
                 "{case}"
             );
+        }
+    }
+
+    #[test]
+    fn each_refused_test_run_has_its_own_reason() {
+        use TestRunRefusal::*;
+        let mut truncated = report(101, "partial output");
+        truncated.capture.stderr.truncated = true;
+        for (report, reason) in [
+            (report(101, "error: could not compile `fixture`"), SuiteSetupFailed),
+            (report(101, "test fixture ... FAILED\ntest result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"), FailureCountMismatch { reported: 2, named: 1 }),
+            (truncated, OutputTruncated),
+            (report(0, "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s"), NoTestsMatched),
+            (report(0, ""), PassedWithoutCountedTests),
+            (report(101, "error: an unexpected diagnostic"), UnrecognizedResult),
+        ] {
+            assert_eq!(TestRunner::Cargo.failures(&report).unwrap_err(), reason);
         }
     }
 
