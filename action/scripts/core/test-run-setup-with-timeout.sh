@@ -63,6 +63,16 @@ jq -e '
 grep -Fqx "HOMEBOY_SETUP_RESULT_FILE=${TMP_DIR}/workspace-runner-temp/homeboy-ci-results/setup.json" "${TMP_DIR}/github-env" || { printf 'FAIL: typed setup result was not exported\n'; exit 1; }
 printf 'PASS: network stall terminates with actionable evidence\n'
 
+status=0
+run_setup 'leftover setup process' -- bash -c 'exit 125' >"${TMP_DIR}/containment.log" 2>&1 || status=$?
+if [ "${status}" -ne 125 ] || ! grep -Fq 'leftover setup process: containment failed (exit code 125)' "${TMP_DIR}/containment.log" || grep -qi 'timed out' "${TMP_DIR}/containment.log"; then
+  printf 'FAIL: setup did not report exit 125 as a containment failure\n'
+  exit 1
+fi
+jq -e '.status == "failed" and .exit_code == 125 and (.diagnostic | contains("a process outlived the command, or cleanup could not be proven"))' \
+  "${TMP_DIR}/workspace-runner-temp/homeboy-ci-results/setup.json" >/dev/null
+printf 'PASS: setup records containment failure without reporting a timeout\n'
+
 set +e
 run_setup 'cancelled setup' -- bash -c 'exit 130' >"${TMP_DIR}/cancel.log" 2>&1
 status=$?

@@ -304,6 +304,26 @@ case "${message}" in
 esac
 
 
+# A wrapper failure is not test evidence. In particular, a suite can pass all
+# its tests and still leave a process behind. Shared failures cannot excuse it either.
+log_dir="${tmp_dir}/candidate-logs"
+mkdir -p "${log_dir}"
+source "${SCRIPT_DIR}/lib.sh"
+containment_failure_diagnostic 'homeboy review test' > "${log_dir}/review-test.log"
+for candidate_failures in none shared; do
+  if [ "${candidate_failures}" = none ]; then
+    write_outcome_fixture "${current_dir}" 'review test' -- id_a id_c
+    counts 0 > "${current_dir}/review-test.json"
+  else
+    write_outcome_fixture "${current_dir}" 'review test' id_c -- id_a id_c
+    counts 1 > "${current_dir}/review-test.json"
+  fi
+  result="$(python3 "${APPLY_GATE}" '{"review test":"fail"}' "${current_dir}" "${base_dir}" "${log_dir}")"
+  assert_equals '{"review test":"fail"}' "${result}" "containment failure with ${candidate_failures} test failures stays blocking"
+done
+rm "${current_dir}/review-test.json"
+write_outcome_fixture "${current_dir}" 'review test' id_a id_b -- id_a id_b id_c
+
 # One identity passed on retry (flaky, excluded); one never did (stays introduced).
 jq -cn '{schema:"homeboy/test-retry/v1",command:"review test",runner:"nextest",attempted:["id_a","id_b"],flaky:["id_a"],still_failing:["id_b"],max_retries:2}' \
   > "${current_dir}/review-test.test-retry.json"

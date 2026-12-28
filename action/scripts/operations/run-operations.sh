@@ -111,7 +111,11 @@ for CMD in "${CMD_ARRAY[@]}"; do
     RESULTS=$(echo "${RESULTS}" | jq -c --arg cmd "${RESULT_KEY}" '. + {($cmd): "timeout"}')
     OVERALL_EXIT=1
   else
-    echo "::error::homeboy ${CMD}: FAILED (exit code ${CMD_EXIT})"
+    if [ "${CMD_EXIT}" -eq 125 ]; then
+      echo "::error::$(containment_failure_diagnostic "homeboy ${CMD}")"
+    else
+      echo "::error::homeboy ${CMD}: FAILED (exit code ${CMD_EXIT})"
+    fi
     RESULTS=$(echo "${RESULTS}" | jq -c --arg cmd "${RESULT_KEY}" '. + {($cmd): "fail"}')
     OVERALL_EXIT=1
   fi

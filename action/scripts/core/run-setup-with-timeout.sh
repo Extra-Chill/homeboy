@@ -3,6 +3,10 @@
 # Bound setup subprocesses while retaining their output for the owning CI step.
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib.sh
+source "${SCRIPT_DIR}/lib.sh"
+
 label="${1:?setup step label is required}"
 shift
 [ "${1:-}" = '--' ] && shift
@@ -51,11 +55,13 @@ write_setup_failure() {
 
   mkdir -p "${output_dir}"
   result_file="${output_dir}/setup.json"
-  diagnostic="$(tail -n 20 "${log_file}" | tail -c 16384 | python3 "$(dirname "${BASH_SOURCE[0]}")/../pr/comment/sanitize-timeout-diagnostic.py" || true)"
+  diagnostic="$(tail -n 20 "${log_file}" | tail -c 16384 | python3 "${SCRIPT_DIR}/../pr/comment/sanitize-timeout-diagnostic.py" || true)"
   failure_status='failed'
   if [ "${status}" -eq 124 ]; then
     failure_status='timeout'
     diagnostic="${diagnostic:-${label} timed out during action setup after ${timeout_seconds}s}"
+  elif [ "${status}" -eq 125 ]; then
+    diagnostic="$(containment_failure_diagnostic "${label}")${diagnostic:+ ${diagnostic}}"
   else
     diagnostic="${diagnostic:-${label} failed during action setup with exit code ${status}}"
   fi
@@ -71,7 +77,7 @@ write_setup_failure() {
     '{schema:$schema,phase:"dependency_build_setup",status:$status,owner:$owner,step:$step,exit_code:$exit_code,replay_command:$replay_command,diagnostic:$diagnostic}' \
     > "${result_file}"
 
-  if [ -f "${HOMEBOY_EXTENSION_SETUP_RESULT_FILE}" ] && jq -e '
+  if [ "${status}" -ne 125 ] && [ -f "${HOMEBOY_EXTENSION_SETUP_RESULT_FILE}" ] && jq -e '
     .schema == "homeboy/extension-setup-result/v1" and (.status == "timeout" or .status == "failed")
   ' "${HOMEBOY_EXTENSION_SETUP_RESULT_FILE}" >/dev/null; then
     jq --slurpfile setup "${HOMEBOY_EXTENSION_SETUP_RESULT_FILE}" '
@@ -94,7 +100,7 @@ write_setup_failure() {
 set +e
 HOMEBOY_ACTION_EXECUTION_TIMEOUT_SECONDS="${timeout_seconds}" \
 HOMEBOY_ACTION_CLEANUP_TIMEOUT_SECONDS="${cleanup_seconds}" \
-bash "$(dirname "${BASH_SOURCE[0]}")/run-with-liveness-timeout.sh" \
+bash "${SCRIPT_DIR}/run-with-liveness-timeout.sh" \
   --log-file "${log_file}" "${label}" "$@"
 status=$?
 set -e
@@ -105,5 +111,7 @@ if [ "${status}" -ne 0 ]; then
 fi
 if [ "${status}" -eq 124 ]; then
   echo "::error::${label} timed out during action setup after ${timeout_seconds}s. The retained output above identifies the blocked setup command; retry only after resolving that dependency."
+elif [ "${status}" -eq 125 ]; then
+  echo "::error::$(containment_failure_diagnostic "${label}")"
 fi
 exit "${status}"

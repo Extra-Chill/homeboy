@@ -18,7 +18,7 @@ printf 'PASS: successful command preserves its retained output\n'
 
 set +e
 child_pid_file="${TMP_DIR}/child.pid"
-HOMEBOY_ACTION_EXECUTION_TIMEOUT_SECONDS=1 HOMEBOY_ACTION_CLEANUP_TIMEOUT_SECONDS=1 bash "${RUNNER}" --log-file "${TMP_DIR}/timeout-command.log" "stalled autofix" bash -c 'sleep 30 & echo $! > "$0"; wait' "${child_pid_file}" >"${TMP_DIR}/timeout.log" 2>&1
+HOMEBOY_ACTION_REQUIRE_CONTAINMENT_PROOF=true HOMEBOY_ACTION_EXECUTION_TIMEOUT_SECONDS=1 HOMEBOY_ACTION_CLEANUP_TIMEOUT_SECONDS=1 bash "${RUNNER}" --log-file "${TMP_DIR}/timeout-command.log" "stalled autofix" bash -c 'sleep 30 & echo $! > "$0"; wait' "${child_pid_file}" >"${TMP_DIR}/timeout.log" 2>&1
 exit_code=$?
 set -e
 
@@ -102,8 +102,9 @@ if [ "$(uname -s)" = Linux ]; then
   exit_code=$?
   set -e
   strict_pid="$(<"${strict_pid_file}")"
-  if [ "${exit_code}" -ne 124 ] || kill -0 "${strict_pid}" 2>/dev/null; then
-    printf 'FAIL: cgroup-denied Linux supervisor did not contain immediate double-fork escape\n'
+  if [ "${exit_code}" -ne 125 ] || kill -0 "${strict_pid}" 2>/dev/null; then
+    printf 'FAIL: cgroup-denied Linux supervisor did not report and contain immediate double-fork escape\n'
+    cat "${TMP_DIR}/strict.log"
     exit 1
   fi
   printf 'PASS: cgroup-denied Linux supervisor contains immediate double-fork escape\n'
@@ -133,7 +134,7 @@ fi
 
 # A JVM-style launcher can exit just before its already-stopping worker. The
 # subreaper must reap that child during finalization rather than killing it and
-# rewriting retained structured success as a timeout.
+# rewriting retained structured success as a containment failure.
 if [ "$(uname -s)" = Linux ]; then
   short_lived_output='{"success":true,"data":{"exit_code":0,"termination":"completed"}}'
   HOMEBOY_ACTION_REQUIRE_CONTAINMENT_PROOF=true HOMEBOY_ACTION_EXECUTION_TIMEOUT_SECONDS=5 HOMEBOY_ACTION_CLEANUP_TIMEOUT_SECONDS=1 bash "${RUNNER}" --log-file "${TMP_DIR}/short-lived-command.log" "short-lived JVM child" python3 -c 'import os, sys, time; os.write(1, sys.argv[1].encode()); pid = os.fork(); os._exit(0) if pid else (time.sleep(0.2), os._exit(0))' "${short_lived_output}" >"${TMP_DIR}/short-lived.log" 2>&1
@@ -141,7 +142,7 @@ if [ "$(uname -s)" = Linux ]; then
     printf 'FAIL: natural descendant drain discarded structured command output\n'
     exit 1
   fi
-  if grep -q 'leaked descendants' "${TMP_DIR}/short-lived.log"; then
+  if grep -q 'process outlived the command' "${TMP_DIR}/short-lived.log"; then
     printf 'FAIL: naturally exiting JVM-style child was reported as leaked\n'
     exit 1
   fi
@@ -149,21 +150,29 @@ if [ "$(uname -s)" = Linux ]; then
 
   live_pid_file="${TMP_DIR}/strict-live.pid"
   set +e
-  HOMEBOY_ACTION_REQUIRE_CONTAINMENT_PROOF=true HOMEBOY_ACTION_EXECUTION_TIMEOUT_SECONDS=5 HOMEBOY_ACTION_CLEANUP_TIMEOUT_SECONDS=1 bash "${RUNNER}" --log-file "${TMP_DIR}/strict-live-command.log" "genuine live child" python3 -c 'import os, sys, time; pid = os.fork(); os._exit(0) if pid else (open(sys.argv[1], "w").write(str(os.getpid())), time.sleep(30), os._exit(0))' "${live_pid_file}" >"${TMP_DIR}/strict-live.log" 2>&1
+  HOMEBOY_ACTION_REQUIRE_CONTAINMENT_PROOF=true HOMEBOY_ACTION_EXECUTION_TIMEOUT_SECONDS=5 HOMEBOY_ACTION_CLEANUP_TIMEOUT_SECONDS=1 bash "${RUNNER}" --log-file "${TMP_DIR}/strict-live-command.log" "genuine live child" bash -c 'sleep 30 & echo $! > "$0"; exit 0' "${live_pid_file}" >"${TMP_DIR}/strict-live.log" 2>&1
   live_exit=$?
   set -e
   live_pid="$(<"${live_pid_file}")"
-  if [ "${live_exit}" -ne 124 ] || kill -0 "${live_pid}" 2>/dev/null; then
+  if [ "${live_exit}" -ne 125 ] || kill -0 "${live_pid}" 2>/dev/null; then
     printf 'FAIL: strict supervisor did not fail and contain a genuinely live child\n'
     exit 1
   fi
-  for detail in "pid=${live_pid}" 'state=' 'command=' 'ancestry='; do
+  for detail in "pid=${live_pid}" 'state=' "command='sleep 30'" 'ancestry='; do
     if ! grep -q "${detail}" "${TMP_DIR}/strict-live.log"; then
       printf 'FAIL: live-child diagnostic omitted %s\n' "${detail}"
       exit 1
     fi
   done
   printf 'PASS: genuine live descendants remain failures with actionable process diagnostics\n'
+
+  live_exit=0
+  HOMEBOY_ACTION_REQUIRE_CONTAINMENT_PROOF=true HOMEBOY_ACTION_EXECUTION_TIMEOUT_SECONDS=5 HOMEBOY_ACTION_CLEANUP_TIMEOUT_SECONDS=1 bash "${RUNNER}" --log-file "${TMP_DIR}/strict-failing-command.log" 'failing command with live child' bash -c 'sleep 30 & exit 3' >"${TMP_DIR}/strict-failing-leak.log" 2>&1 || live_exit=$?
+  if [ "${live_exit}" -ne 3 ]; then
+    printf 'FAIL: strict supervisor masked the command failure with exit %s\n' "${live_exit}"
+    exit 1
+  fi
+  printf 'PASS: strict supervisor preserves the command failure after descendant cleanup\n'
 fi
 
 if [ -d /proc ]; then

@@ -51,8 +51,19 @@ case "${output}" in
   *) printf 'FAIL: final status omitted observation terminal diagnostics; got: %s\n' "${output}"; exit 1 ;;
 esac
 
-assert_exit 1 "timed out quality results fail with their classification" \
-  env RESULTS='{"review test":"timeout"}' COMMANDS='review test' OPERATIONS_RESULTS='' PR_ACTIVE='' bash "${ENFORCE_STATUS}"
+status=0
+output="$(env RESULTS='{"review lint":"fail","review test":"timeout"}' \
+  OPERATIONS_RESULTS='{"deploy sample":"fail","git subtree publish":"timeout"}' \
+  PR_ACTIVE='' bash "${ENFORCE_STATUS}" 2>&1)" || status=$?
+[ "${status}" -eq 1 ] || { printf 'FAIL: command failures and timeouts did not fail enforcement\n'; exit 1; }
+for diagnostic in \
+  'Quality commands failed: review lint' \
+  'quality commands timed out; inspect the retained command logs above. Commands: review test' \
+  'Operations commands failed: deploy sample' \
+  'operations commands timed out; inspect the retained command logs above. Commands: git subtree publish'; do
+  grep -Fq "${diagnostic}" <<< "${output}" || { printf 'FAIL: final status omitted %s\n%s\n' "${diagnostic}" "${output}"; exit 1; }
+done
+printf 'PASS: final status names failed and timed-out quality and operations commands\n'
 
 assert_exit 1 "missing quality results with expected commands fail closed" \
   env RESULTS='' COMMANDS='review test' OPERATIONS_RESULTS='' PR_ACTIVE='' bash "${ENFORCE_STATUS}"

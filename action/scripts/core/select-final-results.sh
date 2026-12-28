@@ -84,7 +84,7 @@ if [ "${HOMEBOY_DIFFERENTIAL_GATING:-false}" = "true" ] \
   RESULTS="$(python3 "${GITHUB_ACTION_PATH}/scripts/core/apply-differential-gate.py" \
     "${RESULTS}" \
     "${RESULTS_DIR}" \
-    "${HOMEBOY_BASE_OUTPUT_DIR}")"
+    "${HOMEBOY_BASE_OUTPUT_DIR}" "${HOMEBOY_OUTPUT_DIR:-${RESULTS_DIR}}")"
 fi
 
 {

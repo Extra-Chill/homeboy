@@ -37,6 +37,7 @@ case "${FAKE_HOMEBOY_MODE:-}" in
   timeout)
     sleep 30
     ;;
+  containment) exit 125 ;;
 esac
 SH
 chmod +x "${TMP_DIR}/bin/homeboy"
@@ -119,6 +120,16 @@ if ! jq -e '."review test" | .status == "timeout" and .exit_code == 124 and .str
   exit 1
 fi
 printf 'PASS: baseline timeout records actionable failure evidence\n'
+
+containment_log="${TMP_DIR}/containment.log"
+containment_output_dir="$(run_baseline containment "${containment_log}")"
+if ! jq -e '."review test" | .status == "fail" and .exit_code == 125' "${containment_output_dir}/baseline-status.json" >/dev/null \
+  || ! grep -Fq 'baseline homeboy review test: containment failed (exit code 125)' "${containment_log}" \
+  || grep -qi 'timed out' "${containment_log}"; then
+  printf 'FAIL: baseline did not record exit 125 as a containment failure\n'
+  exit 1
+fi
+printf 'PASS: baseline records containment failure without reporting a timeout\n'
 
 for output_mode in missing malformed; do
   output_log="${TMP_DIR}/${output_mode}.log"

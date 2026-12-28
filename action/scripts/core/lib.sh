@@ -255,6 +255,10 @@ settings_json_flags() {
   done < <(printf '%s' "${raw}" | jq -r 'to_entries[] | [.key, (.value | tojson)] | @tsv')
 }
 
+containment_failure_diagnostic() {
+  printf '%s: containment failed (exit code 125): a process outlived the command, or cleanup could not be proven.\n' "$1"
+}
+
 valid_command_result_output() {
   local output_file="$1" expected_command="$2" command_exit="$3"
   # Homeboy reports the executed top-level command in the result envelope.

@@ -133,6 +133,6 @@ enforce_output="$(RESULTS='{}' COMMANDS='' OPERATIONS_RESULTS='' PR_ACTIVE='' ba
 assert_contains "No quality gate commands to enforce" "${enforce_output}" "release-only final status skips quality enforcement"
 
 git_failure_output="$(RESULTS='{}' COMMANDS='' OPERATIONS_RESULTS='{"git subtree php-transformer abc123 --apply":"fail"}' PR_ACTIVE='' bash "${ENFORCE_STATUS}" || true)"
-assert_contains "One or more operations commands failed" "${git_failure_output}" "a failed native git operation fails the final status"
+assert_contains "Operations commands failed: git" "${git_failure_output}" "a failed native git operation fails the final status"
 
 printf 'All command resolution checks passed.\n'

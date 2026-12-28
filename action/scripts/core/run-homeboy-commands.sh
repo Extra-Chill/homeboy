@@ -119,7 +119,7 @@ for CMD in "${CMD_ARRAY[@]}"; do
   # that finding on Homeboy's own structured output and do exactly that,
   # rather than re-implementing the harness path rules here (Extra-Chill/
   # homeboy#15021, #15026; Extra-Chill/homeboy-action#507).
-  if [ "${CMD_EXIT}" -ne 0 ] && [ "${STRUCTURED_OUTPUT}" = true ] \
+  if [ "${CMD_EXIT}" -ne 0 ] && [ "${CMD_EXIT}" -ne 125 ] && [ "${STRUCTURED_OUTPUT}" = true ] \
     && [ "$(quality_base_command "${CMD}")" = "test" ] \
     && [ "${SCOPE_MODE:-full}" = "changed" ] && [ -n "${SCOPE_BASE_REF:-}" ] \
     && command_result_has_harness_zero_test_finding "${OUTPUT_JSON}"; then
@@ -173,7 +173,14 @@ for CMD in "${CMD_ARRAY[@]}"; do
     RESULTS=$(echo "${RESULTS}" | jq -c --arg cmd "${CMD}" '. + {($cmd): "timeout"}')
     OVERALL_EXIT=1
   else
-    echo "::error::homeboy ${CMD}: FAILED (exit code ${CMD_EXIT})"
+    if [ "${CMD_EXIT}" -eq 125 ]; then
+      diagnostic="$(containment_failure_diagnostic "homeboy ${CMD}")"
+      # Keep the wrapper's verdict after command output in the retained log.
+      printf '\n%s\n' "${diagnostic}" >> "${HOMEBOY_OUTPUT_DIR}/${OUTPUT_STEM}.log"
+      echo "::error::${diagnostic}"
+    else
+      echo "::error::homeboy ${CMD}: FAILED (exit code ${CMD_EXIT})"
+    fi
     RESULTS=$(echo "${RESULTS}" | jq -c --arg cmd "${CMD}" '. + {($cmd): "fail"}')
     OVERALL_EXIT=1
   fi
