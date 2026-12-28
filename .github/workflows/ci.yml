@@ -81,7 +81,7 @@ jobs:
       # Lint and Test share the prepared candidate binary and retain separate
       # checks/comment sections via the workflow's per-command defaults.
       # Keep --skip-lint test-local; shared args would pass it to review lint.
-      commands: review lint,review test --skip-lint
+      commands: review lint
       # No `component`: the reusable workflow treats it as a subdirectory, and
       # the root homeboy.json already resolves the `homeboy` ID. Passing it made
       # the baseline request its Test inventory under ./homeboy/ (#17294).
@@ -95,11 +95,48 @@ jobs:
       scope: auto
       # No differential gating: main is expected green, so a failing test or
       # lint finding fails the PR directly, with no base rerun (#13755).
-      test-shards: '3'
+      test-shards: '1'
       execution-timeout-seconds: '2100'
       test-timeout-seconds: '1800'
       setup-timeout-seconds: '2400'
     secrets: inherit
+
+  early-test:
+    name: Early Test (experiment)
+    needs: changes
+    if: needs.changes.outputs.core == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      NEXTEST_PROFILE: default
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+      - uses: actions/checkout@v6
+        with:
+          repository: Extra-Chill/homeboy-action
+          ref: b89cc50767e9e0c46865f20bf2cd5d0c43b5a71c
+          path: .homeboy-action
+      - uses: taiki-e/install-action@nextest
+      - name: Build tests and the candidate binary
+        run: |
+          cargo nextest run --workspace --no-run
+          target/debug/homeboy --version
+      - name: Run review test
+        uses: ./.homeboy-action
+        with:
+          source: .
+          binary-path: target/debug/homeboy
+          extension-ref: 5417472dc7ad50a0dc67530fccef315f4dad637a
+          commands: review test --skip-lint
+          scope: auto
+          setup-timeout-seconds: '2400'
+          execution-timeout-seconds: '2100'
+          test-timeout-seconds: '1800'
+          pr-comment: 'false'
 
   # The one check for branch protection to require. GitHub counts a skipped
   # required check as passing, so this job always runs and judges the results.
