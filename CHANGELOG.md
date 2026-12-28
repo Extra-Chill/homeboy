@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.571.0] - 2026-12-28
+
+### Added
+- let a release layout require a component setting
+
 ## [0.570.17] - 2026-12-28
 
 ### Fixed
