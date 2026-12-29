@@ -68,7 +68,7 @@ pub struct TerminalRunRetentionOutcome {
     pub candidate_run_ids: Vec<String>,
     pub artifact_cleanup: TerminalRunArtifactSummary,
     pub lifecycle_directories: Vec<TerminalRunLifecycleDirectory>,
-    /// Run and Cook directories whose owners retention already released.
+    /// Run state, run artifacts and Cook directories whose owners retention already released.
     pub file_state: TerminalRunFileStateSummary,
     pub skipped_run_ids: Vec<String>,
     pub removed_run_count: usize,
@@ -358,6 +358,7 @@ pub fn retain_terminal_runs(
         cursor.file_state = FileStateSweep {
             store: &store,
             data_root: &data_root,
+            artifact_root: &artifact_root,
             worktree_owners: &worktree_owners,
             stale_before,
             apply: options.apply,

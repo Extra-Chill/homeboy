@@ -32,6 +32,8 @@ impl TreeRemoval {
 
 #[cfg(unix)]
 pub use platform::remove_tree;
+#[cfg(unix)]
+pub(crate) use platform::remove_tree_entry;
 
 pub(crate) fn remove_tree_path(
     path: &Path,
@@ -58,6 +60,19 @@ mod platform {
         result: &mut TreeRemoval,
     ) -> io::Result<bool> {
         remove_at(CWD, path.as_os_str(), path, policy, result)
+    }
+
+    /// Remove a child of an already-open directory without following links.
+    pub(crate) fn remove_tree_entry(parent: BorrowedFd<'_>, name: &OsStr) -> io::Result<bool> {
+        let mut result = TreeRemoval::default();
+        remove_at(
+            parent,
+            name,
+            Path::new(name),
+            RemovalPolicy::default(),
+            &mut result,
+        )?;
+        Ok(result.unlinked != 0)
     }
 
     /// Drain already-open directories in order, keeping one named child in
