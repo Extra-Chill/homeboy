@@ -242,6 +242,13 @@ pub struct ReleaseExecuteArgs {
     #[arg(long)]
     protected_branch: bool,
 
+    /// Release exactly the checked-out commit, even when the default branch has
+    /// moved past it. The tag points at that commit plus the version commit, and
+    /// the default branch receives both through a merge. Newer commits are left
+    /// for the next release.
+    #[arg(long, conflicts_with_all = ["project", "recover", "retag", "head", "single_push", "protected_branch", "package_only", "cascade"])]
+    exact: bool,
+
     /// Use existing release artifacts from this directory instead of running release.package.
     /// Requires --head.
     #[arg(long, value_name = "DIR")]
@@ -491,6 +498,7 @@ impl ReleaseExecuteArgs {
             from_artifacts: self.from_artifacts.clone(),
             protected_branch: self.protected_branch,
             protected_branch_resume: false,
+            exact: self.exact,
             prepare_only: false,
         }
     }
@@ -1439,6 +1447,7 @@ fn run_execute(args: ReleaseExecuteArgs) -> CmdResult<ReleaseCommandOutput> {
             from_artifacts: None,
             protected_branch: false,
             protected_branch_resume: false,
+            exact: false,
             prepare_only: false,
         },
         skip_github_release: args.no_github_release,
@@ -2045,6 +2054,7 @@ mod tests {
             head: false,
             single_push: false,
             protected_branch: false,
+            exact: false,
             from_artifacts: None,
             package_only: false,
             tag: None,

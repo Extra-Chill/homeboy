@@ -57,6 +57,7 @@ pub(crate) fn run_with_plan(
         &component,
         options.pipeline.head,
         options.pipeline.protected_branch_resume,
+        options.pipeline.exact,
     )?;
     workspace_options.path_override = Some(workspace.component.local_path.clone());
     super::execution_plan::infer_protected_head(

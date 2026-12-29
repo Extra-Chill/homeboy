@@ -422,6 +422,10 @@ pub struct ReleasePipelineOptions {
     /// This is derived from local and remote Git state; it is not a CLI option.
     #[serde(skip)]
     pub protected_branch_resume: bool,
+    /// Release exactly the checked-out commit, which the default branch may
+    /// have moved past. Newer commits are left for the next release.
+    #[serde(default)]
+    pub exact: bool,
     /// Stop after the local release commit and tag. The caller owns syncing
     /// the branch before and pushing it afterwards (`--single-push`).
     #[serde(skip)]
