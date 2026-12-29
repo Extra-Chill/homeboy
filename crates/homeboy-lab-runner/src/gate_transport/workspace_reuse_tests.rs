@@ -218,6 +218,58 @@ fn gates_of_one_attempt_share_one_setup() {
 }
 
 #[test]
+fn lint_gate_shares_setup_when_its_base_is_the_cook_base() {
+    crate::test_support::with_isolated_home(|home| {
+        let mut fixture = Fixture::new(home.path());
+        let git = |args: &[&str]| homeboy_test_support::git::output(fixture.repo.path(), args);
+        let ancestor = git(&["rev-parse", "HEAD"]);
+        git(&["checkout", "--detach"]);
+        git(&["commit", "--allow-empty", "-qm", "diverged Cook base"]);
+        let diverged = git(&["rev-parse", "HEAD"]);
+        git(&["checkout", "main"]);
+        git(&["commit", "--allow-empty", "-qm", "after Cook base"]);
+        fixture.request.candidate = homeboy_agents::agent_task_promotion::candidate_fingerprint(
+            fixture.repo.path().to_str().unwrap(),
+        )
+        .unwrap();
+        let store = observe_reuse();
+        let _observations = homeboy_core::observation::phase_context::for_run(&store, COOK);
+        // A diverged base requires snapshot sync and is not included in HEAD's history.
+        for base in [ancestor, diverged] {
+            fixture.request.environment.base_ref = Some(
+                serde_json::from_value(serde_json::json!({"branch":"main", "sha":base})).unwrap(),
+            );
+            let lint = format!("HOMEBOY_LINT_BASE={base} homeboy review lint");
+            let command = format!("git cat-file -e '{base}^{{commit}}' && test -f deps/marker");
+            let plain = "plain gate";
+            for [first_label, second_label] in [[lint.as_str(), plain], [plain, lint.as_str()]] {
+                let _owner = NativeLabGateTransport.setup_scope();
+                let (_, candidate, first) = fixture.gate_with_label(1, first_label, &command);
+                assert_eq!(
+                    first.report.status,
+                    AgentTaskGateStatus::Succeeded,
+                    "{first:?}"
+                );
+                assert_eq!(first.setup.len(), 1);
+                let (_, next_candidate, second) =
+                    fixture.gate_with_label(2, second_label, &command);
+                assert_eq!(
+                    second.report.status,
+                    AgentTaskGateStatus::Succeeded,
+                    "{second:?}"
+                );
+                assert_last_reuse(
+                    &store,
+                    serde_json::json!({"gate":second_label,"outcome":"reused"}),
+                );
+                assert_eq!(candidate, next_candidate);
+                assert!(second.setup.is_empty(), "the second gate hydrated again");
+            }
+        }
+    });
+}
+
+#[test]
 fn missing_ignored_setup_path_requires_fresh_hydration() {
     crate::test_support::with_isolated_home(|home| {
         let fixture = Fixture::new(home.path());
@@ -283,7 +335,16 @@ fn overwritten_setup_path_requires_fresh_hydration() {
 #[test]
 fn incompatible_lint_base_does_not_replace_shared_candidate() {
     crate::test_support::with_isolated_home(|home| {
-        let fixture = Fixture::new(home.path());
+        let mut fixture = Fixture::new(home.path());
+        let git = |args: &[&str]| homeboy_test_support::git::output(fixture.repo.path(), args);
+        git(&["checkout", "--detach"]);
+        git(&["commit", "--allow-empty", "-qm", "lint-only base"]);
+        let lint_base = git(&["rev-parse", "HEAD"]);
+        git(&["checkout", "main"]);
+        fixture.request.environment.base_ref = Some(
+            serde_json::from_value(serde_json::json!({"branch":"main", "sha":"1".repeat(40)}))
+                .unwrap(),
+        );
         let store = observe_reuse();
         let _observations = homeboy_core::observation::phase_context::for_run(&store, COOK);
         let owner = NativeLabGateTransport.setup_scope();
@@ -293,9 +354,9 @@ fn incompatible_lint_base_does_not_replace_shared_candidate() {
             AgentTaskGateStatus::Succeeded,
             "{first:?}"
         );
-        let label = "HOMEBOY_LINT_BASE=HEAD homeboy review lint";
-        let (lint_resources, lint_candidate, lint) =
-            fixture.gate_with_label(2, label, "test -f deps/marker");
+        let label = format!("HOMEBOY_LINT_BASE={lint_base} homeboy review lint");
+        let command = format!("git cat-file -e '{lint_base}^{{commit}}' && test -f deps/marker");
+        let (lint_resources, lint_candidate, lint) = fixture.gate_with_label(2, &label, &command);
         assert_eq!(
             lint.report.status,
             AgentTaskGateStatus::Succeeded,

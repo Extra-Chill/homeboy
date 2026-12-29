@@ -849,16 +849,19 @@ fn materialize_gate_candidate(
         )
     })?;
     timer.time_live(format!("{phase}.prepare.snapshot_fallback"), || {
+        let changed_since_base = match crate::workspace::gate_checkout_base(request) {
+            // Preserve a named lint ref for snapshot sync, not just its commit.
+            Some(base) if base.required => Some(base.revision.to_owned()),
+            Some(base) => base.resolve(checkout.root(), control)?,
+            None => None,
+        };
         materialize_gate_workspace(
             &request.runner_id,
             checkout.root(),
             run_id,
             crate::RunnerWorkspaceSyncOptions {
                 mode: crate::RunnerWorkspaceSyncMode::SnapshotGit,
-                changed_since_base: homeboy_agents::agent_task_gate::component_lint_base(
-                    &request.label,
-                )
-                .map(str::to_owned),
+                changed_since_base,
                 ..Default::default()
             },
             phase,

@@ -36,7 +36,9 @@ pub use sync::{
     workspace_snapshots,
 };
 pub use sync::{estimate_cook_materialization, CookMaterializationEstimate};
-pub(crate) use sync::{lab_host_runner_in_roots, sync_gate_tree, sync_workspace_batch_controlled};
+pub(crate) use sync::{
+    gate_checkout_base, lab_host_runner_in_roots, sync_gate_tree, sync_workspace_batch_controlled,
+};
 pub use sync::{
     materialization_commit, materialization_plan, prune_workspace_blobs, sync_workspace,
     update_workspace,
