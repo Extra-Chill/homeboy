@@ -426,10 +426,12 @@ pub struct ReleasePipelineOptions {
     /// have moved past. Newer commits are left for the next release.
     #[serde(default)]
     pub exact: bool,
-    /// Stop after the local release commit and tag. The caller owns syncing
-    /// the branch before and pushing it afterwards (`--single-push`).
-    #[serde(skip)]
+    /// Stop after the local release commit and tag.
+    #[serde(default)]
     pub prepare_only: bool,
+    /// Push the prepared exact HEAD, whose sole parent must be this source SHA.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push_prepared: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

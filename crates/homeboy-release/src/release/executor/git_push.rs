@@ -24,12 +24,13 @@ pub(crate) fn run_git_push(
     prepare_retry: impl FnOnce() -> Result<()>,
 ) -> Result<ReleaseStepResult> {
     let path = &component.local_path;
-    let current_branch = git::current_branch(std::path::Path::new(path)).ok_or_else(|| {
-        Error::invalid_argument("branch", "Release push requires a checked-out branch")
+    let current_branch = git::current_branch(std::path::Path::new(path));
+    let branch = target_branch.or(current_branch.as_deref()).ok_or_else(|| {
+        Error::invalid_argument("branch", "Release push requires a target branch")
     })?;
-    let branch = target_branch.unwrap_or(&current_branch);
     if exact {
-        return push_exact_release(component, component_id, branch, tag);
+        let release = git::get_head_commit(path)?;
+        return push_exact_release(component, component_id, branch, tag, &release);
     }
     let mut output = push_release_branch(component, component_id, "HEAD", branch, tag)?;
     let mut advance = None;
@@ -88,21 +89,40 @@ const EXACT_PUSH_ATTEMPTS: usize = 5;
 
 /// Push an exact release: the tag stays on the release commit, and the branch
 /// receives that commit directly or, when the remote is ahead, through a merge.
-fn push_exact_release(
+pub(crate) fn push_exact_release(
     component: &Component,
     component_id: &str,
     branch: &str,
     tag: Option<&str>,
+    release: &str,
 ) -> Result<ReleaseStepResult> {
     let path = &component.local_path;
-    let release = git::get_head_commit(path)?;
-    let name = tag.unwrap_or(&release);
+    let name = tag.unwrap_or(release);
+    let scope = super::super::scope::ReleaseScope::resolve(component, component_id)?;
+    let parent = git::run_git_trimmed(
+        std::path::Path::new(path),
+        &["rev-parse", &format!("{release}^")],
+    )?;
     let mut data = serde_json::json!({ "target": format!("origin/{branch}") });
     for attempt in 1..=EXACT_PUSH_ATTEMPTS {
         git::fetch_origin(path)?;
+        if let Some(tag) = tag {
+            if let Some(result) = check_exact_version(&scope, tag, release, &mut data)? {
+                return Ok(result);
+            }
+        }
         let remote = git::remote_branch_commit(path, branch)?;
+        if let Some(remote) = &remote {
+            if !git::is_ancestor(path, &parent, remote)? {
+                return Err(Error::invalid_argument(
+                    "release",
+                    "The exact release source is no longer on the remote branch",
+                ));
+            }
+        }
         let source = match remote {
-            Some(remote) if !git::is_ancestor(path, &remote, &release)? => {
+            Some(remote) if git::is_ancestor(path, release, &remote)? => remote,
+            Some(remote) if !git::is_ancestor(path, &remote, release)? => {
                 homeboy_core::log_status!(
                     "release",
                     "Merging {} into advanced remote {} ({})...",
@@ -112,8 +132,9 @@ fn push_exact_release(
                 );
                 data["merged_into"] = serde_json::json!(remote);
                 match merge_into_advanced_remote(
-                    path,
-                    &release,
+                    component,
+                    component_id,
+                    release,
                     &remote,
                     &format!("Merge release {name} into {branch}"),
                 ) {
@@ -129,12 +150,17 @@ fn push_exact_release(
                     }
                 }
             }
-            _ => release.clone(),
+            _ => release.to_string(),
         };
         let output = push_release_branch(component, component_id, &source, branch, tag)?;
         if output.success {
             data["success"] = serde_json::json!(true);
             return Ok(step_success("git.push", "git.push", Some(data), Vec::new()));
+        }
+        if let Some(tag) = tag {
+            if let Some(result) = check_exact_version(&scope, tag, release, &mut data)? {
+                return Ok(result);
+            }
         }
         if attempt == EXACT_PUSH_ATTEMPTS || !is_non_fast_forward_rejection(&output.stderr) {
             data["success"] = serde_json::json!(false);
@@ -148,6 +174,35 @@ fn push_exact_release(
         }
     }
     unreachable!("the last attempt returns")
+}
+
+fn check_exact_version(
+    scope: &super::super::scope::ReleaseScope,
+    tag: &str,
+    release: &str,
+    data: &mut serde_json::Value,
+) -> Result<Option<ReleaseStepResult>> {
+    use super::super::execution_plan::{latest_remote_release_tag, release_tag_version};
+    let path = &scope.git_root;
+    let Some(latest) = latest_remote_release_tag(path, scope.tag_prefix())? else {
+        return Ok(None);
+    };
+    let version = |tag| release_tag_version(tag, scope.tag_prefix());
+    if version(&latest) < version(tag)
+        || (latest == tag && git::remote_tag_commit(path, tag)?.as_deref() == Some(release))
+    {
+        return Ok(None);
+    }
+    data["reason"] = serde_json::json!("release-version-taken");
+    Ok(Some(step_failed(
+        "git.push",
+        "git.push",
+        Some(data.clone()),
+        Some(format!(
+            "Remote release {latest} has already taken or passed {tag}"
+        )),
+        Vec::new(),
+    )))
 }
 
 /// Push exactly one annotated release tag without updating any branch ref.

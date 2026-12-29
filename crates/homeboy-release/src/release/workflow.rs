@@ -5,8 +5,8 @@ use super::context::load_component;
 use super::scope::ReleaseScope;
 use super::types::{
     BatchReleaseComponentResult, BatchReleaseResult, BatchReleaseSummary, ReleaseBumpPolicyOptions,
-    ReleaseCommandInput, ReleaseCommandResult, ReleaseExecutionPlan, ReleaseOptions, ReleasePlan,
-    ReleaseRun, ReleaseRunResult, ReleaseStepResult, ReleaseStepStatus,
+    ReleaseCommandInput, ReleaseCommandResult, ReleaseExecutionPlan, ReleaseOptions, ReleasePhase,
+    ReleasePlan, ReleaseRun, ReleaseRunResult, ReleaseStepResult, ReleaseStepStatus,
     ReleaseWorkspaceCommandResult,
 };
 use super::workflow_recover::{recovery_release_plan, run_recover};
@@ -275,6 +275,15 @@ fn run_command_with_workspace_inner(
     )?;
 
     let release_scope = ReleaseScope::resolve(&component, &input.component_id)?;
+    if let Some(source) = input.pipeline.push_prepared.as_deref() {
+        if !input.pipeline.exact || input.dry_run || input.pipeline.prepare_only {
+            return Err(Error::invalid_argument(
+                "push-prepared",
+                "Pushing a prepared release requires an applied exact release",
+            ));
+        }
+        return push_prepared(&input, &component, &release_scope, source, execution.phase);
+    }
     input.pipeline.protected_branch_resume = prepared_release_pr_resume_intent(
         &component,
         &release_scope,
@@ -294,6 +303,77 @@ fn run_command_with_workspace_inner(
         options,
         releasable_count,
     )
+}
+
+fn push_prepared(
+    input: &ReleaseCommandInput,
+    component: &homeboy_core::component::Component,
+    scope: &ReleaseScope,
+    source: &str,
+    phase: ReleasePhase,
+) -> Result<(ReleaseWorkspaceCommandResult, i32)> {
+    let path = &component.local_path;
+    let repo = std::path::Path::new(path);
+    let commit = git::get_head_commit(path)?;
+    let parents = git::run_git(
+        repo,
+        &["show", "-s", "--format=%P", &commit],
+        "verify prepared release parent",
+    )?;
+    if parents.trim() != source || source.is_empty() {
+        return Err(Error::invalid_argument(
+            "push-prepared",
+            "Prepared HEAD must have the tested source SHA as its sole parent",
+        ));
+    }
+    let version = super::version::read_component_version(component)?.version;
+    let tag = scope.tag_name(&version);
+    let tag_ref = format!("refs/tags/{tag}");
+    if git::get_tag_commit(path, &tag_ref)? != commit {
+        return Err(Error::invalid_argument(
+            "push-prepared",
+            "The local release tag must point to prepared HEAD",
+        ));
+    }
+    let identity = git::parse_git_identity(input.git_identity.as_deref());
+    git::configure_identity(path, &identity)?;
+    let branch = super::planning_git::default_branch(component);
+    let step = super::executor::push_exact_release(
+        component,
+        &input.component_id,
+        &branch,
+        Some(&tag),
+        &commit,
+    )?;
+    let run = super::orchestrator::finalize(&input.component_id, vec![step]);
+    display_release_summary(&run);
+    let exit = release_run_failure_exit(&run);
+    Ok((
+        ReleaseWorkspaceCommandResult {
+            result: ReleaseCommandResult {
+                component_id: input.component_id.clone(),
+                status: release_command_status(false, None, Some(&run)),
+                phase,
+                bump_type: "prepared".to_string(),
+                dry_run: false,
+                releasable_commits: 0,
+                new_version: Some(version),
+                tag: Some(tag),
+                skipped_reason: None,
+                plan: None,
+                run: Some(run),
+                deployment: None,
+                continuation_command: None,
+                release_summary: Vec::new(),
+                changelog_history_recovery: None,
+                readiness: None,
+                ci_release: None,
+                commit_plan: None,
+            },
+            workspace: None,
+        },
+        exit,
+    ))
 }
 
 pub(super) fn command_bump(
@@ -699,6 +779,12 @@ fn run_planned_command(
                 component_id: input.component_id,
                 status: if protected_prepare && release_step_exit == 0 {
                     "release_pr_open".to_string()
+                } else if input.pipeline.exact
+                    && input.pipeline.prepare_only
+                    && release_step_exit == 0
+                    && skipped_reason.is_none()
+                {
+                    "prepared".to_string()
                 } else {
                     release_command_status(false, skipped_reason.as_deref(), Some(&run_result))
                 },

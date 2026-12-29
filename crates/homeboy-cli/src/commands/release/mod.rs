@@ -249,6 +249,14 @@ pub struct ReleaseExecuteArgs {
     #[arg(long, conflicts_with_all = ["project", "recover", "retag", "head", "single_push", "protected_branch", "package_only", "cascade"])]
     exact: bool,
 
+    /// With --exact, create the version commit and tag locally, without publishing.
+    #[arg(long, requires = "exact", conflicts_with_all = ["push_prepared", "deploy"])]
+    prepare_only: bool,
+
+    /// With --exact, push the prepared HEAD and its tag after verifying its sole parent.
+    #[arg(long, value_name = "SOURCE_SHA", requires = "exact", conflicts_with_all = ["dry_run", "bump", "deploy", "preflight_runner", "repair_changelog_history"])]
+    push_prepared: Option<String>,
+
     /// Use existing release artifacts from this directory instead of running release.package.
     /// Requires --head.
     #[arg(long, value_name = "DIR")]
@@ -499,7 +507,8 @@ impl ReleaseExecuteArgs {
             protected_branch: self.protected_branch,
             protected_branch_resume: false,
             exact: self.exact,
-            prepare_only: false,
+            prepare_only: self.prepare_only,
+            push_prepared: self.push_prepared.clone(),
         }
     }
 
@@ -510,7 +519,7 @@ impl ReleaseExecuteArgs {
             ReleasePhase::Plan
         } else if self.deploy {
             ReleasePhase::Deploy
-        } else if self.skip_publish {
+        } else if self.skip_publish || self.prepare_only || self.push_prepared.is_some() {
             ReleasePhase::Prepare
         } else {
             ReleasePhase::Publish
@@ -521,6 +530,7 @@ impl ReleaseExecuteArgs {
             (self.recover, "--recover"),
             (self.retag, "--retag"),
             (self.head, "--head"),
+            (self.push_prepared.is_some(), "--push-prepared"),
             (self.package_only, "--package-only"),
             (skip_checks, "bare --skip-checks"),
         ]
@@ -1268,6 +1278,12 @@ fn run_execute(args: ReleaseExecuteArgs) -> CmdResult<ReleaseCommandOutput> {
     }
     let component_ids = resolve_component_ids(&args, &args.components)?;
     validate_positional_component_ids(&args, &component_ids)?;
+    if args.exact && component_ids.len() != 1 {
+        return Err(homeboy::core::Error::invalid_argument(
+            "exact",
+            "--exact requires a single component",
+        ));
+    }
     if args.cascade {
         return run_cascade(args, &component_ids, skip_checks, skip_checks_granular);
     }
@@ -1308,7 +1324,8 @@ fn run_execute(args: ReleaseExecuteArgs) -> CmdResult<ReleaseCommandOutput> {
             ));
         }
     }
-    let readiness = if component_ids.len() == 1 && !args.single_push {
+    let readiness = if component_ids.len() == 1 && !args.single_push && args.push_prepared.is_none()
+    {
         run_portable_preflight(&args, &component_ids[0], skip_checks, &skip_checks_granular)?
     } else {
         None
@@ -1447,8 +1464,7 @@ fn run_execute(args: ReleaseExecuteArgs) -> CmdResult<ReleaseCommandOutput> {
             from_artifacts: None,
             protected_branch: false,
             protected_branch_resume: false,
-            exact: false,
-            prepare_only: false,
+            ..Default::default()
         },
         skip_github_release: args.no_github_release,
         git_identity: args.git_identity.clone(),
@@ -2055,6 +2071,8 @@ mod tests {
             single_push: false,
             protected_branch: false,
             exact: false,
+            prepare_only: false,
+            push_prepared: None,
             from_artifacts: None,
             package_only: false,
             tag: None,

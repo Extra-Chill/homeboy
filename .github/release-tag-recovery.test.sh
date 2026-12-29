@@ -104,6 +104,20 @@ begin "a push run that got no runner is dispatched once"
 runs "${RELEASE_COMMIT}" "${PUSH}"
 expect 0 1 "Release run 1 "
 
+begin "an early platform build that got no runner is retried"
+runs "${PUSH}"
+jq '(.jobs[] | select(.name | startswith("build (")).name) |= "build-early / \(.)"' \
+  "${FIXTURE}/jobs-1" > "${FIXTURE}/jobs-1.tmp"
+mv "${FIXTURE}/jobs-1.tmp" "${FIXTURE}/jobs-1"
+expect 0 1 "Release run 1 "
+
+begin "the replacement platform build decides recovery, not the discarded build"
+jq '(.jobs[] | select(.name | startswith("build (")).name) |= "build-late / \(.)"
+    | .jobs += [{name: "build-early / build (x86_64-unknown-linux-gnu)", conclusion: "failure", runner_id: 8}]' \
+  "${FIXTURE}/jobs-3" > "${FIXTURE}/jobs-3.tmp"
+mv "${FIXTURE}/jobs-3.tmp" "${FIXTURE}/jobs-3"
+expect 0 1 "Dispatched recovery for v1.10.0"
+
 begin "a published tag is left alone"
 echo '{"tag_name":"v1.10.0"}' > "${FIXTURE}/release"
 expect 0 0 "v1.10.0 is published"

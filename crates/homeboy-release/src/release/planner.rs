@@ -246,7 +246,11 @@ fn plan_with_tags(
             None
         } else {
             v.capture(
-                release_version_baseline(&release_scope, &info.version),
+                if options.pipeline.exact {
+                    super::planning_semver::exact_release_baseline(&release_scope, &info.version)
+                } else {
+                    release_version_baseline(&release_scope, &info.version)
+                },
                 "tag",
             )
         }
@@ -370,6 +374,7 @@ fn plan_with_tags(
         &extensions,
         version_baseline
             .as_ref()
+            .filter(|baseline| baseline.tag.is_some())
             .map(|baseline| baseline.authoritative.as_str())
             .unwrap_or(&version_info.version),
         &new_version,
@@ -379,7 +384,8 @@ fn plan_with_tags(
         &mut warnings,
         &mut hints,
         version_baseline.as_ref().and_then(|baseline| {
-            (baseline.source != baseline.authoritative).then_some(baseline.source.as_str())
+            (baseline.tag.is_some() && baseline.source != baseline.authoritative)
+                .then_some(baseline.source.as_str())
         }),
     )?);
 

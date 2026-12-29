@@ -242,6 +242,29 @@ pub(super) fn release_version_baseline(
     })
 }
 
+/// An exact release can advance past a sibling tag without importing its tree,
+/// but only once that release is integrated into the remote default branch.
+pub(super) fn exact_release_baseline(
+    scope: &ReleaseScope,
+    source: &str,
+) -> Result<ReleaseVersionBaseline> {
+    if let Some(tag) = scope.latest_tag_any()? {
+        if let Some(version) = git::extract_version_from_tag(&tag) {
+            if semver::Version::parse(&version).ok() > semver::Version::parse(source).ok()
+                && scope.latest_tag()?.as_deref() != Some(tag.as_str())
+                && integrated_release_tag(scope, &tag, &version)?
+            {
+                return Ok(ReleaseVersionBaseline {
+                    source: source.to_string(),
+                    authoritative: version,
+                    tag: None,
+                });
+            }
+        }
+    }
+    release_version_baseline(scope, source)
+}
+
 /// Identify a release completed by another workflow after this checkout started.
 ///
 /// A newer tag is authoritative only when its release commit descends from this
@@ -281,6 +304,18 @@ pub(super) fn authoritative_descendant_release_tag(
         return Ok(None);
     }
 
+    Ok(integrated_release_tag(scope, &tag, &tag_version.to_string())?.then_some(tag))
+}
+
+pub(super) fn integrated_release_tag(
+    scope: &ReleaseScope,
+    tag: &str,
+    version: &str,
+) -> Result<bool> {
+    let tag_commit = git::get_tag_commit(&scope.git_root, tag)?;
+    if git::remote_tag_commit(&scope.git_root, tag)?.as_deref() != Some(tag_commit.as_str()) {
+        return Ok(false);
+    }
     let message =
         git::execute_git_for_release(&scope.git_root, &["log", "-1", "--format=%B", &tag_commit])?;
     let message = String::from_utf8_lossy(&message.stdout).trim().to_string();
@@ -288,21 +323,17 @@ pub(super) fn authoritative_descendant_release_tag(
         message.lines().next().unwrap_or_default(),
         subject if subject == format!("release: {tag}")
             || subject == format!("release:{tag}")
-            || git::matches_release_message(&message, Some(&tag_version.to_string()), scope.tag_prefix())
+            || git::matches_release_message(&message, Some(version), scope.tag_prefix())
     ) {
-        return Ok(None);
+        return Ok(false);
     }
 
     let branch = git::default_branch_name(std::path::Path::new(&scope.git_root))
         .unwrap_or_else(|| "main".to_string());
     let Some(remote_head) = git::remote_branch_commit(&scope.git_root, &branch)? else {
-        return Ok(None);
+        return Ok(false);
     };
-    if git::is_ancestor(&scope.git_root, &tag_commit, &remote_head)? {
-        Ok(Some(tag))
-    } else {
-        Ok(None)
-    }
+    git::is_ancestor(&scope.git_root, &tag_commit, &remote_head)
 }
 
 pub(super) fn release_version_floor_base(

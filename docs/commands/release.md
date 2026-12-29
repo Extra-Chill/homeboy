@@ -123,6 +123,8 @@ Use independent releases for CI-owned, protected-branch, or staged releases.
 - `--head`: Finish a release at its tagged commit or tag and finish a verified protected-branch release PR merge
 - `--single-push`: Release several components of one repository with one release commit and one push; see [Release several components with one push](#release-several-components-with-one-push)
 - `--exact`: Release exactly the checked-out commit, even when the default branch has moved past it; see [Release a tested commit while the default branch moves](#release-a-tested-commit-while-the-default-branch-moves)
+- `--prepare-only`: With `--exact`, leave the version commit and tag in the current checkout without pushing or publishing.
+- `--push-prepared <SOURCE_SHA>`: With `--exact --apply`, verify and push the prepared HEAD and its tag without rebuilding or publishing.
 - `--from-artifacts <DIR>`: With `--head`, attach/publish existing artifacts from a source-authority manifest in this directory instead of running `release.package`
 - `--skip-checks`: Skip pre-release lint/test checks
 - `--bump <BUMP>`: Force `major`, `minor`, `patch`, or an explicit version like `2.0.0`
@@ -308,6 +310,25 @@ homeboy release <component_id> --head --from-artifacts ./artifacts --skip-checks
 git switch --detach <tested-sha>
 homeboy release <component_id> --exact
 ```
+
+To build artifacts before pushing, split the exact release in two:
+
+```bash
+source_sha=$(git rev-parse HEAD)
+homeboy release <component_id> --exact --prepare-only --apply
+# Build from the resulting HEAD and keep the local tag (for example, in a Git bundle).
+# After gates pass, check out that same prepared commit with its local tag:
+homeboy release <component_id> --exact --push-prepared "$source_sha" --apply
+```
+
+Preparation reports `status: "prepared"` on success. The push requires the full
+SHA of the sole parent and the version-derived tag pointing at HEAD. It pushes
+only the branch and tag, merging into an advanced branch without moving the tag.
+If another release took the version, the push fails with `release-version-taken`
+in `data.result.run.result.steps[].data.reason` for `git.push`. Return to the
+original source SHA, discard the stale local candidate tag, fetch the remote tags,
+and prepare again. Build from the replacement tag; do not reuse the old artifacts.
+If a newer release already contains the source, it reports `release-superseded`.
 
 By default a release fast-forwards to the default branch tip, and rebases onto
 it when the push loses a race, so it ships commits that landed after the source

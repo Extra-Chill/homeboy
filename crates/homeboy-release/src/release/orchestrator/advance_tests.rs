@@ -34,6 +34,115 @@ fn an_exact_release_ships_only_its_source_while_the_branch_advances() {
     release_during_advance(Race::Exact);
 }
 
+#[test]
+fn prepared_exact_releases_keep_their_sha_and_retry_a_taken_version() {
+    use crate::release::{run_command_with_workspace, ReleaseCommandInput, ReleasePipelineOptions};
+
+    let _home = homeboy_core::test_support::HomeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let path = crate::release::forced_rebuild_tests::fixture(root, ".", false);
+    let repo = std::path::Path::new(&path);
+    let remote = root.join("remote.git");
+    let run = |source: Option<&str>| {
+        run_command_with_workspace(
+            ReleaseCommandInput {
+                component_id: "fixture".to_string(),
+                path_override: Some(path.clone()),
+                skip_checks: true,
+                skip_deps_hydration: true,
+                pipeline: ReleasePipelineOptions {
+                    exact: true,
+                    prepare_only: source.is_none(),
+                    push_prepared: source.map(str::to_string),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            None,
+        )
+    };
+    git(
+        repo,
+        &["commit", "--allow-empty", "-m", "fix: first source"],
+    );
+    let first = git(repo, &["rev-parse", "HEAD"]);
+    git(
+        repo,
+        &["commit", "--allow-empty", "-m", "fix: second source"],
+    );
+    let second = git(repo, &["rev-parse", "HEAD"]);
+    git(repo, &["push", "origin", "main"]);
+
+    let prepare = || {
+        let (output, exit) = run(None).unwrap();
+        assert_eq!(exit, 0, "{output:#?}");
+        assert_eq!(output.result.status, "prepared");
+        git(repo, &["rev-parse", "HEAD"])
+    };
+    git(repo, &["checkout", "--detach", &second]);
+    let original_candidate = prepare();
+    assert_eq!(git(&remote, &["rev-parse", "main"]), second);
+    assert_eq!(git(&remote, &["tag", "--list"]), "v1.2.3");
+    git(repo, &["tag", "-d", "v1.2.4"]);
+
+    git(repo, &["checkout", "--detach", &first]);
+    let winning_candidate = prepare();
+    let error = run(Some(&second)).unwrap_err();
+    assert!(error.to_string().contains("sole parent"), "{error}");
+    git(repo, &["tag", "-f", "v1.2.4", &first]);
+    let error = run(Some(&first)).unwrap_err();
+    assert!(error.to_string().contains("tag must point"), "{error}");
+    assert_eq!(git(&remote, &["rev-parse", "main"]), second);
+    assert_eq!(git(&remote, &["tag", "--list"]), "v1.2.3");
+    git(repo, &["tag", "-f", "v1.2.4", &winning_candidate]);
+    let (output, exit) = run(Some(&first)).unwrap();
+    assert_eq!(exit, 0, "{output:#?}");
+    let advanced = git(&remote, &["rev-parse", "main"]);
+    assert_eq!(
+        git(&remote, &["rev-parse", "v1.2.4^{commit}"]),
+        winning_candidate
+    );
+    assert_eq!(
+        git(&remote, &["show", "-s", "--format=%P", "main"]),
+        format!("{second} {winning_candidate}")
+    );
+
+    git(repo, &["checkout", "--detach", &original_candidate]);
+    git(repo, &["tag", "-f", "v1.2.4", &original_candidate]);
+    let (output, exit) = run(Some(&second)).unwrap();
+    assert_eq!(exit, 1, "{output:#?}");
+    assert_eq!(
+        output.result.run.unwrap().result.steps[0]
+            .data
+            .as_ref()
+            .unwrap()["reason"],
+        "release-version-taken"
+    );
+    assert_eq!(git(&remote, &["rev-parse", "main"]), advanced);
+
+    git(repo, &["checkout", "--detach", &second]);
+    git(repo, &["tag", "-d", "v1.2.4"]);
+    git(repo, &["fetch", "origin", "--tags"]);
+    let replacement = prepare();
+    let (output, exit) = run(Some(&second)).unwrap();
+    assert_eq!(exit, 0, "{output:#?}");
+    assert_eq!(git(&remote, &["rev-parse", "v1.2.5^{commit}"]), replacement);
+    assert_eq!(git(&remote, &["rev-parse", "v1.2.5^"]), second);
+    assert_eq!(git(&remote, &["show", "main:VERSION"]), "1.2.5");
+    let changelog = git(&remote, &["show", "main:CHANGELOG.md"]);
+    assert!(changelog.contains("## [1.2.5]") && changelog.contains("## [1.2.4]"));
+
+    git(repo, &["checkout", "--detach", &second]);
+    let (output, exit) = run(None).unwrap();
+    assert_eq!(exit, 0, "{output:#?}");
+    assert_eq!(
+        output.result.skipped_reason.as_deref(),
+        Some("release-superseded")
+    );
+    assert_eq!(git(repo, &["rev-parse", "HEAD"]), second);
+}
+
 fn release_during_advance(race: Race) {
     let _home = homeboy_core::test_support::HomeGuard::new();
     let temp = tempfile::tempdir().unwrap();

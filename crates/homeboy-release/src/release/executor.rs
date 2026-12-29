@@ -34,7 +34,9 @@ pub(crate) mod version_targets;
 
 pub use candidate::{publish_candidate, CandidatePublication};
 pub(crate) use gate::run_release_gate;
-pub(crate) use git_push::{run_git_branch_push, run_git_push, run_git_tag_push};
+pub(crate) use git_push::{
+    push_exact_release, run_git_branch_push, run_git_push, run_git_tag_push,
+};
 pub use github_release::release_notes_path;
 pub(crate) use github_release::release_notes_path as github_release_notes_path;
 pub(crate) use github_release::run_github_release;

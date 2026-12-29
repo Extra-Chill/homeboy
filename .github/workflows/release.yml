@@ -2,9 +2,9 @@
 #
 # Triggers on push to main (and manual dispatch). Checks for releasable
 # conventional commits since the last tag. If found:
-#   1. Quality gate (lint, test)
-#   2. Version bump + changelog generation from conventional commits
-#   3. Platform binaries via cargo-dist and the macOS cross-build script
+#   1. Prepare a local version commit and tag while lint and test run
+#   2. Build binaries from that candidate without publishing
+#   3. After the gates, push the candidate or rebuild a replacement
 #   4. Publish GitHub Release assets and the Homebrew formula
 #
 # No human input needed — version is computed from commit types:
@@ -18,10 +18,7 @@ name: Release
 run-name: ${{ inputs.release_tag && format('Release {0}', inputs.release_tag) || '' }}
 
 permissions:
-  actions: write
-  contents: write
-  issues: write
-  pull-requests: write
+  contents: read
 
 on:
   push:
@@ -65,7 +62,9 @@ jobs:
     # The originating run owns publication of the release commit it creates.
     # A later ordinary push can still recover a stranded tag, and explicit tag
     # recovery remains available through workflow_dispatch.
-    if: "${{ github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'release: v') }}"
+    if: >-
+      ${{ github.event_name != 'push' || (!startsWith(github.event.head_commit.message, 'release: v')
+        && !startsWith(github.event.head_commit.message, 'Merge release v')) }}
     runs-on: ubuntu-latest
     # Coalesce only the read-only planning phase. A new main push interrupts an
     # in-flight dry run before gates or mutation begin; the latest push retains
@@ -80,7 +79,6 @@ jobs:
       recovery-release: ${{ steps.check.outputs.recovery-release }}
       release-version: ${{ steps.check.outputs['release-version'] }}
       release-tag: ${{ steps.check.outputs['release-tag'] }}
-      verified-release-branch: ${{ steps.attach.outputs['release-branch'] }}
       verified-release-sha: ${{ steps.attach.outputs['release-sha'] }}
     steps:
       - uses: actions/checkout@v6
@@ -137,7 +135,6 @@ jobs:
 
           git checkout -q -B "${RELEASE_BRANCH}" "${HEAD_SHA}"
           git branch --quiet --set-upstream-to "origin/${RELEASE_BRANCH}" "${RELEASE_BRANCH}" 2>/dev/null || true
-          echo "release-branch=${RELEASE_BRANCH}" >> "$GITHUB_OUTPUT"
           echo "release-sha=${HEAD_SHA}" >> "$GITHUB_OUTPUT"
           echo "::notice::HEAD attached to ${RELEASE_BRANCH} at ${HEAD_SHA:0:8}"
 
@@ -409,14 +406,6 @@ jobs:
           fi
           chmod +x .homeboy-bin/homeboy
 
-      - name: Generate GitHub App token
-        id: app-token
-        uses: actions/create-github-app-token@v3
-        continue-on-error: true
-        with:
-          client-id: ${{ secrets.HOMEBOY_APP_ID }}
-          private-key: ${{ secrets.HOMEBOY_APP_PRIVATE_KEY }}
-
       # Keep release quality gates on the same reviewed action revision as PR
       # CI; a floating tag would invalidate cross-workflow gate equivalence.
       - uses: Extra-Chill/homeboy-action@f1805406709252e4ab25f983b3c72cdba113f2cf
@@ -425,7 +414,6 @@ jobs:
           commands: review lint
           expected-commands: review lint,review test
           args: ${{ github.event.before && format('--changed-since {0}', github.event.before) || '' }}
-          app-token: ${{ steps.app-token.outputs.token || '' }}
 
   gate-test:
     name: Test
@@ -458,14 +446,6 @@ jobs:
           fi
           chmod +x .homeboy-bin/homeboy
 
-      - name: Generate GitHub App token
-        id: app-token
-        uses: actions/create-github-app-token@v3
-        continue-on-error: true
-        with:
-          client-id: ${{ secrets.HOMEBOY_APP_ID }}
-          private-key: ${{ secrets.HOMEBOY_APP_PRIVATE_KEY }}
-
       - uses: Extra-Chill/homeboy-action@f1805406709252e4ab25f983b3c72cdba113f2cf
         with:
           binary-path: .homeboy-bin/homeboy
@@ -475,215 +455,146 @@ jobs:
           scope: full
           args: --skip-lint
           execution-timeout-seconds: '3000'
-          app-token: ${{ steps.app-token.outputs.token || '' }}
 
-  # ── Step 4: Version bump + changelog + tag ──
-  prepare:
-    name: Prepare Release
-    needs:
-      - check
-      - gate-build
-      - gate-lint
-      - gate-test
-    if: ${{ always() && needs.check.outputs.should-release == 'true' && needs.gate-build.result == 'success' && (needs.check.outputs.recovery-release == 'true' || inputs.release_tag != '' || (needs.gate-lint.result == 'success' && needs.gate-test.result == 'success')) }}
+
+  candidate:
+    name: Prepare local release candidate
+    needs: [check, gate-build]
+    if: needs.check.outputs.should-release == 'true' && needs.check.outputs.recovery-release != 'true' && !inputs.dry-run
     runs-on: ubuntu-latest
-    # Version, tag, and release-state transitions are the only serialized
-    # section. Unlike check, this lock never cancels an active mutation.
+    outputs:
+      tag: ${{ steps.candidate.outputs.release-tag }}
+      commit: ${{ steps.candidate.outputs.release-commit }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.check.outputs.verified-release-sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: actions/download-artifact@v7
+        with:
+          name: homeboy-binary
+          path: ${{ runner.temp }}/release-bin
+      - name: Install the release extension
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          chmod +x "$RUNNER_TEMP/release-bin/homeboy"
+          "$RUNNER_TEMP/release-bin/homeboy" extension install "$GITHUB_WORKSPACE/extensions/rust"
+      - name: Create candidate commit and tag
+        id: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/prepare-release-candidate.sh "$RUNNER_TEMP/release-bin/homeboy"
+      - name: Bundle the candidate tag
+        if: steps.candidate.outputs.release-tag != ''
+        env:
+          TAG: ${{ steps.candidate.outputs.release-tag }}
+          SOURCE_SHA: ${{ needs.check.outputs.verified-release-sha }}
+        run: git bundle create "$RUNNER_TEMP/release.bundle" "refs/tags/$TAG" "^$SOURCE_SHA"
+      - uses: actions/upload-artifact@v7
+        if: steps.candidate.outputs.release-tag != ''
+        with:
+          name: release-candidate-${{ steps.candidate.outputs.release-commit }}
+          path: ${{ runner.temp }}/release.bundle
+          if-no-files-found: error
+          overwrite: true
+
+  build-early:
+    needs: [check, candidate]
+    if: needs.candidate.outputs.tag != ''
+    uses: ./.github/workflows/release-platforms.yml
+    with:
+      source: ${{ needs.check.outputs.verified-release-sha }}
+      tag: ${{ needs.candidate.outputs.tag }}
+      bundle: release-candidate-${{ needs.candidate.outputs.commit }}
+      prefix: artifacts-early-${{ needs.candidate.outputs.commit }}
+
+  prepare:
+    name: Push prepared release
+    needs: [check, gate-build, gate-lint, gate-test, candidate]
+    if: >-
+      ${{ !cancelled() && !inputs.dry-run && needs.check.outputs.should-release == 'true'
+      && needs.gate-build.result == 'success'
+      && (needs.check.outputs.recovery-release == 'true'
+        || (needs.candidate.result == 'success' && needs.candidate.outputs.tag != ''
+          && needs.gate-lint.result == 'success' && needs.gate-test.result == 'success')) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
     concurrency:
       group: release-mutation-${{ inputs.release_tag || github.ref }}
       cancel-in-progress: false
+      # Do not replace a pending mutation: each tested source must get its turn.
+      queue: max
     outputs:
-      release-version: ${{ steps.outputs.outputs['release-version'] }}
-      release-tag: ${{ steps.outputs.outputs['release-tag'] }}
-      prepared: ${{ steps.outputs.outputs.prepared }}
-      released: ${{ steps.outputs.outputs.released }}
-      recovery-release: ${{ steps.outputs.outputs.recovery-release }}
+      release-version: ${{ steps.push.outputs.release-version || steps.recovery.outputs.release-version }}
+      release-tag: ${{ steps.push.outputs.release-tag || steps.recovery.outputs.release-tag }}
+      prepared: ${{ steps.push.outputs.prepared || steps.recovery.outputs.prepared }}
+      recovery-release: ${{ needs.check.outputs.recovery-release }}
+      artifact-prefix: ${{ steps.push.outputs.artifact-prefix || 'artifacts-recovery' }}
+      use-early: ${{ steps.push.outputs.use-early || 'false' }}
     steps:
+      - name: Use existing release tag
+        id: recovery
+        if: needs.check.outputs.recovery-release == 'true'
+        env:
+          TAG: ${{ needs.check.outputs.release-tag }}
+          VERSION: ${{ needs.check.outputs.release-version }}
+        run: |
+          printf 'release-version=%s\nrelease-tag=%s\nprepared=true\n' "$VERSION" "$TAG" >> "$GITHUB_OUTPUT"
+
       - name: Generate GitHub App token
         id: app-token
+        if: needs.check.outputs.recovery-release != 'true'
         uses: actions/create-github-app-token@v3
         continue-on-error: true
         with:
           client-id: ${{ secrets.HOMEBOY_APP_ID }}
           private-key: ${{ secrets.HOMEBOY_APP_PRIVATE_KEY }}
+          permission-contents: write
 
-      # A push-triggered self-recovery has no `inputs.release_tag`, and main has
-      # normally moved well past the stranded tag by now. Check out the tag
-      # being recovered so every job in the publish chain agrees on the tree.
       - uses: actions/checkout@v6
+        if: needs.check.outputs.recovery-release != 'true'
         with:
-          ref: ${{ inputs.release_tag || (needs.check.outputs.recovery-release == 'true' && needs.check.outputs['release-tag']) || github.sha }}
+          ref: ${{ needs.check.outputs.verified-release-sha }}
           fetch-depth: 0
-          persist-credentials: true
-          token: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
-
-      # The check job proved that this immutable push SHA was the release
-      # branch tip before selecting a fresh release. Re-establish precisely
-      # that verified identity here; never relabel an arbitrary detached
-      # checkout as a release branch.
-      - name: Attach verified release branch
-        if: inputs.release_tag == '' && needs.check.outputs.recovery-release != 'true'
-        env:
-          VERIFIED_RELEASE_BRANCH: ${{ needs.check.outputs['verified-release-branch'] }}
-          VERIFIED_RELEASE_SHA: ${{ needs.check.outputs['verified-release-sha'] }}
-        run: |
-          set -euo pipefail
-          HEAD_SHA="$(git rev-parse HEAD)"
-
-          if [ "${VERIFIED_RELEASE_BRANCH}" != "${RELEASE_BRANCH}" ] || [ -z "${VERIFIED_RELEASE_SHA}" ] || [ "${VERIFIED_RELEASE_SHA}" != "${HEAD_SHA}" ] || [ "${HEAD_SHA}" != "${GITHUB_SHA}" ]; then
-            echo "::error::Prepare release branch identity is not the check-verified ${RELEASE_BRANCH}@${GITHUB_SHA}. Refusing to attach detached HEAD ${HEAD_SHA}."
-            exit 1
-          fi
-
-          git checkout -q -B "${VERIFIED_RELEASE_BRANCH}" "${VERIFIED_RELEASE_SHA}"
-          git branch --quiet --set-upstream-to "origin/${VERIFIED_RELEASE_BRANCH}" "${VERIFIED_RELEASE_BRANCH}" 2>/dev/null || true
-          echo "::notice::Prepare attached the check-verified ${VERIFIED_RELEASE_BRANCH} at ${VERIFIED_RELEASE_SHA:0:8}"
-
-      - name: Preflight release runner disk
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          report_disk() {
-            echo "::group::Release runner disk usage"
-            df -h . "$RUNNER_TEMP" "$HOME" || true
-            echo "::endgroup::"
-          }
-
-          available_kb() {
-            df -Pk . | awk 'NR==2 {print $4}'
-          }
-
-          report_disk
-          before_kb="$(available_kb)"
-          if [ "$before_kb" -lt "$RELEASE_MIN_FREE_KB" ]; then
-            echo "::warning::Release runner has ${before_kb} KiB free before prepare; cleaning reconstructable release artifacts and caches"
-            rm -rf target/distrib target/package .homeboy-bin artifacts "$HOME/.cache/cargo-dist" "$HOME/.cache/sccache"
-          fi
-
-          report_disk
-          after_kb="$(available_kb)"
-          if [ "$after_kb" -lt "$RELEASE_MIN_FREE_KB" ]; then
-            echo "::error::Release runner has ${after_kb} KiB free after cleanup; refusing prepare before the runner exhausts disk while writing diagnostics"
-            exit 1
-          fi
-
-      # Rust toolchain needed so run-release.sh can regenerate Cargo.lock
-      # after bumping Cargo.toml version
-      - name: Install Rust toolchain
-        if: inputs.release_tag == '' && needs.check.outputs.recovery-release != 'true'
-        uses: dtolnay/rust-toolchain@1.95.0
-
-      # The same `gate-build` artifact the three quality gates already run.
-      #
-      # `prepare` used to rebuild homeboy from source here (~10m of
-      # release-profile codegen) despite `gate-build` having compiled that exact
-      # tree minutes earlier: both check out `github.sha`, so unlike the `host`
-      # job there is not even a version-skew question to answer — the binary is
-      # built from precisely the commit it is about to bump.
-      #
-      # This does NOT remove the Rust toolchain requirement above. The release
-      # run still shells out to cargo to regenerate `Cargo.lock` after rewriting
-      # the version in `Cargo.toml`, and the preflight check needs it too.
-      - name: Download homeboy binary
-        uses: actions/download-artifact@v7
+          token: ${{ steps.app-token.outputs.token || github.token }}
+      - uses: dtolnay/rust-toolchain@1.95.0
+        if: needs.check.outputs.recovery-release != 'true'
+      - uses: actions/download-artifact@v7
+        if: needs.check.outputs.recovery-release != 'true'
         with:
           name: homeboy-binary
-          path: .homeboy-bin
-
-      - name: Verify homeboy binary present
-        run: |
-          if [ ! -f .homeboy-bin/homeboy ]; then
-            echo "::error::Build artifact missing from upstream Build job: .homeboy-bin/homeboy was not produced/uploaded by gate-build. This is a CI artifact-handoff problem, not a fault in this release. Re-run the failed Build job or investigate the homeboy-binary upload step." >&2
-            exit 1
-          fi
-          chmod +x .homeboy-bin/homeboy
-
-      - uses: Extra-Chill/homeboy-action@v2
-        id: release
-        if: inputs.release_tag == '' && needs.check.outputs.recovery-release != 'true'
+          path: ${{ runner.temp }}/release-bin
+      - uses: actions/download-artifact@v7
+        if: needs.check.outputs.recovery-release != 'true'
         with:
-          binary-path: .homeboy-bin/homeboy
-          commands: release
-          args: --skip-checks=lint,test
-          release-dry-run: ${{ inputs.dry-run || 'false' }}
-          release-branch: ${{ needs.check.outputs['verified-release-branch'] }}
-          release-skip-publish: 'true'
-          release-skip-github-release: 'true'
-          app-token: ${{ steps.app-token.outputs.token || '' }}
+          name: release-candidate-${{ needs.candidate.outputs.commit }}
+          path: ${{ runner.temp }}/release-candidate
 
-      # Two main pushes minutes apart can both pass `check` with the same
-      # predicted version. The mutation lock serializes `prepare`, so the first
-      # run tags it and the second finds the tag already at HEAD
-      # (`released=false`, `release-already-at-head`). That tag belongs to the
-      # first run, which builds and publishes it. If the second run published
-      # too, it would rebuild the tag and collide with the first run's
-      # non-reproducible `dist-manifest.json`. So the second run stands down.
-      # A tag that was left unpublished is still handled by the recovery path
-      # in `check`.
-      - name: Mark prepared release for downstream publish
-        id: prepared
-        if: inputs.release_tag == '' && needs.check.outputs.recovery-release != 'true' && steps.release.outputs['release-tag'] != ''
+      - name: Push the tested release or prepare its replacement
+        id: push
+        if: needs.check.outputs.recovery-release != 'true'
         env:
-          RELEASE_TAG: ${{ steps.release.outputs['release-tag'] }}
-          RELEASED: ${{ steps.release.outputs.released }}
-          SKIPPED_REASON: ${{ steps.release.outputs['skipped-reason'] }}
-        run: |
-          if [ "${RELEASED}" != "true" ] && [ "${SKIPPED_REASON}" = "release-already-at-head" ]; then
-            echo "tag-owned-elsewhere=true" >> "$GITHUB_OUTPUT"
-            echo "::notice::${RELEASE_TAG} was already tagged at HEAD by an earlier run, which owns its publication; this run stands down"
-            exit 0
-          fi
-          echo "prepared=true" >> "$GITHUB_OUTPUT"
-          echo "::notice::Prepared ${RELEASE_TAG}; downstream jobs will publish it in this run"
+          CANDIDATE_TAG: ${{ needs.candidate.outputs.tag }}
+          CANDIDATE_COMMIT: ${{ needs.candidate.outputs.commit }}
+          SOURCE_SHA: ${{ needs.check.outputs.verified-release-sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/push-release-candidate.sh "$RUNNER_TEMP/release-bin/homeboy"
 
-      - name: Use existing release tag
-        id: recovery
-        if: inputs.release_tag != '' || needs.check.outputs.recovery-release == 'true'
-        run: |
-          TAG="${{ inputs.release_tag || needs.check.outputs['release-tag'] }}"
-          VERSION="${{ needs.check.outputs['release-version'] }}"
-          if [ -z "${VERSION}" ]; then
-            VERSION="${TAG#v}"
-          fi
 
-          echo "release-version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "release-tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "prepared=true" >> "$GITHUB_OUTPUT"
-          echo "released=true" >> "$GITHUB_OUTPUT"
-          echo "::notice::Skipping release preparation; downstream jobs will publish existing tag ${TAG}"
-
-      - name: Resolve release outputs
-        id: outputs
-        run: |
-          RELEASE_VERSION="${{ steps.recovery.outputs['release-version'] || steps.release.outputs['release-version'] }}"
-          RELEASE_TAG="${{ steps.recovery.outputs['release-tag'] || steps.release.outputs['release-tag'] }}"
-          PREPARED="${{ steps.recovery.outputs.prepared || steps.prepared.outputs.prepared }}"
-          RELEASED="${{ steps.recovery.outputs.released || steps.release.outputs.released }}"
-          RECOVERY_RELEASE="${{ needs.check.outputs.recovery-release }}"
-
-          if [ "${{ steps.prepared.outputs['tag-owned-elsewhere'] }}" = "true" ]; then
-            echo "prepared=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          if [ -z "${RELEASE_VERSION}" ] || [ -z "${RELEASE_TAG}" ] || [ "${PREPARED}" != "true" ]; then
-            echo "::error::Release check selected work, but Prepare Release produced an incomplete handoff (release-version='${RELEASE_VERSION:-<empty>}', release-tag='${RELEASE_TAG:-<empty>}', prepared='${PREPARED:-<empty>}'). Refusing to skip artifact and publication jobs."
-            exit 1
-          fi
-
-          echo "release-version=${RELEASE_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "release-tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
-          echo "prepared=${PREPARED}" >> "$GITHUB_OUTPUT"
-          echo "released=${RELEASED}" >> "$GITHUB_OUTPUT"
-          echo "recovery-release=${RECOVERY_RELEASE}" >> "$GITHUB_OUTPUT"
-
-  # ── Step 4: Build cross-platform binaries ──
+  # Derive the authoritative inventory from the pushed tag. The reusable
+  # platform workflow uses read-only `dist plan` to schedule its matrix.
   plan:
-    name: Plan Build Matrix
+    name: Plan Release Inventory
+    # The recovery probe needs access to unpublished releases.
+    permissions:
+      contents: write
     needs: prepare
     # Recovery releases (HEAD already tagged, GitHub Release missing) reach
-    # `prepare` through its `always()` gate while the quality-policy job is
+    # `prepare` through its explicit recovery condition while lint and test are
     # skipped. Without `always()` here, GitHub propagates that skipped
     # ancestor down the `needs` chain and skips `plan` too — so the tag lands
     # with no GitHub Release. Gate on prepare's result + outputs explicitly,
@@ -691,7 +602,6 @@ jobs:
     if: ${{ always() && needs.prepare.result == 'success' && needs.prepare.outputs.prepared == 'true' && needs.prepare.outputs['release-tag'] != '' }}
     runs-on: ubuntu-22.04
     outputs:
-      val: ${{ steps.plan.outputs.manifest }}
       tag-flag: ${{ format('--tag={0}', needs.prepare.outputs['release-tag']) }}
       expected-assets: ${{ steps.plan.outputs.expected-assets }}
       draft-complete: ${{ steps.draft-probe.outputs.draft-complete }}
@@ -725,10 +635,10 @@ jobs:
           else
             DIST_ALLOW_DIRTY=""
           fi
+          # Hosting is deliberately downstream of the gate-dependent push.
           dist host --steps=create --tag=${{ needs.prepare.outputs['release-tag'] }} --output-format=json ${DIST_ALLOW_DIRTY} > plan-dist-manifest.json
           echo "dist ran successfully"
           cat plan-dist-manifest.json
-          echo "manifest=$(jq -c "." plan-dist-manifest.json)" >> "$GITHUB_OUTPUT"
           PLANNED_ARTIFACTS="$(jq -c '[.releases[].artifacts[]? | split("/") | last] | unique' plan-dist-manifest.json)"
           if [ "$(jq 'length' <<< "${PLANNED_ARTIFACTS}")" -eq 0 ]; then
             echo "::error::cargo-dist planned no release assets"
@@ -742,7 +652,6 @@ jobs:
           # must therefore describe cargo-dist's complete published inventory,
           # not just its planned payloads.
           EXPECTED_ASSETS="$(jq -c '. + ["dist-manifest.json", "homeboy-installer.sh"] | unique' <<< "${PLANNED_ARTIFACTS}")"
-          echo "planned-artifacts=${PLANNED_ARTIFACTS}" >> "$GITHUB_OUTPUT"
           echo "expected-assets=${EXPECTED_ASSETS}" >> "$GITHUB_OUTPUT"
 
       # ── Recovery fast path: is the draft already complete? (issue #10519) ──
@@ -750,14 +659,6 @@ jobs:
       # draft that frequently already holds every authoritative asset — the
       # stranded v0.321.1 draft has carried all 13 since 2026-07-27. Probe the
       # remote inventory so the publish chain can skip straight to adoption.
-      #
-      # This probe deliberately runs AFTER `dist host --steps=create`. Whether
-      # `--steps=create` disturbs an existing draft's assets is undocumented,
-      # and gating the build matrix on a pre-create observation could skip the
-      # very rebuild that restores assets create had just cleared. Observing the
-      # post-create state makes the fast path fail-safe by construction: if
-      # create emptied the draft, the probe sees an incomplete inventory and the
-      # full rebuild runs exactly as it does today.
       #
       # This is an optimisation gate only, and is deliberately weaker than the
       # authority it defers to: `validate_draft_adoption` still re-verifies
@@ -824,140 +725,32 @@ jobs:
             echo "::notice::Rebuilding every release artifact for ${RELEASE_TAG}: ${REASON}"
           fi
 
-      - name: Upload dist-manifest.json
-        uses: actions/upload-artifact@v7
-        with:
-          name: artifacts-plan-dist-manifest
-          path: plan-dist-manifest.json
 
-  build-local-artifacts:
-    name: build (${{ join(matrix.targets, ', ') }})
-    needs:
-      - prepare
-      - plan
-    if: ${{ always() && needs.prepare.result == 'success' && needs.prepare.outputs.prepared == 'true' && needs.prepare.outputs['release-tag'] != '' && needs.plan.result == 'success' && needs.plan.outputs.draft-complete != 'true' && fromJson(needs.plan.outputs.val).ci.github.artifacts_matrix.include != null }}
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJson(needs.plan.outputs.val).ci.github.artifacts_matrix }}
-    # Historical release tags still plan this row with a native macOS runner.
-    runs-on: ${{ contains(matrix.targets, 'aarch64-apple-darwin') && 'ubuntu-22.04' || matrix.runner }}
-    container: ${{ matrix.container && matrix.container.image || null }}
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      BUILD_MANIFEST_NAME: target/distrib/${{ join(matrix.targets, '-') }}-dist-manifest.json
-    steps:
-      - name: enable windows longpaths
-        run: |
-          git config --global core.longpaths true
+  build-late:
+    needs: [prepare, plan]
+    if: >-
+      ${{ !cancelled() && needs.prepare.result == 'success' && needs.prepare.outputs.prepared == 'true'
+      && needs.plan.result == 'success' && needs.plan.outputs.draft-complete != 'true'
+      && needs.prepare.outputs.use-early != 'true' }}
+    uses: ./.github/workflows/release-platforms.yml
+    with:
+      source: ${{ needs.prepare.outputs.release-tag }}
+      tag: ${{ needs.prepare.outputs.release-tag }}
+      prefix: ${{ needs.prepare.outputs.artifact-prefix }}
+      recovery: ${{ needs.prepare.outputs.recovery-release == 'true' }}
 
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ needs.prepare.outputs['release-tag'] }}
-          persist-credentials: false
-          submodules: recursive
-
-      - name: Install Rust non-interactively if not already installed
-        if: ${{ matrix.container }}
-        run: |
-          if ! command -v cargo > /dev/null 2>&1; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-            echo "$HOME/.cargo/bin" >> $GITHUB_PATH
-          fi
-
-      # Use the invoking workflow's tooling even for a source tag that
-      # predates the cross-builder. Keep the tagged worktree clean.
-      - name: Check out macOS cross-build tooling
-        if: contains(matrix.targets, 'aarch64-apple-darwin')
-        uses: actions/checkout@v6
-        with:
-          ref: ${{ github.sha }}
-          path: target/macos-build-control
-          sparse-checkout: |
-            /.github/build-macos-on-linux.sh
-            /.github/build-macos-on-linux.requirements.txt
-            /.github/macos-cross/
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-
-      - uses: actions/setup-python@v6
-        if: contains(matrix.targets, 'aarch64-apple-darwin')
-        with:
-          python-version: '3.12'
-
-      - name: Build macOS artifacts on Linux
-        if: contains(matrix.targets, 'aarch64-apple-darwin')
-        env:
-          HOMEBOY_RELEASE_ARTIFACT: '1'
-        run: target/macos-build-control/.github/build-macos-on-linux.sh target/distrib
-
-      - name: Upload macOS artifacts
-        if: contains(matrix.targets, 'aarch64-apple-darwin')
-        uses: actions/upload-artifact@v7
-        with:
-          name: artifacts-build-local-${{ join(matrix.targets, '_') }}
-          path: target/distrib/
-          if-no-files-found: error
-
-      - name: Install dist
-        if: ${{ !contains(matrix.targets, 'aarch64-apple-darwin') }}
-        run: ${{ matrix.install_dist.run }}
-
-      - name: Fetch local artifacts
-        if: ${{ !contains(matrix.targets, 'aarch64-apple-darwin') }}
-        uses: actions/download-artifact@v7
-        with:
-          pattern: artifacts-*
-          path: target/distrib/
-          merge-multiple: true
-
-      - name: Install dependencies
-        if: ${{ !contains(matrix.targets, 'aarch64-apple-darwin') }}
-        run: |
-          ${{ matrix.packages_install }}
-
-      - name: Build artifacts
-        if: ${{ !contains(matrix.targets, 'aarch64-apple-darwin') }}
-        shell: bash
-        env:
-          HOMEBOY_RELEASE_ARTIFACT: '1'
-        run: |
-          if ! grep -Fqx '[package.metadata.dist]' Cargo.toml; then
-            printf '\n[package.metadata.dist]\ndist = true\n' >> Cargo.toml
-          fi
-          if [ "${{ needs.prepare.outputs.recovery-release }}" = "true" ]; then
-            DIST_ALLOW_DIRTY="--allow-dirty"
-          else
-            DIST_ALLOW_DIRTY=""
-          fi
-          dist build ${{ needs.plan.outputs.tag-flag }} --print=linkage --output-format=json ${{ matrix.dist_args }} ${DIST_ALLOW_DIRTY} > dist-manifest.json
-          bash .github/canonicalize-checksum-sidecars.sh target/distrib
-          echo "dist ran successfully"
-
-      - id: cargo-dist
-        name: Post-build
-        if: ${{ !contains(matrix.targets, 'aarch64-apple-darwin') }}
-        shell: bash
-        run: |
-          echo "paths<<EOF" >> "$GITHUB_OUTPUT"
-          dist print-upload-files-from-manifest --manifest dist-manifest.json >> "$GITHUB_OUTPUT"
-          echo "EOF" >> "$GITHUB_OUTPUT"
-          cp dist-manifest.json "$BUILD_MANIFEST_NAME"
-
-      - name: Upload artifacts
-        if: ${{ !contains(matrix.targets, 'aarch64-apple-darwin') }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: artifacts-build-local-${{ join(matrix.targets, '_') }}
-          path: |
-            ${{ steps.cargo-dist.outputs.paths }}
-            ${{ env.BUILD_MANIFEST_NAME }}
 
   build-global-artifacts:
     needs:
       - prepare
       - plan
-      - build-local-artifacts
-    if: ${{ always() && needs.prepare.result == 'success' && needs.prepare.outputs.prepared == 'true' && needs.prepare.outputs['release-tag'] != '' && needs.plan.result == 'success' && needs.plan.outputs.draft-complete != 'true' && (fromJson(needs.plan.outputs.val).ci.github.artifacts_matrix.include == null || needs.build-local-artifacts.result == 'success') }}
+      - build-early
+      - build-late
+    if: >-
+      ${{ !cancelled() && needs.prepare.result == 'success' && needs.prepare.outputs.prepared == 'true'
+        && needs.plan.result == 'success' && needs.plan.outputs.draft-complete != 'true'
+        && ((needs.prepare.outputs.use-early == 'true' && needs.build-early.result == 'success')
+          || (needs.prepare.outputs.use-early != 'true' && needs.build-late.result == 'success')) }}
     runs-on: ubuntu-22.04
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -1009,7 +802,7 @@ jobs:
       - name: Fetch local artifacts
         uses: actions/download-artifact@v7
         with:
-          pattern: artifacts-*
+          pattern: ${{ needs.prepare.outputs.artifact-prefix }}-local-*
           path: target/distrib/
           merge-multiple: true
 
@@ -1048,23 +841,24 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: artifacts-build-global
+          name: ${{ needs.prepare.outputs.artifact-prefix }}-global
           path: |
             ${{ steps.cargo-dist.outputs.paths }}
             ${{ env.BUILD_MANIFEST_NAME }}
 
   # ── Step 5: Publish ──
   host:
+    permissions:
+      contents: write
     name: Create GitHub Release
     needs:
       - prepare
       - plan
-      - build-local-artifacts
       - build-global-artifacts
     # The draft-complete fast path (#10519) skips the artifact matrix entirely,
     # so `host` must not require builds that were deliberately never run. It
     # still runs: the adoption finalizer below is what publishes the draft.
-    if: ${{ always() && needs.prepare.result == 'success' && needs.prepare.outputs.prepared == 'true' && needs.prepare.outputs['release-tag'] != '' && needs.plan.result == 'success' && (needs.plan.outputs.draft-complete == 'true' || (needs.build-global-artifacts.result == 'success' && (fromJson(needs.plan.outputs.val).ci.github.artifacts_matrix.include == null || needs.build-local-artifacts.result == 'success'))) }}
+    if: ${{ always() && needs.prepare.result == 'success' && needs.prepare.outputs.prepared == 'true' && needs.prepare.outputs['release-tag'] != '' && needs.plan.result == 'success' && (needs.plan.outputs.draft-complete == 'true' || needs.build-global-artifacts.result == 'success') }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     runs-on: ubuntu-22.04
@@ -1096,7 +890,7 @@ jobs:
         if: needs.plan.outputs.draft-complete != 'true'
         uses: actions/download-artifact@v7
         with:
-          pattern: artifacts-*
+          pattern: ${{ needs.prepare.outputs.artifact-prefix }}-*
           path: target/distrib/
           merge-multiple: true
 
@@ -1137,7 +931,7 @@ jobs:
         if: needs.plan.outputs.draft-complete != 'true'
         uses: actions/download-artifact@v7
         with:
-          pattern: artifacts-build-*
+          pattern: ${{ needs.prepare.outputs.artifact-prefix }}-*
           path: artifacts
           merge-multiple: true
 
@@ -1681,9 +1475,11 @@ jobs:
       - gate-build
       - gate-lint
       - gate-test
+      - candidate
       - prepare
       - plan
-      - build-local-artifacts
+      - build-early
+      - build-late
       - build-global-artifacts
       - host
       - verify-linux-consumer
@@ -1704,21 +1500,26 @@ jobs:
           key: release-last-failed-${{ github.ref_name }}-${{ github.sha }}
 
   clear-failure:
+    permissions:
+      actions: write
+      contents: read
     name: Clear failed release SHA cache
     needs:
       - check
       - gate-build
       - gate-lint
       - gate-test
+      - candidate
       - prepare
       - plan
-      - build-local-artifacts
+      - build-early
+      - build-late
       - build-global-artifacts
       - host
       - verify-linux-consumer
       - verify-published
       - announce
-    if: ${{ always() && github.event_name == 'push' && needs.check.outputs.should-release == 'true' && !contains(toJson(needs), '"result":"failure"') && !contains(toJson(needs), '"result":"cancelled"') }}
+    if: ${{ always() && github.event_name == 'push' && needs.check.outputs.should-release == 'true' && !contains(toJson(needs), '"result":"failure"') && !contains(toJson(needs), '"result":"cancelled"') && (needs.check.outputs.recovery-release == 'true' || (needs.gate-lint.result == 'success' && needs.gate-test.result == 'success')) }}
     runs-on: ubuntu-latest
     steps:
       - name: Clear failed SHA cache
