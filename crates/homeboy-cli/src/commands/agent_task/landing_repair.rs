@@ -7,12 +7,13 @@
 use super::super::args::CookFeedbackArgs;
 use super::{gh, Child, ShipArgs};
 use homeboy::agents::agent_task_feedback::{feedback_delivery, FeedbackDelivery};
+use homeboy::core::git::cook_ci::failed_steps_log_excerpt;
 use homeboy::core::{Error, Result};
 use serde_json::{json, Value};
 
-/// Lines kept from the end of a failing job log.
+/// Maximum lines in a failing log excerpt.
 const LOG_EXCERPT_LINES: usize = 60;
-/// Characters kept from the end of a failing job log.
+/// Maximum characters in a failing log excerpt.
 const LOG_EXCERPT_CHARS: usize = 6000;
 
 /// One failure ship asks the Cook to repair. `key` names the failure itself
@@ -78,7 +79,7 @@ impl Repair {
         };
         match excerpt {
             Ok(excerpt) => feedback.push_str(&format!(
-                "\nFailing log excerpt (last {LOG_EXCERPT_LINES} lines at most):\n```\n{excerpt}\n```\n"
+                "\nFailing log excerpt ({LOG_EXCERPT_LINES} lines at most):\n```\n{excerpt}\n```\n"
             )),
             Err(reason) => {
                 feedback.push_str(&format!("\nFailing log excerpt unavailable: {reason}\n"))
@@ -99,7 +100,7 @@ fn failing_log_excerpt(repo: &str, run: &Value) -> Result<std::result::Result<St
             .as_str()
             .is_some_and(|url| url.contains("/actions/runs/"))
     });
-    let log = match actions_job {
+    let unavailable = match actions_job {
         Some(job) => match gh(&[
             "run",
             "view",
@@ -109,25 +110,21 @@ fn failing_log_excerpt(repo: &str, run: &Value) -> Result<std::result::Result<St
             "--repo",
             repo,
         ]) {
+            Ok(log) => {
+                return Ok(failed_steps_log_excerpt(&log).ok_or_else(|| {
+                    format!("no failure text could be identified; read the full log with `gh run view --job {job} --log --repo {repo}`")
+                }));
+            }
             Err(error) if super::is_transient(&error) => return Err(error),
-            log => log.map_err(|error| error.message.trim().to_string()),
+            Err(error) => error.message.trim().to_string(),
         },
-        None => Err("the check is not a GitHub Actions job".into()),
+        None => "the check is not a GitHub Actions job".into(),
     };
-    let log = log.and_then(|log| {
-        (!log.trim().is_empty())
-            .then_some(log)
-            .ok_or_else(|| "the job log has no failed steps".to_string())
-    });
     let output = ["text", "summary", "title"]
         .into_iter()
         .find_map(|field| run["output"][field].as_str())
         .filter(|text| !text.trim().is_empty());
-    Ok(match (log, output) {
-        (Ok(log), _) => Ok(bounded_tail(&log)),
-        (Err(_), Some(output)) => Ok(bounded_tail(output)),
-        (Err(reason), None) => Err(reason),
-    })
+    Ok(output.map(bounded_tail).ok_or(unavailable))
 }
 
 fn bounded_tail(text: &str) -> String {
@@ -387,7 +384,13 @@ case "$1 $2" in
   'api -X') [ "$3" = DELETE ] && [ "$4" = repos/o/r/git/refs/heads/cook ] ;;
   'pr update-branch') echo merged > head; echo 0 > behind; echo update >> actions ;;
   'pr diff') echo src/lib.php ;;
-  'run view') [ "$4" = 77 ] && printf 'php\ttest\tok 1 parses\nphp\ttest\tthe worst step grew the heap by 14.24 x the source bytes, above the 12.5 x bound\n' ;;
+  'run view')
+    [ "$4" = 77 ]
+    if [ -f job-log ]; then
+      [ "$5" = --log-failed ] && cat job-log
+    else
+      printf 'php\ttest\t2026-01-01T00:00:00.000Z ok 1 parses\nphp\ttest\t2026-01-01T00:00:01.000Z the worst step grew the heap by 14.24 x the source bytes, above the 12.5 x bound\n'
+    fi ;;
   'api repos/o/r/compare/main...'*) printf '{"base_commit":{"sha":"base"},"behind_by":%s}' "$(cat behind)" ;;
   'api repos/o/r/actions/runs?head_sha='*) printf '{"total_count":0,"workflow_runs":[]}' ;;
   'api repos/o/r/commits/main/check-runs?per_page=100') printf '{"total_count":0,"check_runs":[]}' ;;
@@ -690,6 +693,88 @@ esac
             advance(&mut child, &args, true, 1).unwrap();
             assert_eq!(child.state(), ("merged", None));
             assert_eq!(child.count("repair"), 1);
+        });
+    }
+
+    #[test]
+    fn landing_repair_selects_failure_evidence() {
+        crate::test_support::with_isolated_home(|home| {
+            let root = home.path();
+            homeboy_test_support::write_executable(root.join("gh"), FORGE, 0o755).unwrap();
+            let _forge = EnvVarGuard::set("SHIP_FORGE_DIR", root.display().to_string());
+            let _path = EnvVarGuard::set("PATH", format!("{}:/usr/bin:/bin", root.display()));
+            let run =
+                json!({"id": 77, "details_url": "https://github.com/o/r/actions/runs/55/job/77"});
+            let unknown = "verify\tUNKNOWN STEP\t2026-01-01T00:00:00.000Z ";
+            let known = "verify\tValidate manifest\t2026-01-01T00:00:00.000Z ";
+            let passing = format!("{unknown}PASS handles valid input\n").repeat(100);
+            let cleanup = format!("{unknown}git config --local --unset example.key\n").repeat(100);
+            let cases = [
+                (
+                    "unmapped job",
+                    format!(
+                        "{unknown}\x1b[31m  FAIL\x1b[0m rejects_empty_manifest\n\
+                         {unknown}thread 'rejects_empty_manifest' panicked at verify.rs:19:\n\
+                         {unknown}expected at least one item\n{passing}\
+                         {unknown}##[error]Process completed with exit code 1.\n{cleanup}"
+                    ),
+                    &[
+                        "FAIL rejects_empty_manifest",
+                        "panicked at verify.rs:19",
+                        "expected at least one item",
+                    ][..],
+                ),
+                (
+                    "mapped step",
+                    format!("{known}the manifest is missing its version\n"),
+                    &["Validate manifest", "the manifest is missing its version"],
+                ),
+                (
+                    "no failure text",
+                    format!("{passing}{cleanup}"),
+                    &[
+                        "no failure text could be identified",
+                        "gh run view --job 77 --log --repo o/r",
+                    ],
+                ),
+            ];
+            for (case, log, expected) in cases {
+                std::fs::write(root.join("job-log"), log).unwrap();
+                let repair = super::Repair::check(
+                    "o/r",
+                    &json!({"name": "verify"}),
+                    Some(&run),
+                    "Repair CI.",
+                )
+                .unwrap();
+                for needle in expected {
+                    assert!(
+                        repair.feedback.contains(needle),
+                        "{case}: missing {needle:?}: {}",
+                        repair.feedback
+                    );
+                }
+                for noise in [
+                    "handles valid input",
+                    "git config",
+                    "UNKNOWN STEP",
+                    "2026-01-01",
+                    "\x1b",
+                ] {
+                    assert!(
+                        !repair.feedback.contains(noise),
+                        "{case}: found {noise:?}: {}",
+                        repair.feedback
+                    );
+                }
+                if let Some((_, excerpt)) = repair.feedback.split_once("\n```\n") {
+                    let (excerpt, _) = excerpt.split_once("\n```\n").unwrap();
+                    assert!(excerpt.lines().count() <= super::LOG_EXCERPT_LINES);
+                    assert!(excerpt.chars().count() <= super::LOG_EXCERPT_CHARS);
+                } else {
+                    assert_eq!(case, "no failure text");
+                }
+            }
         });
     }
 

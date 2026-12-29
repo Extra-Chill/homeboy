@@ -89,7 +89,7 @@ impl FailureLine {
 
 fn classify_failure_line(line: &str) -> Option<FailureLine> {
     let trimmed = line.trim_start();
-    let test = ["FAIL [", "SIGABRT [", "SIGSEGV [", "TIMEOUT ["]
+    let test = ["FAIL ", "SIGABRT [", "SIGSEGV [", "TIMEOUT ["]
         .iter()
         .any(|prefix| trimmed.starts_with(prefix))
         || line.contains("\"event\":\"failed\"")
@@ -108,6 +108,10 @@ fn classify_failure_line(line: &str) -> Option<FailureLine> {
         || line.contains("has overflowed its stack")
         || trimmed.starts_with("error[E")
         || trimmed.starts_with("error:")
+        || trimmed.starts_with("Error:")
+        || trimmed.starts_with("fatal:")
+        || trimmed.starts_with("Traceback ")
+        || trimmed.starts_with("assertion failed")
     {
         return Some(FailureLine::Diagnostic);
     }
@@ -118,11 +122,7 @@ fn classify_failure_line(line: &str) -> Option<FailureLine> {
 /// A log line without its GitHub Actions timestamp, ANSI colors or trailing
 /// whitespace, capped at [`LOG_EXCERPT_MAX_LINE_CHARS`].
 fn normalize_log_line(line: &str) -> String {
-    // `2026-01-01T00:00:00.0000000Z message`
-    let line = match line.split_once(' ') {
-        Some((stamp, rest)) if stamp.len() >= 20 && stamp.ends_with('Z') => rest,
-        _ => line,
-    };
+    let line = split_actions_timestamp(line).unwrap_or(line);
     let mut clean = String::with_capacity(line.len());
     let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
@@ -158,12 +158,49 @@ pub fn failure_log_excerpt(log: &str) -> Option<String> {
         .map(normalize_log_line)
         .filter(|line| !line.trim().is_empty())
         .collect::<Vec<_>>();
+    select_failure_lines(&lines).or_else(|| log_tail(&lines))
+}
+
+/// Extract actionable output from `gh run view --job … --log-failed`. When
+/// gh can't map steps it emits the whole job as `UNKNOWN STEP`. Only fall back
+/// to a tail when gh actually identified the output as part of a failed step.
+pub fn failed_steps_log_excerpt(log: &str) -> Option<String> {
+    let mut lines = Vec::new();
+    let mut mapped = Vec::new();
+    for line in log.lines() {
+        let (step, text) = split_gh_log_line(line).unwrap_or(("UNKNOWN STEP", line));
+        let text = normalize_log_line(text);
+        if text.trim().is_empty() {
+            continue;
+        }
+        if !step.is_empty() && step != "UNKNOWN STEP" {
+            mapped.push(format!("{step}: {}", text.trim_start()));
+        }
+        lines.push(text);
+    }
+    select_failure_lines(&lines).or_else(|| log_tail(&mapped))
+}
+
+fn split_gh_log_line(line: &str) -> Option<(&str, &str)> {
+    let (_, rest) = line.split_once('\t')?;
+    let (step, body) = rest.split_once('\t')?;
+    Some((step, split_actions_timestamp(body)?))
+}
+
+fn split_actions_timestamp(line: &str) -> Option<&str> {
+    // `2026-01-01T00:00:00.0000000Z message` (the first line may have a BOM).
+    let (stamp, text) = line.trim_start_matches('\u{feff}').split_once(' ')?;
+    (stamp.len() >= 20 && stamp.ends_with('Z') && stamp.as_bytes().get(10) == Some(&b'T'))
+        .then_some(text)
+}
+
+fn select_failure_lines(lines: &[String]) -> Option<String> {
     let classes = lines
         .iter()
         .map(|line| classify_failure_line(line))
         .collect::<Vec<_>>();
     if classes.iter().all(Option::is_none) {
-        return log_tail(&lines);
+        return None;
     }
     let mut selected = std::collections::BTreeSet::new();
     // A repeated failure line (nextest replays `FAIL` in its summary) adds no
@@ -188,15 +225,26 @@ pub fn failure_log_excerpt(log: &str) -> Option<String> {
             // The whole window when it fits, else the matched line alone.
             for candidate in [window, index..=index] {
                 let mut grown = selected.clone();
-                grown.extend(candidate);
-                if fits_excerpt_budget(&render_excerpt(&lines, &grown)) {
+                grown.extend(candidate.filter(|&i| i == index || !is_passing_line(&lines[i])));
+                if fits_excerpt_budget(&render_excerpt(lines, &grown)) {
                     selected = grown;
                     break;
                 }
             }
         }
     }
-    log_tail(&render_excerpt(&lines, &selected))
+    log_tail(&render_excerpt(lines, &selected))
+}
+
+fn is_passing_line(line: &str) -> bool {
+    let line = line.trim_start();
+    line.starts_with("PASS ")
+        || line.starts_with("ok ")
+        || (line.starts_with("test ") && line.ends_with(" ... ok"))
+        || (line.starts_with('{')
+            && ["\"event\":\"ok\"", "\"event\":\"started\""]
+                .iter()
+                .any(|event| line.contains(event)))
 }
 
 /// The selected lines in log order, each distinct line once, with `...`
