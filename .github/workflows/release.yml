@@ -908,7 +908,7 @@ jobs:
           else
             DIST_ALLOW_DIRTY=""
           fi
-          dist host --tag=${{ needs.prepare.outputs['release-tag'] }} --steps=upload --output-format=json ${DIST_ALLOW_DIRTY} > dist-manifest.json
+          dist host --tag=${{ needs.prepare.outputs['release-tag'] }} --steps=upload --output-format=json ${DIST_ALLOW_DIRTY} | jq 'del(.artifacts[].path)' > dist-manifest.json
           echo "artifacts uploaded successfully"
           cat dist-manifest.json
           echo "manifest=$(jq -c "." dist-manifest.json)" >> "$GITHUB_OUTPUT"
@@ -1203,6 +1203,12 @@ jobs:
           release-head: 'true'
           release-from-artifacts: ${{ needs.prepare.outputs.recovery-release == 'true' && needs.plan.outputs.draft-complete == 'true' && 'draft-adoption' || 'artifacts' }}
           release-skip-publish: 'true'
+
+      # The finalizer can restore stale archives with the shared Cargo cache.
+      # Remove them after that restore and before the post-job cache save.
+      - name: Remove release archives before saving Cargo cache
+        if: ${{ always() }}
+        run: rm -rf target/distrib
 
   # ── Step 5b: Fail loudly if a prepared release did not publish ──
   # Skipped jobs do not fail a run, so a broken publish chain (e.g. `plan`
