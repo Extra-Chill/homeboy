@@ -17,13 +17,14 @@ Homeboy can orchestrate releases for any platform, but **building native binarie
 
 | Task | Platform Required |
 |------|-------------------|
-| Build macOS binaries | macOS or osxcross |
+| Build the Homeboy CLI for Apple Silicon | Linux (see below) |
+| Build other macOS binaries | macOS or an appropriate cross-toolchain |
 | Build Windows binaries | Windows or cross-toolchain |
 | Build Linux ARM binaries | Linux ARM or cross |
 
 ## Why?
 
-Native binaries require platform-specific system libraries. For example, Rust crates like `keyring` and `security-framework` link against macOS frameworks (Security.framework, CoreFoundation.framework). These aren't available on Linux without the macOS SDK.
+Native binaries require platform-specific system libraries. Homeboy's macOS CLI links against Apple frameworks using minimal link stubs on Linux; it loads the actual frameworks from macOS at runtime.
 
 ## Options for Cross-Platform Releases
 
@@ -31,7 +32,7 @@ Native binaries require platform-specific system libraries. For example, Rust cr
 
 Use Homeboy for orchestration and GitHub Actions for cross-platform builds. In Homeboy's own release pipeline, GitHub Actions builds and uploads the release, verifies it, and then publishes its formula to the tap.
 
-cargo-dist handles the cross-platform builds and generates the Homebrew formula with correct sha256 hashes.
+cargo-dist plans the release assets, builds the Linux binaries, and generates the Homebrew formula using the checksums from all platform builds.
 
 ### Option 2: Platform-Specific Build Servers
 
@@ -62,19 +63,19 @@ rustup target add x86_64-apple-darwin aarch64-apple-darwin
 
 **Note:** The macOS SDK is ~1GB and Apple's license restricts redistribution. Many open-source projects use osxcross, but be aware of the legal gray area.
 
-### Option 4: cargo-zigbuild (Partial)
+## Building Homeboy for Apple Silicon on Linux
 
-Zig can cross-compile C code for macOS, but Rust crates with deep SDK dependencies (like `security-framework`) still fail:
+From the source checkout on x86_64 Linux, with `rustup` and Python 3 with `venv` available:
 
 ```bash
-# Install zig and cargo-zigbuild
-cargo install cargo-zigbuild
-
-# Works for simple crates
-cargo zigbuild --release --target x86_64-apple-darwin
-
-# Fails for crates needing Security.framework, etc.
+.github/build-macos-on-linux.sh target/distrib
 ```
+
+The script installs pinned Rust, cargo-zigbuild, and Zig versions, builds the locked `dist` profile for `aarch64-apple-darwin` with a macOS 11.0 deployment target, and rejects binaries that aren't signed Mach-O arm64 executables or that link to non-system libraries. It writes the same archive layout and `.sha256` sidecar as cargo-dist, plus a local manifest that cargo-dist merges when building global assets. Release builds (including rebuilds of older tags) use the same script as the dispatchable macOS candidate workflow. Pull requests touching the build inputs run the cross-link in that workflow.
+
+No Apple SDK is required. Zig provides the `libSystem` stubs; the checked-in `.tbd` files under `.github/macos-cross/sdk/` declare the additional Apple framework and library exports. If a dependency adds an undefined Apple symbol, confirm its owning framework and availability on macOS 11.0, add the exact underscored symbol to the matching `symbols` list, and rerun the build. Do not enable dynamic symbol lookup or copy in a full SDK.
+
+The desktop app and action integration tests still use macOS runners.
 
 ## Publishing Homeboy's Formula
 
@@ -89,10 +90,5 @@ For Rust CLI projects distributing via Homebrew:
 3. A **tap publishing step** after verifying the release
 
 This separates concerns:
-- GitHub provides free macOS/Windows runners
-- Homeboy handles the workflow you control
-- No SDK licensing concerns
-
-## Future
-
-If Apple ever allows SDK redistribution or Rust improves cross-compilation support, homeboy could handle everything. Until then, the hybrid approach is pragmatic.
+- GitHub provides runners for the build toolchains
+- Homeboy handles release orchestration
