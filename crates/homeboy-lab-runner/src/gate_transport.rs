@@ -1382,8 +1382,9 @@ fn execute_owned(
     }
     if skip_hydration {
         options.env.insert(
-            homeboy_agents::agent_task_gate::placement::LAB_GATE_REUSED_WORKSPACE_ENV.to_string(),
-            "1".to_string(),
+            homeboy_agents::agent_task_gate::placement::LAB_GATE_REUSED_DEPENDENCY_ROOTS_ENV
+                .to_string(),
+            serde_json::to_string(&candidate.prepared_dependency_roots()?)?,
         );
     }
     if let Some((root, _)) = &input_store {

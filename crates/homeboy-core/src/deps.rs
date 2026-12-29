@@ -568,10 +568,48 @@ fn resolve_dependency_hydration_component_until(
     )
 }
 
-/// The package-manager roots already selected in one workspace hydration.
-/// Do not carry this across worktrees or gate runs: their inputs can change.
-#[derive(Default)]
-pub struct DependencyHydrationRoots(HashSet<(PathBuf, String)>);
+/// The package-manager roots already selected in one workspace hydration, or
+/// successfully prepared in the checkout verified by the gate executor.
+#[derive(Default, Serialize, Deserialize)]
+pub struct DependencyHydrationRoots(std::collections::BTreeSet<(PathBuf, String)>);
+
+pub const PREPARED_DEPENDENCY_ROOTS_ENV: &str = "HOMEBOY_PREPARED_DEPENDENCY_ROOTS";
+
+impl DependencyHydrationRoots {
+    /// Decode an executor's declaration as a whole. A partial declaration
+    /// is not evidence that setup can be skipped.
+    pub fn from_environment(name: &str) -> Option<Self> {
+        let roots: Self = serde_json::from_str(&std::env::var(name).ok()?).ok()?;
+        roots
+            .0
+            .iter()
+            .all(|(cwd, provider)| cwd.is_absolute() && !provider.is_empty())
+            .then_some(roots)
+    }
+}
+
+impl FromIterator<(PathBuf, String)> for DependencyHydrationRoots {
+    fn from_iter<T: IntoIterator<Item = (PathBuf, String)>>(roots: T) -> Self {
+        Self(roots.into_iter().collect())
+    }
+}
+
+impl<'a> FromIterator<&'a DependencyHydrationOutcome> for DependencyHydrationRoots {
+    fn from_iter<T: IntoIterator<Item = &'a DependencyHydrationOutcome>>(outcomes: T) -> Self {
+        outcomes
+            .into_iter()
+            .filter_map(|outcome| match outcome.status {
+                DependencyHydrationStatus::Succeeded | DependencyHydrationStatus::Reused => {
+                    Path::new(&outcome.cwd)
+                        .canonicalize()
+                        .ok()
+                        .map(|cwd| (cwd, outcome.provider_id.clone()))
+                }
+                DependencyHydrationStatus::Failed => None,
+            })
+            .collect()
+    }
+}
 
 /// Hydrate one root from a previously resolved component, with its own deadline.
 /// Share `roots` across the discovery walk so overlapping selections install once.
@@ -741,6 +779,7 @@ fn hydrate_declared_dependencies_unlocked(
     let mut auth_mappings = BTreeMap::new();
     let mut secrets = HydrationSecrets::default();
     let mut candidate_plans = None;
+    let prepared = DependencyHydrationRoots::from_environment(PREPARED_DEPENDENCY_ROOTS_ENV);
 
     let mut providers = providers.into_iter();
     let mut pending = std::collections::VecDeque::<(
@@ -788,6 +827,27 @@ fn hydrate_declared_dependencies_unlocked(
             .0
             .insert((plan.install.cwd.clone(), plan.provider_id.clone()))
         {
+            continue;
+        }
+        if prepared.as_ref().is_some_and(|prepared| {
+            plan.install
+                .cwd
+                .canonicalize()
+                .is_ok_and(|cwd| prepared.0.contains(&(cwd, plan.provider_id.clone())))
+        }) {
+            outcomes.push(hydration_outcome(
+                workspace,
+                package_root,
+                crate::redaction::redact_string(&plan.provider_id),
+                crate::redaction::redact_argv(&plan.install.argv()),
+                plan.install.cwd.display().to_string(),
+                "prepared_by_gate_setup".to_string(),
+                DependencyHydrationTermination::NotStarted,
+                DependencyHydrationStatus::Reused,
+                None,
+                String::new(),
+                String::new(),
+            ));
             continue;
         }
         if let Some(candidate) =
@@ -3790,6 +3850,71 @@ esac
                 homeboy_engine_primitives::phase_timing::PhaseStatus::Ok
             );
             assert!(span.duration_ms.is_some());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepared_dependency_roots_are_not_installed_again() {
+        crate::test_support::with_isolated_home(|_| {
+            let root = tempfile::tempdir().unwrap();
+            let prepared = root.path().join("prepared");
+            let other = root.path().join("other");
+            let write_manifest = |cwd: &Path, provider: &str| {
+                std::fs::create_dir_all(cwd).unwrap();
+                std::fs::write(
+                    cwd.join("homeboy.json"),
+                    serde_json::json!({"id":"fixture-deps","deps":{
+                        "provider":provider,"commands":{
+                            "install":{"argv":["sh","-c","printf installed > install-ran"]}
+                        }
+                    }})
+                    .to_string(),
+                )
+                .unwrap();
+            };
+            write_manifest(&prepared, "fixture");
+            write_manifest(&other, "fixture");
+            let roots: DependencyHydrationRoots =
+                [(prepared.canonicalize().unwrap(), "fixture".to_string())]
+                    .into_iter()
+                    .collect();
+            let _roots = crate::test_support::EnvVarGuard::set(
+                PREPARED_DEPENDENCY_ROOTS_ENV,
+                serde_json::to_string(&roots).unwrap(),
+            );
+            let hydrate = |cwd: &Path| {
+                hydrate_declared_dependencies(
+                    cwd,
+                    "fixture",
+                    ".",
+                    &DependencyHydrationPolicy::default(),
+                )
+            };
+            let reused = hydrate(&prepared);
+            let prepared_installed = prepared.join("install-ran").exists();
+            let unprepared_root = hydrate(&other);
+            write_manifest(&prepared, "other-provider");
+            let unprepared_provider = hydrate(&prepared);
+            let reused = reused.unwrap();
+            assert_eq!(reused.len(), 1);
+            assert_eq!(reused[0].status, DependencyHydrationStatus::Reused);
+            assert_eq!(reused[0].reason, "prepared_by_gate_setup");
+            assert!(!prepared_installed);
+            for (outcomes, cwd) in [(unprepared_root, other), (unprepared_provider, prepared)] {
+                let outcomes = outcomes.unwrap();
+                assert_eq!(outcomes.len(), 1);
+                assert_eq!(outcomes[0].status, DependencyHydrationStatus::Succeeded);
+                assert!(cwd.join("install-ran").is_file());
+            }
+            let _malformed =
+                crate::test_support::EnvVarGuard::set(PREPARED_DEPENDENCY_ROOTS_ENV, "[");
+            // The declared pair would have matched if the declaration had parsed.
+            write_manifest(&root.path().join("prepared"), "fixture");
+            assert_eq!(
+                hydrate(&root.path().join("prepared")).unwrap()[0].status,
+                DependencyHydrationStatus::Succeeded
+            );
         });
     }
 
