@@ -8,6 +8,8 @@ pub(super) fn gate_inputs_category(
     deadline: Option<SystemTime>,
 ) -> homeboy::core::Result<Vec<CleanupInventoryCategory>> {
     let mut roots = vec![data_inputs::store_root()?];
+    let evidence_root =
+        homeboy::core::paths::homeboy_data_store(data_inputs::PROVIDER_EVIDENCE_STORE)?;
     roots.extend(
         homeboy::runner::lab_host_workspace_roots()?
             .into_iter()
@@ -21,6 +23,7 @@ pub(super) fn gate_inputs_category(
     }));
     let page = data_inputs::sweep(
         &roots,
+        Some(&evidence_root),
         policy.terminal_run_days,
         args.apply,
         policy.scan_limit(),

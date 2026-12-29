@@ -7,7 +7,9 @@ use homeboy_engine_primitives::content_hash::{
 
 mod retention;
 use retention::{lock, stamp};
-pub use retention::{sweep, SweepPage};
+pub use retention::{
+    lock_evidence, lock_evidence_staging, stamp_evidence, sweep, SweepPage, PROVIDER_EVIDENCE_STORE,
+};
 
 #[cfg(test)]
 mod tests;

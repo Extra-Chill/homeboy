@@ -29,7 +29,7 @@ fn reuse_and_expiry_serialize_on_the_same_digest() {
     age();
     let (_, lease) = input.open(&root).unwrap();
     age();
-    let expire = || sweep(std::slice::from_ref(&root), 1, true, 100, None, None).unwrap();
+    let expire = || sweep(std::slice::from_ref(&root), None, 1, true, 100, None, None).unwrap();
     assert_eq!(expire().applied_count, 0);
     assert!(input.materialize(&source, &root).unwrap());
     drop(lease);

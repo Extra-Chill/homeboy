@@ -35,6 +35,21 @@ pub use platform::remove_tree;
 #[cfg(unix)]
 pub(crate) use platform::remove_tree_entry;
 
+/// Reclaim a detached entry without following symlinks or changing file modes.
+#[cfg(unix)]
+pub fn remove_detached_entry(path: &Path, deadline: Option<Instant>) -> io::Result<bool> {
+    let mut result = TreeRemoval::default();
+    remove_tree_path(
+        path,
+        RemovalPolicy {
+            deadline,
+            ..Default::default()
+        },
+        &mut result,
+    )?;
+    Ok(result.complete)
+}
+
 pub(crate) fn remove_tree_path(
     path: &Path,
     policy: RemovalPolicy<'_>,

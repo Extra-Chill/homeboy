@@ -1,6 +1,10 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+use super::run_provider_evidence::evidence_storage_error;
+use homeboy::agents::agent_task_gate::data_inputs::{
+    lock_evidence, lock_evidence_staging, stamp_evidence,
+};
 use homeboy::core::defaults::{caller_data_limit_bytes, CALLER_DATA_LIMIT_SETTING};
 use homeboy_engine_primitives::content_hash::{
     directory_evidence_entry_record, directory_evidence_tree_digest,
@@ -236,8 +240,13 @@ pub(crate) fn copy_directory_evidence(
     plan: &DirectoryEvidencePlan,
     destination: &Path,
 ) -> homeboy::core::Result<()> {
+    create_evidence_directory(destination.parent().expect("evidence tree store"))?;
+    let _lease =
+        lock_evidence(destination).map_err(|error| evidence_storage_error(destination, error))?;
+    let stamp =
+        || stamp_evidence(destination).map_err(|error| evidence_storage_error(destination, error));
     if destination_matches(destination, plan)? {
-        return Ok(());
+        return stamp();
     }
     let staging = destination
         .parent()
@@ -245,13 +254,17 @@ pub(crate) fn copy_directory_evidence(
         .unwrap_or(destination)
         .join("staging")
         .join(format!("evidence-{}", uuid::Uuid::new_v4()));
+    create_evidence_directory(staging.parent().expect("evidence staging directory"))?;
+    let _staging_lease =
+        lock_evidence_staging(&staging).map_err(|error| evidence_storage_error(&staging, error))?;
     let copy = (|| {
         create_evidence_directory(&staging)?;
         for file in &plan.entries {
             write_evidence_file(root, &staging, file)?;
         }
         publish_evidence_tree(&staging, destination, plan)?;
-        freeze_projected_directories(destination)
+        freeze_projected_directories(destination)?;
+        stamp()
     })();
     if copy.is_err() {
         let _ = std::fs::remove_dir_all(&staging);
@@ -1061,26 +1074,11 @@ fn open_nofollow(path: &Path, create_directories: bool) -> homeboy::core::Result
     Ok(current)
 }
 
-fn create_evidence_directory(path: &Path) -> homeboy::core::Result<()> {
+pub(super) fn create_evidence_directory(path: &Path) -> homeboy::core::Result<()> {
     #[cfg(unix)]
     {
-        if path.exists() {
-            let metadata = std::fs::symlink_metadata(path).map_err(|error| {
-                homeboy::core::Error::internal_io(
-                    error.to_string(),
-                    Some(path.display().to_string()),
-                )
-            })?;
-            if !metadata.is_dir() || metadata.file_type().is_symlink() {
-                return Err(homeboy::core::Error::validation_invalid_argument(
-                    "provider-evidence",
-                    "evidence paths cannot traverse symlink or non-directory components",
-                    Some(path.display().to_string()),
-                    None,
-                ));
-            }
-            return Ok(());
-        }
+        // Existing directories still need every ancestor checked before a lease
+        // can create bookkeeping under them.
         let _ = open_nofollow(path, true)?;
         Ok(())
     }

@@ -48,6 +48,138 @@ fn streams_binary_artifacts_at_the_configured_limit_and_rejects_the_next_byte() 
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn storage_maintenance_expires_only_unused_provider_evidence() {
+    use crate::commands::cleanup::{self, CleanupArgs, CleanupCategoryArg};
+    use fs4::fs_std::FileExt;
+    use std::fs;
+    use std::time::{Duration, SystemTime};
+
+    homeboy::test_support::with_isolated_home(|temp| {
+        let store = homeboy::core::paths::homeboy_data_store("provider-evidence").unwrap();
+        let age = |path: &Path| {
+            fs::File::open(path)
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(2 * 86_400))
+                .unwrap();
+        };
+        let mut cases = Vec::new();
+        for (name, tree, old, reuse) in [
+            ("old-file", false, true, false),
+            ("old-tree", true, true, false),
+            ("fresh-file", false, false, false),
+            ("fresh-tree", true, false, false),
+            ("reused-file", false, true, true),
+            ("reused-tree", true, true, true),
+        ] {
+            let source = temp.path().join(name);
+            if tree {
+                fs::create_dir_all(source.join("nested")).unwrap();
+                fs::write(source.join("nested/note"), name).unwrap();
+            } else {
+                fs::write(&source, name).unwrap();
+            }
+            let input = AgentTaskProviderEvidenceInput {
+                id: name.into(),
+                source: source.canonicalize().unwrap().display().to_string(),
+                include: Vec::new(),
+                exclude: Vec::new(),
+            };
+            let inputs = [input];
+            let admitted = admit_provider_evidence_inputs(&inputs).unwrap();
+            let publish = || {
+                let projection =
+                    project_admitted_provider_evidence_inputs_at(&inputs, &admitted, &store)
+                        .unwrap();
+                PathBuf::from(projection[0]["path"].as_str().unwrap())
+            };
+            let path = publish();
+            let entry = if tree { &path } else { path.parent().unwrap() };
+            let stamp = entry
+                .parent()
+                .unwrap()
+                .join(".last-use")
+                .join(entry.file_name().unwrap());
+            if old {
+                age(entry);
+                if stamp.exists() {
+                    if reuse || tree {
+                        age(&stamp);
+                    } else {
+                        // Legacy file entry with no stamp.
+                        fs::remove_file(&stamp).unwrap();
+                    }
+                }
+            }
+            if reuse {
+                assert_eq!(publish(), path);
+            }
+            let mut contents = fs::read_dir(entry)
+                .unwrap()
+                .map(|child| child.unwrap().file_name())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                contents.pop().unwrap(),
+                if tree { "nested" } else { "input" }
+            );
+            assert!(contents.is_empty());
+            cases.push((name, entry.to_path_buf(), !old || reuse));
+        }
+
+        let old_stage = store.join("staging/evidence-abandoned");
+        let active_stage = store.join("staging/evidence-active");
+        // Even an old staged symlink must never affect its target.
+        let outside = temp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::create_dir(&old_stage).unwrap();
+        std::os::unix::fs::symlink(&outside, old_stage.join("link")).unwrap();
+        age(&old_stage);
+        let locks = store.join(".locks");
+        fs::create_dir_all(&locks).unwrap();
+        let active = fs::File::create(locks.join("staging")).unwrap();
+        FileExt::lock_shared(&active).unwrap();
+        fs::write(&active_stage, "partial").unwrap();
+        age(&active_stage);
+
+        let expire = || {
+            let (inventory, _) = cleanup::run(
+                CleanupArgs {
+                    apply: true,
+                    include: vec![CleanupCategoryArg::GateInputs],
+                    exclude: Vec::new(),
+                    include_untagged: false,
+                    older_than_days: Some(1),
+                    runtime_tmp_managed_older_than_days: None,
+                    limit: None,
+                    full: true,
+                    cursor: None,
+                    command: None,
+                },
+                homeboy::cli_surface::Placement::Local,
+            )
+            .unwrap();
+            inventory["categories"][0].clone()
+        };
+        let page = expire();
+        assert_eq!(page["applied_count"], 2, "{page}");
+        assert_eq!(page["output"]["failures"], serde_json::json!([]));
+        assert!(old_stage.exists() && active_stage.exists());
+        drop(active);
+        assert_eq!(expire()["applied_count"], 2);
+        assert!(!old_stage.exists() && !active_stage.exists());
+        assert!(outside.is_dir());
+        for (name, entry, kept) in cases {
+            assert_eq!(entry.exists(), kept, "{name}");
+            if kept && name.ends_with("tree") {
+                for dir in [&entry, &entry.join("nested")] {
+                    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+                }
+            }
+        }
+    });
+}
+
 /// Provider evidence carries what a gate input can: a capture archive past
 /// the old 64 MiB evidence cap reaches the agent instead of the gate alone.
 #[test]
@@ -178,6 +310,10 @@ fn stages_declared_file_outside_candidate_and_reuses_controller_owned_blob() {
     assert_eq!(
         std::fs::read_dir(store.join("files"))
             .expect("isolated file store")
+            .filter(|entry| {
+                let name = entry.as_ref().expect("file store entry").file_name();
+                homeboy_engine_primitives::content_hash::is_sha256_hex(&name.to_string_lossy())
+            })
             .count(),
         1
     );
