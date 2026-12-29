@@ -1,5 +1,6 @@
 //! Provider-evidence admission, storage, and prompt adapters.
 
+use super::provider_evidence::create_evidence_directory;
 use super::run::*;
 use homeboy::agents::agent_task_gate::data_inputs::{
     lock_evidence, lock_evidence_staging, stamp_evidence, PROVIDER_EVIDENCE_STORE,
@@ -679,6 +680,7 @@ pub(super) fn project_admitted_provider_evidence_inputs_at(
         let staging = store
             .join("staging")
             .join(format!("evidence-{}", uuid::Uuid::new_v4()));
+        create_evidence_directory(staging.parent().expect("evidence staging directory"))?;
         let _staging_lease = lock_evidence_staging(&staging)
             .map_err(|error| evidence_storage_error(&staging, error))?;
         let (bytes, digest) = match secure_provider_evidence_copy(source, &staging) {
@@ -733,17 +735,10 @@ pub(super) fn publish_provider_evidence_blob(
 ) -> homeboy::core::Result<()> {
     let publish = (|| {
         let parent = destination.parent().expect("evidence blob parent");
+        create_evidence_directory(parent.parent().expect("evidence file store"))?;
         let _lease =
             lock_evidence(parent).map_err(|error| evidence_storage_error(parent, error))?;
-        match std::fs::create_dir(parent) {
-            Ok(()) => {}
-            Err(error)
-                if error.kind() == std::io::ErrorKind::AlreadyExists
-                    && std::fs::symlink_metadata(parent)
-                        .map_err(|error| evidence_storage_error(parent, error))?
-                        .is_dir() => {}
-            Err(error) => return Err(evidence_storage_error(parent, error)),
-        }
+        create_evidence_directory(parent)?;
         match std::fs::hard_link(staging, destination) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {

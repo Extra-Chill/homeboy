@@ -310,6 +310,10 @@ fn stages_declared_file_outside_candidate_and_reuses_controller_owned_blob() {
     assert_eq!(
         std::fs::read_dir(store.join("files"))
             .expect("isolated file store")
+            .filter(|entry| {
+                let name = entry.as_ref().expect("file store entry").file_name();
+                homeboy_engine_primitives::content_hash::is_sha256_hex(&name.to_string_lossy())
+            })
             .count(),
         1
     );
