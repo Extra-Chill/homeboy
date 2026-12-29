@@ -2,6 +2,11 @@
 
 All notable changes to Homeboy Action will be documented in this file.
 
+## [2.33.1] - 2026-12-29
+
+### Fixed
+- check an exact release source against the fetched branch
+
 ## [2.33.0] - 2026-12-29
 
 ### Added
