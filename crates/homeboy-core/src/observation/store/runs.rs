@@ -2164,6 +2164,29 @@ impl ObservationStore {
         Ok(statuses)
     }
 
+    /// Directory names that a plain id lookup cannot find. Read only the id
+    /// column, including rows whose status or metadata we cannot decode.
+    pub(crate) fn sanitized_run_directory_aliases(
+        &self,
+    ) -> Result<std::collections::HashSet<String>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT id FROM runs")
+            .map_err(sqlite_error("prepare run directory aliases"))?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(sqlite_error("read run directory aliases"))?;
+        let mut aliases = std::collections::HashSet::new();
+        for id in rows {
+            let id = id.map_err(sqlite_error("collect run directory aliases"))?;
+            let name = crate::paths::sanitize_path_segment(&id);
+            if name != id {
+                aliases.insert(name);
+            }
+        }
+        Ok(aliases)
+    }
+
     /// Return a bounded page of terminal rows older than their effective cutoff.
     /// Unknown statuses are retained rather than guessed terminal.
     pub(crate) fn terminal_run_page(

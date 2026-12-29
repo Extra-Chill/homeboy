@@ -128,6 +128,133 @@ fn terminal_retention_is_dry_run_by_default_and_deletes_owned_lifecycle_on_apply
     });
 }
 
+#[test]
+fn terminal_retention_sweeps_released_executor_artifacts_and_candidate_bundles() {
+    use crate::test_support::EnvVarGuard;
+    use std::time::{Duration, SystemTime};
+
+    with_isolated_home(|home| {
+        let _xdg = EnvVarGuard::unset("XDG_DATA_HOME");
+        let artifact_root = home.path().join("external-artifacts");
+        let _artifacts = EnvVarGuard::set("HOMEBOY_ARTIFACT_ROOT", &artifact_root);
+        let mut store = ObservationStore::open_initialized().expect("store");
+        assert!(!artifact_root.starts_with(store.data_root().unwrap()));
+        let old = SystemTime::now() - Duration::from_secs(60 * 86_400);
+        let cases = [
+            ("deleted-old", false, true, false),
+            ("existing", true, true, true),
+            ("deleted-recent", false, false, true),
+            ("existing/alias", true, true, true),
+        ];
+        let roots = ["executor-artifacts", "candidate-bundles"]
+            .map(|name| artifact_root.join("agent-task").join(name));
+        for (id, has_row, stale, _) in cases {
+            store
+                .start_run_with_id(sample_run("agent-task"), id.to_string())
+                .expect("start run");
+            if !has_row {
+                store
+                    .finish_run(id, RunStatus::Pass, None)
+                    .expect("finish run");
+            }
+            for root in &roots {
+                let dir = root.join(crate::paths::sanitize_path_segment(id));
+                fs::create_dir_all(&dir).expect("artifact directory");
+                fs::write(dir.join("payload"), "artifact bytes").expect("artifact bytes");
+                if stale {
+                    fs::File::open(&dir).unwrap().set_modified(old).unwrap();
+                }
+            }
+        }
+
+        assert_eq!(
+            store
+                .delete_terminal_runs(&["deleted-old".into(), "deleted-recent".into()])
+                .unwrap(),
+            2
+        );
+
+        #[cfg(unix)]
+        let outside = {
+            let outside = home.path().join("not-owned-by-retention");
+            fs::create_dir(&outside).unwrap();
+            fs::write(outside.join("keep"), "outside bytes").unwrap();
+            for root in &roots {
+                let orphan = root.join("deleted-old");
+                std::os::unix::fs::symlink(&outside, orphan.join("link")).unwrap();
+                fs::File::open(orphan).unwrap().set_modified(old).unwrap();
+            }
+            outside
+        };
+
+        let age_policy = TerminalRunAgePolicy::configured(30);
+        let limit = 3;
+        // Resume a cursor saved by the old walk at the end of its last root.
+        let mut cursor = Some(
+            serde_json::json!({
+                "as_of_micros": chrono::Utc::now().timestamp_micros(),
+                "age_policy": age_policy,
+                "limit": limit,
+                "after": null,
+                "file_state": { "root": "cooks", "after": "last-cook" },
+            })
+            .to_string(),
+        );
+        let mut removed = 0;
+        for _ in 0..3 {
+            let applied = retain_terminal_runs(
+                TerminalRunRetentionOptions {
+                    apply: true,
+                    age_policy,
+                    limit,
+                    cursor,
+                    deadline: None,
+                },
+                |_| {},
+            )
+            .expect("apply");
+            assert!(applied.file_state.inspected_count <= limit as usize);
+            removed += applied.file_state.removed_directory_count;
+            cursor = applied.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+
+        for (id, _, _, kept) in cases {
+            for root in &roots {
+                let dir = root.join(crate::paths::sanitize_path_segment(id));
+                assert_eq!(dir.exists(), kept, "{}", dir.display());
+            }
+        }
+        assert_eq!(removed, 2);
+        assert!(cursor.is_none());
+        #[cfg(unix)]
+        {
+            assert!(outside.join("keep").is_file());
+            let agent_task = artifact_root.join("agent-task");
+            let linked_root = outside.join("agent-task");
+            fs::rename(&agent_task, &linked_root).unwrap();
+            std::os::unix::fs::symlink(&linked_root, &agent_task).unwrap();
+            let dir = linked_root.join("executor-artifacts/deleted-old");
+            fs::create_dir(&dir).unwrap();
+            fs::File::open(&dir).unwrap().set_modified(old).unwrap();
+            retain_terminal_runs(
+                TerminalRunRetentionOptions {
+                    apply: true,
+                    age_policy,
+                    limit,
+                    cursor: None,
+                    deadline: None,
+                },
+                |_| {},
+            )
+            .expect("skip symlinked ancestor");
+            assert!(dir.is_dir());
+        }
+    });
+}
+
 /// Unix-only: blocking a candidate run requires an artifact path that exists
 /// but fails the safety revalidation, and a symlink is the portable-enough way
 /// to produce that state.
