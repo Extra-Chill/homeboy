@@ -98,6 +98,10 @@ impl LabGateTransport for NativeLabGateTransport {
         Ok(crate::connection::read_session(runner_id)?
             .and_then(|session| runner_build_skew(&controller, &session.homeboy_version)))
     }
+    fn setup_scope(&self) -> Option<Box<dyn std::any::Any>> {
+        Some(workspace_reuse::scope())
+    }
+
     fn execute(
         &self,
         cwd: &Path,
@@ -123,7 +127,22 @@ impl LabGateTransport for NativeLabGateTransport {
         let mut span = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
             .into_guard(phase)
             .with_child_run(Some(run_id.clone()));
-        let result = execute_owned(cwd, request, supervision, &run_id);
+        let mut setup = workspace_reuse::AttemptSetup::take(request);
+        let result = execute_owned(cwd, request, supervision, &run_id, setup.as_mut());
+        if let Some(setup) = setup {
+            match &result {
+                Ok(_) => setup.put(),
+                Err(error) => workspace_reuse::AttemptSetup {
+                    rejection: Some(if error.details["accepted_job_unsettled"] == true {
+                        "previous_job_unsettled"
+                    } else {
+                        "previous_setup_failed"
+                    }),
+                    ..Default::default()
+                }
+                .put(),
+            }
+        }
         span.complete(result.is_err());
         match result {
             Ok(receipt) => Ok(receipt),
@@ -868,6 +887,71 @@ fn materialize_gate_resources(
     )
 }
 
+struct GateResources {
+    workspace: GateWorkspace,
+    inputs: Vec<homeboy_agents::agent_task_gate::AgentTaskGateExtensionInput>,
+    sealed: homeboy_agents::agent_task_gate::placement::SealedExtensionResources,
+}
+
+fn select_gate_resources(
+    request: &LabGateRequest,
+    tmp_dir: &Path,
+    run_id: &str,
+    setup: Option<&mut workspace_reuse::AttemptSetup>,
+    step: &impl Fn(&str) -> Result<crate::WorkspaceControl>,
+    require_features: impl FnOnce(&[String]) -> Result<()>,
+) -> Result<GateResources> {
+    let inputs = &request.environment.extension_inputs;
+    let previous = setup.and_then(|setup| setup.resources.take());
+    if let Some(resources) = previous.filter(|resources| {
+        resources.workspace.sync.runner_id == request.runner_id
+            && resources.inputs == *inputs
+            && workspace_reuse::live_workspace(&resources.workspace).is_ok()
+    }) {
+        require_features(&resources.sealed.required_features)?;
+        return Ok(resources);
+    }
+    let root = tmp_dir.join("declared-gate-resources");
+    std::fs::create_dir_all(&root).map_err(|error| Error::internal_io(error.to_string(), None))?;
+    let mut sealed =
+        seal_extension_resources_with_features(&root, inputs).map_err(|mut error| {
+            error.details["stage"] = serde_json::json!("extension_materialization");
+            error
+        })?;
+    // Verify the actual sealed closure even if the declared requirements were empty.
+    require_features(&sealed.required_features)?;
+    // A non-secret descriptor gives even an empty closure an owned snapshot.
+    std::fs::write(root.join("resources.json"), b"{}")
+        .map_err(|error| Error::internal_io(error.to_string(), None))?;
+    let workspace = materialize_gate_resources(
+        &request.runner_id,
+        &root,
+        run_id,
+        gate_materialize_phase(request),
+        &step("transferring resources")?,
+    )
+    .map_err(gate_materialization_error)?;
+    for resource in &mut sealed.inputs {
+        let relative = Path::new(&resource.source)
+            .strip_prefix(&root)
+            .map_err(|_| {
+                Error::invalid_argument(
+                    "gate.resources",
+                    "sealed extension is outside its owned resource package",
+                )
+            })?;
+        resource.source = Path::new(&workspace.sync.remote_path)
+            .join(relative)
+            .display()
+            .to_string();
+    }
+    Ok(GateResources {
+        workspace,
+        inputs: inputs.clone(),
+        sealed,
+    })
+}
+
 fn gate_materialization_control(
     base: &crate::WorkspaceControl,
     supervision: Option<&GateSupervision>,
@@ -1125,6 +1209,7 @@ fn execute_owned(
     request: &LabGateRequest,
     supervision: Option<&GateSupervision>,
     run_id: &str,
+    mut setup: Option<&mut workspace_reuse::AttemptSetup>,
 ) -> Result<LabGateReceipt> {
     if gate_stop_requested(supervision)
         || supervision.is_some_and(|policy| policy.replaces_lab_runner(&request.runner_id))
@@ -1161,7 +1246,7 @@ fn execute_owned(
     let base =
         crate::WorkspaceControl::before(Some(std::time::Instant::now() + LAB_GATE_SETUP_LIMIT))
             .with_no_progress_timeout(LAB_GATE_SETUP_NO_PROGRESS_LIMIT);
-    let step = |name| {
+    let step = |name: &str| {
         let control = gate_materialization_control(
             &base,
             supervision,
@@ -1188,67 +1273,42 @@ fn execute_owned(
         &resource_run,
         &Default::default(),
     )?;
-    let resource_root = resource_invocation
-        .context()
-        .tmp_dir
-        .join("declared-gate-resources");
-    std::fs::create_dir_all(&resource_root)
-        .map_err(|error| Error::internal_io(error.to_string(), None))?;
-    let sealed = seal_extension_resources_with_features(
-        &resource_root,
-        &request.environment.extension_inputs,
-    )
-    .map_err(|mut error| {
-        error.details["stage"] = serde_json::json!("extension_materialization");
-        error
-    })?;
-    // Recheck the actual sealed closure before sending it, even for callers
-    // that did not declare requirements or whose sources changed after admission.
-    if !sealed.required_features.is_empty() {
-        let advertised =
-            advertised.unwrap_or_else(|| observe_gate_runner_capabilities(status.session.as_ref()));
-        require_environment_features(&request.runner_id, &sealed.required_features, &advertised)?;
-    }
-    let sealed_provenance = sealed.provenance;
+    let tmp_dir = &resource_invocation.context().tmp_dir;
+    let mut resources = select_gate_resources(
+        request,
+        tmp_dir,
+        run_id,
+        setup.as_deref_mut(),
+        &step,
+        |features| {
+            if features.is_empty() {
+                return Ok(());
+            }
+            let advertised = advertised
+                .unwrap_or_else(|| observe_gate_runner_capabilities(status.session.as_ref()));
+            require_environment_features(&request.runner_id, features, &advertised)
+        },
+    )?;
+    let snapshot = &resources.workspace.sync;
+    let sealed_provenance = &resources.sealed.provenance;
+    resource_timing.complete(false);
     step("staging gate inputs")?;
     let input_store = timer.time(format!("{phase}.cache_hydration"), || {
         materialize_gate_inputs(&runner, &request.environment.data_inputs)
     })?;
-    // This non-secret descriptor makes an empty closure a normal owned
-    // snapshot too. Private request files are never put in the source tree.
-    std::fs::write(resource_root.join("resources.json"), b"{}")
-        .map_err(|error| Error::internal_io(error.to_string(), None))?;
-    let mut resources = sealed.inputs;
-    let control = step("transferring resources")?;
-    let mut snapshot_workspace =
-        materialize_gate_resources(&request.runner_id, &resource_root, run_id, phase, &control)
-            .map_err(gate_materialization_error)?;
-    snapshot_workspace.cleanup_phase = format!("{phase}.cleanup");
-    let snapshot = snapshot_workspace.sync.clone();
-    for resource in &mut resources {
-        let relative = Path::new(&resource.source)
-            .strip_prefix(&resource_root)
-            .map_err(|_| {
-                Error::invalid_argument(
-                    "gate.resources",
-                    "sealed extension is outside its owned resource package",
-                )
-            })?;
-        resource.source = Path::new(&snapshot.remote_path)
-            .join(relative)
-            .display()
-            .to_string();
-    }
-    resource_timing.complete(false);
     let control = step("transferring the candidate")?;
-    let (mut candidate_workspace, _reuse) = workspace_reuse::select_candidate_workspace(
+    let (mut candidate, reused, skip_hydration) = workspace_reuse::select_candidate_workspace(
         request,
         cwd,
         run_id,
         &control,
-        workspace_reuse::AgentStageWorkspace::of_current_attempt(),
+        setup.as_deref_mut(),
     )
     .map_err(gate_candidate_materialization_error)?;
+    // Capture the expected provider plan before running the gate, not from its outputs.
+    let plan = (setup.is_some() && request.environment.hydrate_dependencies && !skip_hydration)
+        .then(|| workspace_reuse::plan(cwd, request).ok())
+        .flatten();
     let control = step("preparing the gate request")?;
     let binary = runner.settings.homeboy_path.as_deref().ok_or_else(|| {
         Error::invalid_argument(
@@ -1262,15 +1322,12 @@ fn execute_owned(
             Some("encode admitted Lab gate".to_string()),
         )
     })?;
-    let request_file = private_input_file(
-        &resource_invocation.context().tmp_dir,
-        "gate-request.json",
-        &request_json,
-    )?;
+    let request_file =
+        private_input_file(tmp_dir, &format!("{run_id}-request.json"), &request_json)?;
     let resources_file = private_input_file(
-        &resource_invocation.context().tmp_dir,
-        "gate-resources.json",
-        &serde_json::to_vec(&resources)
+        tmp_dir,
+        &format!("{run_id}-resources.json"),
+        &serde_json::to_vec(&resources.sealed.inputs)
             .map_err(|error| Error::internal_json(error.to_string(), None))?,
     )?;
     let receipt_file = homeboy_lab_contract::lab::handoff::runner_workspace_gate_receipt_path(
@@ -1306,7 +1363,7 @@ fn execute_owned(
         &request.argv,
     );
     let mut options = lab_gate_exec_options(command, run_id, secret_env_names);
-    if candidate_workspace.is_reused() {
+    if skip_hydration {
         options.env.insert(
             homeboy_agents::agent_task_gate::placement::LAB_GATE_REUSED_WORKSPACE_ENV.to_string(),
             "1".to_string(),
@@ -1358,14 +1415,13 @@ fn execute_owned(
     }
     // Materialization evidence for the receipt, known before the job exists,
     // so a later controller adopting the finished job records the same (#18727).
-    let (candidate_snapshot, candidate_cleanliness) = candidate_workspace.evidence();
     let materialization = serde_json::json!({
         "gate_inputs": input_store
             .as_ref()
             .map(|(_, evidence)| evidence.clone())
             .unwrap_or_default(),
-        "candidate_snapshot": candidate_snapshot,
-        "candidate_workspace": candidate_cleanliness,
+        "candidate_snapshot": candidate.workspace.sync.snapshot_identity,
+        "candidate_workspace": if reused { "gate_workspace_reused" } else { &candidate.workspace.sync.workspace_cleanliness },
         "resource_snapshot": snapshot.snapshot_identity,
         "private_input_sha256": at_files.iter().map(|spec| &spec.content_sha256).collect::<Vec<_>>(),
     });
@@ -1376,11 +1432,11 @@ fn execute_owned(
             evidence_run_id,
             &receipt_file,
             &materialization,
-            &sealed_provenance,
+            sealed_provenance,
         )
     };
     let mut execution = crate::RunnerExecRequest::new(&request.runner_id, options);
-    execution.workspace_ref = Some(candidate_workspace.workspace_ref().to_string());
+    execution.workspace_ref = Some(candidate.workspace_ref().to_string());
     let daemon_generation = status
         .session
         .as_ref()
@@ -1419,8 +1475,12 @@ fn execute_owned(
                         );
                     }
                 }
-                snapshot_workspace.admitted(&job.id, job.daemon_generation.as_deref());
-                candidate_workspace.admitted(&job.id, job.daemon_generation.as_deref());
+                resources
+                    .workspace
+                    .admitted(&job.id, job.daemon_generation.as_deref());
+                candidate
+                    .workspace
+                    .admitted(&job.id, job.daemon_generation.as_deref());
                 return Err(gate_observation_error(error, &job.id));
             }
             return Err(error);
@@ -1432,8 +1492,12 @@ fn execute_owned(
             "Lab gate output is missing its accepted job identity",
         )
     })?;
-    snapshot_workspace.admitted(job_id, daemon_generation.as_deref());
-    candidate_workspace.admitted(job_id, daemon_generation.as_deref());
+    resources
+        .workspace
+        .admitted(job_id, daemon_generation.as_deref());
+    candidate
+        .workspace
+        .admitted(job_id, daemon_generation.as_deref());
     // Record the accepted job before waiting for the daemon to admit it, so a
     // controller that dies before its next poll leaves recovery the job whose
     // daemon start record stands in for the fence (#18709). A job that cannot
@@ -1483,8 +1547,12 @@ fn execute_owned(
         let changed = followed_job_id != observed_id;
         if changed {
             followed_job_id.clone_from(&observed_id);
-            snapshot_workspace.admitted(&observed_id, job.daemon_lease_id.as_deref());
-            candidate_workspace.admitted(&observed_id, job.daemon_lease_id.as_deref());
+            resources
+                .workspace
+                .admitted(&observed_id, job.daemon_lease_id.as_deref());
+            candidate
+                .workspace
+                .admitted(&observed_id, job.daemon_lease_id.as_deref());
             let record_replacement = || -> Result<()> {
                 homeboy_agents::agent_task_gate::execution_start::owned_job_submitted(
                     &request.runner_id,
@@ -1709,8 +1777,12 @@ fn execute_owned(
                 GateObservationSettlement::Finished(terminal) => break 'settled terminal,
                 GateObservationSettlement::Cancelled(terminal) => terminal,
             };
-            snapshot_workspace.terminal(crate::WorkspaceTerminalOutcome::Cancelled);
-            candidate_workspace.terminal(crate::WorkspaceTerminalOutcome::Cancelled);
+            resources
+                .workspace
+                .terminal(crate::WorkspaceTerminalOutcome::Cancelled);
+            candidate
+                .workspace
+                .terminal(crate::WorkspaceTerminalOutcome::Cancelled);
             let store =
                 homeboy_agents::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
             homeboy_agents::agent_task_lifecycle::project_terminal_runner_result_in_store(
@@ -1744,10 +1816,8 @@ fn execute_owned(
     } else {
         crate::WorkspaceTerminalOutcome::Failure
     };
-    // The receipt is downloaded from the resource workspace below; the handles
-    // reap both workspaces when this function returns.
-    snapshot_workspace.terminal(outcome);
-    candidate_workspace.terminal(outcome);
+    resources.workspace.terminal(outcome);
+    candidate.workspace.terminal(outcome);
     let receipt = settle_terminal_gate_job(
         TerminalGateJob {
             request,
@@ -1755,14 +1825,28 @@ fn execute_owned(
             controller_run_id: run_id,
             evidence_run_id: output.mirror_run_id.as_deref(),
             receipt_file: &receipt_file,
-            sealed_provenance: &sealed_provenance,
-            tmp_dir: &resource_invocation.context().tmp_dir,
+            sealed_provenance,
+            tmp_dir,
             materialization,
         },
         terminal,
     )?;
     // Dependency setup runs in the candidate workspace.
-    candidate_workspace.settled_setup(&receipt.setup);
+    candidate.workspace.settled_setup(&receipt.setup);
+    if let Some(setup) = setup {
+        let paths: Vec<_> = at_files.into_iter().map(|spec| spec.remote_path).collect();
+        let removed = workspace_reuse::run_on_runner(
+            &request.runner_id,
+            &resources.workspace.sync.remote_path,
+            "rm -f -- \"$@\"",
+            &paths,
+        )
+        .is_ok();
+        if removed {
+            setup.resources = Some(resources);
+        }
+        setup.settle_candidate(request, candidate, &receipt, plan, skip_hydration);
+    }
     resource_run.finish(true);
     Ok(receipt)
 }

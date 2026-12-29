@@ -2964,6 +2964,7 @@ fn run_promotion_gates_inner(
             AgentTaskGateStatus::Failed | AgentTaskGateStatus::Deferred
         )
     };
+    let _lab_setup = crate::agent_task_gate::placement::active_transport().setup_scope();
     let mut deterministic_gates = Vec::new();
     let mut blocking_gate_id = None;
     if let Some(plan) = options.gates.test_execution_plan.as_ref() {

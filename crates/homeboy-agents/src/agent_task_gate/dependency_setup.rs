@@ -79,6 +79,30 @@ pub(crate) fn plan_gate_dependency_setup(
     Ok(steps)
 }
 
+pub(super) fn gate_dependency_install_plan(
+    checkout: &Path,
+    environment: &AgentTaskGateEnvironmentPolicy,
+    gate_commands: &[String],
+) -> Result<Vec<homeboy_core::deps::DependencyInstallPlanStep>> {
+    let (checkout, component_root) = gate_dependency_roots(checkout, environment)?;
+    let mut plan = Vec::new();
+    walk_gate_dependency_roots(
+        &checkout,
+        &component_root,
+        "lab_gate_workspace",
+        &homeboy_core::deps::DependencyHydrationPolicy::default(),
+        environment.admitted_component_id.as_deref(),
+        Some(gate_commands),
+        |component, root, _| {
+            let steps = homeboy_core::deps::dependency_install_plan_at(&checkout, root, component)?;
+            let hydrated = !steps.is_empty();
+            plan.extend(steps);
+            Ok((hydrated, false))
+        },
+    )?;
+    Ok(plan)
+}
+
 pub(crate) fn preflight_gate_dependency_tools(
     checkout: &Path,
     environment: &AgentTaskGateEnvironmentPolicy,

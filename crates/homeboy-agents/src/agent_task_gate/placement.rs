@@ -865,6 +865,12 @@ pub trait LabGateTransport: Send + Sync {
     ) -> Result<Option<LabGateReceipt>> {
         Ok(None)
     }
+    /// Own any reusable setup for a synchronous list of candidate gates.
+    /// Dropping the guard ends the list, including on early return.
+    fn setup_scope(&self) -> Option<Box<dyn std::any::Any>> {
+        None
+    }
+
     fn execute(
         &self,
         cwd: &Path,
@@ -2003,10 +2009,8 @@ pub const LAB_GATE_SETUP_LIMIT: Duration = Duration::from_secs(60 * 60);
 pub const LAB_GATE_SETUP_NO_PROGRESS_LIMIT: Duration = Duration::from_secs(15 * 60);
 pub const DEPENDENCY_SETUP_TIMEOUT: &str = "dependency_setup_timeout";
 
-/// Set (to `1`) on a Lab gate job the controller placed in the agent stage's
-/// workspace after verifying it holds exactly the candidate, its declared
-/// dependency outputs, and unchanged dependency inputs (#20749). That
-/// workspace is already hydrated, so the runner does not hydrate it again.
+/// Set to `1` when the controller verified the preceding gate's hydrated
+/// candidate and dependency inputs and outputs in the shared workspace.
 pub const LAB_GATE_REUSED_WORKSPACE_ENV: &str = "HOMEBOY_LAB_GATE_REUSED_HYDRATED_WORKSPACE";
 
 fn reuses_hydrated_workspace() -> bool {
@@ -2441,6 +2445,20 @@ fn emit_lab_gate_phase(phase: &str) {
     );
 }
 
+/// Describe the dependency installs selected by the same root walk as a Lab gate.
+pub fn lab_gate_dependency_plan(
+    cwd: &Path,
+    request: &LabGateRequest,
+) -> Result<Vec<homeboy_core::deps::DependencyInstallPlanStep>> {
+    let commands = lab_gate_hydration_commands(cwd, request);
+    super::dependency_setup::gate_dependency_install_plan(cwd, &request.environment, &[commands])
+}
+
+fn lab_gate_hydration_commands(cwd: &Path, request: &LabGateRequest) -> String {
+    super::gate_secret_env::changed_component_hydration_commands(cwd, &request.argv)
+        .unwrap_or_else(|| request.argv.join(" "))
+}
+
 fn hydrate_lab_gate_workspace(
     cwd: &Path,
     environment: &AgentTaskGateEnvironmentPolicy,
@@ -2457,9 +2475,7 @@ fn hydrate_lab_gate_workspace(
         ..Default::default()
     };
     let workspace = "lab_gate_workspace";
-    let hydration_commands =
-        super::gate_secret_env::changed_component_hydration_commands(cwd, &request.argv)
-            .unwrap_or_else(|| request.argv.join(" "));
+    let hydration_commands = lab_gate_hydration_commands(cwd, request);
     let setup = hydrate_gate_dependencies(
         cwd,
         environment.hydrate_dependencies,

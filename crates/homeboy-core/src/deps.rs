@@ -2003,19 +2003,26 @@ pub fn dependency_install_plan_for_component(
     path: &Path,
     component_id: Option<&str>,
 ) -> Result<Vec<DependencyInstallPlanStep>> {
-    let workspace = dependency_install_workspace_root(path)?;
     let (component, resolved_path) =
         resolve_component_path(component_id, Some(&path.display().to_string()))?;
+    let workspace = dependency_install_workspace_root(path)?;
+    dependency_install_plan_at(&workspace, &resolved_path, &component)
+}
+
+/// Describe the provider plans at an already resolved dependency root.
+pub fn dependency_install_plan_at(
+    workspace: &Path,
+    path: &Path,
+    component: &Component,
+) -> Result<Vec<DependencyInstallPlanStep>> {
     let control = CooperativeControl::unbounded();
     let providers = match provider::resolve_dependency_providers_optional_with_control(
-        &component,
-        &resolved_path,
-        &control,
+        component, path, &control,
     ) {
         Ok(providers) => providers,
         Err(error) => {
             if !crate::extension::resolve::has_linked_extension_for_capability(
-                &component,
+                component,
                 homeboy_extension_contract::ExtensionCapability::Deps,
             )? {
                 Vec::new()
@@ -2027,7 +2034,7 @@ pub fn dependency_install_plan_for_component(
     let mut steps = Vec::new();
     let mut roots = HashSet::new();
     for provider in providers {
-        for plan in provider.hydration_plans(&component, &resolved_path, &control)? {
+        for plan in provider.hydration_plans(component, path, &control)? {
             if !roots.insert((plan.install.cwd.clone(), plan.provider_id.clone())) {
                 continue;
             }
@@ -2036,7 +2043,7 @@ pub fn dependency_install_plan_for_component(
                 adapter_id: plan.adapter_id,
                 invocation: dependency_install_invocation(plan.install.argv())?,
                 workspace_relative_root: dependency_workspace_relative_root(
-                    &workspace,
+                    workspace,
                     &plan.install.cwd,
                 )?,
                 outputs: plan.outputs,
