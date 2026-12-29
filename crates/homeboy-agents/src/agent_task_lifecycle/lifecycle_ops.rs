@@ -7247,6 +7247,16 @@ pub fn record_cook_finalization_in_store(
         {
             draft.artifacts.push = None;
         }
+        if let Some(previous) = &draft.artifacts.finalization {
+            if finalization["pr_action"] == "updated"
+                && finalization["pr_url"].is_string()
+                && finalization["pr_url"] == previous["pr_url"]
+                && (previous["pr_action"] == "created"
+                    || previous["created_by_this_attempt"] == true)
+            {
+                finalization["created_by_this_attempt"] = json!(true);
+            }
+        }
         draft.artifacts.finalization = Some(finalization.clone());
         Some(CookDeliveryCommit::FollowDelivery)
     })?;

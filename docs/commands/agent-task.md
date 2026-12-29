@@ -2060,20 +2060,27 @@ Cook completion, status and terminal notifications identify the commit observed 
 `agent-task cook --publish-incomplete-draft` publishes a non-empty, gate-green
 candidate as a draft when the agent reports the task incomplete. The draft
 quotes the agent's reason and references the task issue without closing it.
-Cook still exits nonzero and records the publication instead of a recovery
-blocker.
+Cook still exits nonzero, even when the draft is published.
 
 The flag also preserves a non-empty candidate when the attempt budget is
 exhausted. In that case, Cook selects the most recent
 non-empty candidate from a completed provider attempt that ran and failed a
 deterministic gate, ignoring later empty diffs or failures without a candidate.
-Without such a candidate, nothing is published. Cook pushes the candidate branch and requests a **draft** PR
-linked to the task URL (source refs). Its body names the source attempt and later
-attempt outcomes, names the failed gates, includes
-the last 40 lines of their output, and records the review form's
-`incomplete_reason`. Cook still reports failure; no failed gate is accepted.
-The default is off. `--no-finalize` suppresses
-publication.
+Without such a candidate, nothing is published. The draft links to the task
+URL (source refs). Its body names the source attempt, later attempt outcomes,
+and the failed gates, includes the last 40 lines of gate output, and records
+the review form's `incomplete_reason`. No failed gate is accepted.
+
+Automatic incomplete publication can open a new draft or update a PR that
+this Cook opened, including one opened by an earlier attempt. If the Cook
+continues someone else's PR, it leaves the branch, body, and draft state
+unchanged and keeps the candidate for recovery. The stop reason names the PR
+and the command for deliberate publication: `homeboy agent-task recover
+<attempt> --publish-partial` for a green incomplete candidate, or `homeboy
+agent-task recover <attempt> --regate` to re-verify a gate-failed candidate
+before publishing. Verified complete candidates and explicit operator
+publication are unaffected. The flag defaults to off; `--no-finalize`
+suppresses publication.
 
 ### Cook feedback
 

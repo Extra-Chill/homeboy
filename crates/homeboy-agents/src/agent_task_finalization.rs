@@ -78,7 +78,7 @@ pub fn finalize_pr_with_backend<B: AgentTaskPrFinalizationBackend + ?Sized>(
     backend: &mut B,
     lifecycle_store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
 ) -> Result<AgentTaskPrFinalizationReport> {
-    finalize_pr_with_backend_mode(options, backend, true, lifecycle_store, |_| Ok(()))
+    finalize_pr_with_backend_mode(options, backend, true, lifecycle_store, None, |_| Ok(()))
 }
 
 /// Checkpoint a recovery receipt and the push about to run (`None` when the
@@ -88,9 +88,17 @@ pub(crate) fn finalize_pr_with_checkpoint<B: AgentTaskPrFinalizationBackend + ?S
     options: AgentTaskPrFinalizationOptions,
     backend: &mut B,
     lifecycle_store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
+    incomplete_draft_prs: Option<&[String]>,
     checkpoint: impl FnOnce(Option<PublicationPush>) -> Result<()>,
 ) -> Result<AgentTaskPrFinalizationReport> {
-    finalize_pr_with_backend_mode(options, backend, true, lifecycle_store, checkpoint)
+    finalize_pr_with_backend_mode(
+        options,
+        backend,
+        true,
+        lifecycle_store,
+        incomplete_draft_prs,
+        checkpoint,
+    )
 }
 
 pub fn preflight_pr_with_backend<B: AgentTaskPrFinalizationBackend + ?Sized>(
@@ -98,7 +106,7 @@ pub fn preflight_pr_with_backend<B: AgentTaskPrFinalizationBackend + ?Sized>(
     backend: &mut B,
     lifecycle_store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
 ) -> Result<AgentTaskPrFinalizationReport> {
-    finalize_pr_with_backend_mode(options, backend, false, lifecycle_store, |_| Ok(()))
+    finalize_pr_with_backend_mode(options, backend, false, lifecycle_store, None, |_| Ok(()))
 }
 
 /// Read an existing PR's body and carry its issue relationships into the
@@ -246,11 +254,29 @@ fn find_open_pr_after_create_conflict<B: AgentTaskPrFinalizationBackend + ?Sized
     Ok(None)
 }
 
+pub(crate) fn guard_incomplete_draft_target(
+    owned_prs: Option<&[String]>,
+    pr: &AgentTaskPrRef,
+) -> Result<()> {
+    if owned_prs.is_some_and(|owned| !owned.contains(&pr.url)) {
+        let mut error = Error::validation_invalid_argument(
+            "head",
+            format!("Automatic incomplete publication cannot update {}", pr.url),
+            None,
+            None,
+        );
+        error.details["incomplete_draft_foreign_pr"] = json!(pr.url);
+        return Err(error);
+    }
+    Ok(())
+}
+
 fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
     mut options: AgentTaskPrFinalizationOptions,
     backend: &mut B,
     publish: bool,
     lifecycle_store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
+    incomplete_draft_prs: Option<&[String]>,
     checkpoint: impl FnOnce(Option<PublicationPush>) -> Result<()>,
 ) -> Result<AgentTaskPrFinalizationReport> {
     // Everything before the commit: proof validation, base resolution, PR
@@ -514,6 +540,9 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
         &options.base,
         &head,
     )?;
+    if let Some(pr) = &existing {
+        guard_incomplete_draft_target(incomplete_draft_prs, pr)?;
+    }
     if let (Some(form_title), Some(pr)) = (&options.cook_form_title, &existing) {
         if let Some(existing_title) =
             backend.open_pr_title(options.component_id.as_deref(), &options.path, pr.number)?
@@ -728,6 +757,7 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
                 else {
                     return Err(error);
                 };
+                guard_incomplete_draft_target(incomplete_draft_prs, &adopted)?;
                 newly_created = false;
                 draft = adopted.is_draft;
                 let adopted_body = reconcile_existing_pr_body(backend, &mut options, &adopted)?;

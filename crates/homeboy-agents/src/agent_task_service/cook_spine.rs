@@ -1842,12 +1842,7 @@ pub(super) fn run_cook_spine(
         }
     }
 
-    publish_cook_candidate(
-        &cook_id,
-        CookPublication::ExhaustedDraft(&options),
-        &mut crate::agent_task_finalization::RealAgentTaskPrFinalizationBackend,
-        stores,
-    )?;
+    let draft_skip = exhausted_draft_skip(stores, &options, true)?;
     let reason = cook_stop_reason(
         "Cook stopped retrying",
         "the configured attempt budget ran out",
@@ -1859,10 +1854,33 @@ pub(super) fn run_cook_spine(
         disposition: CookDisposition::Terminal,
         attempts,
         finalization: None,
-        stop_reason: Some(reason),
+        stop_reason: draft_skip.or(Some(reason)),
         exit_code: 1,
         invocation_latest_run_id: Some(&run_id),
     }))
+}
+
+fn incomplete_draft_skip(value: &Value) -> Option<String> {
+    value["incomplete_draft_skipped"]
+        .as_str()
+        .map(str::to_owned)
+}
+
+fn exhausted_draft_skip(
+    stores: CookStores<'_>,
+    options: &CookRequest,
+    exhausted: bool,
+) -> Result<Option<String>> {
+    if !exhausted {
+        return Ok(None);
+    }
+    let value = publish_cook_candidate(
+        &options.identity.cook_id,
+        CookPublication::ExhaustedDraft(options),
+        &mut crate::agent_task_finalization::RealAgentTaskPrFinalizationBackend,
+        stores,
+    )?;
+    Ok(incomplete_draft_skip(&value))
 }
 
 /// The Cook-wide inputs one attempt settlement reads.
@@ -2561,21 +2579,16 @@ fn observe_cook_attempt(
             let replace_semantic_attempt =
                 phase == PreArtifactInterruptionPhase::BeforeProviderStart;
             if !replace_semantic_attempt && attempt >= attempt_limit {
-                publish_cook_candidate(
-                    &cook_id,
-                    CookPublication::ExhaustedDraft(options),
-                    &mut crate::agent_task_finalization::RealAgentTaskPrFinalizationBackend,
-                    stores,
-                )?;
+                let draft_skip = exhausted_draft_skip(stores, options, true)?;
                 return Ok(CookAttemptObservation::Settled(ControlFlow::Break(pre_artifact_interruption_report(stores,
                         cook_id,
                         attempts,
                         &run_id,
                         phase,
-                        format!(
+                        draft_skip.unwrap_or_else(|| format!(
                             "attempt {attempt} is terminal without aggregate evidence ({}) and the Cook retry budget is exhausted; inspect durable provider execution metadata before starting a new Cook",
                             phase.name(),
-                        ),
+                        )),
                         1,
                     ))));
             }
@@ -2954,21 +2967,17 @@ fn decide_cook_attempt(
             terminal_fallback_status(record.state())
         };
         let cancelled = status == CookStatus::Cancelled;
-        if !cancelled && attempt >= attempt_limit {
-            publish_cook_candidate(
-                &cook_id,
-                CookPublication::ExhaustedDraft(options),
-                &mut crate::agent_task_finalization::RealAgentTaskPrFinalizationBackend,
-                stores,
-            )?;
-        }
+        let draft_skip =
+            exhausted_draft_skip(stores, options, !cancelled && attempt >= attempt_limit)?;
         let mut report = stores.report(CookReportInput {
             cook_id,
             status,
             disposition: CookDisposition::Terminal,
             attempts,
             finalization: None,
-            stop_reason: if let Some(diagnostic) = cargo_admission_failure {
+            stop_reason: if draft_skip.is_some() {
+                draft_skip
+            } else if let Some(diagnostic) = cargo_admission_failure {
                 Some(redact_diagnostic_text(&diagnostic.message))
             } else if let Some(reason) = no_candidate_reason {
                 Some(reason)
@@ -3321,27 +3330,22 @@ fn decide_cook_attempt(
             return Ok(ControlFlow::Break(report));
         }
         AgentTaskCookLoopStatus::Gate(GateVerdict::NoChanges) => {
-            if attempt >= attempt_limit {
-                publish_cook_candidate(
-                    &cook_id,
-                    CookPublication::ExhaustedDraft(options),
-                    &mut crate::agent_task_finalization::RealAgentTaskPrFinalizationBackend,
-                    stores,
-                )?;
-            }
+            let draft_skip = exhausted_draft_skip(stores, options, attempt >= attempt_limit)?;
             return Ok(ControlFlow::Break(stores.report(CookReportInput {
                 cook_id,
                 status: CookStatus::Gate(GateVerdict::NoChanges),
                 disposition: CookDisposition::Terminal,
                 attempts,
                 finalization: None,
-                stop_reason: Some(no_change_stop_reason(
-                    &promotion,
-                    &aggregate,
-                    review_form.as_ref(),
-                    attempt,
-                    attempt_limit,
-                )),
+                stop_reason: draft_skip.or_else(|| {
+                    Some(no_change_stop_reason(
+                        &promotion,
+                        &aggregate,
+                        review_form.as_ref(),
+                        attempt,
+                        attempt_limit,
+                    ))
+                }),
                 exit_code: 1,
                 invocation_latest_run_id: Some(&run_id),
             })));
@@ -3353,7 +3357,7 @@ fn decide_cook_attempt(
                 .unwrap_or("no reason recorded")
                 .to_string();
             if options.finalization.publish_incomplete_draft && !options.finalization.no_finalize {
-                publish_cook_candidate(
+                let draft = publish_cook_candidate(
                     &run_id,
                     CookPublication::Automatic(options, &promotion),
                     &mut crate::agent_task_finalization::RealAgentTaskPrFinalizationBackend,
@@ -3365,9 +3369,9 @@ fn decide_cook_attempt(
                     disposition: CookDisposition::Terminal,
                     attempts,
                     finalization: None,
-                    stop_reason: Some(format!(
+                    stop_reason: incomplete_draft_skip(&draft).or_else(|| Some(format!(
                         "published the green candidate as a draft; the agent reported the task incomplete: {reason}"
-                    )),
+                    ))),
                     exit_code: 1,
                     invocation_latest_run_id: Some(&run_id),
                 })));
@@ -3403,30 +3407,23 @@ fn decide_cook_attempt(
                 })));
         }
         AgentTaskCookLoopStatus::Gate(GateVerdict::NoChangesGateFailed) => {
-            if attempt >= attempt_limit {
-                publish_cook_candidate(
-                    &cook_id,
-                    CookPublication::ExhaustedDraft(options),
-                    &mut crate::agent_task_finalization::RealAgentTaskPrFinalizationBackend,
-                    stores,
-                )?;
-            }
-            return Ok(ControlFlow::Break(
-                stores.report(CookReportInput {
-                    cook_id,
-                    status: CookStatus::Gate(GateVerdict::NoChangesGateFailed),
-                    disposition: CookDisposition::Terminal,
-                    attempts,
-                    finalization: None,
-                    stop_reason: Some(
+            let draft_skip = exhausted_draft_skip(stores, options, attempt >= attempt_limit)?;
+            return Ok(ControlFlow::Break(stores.report(CookReportInput {
+                cook_id,
+                status: CookStatus::Gate(GateVerdict::NoChangesGateFailed),
+                disposition: CookDisposition::Terminal,
+                attempts,
+                finalization: None,
+                stop_reason: draft_skip.or_else(|| {
+                    Some(
                         "provider produced no patch and the pinned candidate failed \
      deterministic verification"
                             .to_string(),
-                    ),
-                    exit_code: 1,
-                    invocation_latest_run_id: Some(&run_id),
+                    )
                 }),
-            ));
+                exit_code: 1,
+                invocation_latest_run_id: Some(&run_id),
+            })));
         }
         // #14731: a gate that could not execute under the resolved
         // placement is control-plane evidence, not a candidate verdict.
@@ -3609,12 +3606,7 @@ fn decide_cook_attempt(
             })));
         }
         AgentTaskCookLoopStatus::RetriesExhausted => {
-            publish_cook_candidate(
-                &cook_id,
-                CookPublication::ExhaustedDraft(options),
-                &mut crate::agent_task_finalization::RealAgentTaskPrFinalizationBackend,
-                stores,
-            )?;
+            let draft_skip = exhausted_draft_skip(stores, options, true)?;
             let reason = cook_stop_reason(
                 "Cook stopped retrying",
                 "the gates still failed after the configured attempt budget ran out",
@@ -3626,7 +3618,7 @@ fn decide_cook_attempt(
                 disposition: CookDisposition::Terminal,
                 attempts,
                 finalization: None,
-                stop_reason: Some(reason),
+                stop_reason: draft_skip.or(Some(reason)),
                 exit_code: 1,
                 invocation_latest_run_id: Some(&run_id),
             })));

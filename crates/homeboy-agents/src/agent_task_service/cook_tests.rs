@@ -19436,13 +19436,15 @@ fn gate_budget_exceeded_stop_reason_names_the_limit_and_the_regate_step() {
 
 #[test]
 fn incomplete_draft_publication_preserves_candidates_but_still_fails() {
-    // The last two cases use green gates with an explicitly incomplete form.
-    for (timeout_after_failure, existing_pr, green_opt_in) in [
-        (false, false, None),
-        (true, false, None),
-        (false, true, None),
-        (false, false, Some(true)),
-        (false, false, Some(false)),
+    // An earlier update receipt doesn't prove the Cook opened that PR.
+    for (timeout_after_failure, existing_pr, prior_pr_action, green_opt_in) in [
+        (false, false, None, None),
+        (true, false, None, None),
+        (false, true, Some("updated"), None),
+        (false, true, Some("created"), None),
+        (false, true, None, Some(true)),
+        (false, false, None, Some(true)),
+        (false, false, None, Some(false)),
     ] {
         homeboy_core::test_support::with_isolated_home(|home| {
             use homeboy_core::test_support::EnvVarGuard;
@@ -19465,6 +19467,9 @@ fn incomplete_draft_publication_preserves_candidates_but_still_fails() {
             git(path, &["commit", "--allow-empty", "-m", "base"]);
             let base_sha = git(path, &["rev-parse", "HEAD"]);
             git(path, &["push", "origin", "HEAD:main"]);
+            if existing_pr {
+                git(path, &["push", "origin", "HEAD:candidate"]);
+            }
             std::fs::write(path.join("candidate.txt"), "partial progress\n").unwrap();
             git(path, &["add", "."]);
             git(path, &["commit", "-m", "candidate"]);
@@ -19530,7 +19535,7 @@ if [ "$1 $2" = "pr view" ]; then
 fi
 if [ "$1 $2" = "pr list" ]; then
   if [ "$HOMEBOY_FAKE_EXISTING_PR" = "true" ]; then
-    echo '[{"number":1,"title":"Existing draft","url":"https://github.com/example/fixture/pull/1","state":"OPEN","isDraft":true,"baseRefName":"main","headRefName":"candidate"}]'
+    echo '[{"number":1,"title":"Existing PR","url":"https://github.com/example/fixture/pull/1","state":"OPEN","isDraft":false,"baseRefName":"main","headRefName":"candidate"}]'
   else
     echo '[]'
   fi
@@ -19587,6 +19592,27 @@ echo https://github.com/example/fixture/pull/1
             recipe.finalization["source_worktree_path"] = serde_json::json!(path);
             recipes.persist_recipe(&recipe).unwrap();
             let lifecycle = test_lifecycle_store();
+            if let Some(action) = prior_pr_action {
+                let prior_run = "incomplete-draft-prior-run";
+                agent_task_lifecycle::submit_plan(&options.identity.initial_plan, Some(prior_run))
+                    .unwrap();
+                lifecycle
+                    .record_cook_finalization(
+                        prior_run,
+                        serde_json::json!({
+                            "pr_action": action,
+                            "pr_url": "https://github.com/example/fixture/pull/1",
+                        }),
+                    )
+                    .unwrap();
+                let mut prior = recipe.attempts[0].clone();
+                prior.run_id = prior_run.to_string();
+                // Keep this historical receipt in the recipe without making it
+                // an attempt the test driver needs to execute again.
+                prior.attempt = 0;
+                recipe.attempts.insert(0, prior);
+                recipes.persist_recipe(&recipe).unwrap();
+            }
             let mut aggregate = lifecycle.read_aggregate(run_id).unwrap();
             aggregate.outcomes[0].outputs["review_form"]["completion"] =
                 serde_json::json!("incomplete");
@@ -19606,7 +19632,7 @@ echo https://github.com/example/fixture/pull/1
                 candidate_sha: git(path, &["rev-parse", "HEAD"]),
                 tree_sha: git(path, &["rev-parse", "HEAD^{tree}"]),
             });
-            failed.verified_base.as_mut().unwrap().sha = base_sha;
+            failed.verified_base.as_mut().unwrap().sha = base_sha.clone();
             failed.deterministic_gates[0].command = vec![
                 "sh".into(),
                 "-c".into(),
@@ -19708,17 +19734,44 @@ echo https://github.com/example/fixture/pull/1
             }
             assert_eq!(
                 git(remote.path(), &["rev-parse", "refs/heads/candidate"]),
-                candidate_sha
+                if existing_pr && prior_pr_action != Some("created") {
+                    base_sha
+                } else {
+                    candidate_sha.clone()
+                }
             );
             let requested = std::fs::read_to_string(log).unwrap();
             assert!(requested.contains("pr list"), "{requested}");
             assert!(requested.contains("--head candidate"), "{requested}");
+            if existing_pr && prior_pr_action != Some("created") {
+                for mutation in ["pr create", " -X PATCH", "pr edit", "pr ready"] {
+                    assert!(!requested.contains(mutation), "{requested}");
+                }
+                let reason = report.value.stop_reason.unwrap();
+                assert!(
+                    reason.contains("https://github.com/example/fixture/pull/1"),
+                    "{reason}"
+                );
+                let flag = if green_opt_in.is_some() {
+                    "--publish-partial"
+                } else {
+                    "--regate"
+                };
+                assert!(
+                    reason.contains(&format!("recover {run_id} {flag}")),
+                    "{reason}"
+                );
+                let delivery = delivery_of(run_id);
+                assert!(delivery.publication.is_none());
+                assert_eq!(
+                    delivery.candidate.unwrap().candidate.unwrap().candidate_sha,
+                    candidate_sha
+                );
+                return;
+            }
             if existing_pr {
                 assert!(!requested.contains("pr create"), "{requested}");
-                assert!(
-                    requested.contains("repos/example/fixture/pulls/1"),
-                    "{requested}"
-                );
+                assert!(requested.contains(" -X PATCH"), "{requested}");
             } else {
                 assert!(requested.contains("pr create"), "{requested}");
                 assert!(requested.contains("--draft"), "{requested}");
