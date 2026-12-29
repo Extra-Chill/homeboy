@@ -509,6 +509,7 @@ jobs:
       source: ${{ needs.check.outputs.verified-release-sha }}
       tag: ${{ needs.candidate.outputs.tag }}
       bundle: release-candidate-${{ needs.candidate.outputs.commit }}
+      candidate-commit: ${{ needs.candidate.outputs.commit }}
       prefix: artifacts-early-${{ needs.candidate.outputs.commit }}
 
   prepare:
@@ -553,7 +554,6 @@ jobs:
         with:
           client-id: ${{ secrets.HOMEBOY_APP_ID }}
           private-key: ${{ secrets.HOMEBOY_APP_PRIVATE_KEY }}
-          permission-contents: write
 
       - uses: actions/checkout@v6
         if: needs.check.outputs.recovery-release != 'true'
@@ -736,6 +736,8 @@ jobs:
     with:
       source: ${{ needs.prepare.outputs.release-tag }}
       tag: ${{ needs.prepare.outputs.release-tag }}
+      bundle: ''
+      candidate-commit: ''
       prefix: ${{ needs.prepare.outputs.artifact-prefix }}
       recovery: ${{ needs.prepare.outputs.recovery-release == 'true' }}
 

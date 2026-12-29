@@ -13,11 +13,11 @@ on:
       bundle:
         description: Run artifact containing the local tag (empty for a remote tag)
         type: string
-        default: ''
+        required: true
       candidate-commit:
-        description: Expected commit when importing a candidate bundle
+        description: Expected commit when importing a candidate bundle (empty for a remote tag)
         type: string
-        default: ''
+        required: true
       prefix:
         description: Artifact namespace for this build attempt
         type: string
@@ -55,12 +55,7 @@ jobs:
       - name: Check out prepared tag
         if: inputs.bundle != ''
         shell: bash
-        run: |
-          tag_ref="refs/tags/$RELEASE_TAG"
-          git fetch --no-tags "$RUNNER_TEMP/release-candidate/release.bundle" "+$tag_ref:$tag_ref"
-          git checkout --detach "$tag_ref^{commit}"
-          test "$(git rev-parse HEAD)" = "$CANDIDATE_COMMIT"
-          git submodule update --init --recursive
+        run: bash .github/import-release-candidate.sh "$RUNNER_TEMP/release-candidate/release.bundle" "$RELEASE_TAG" "$CANDIDATE_COMMIT"
 
       - name: Install dist
         run: "curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v0.31.0/cargo-dist-installer.sh | sh"
@@ -111,12 +106,7 @@ jobs:
       - name: Check out prepared tag
         if: inputs.bundle != ''
         shell: bash
-        run: |
-          tag_ref="refs/tags/$RELEASE_TAG"
-          git fetch --no-tags "$RUNNER_TEMP/release-candidate/release.bundle" "+$tag_ref:$tag_ref"
-          git checkout --detach "$tag_ref^{commit}"
-          test "$(git rev-parse HEAD)" = "$CANDIDATE_COMMIT"
-          git submodule update --init --recursive
+        run: bash .github/import-release-candidate.sh "$RUNNER_TEMP/release-candidate/release.bundle" "$RELEASE_TAG" "$CANDIDATE_COMMIT"
 
       - name: Install Rust non-interactively if not already installed
         if: ${{ matrix.container }}
