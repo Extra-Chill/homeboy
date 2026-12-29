@@ -660,13 +660,16 @@ fn collect_manifest_assets(
 ) {
     match value {
         serde_json::Value::Object(object) => {
-            // cargo-dist artifacts use a path/name pair. Require a distributable
-            // filename so unrelated manifest metadata is never treated as an asset.
-            if let Some(path) = object.get("path").and_then(serde_json::Value::as_str) {
-                let candidate = std::path::Path::new(path);
-                if is_release_archive(candidate) {
-                    paths.push(manifest_dir.join(candidate).display().to_string());
-                }
+            // Use cargo-dist runner paths only to identify distributable
+            // filenames; publication bytes must come from beside the manifest.
+            if let Some(name) = object
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|path| std::path::Path::new(path).file_name())
+                .and_then(|name| name.to_str())
+                .filter(|name| is_release_archive(name))
+            {
+                paths.push(manifest_dir.join(name).display().to_string());
             }
             for value in object.values() {
                 collect_manifest_assets(value, manifest_dir, paths);
@@ -681,14 +684,10 @@ fn collect_manifest_assets(
     }
 }
 
-fn is_release_archive(path: &std::path::Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| {
-            [".tar.xz", ".tar.gz", ".tar.zst", ".zip", ".sha256"]
-                .iter()
-                .any(|suffix| name.ends_with(suffix))
-        })
+fn is_release_archive(name: &str) -> bool {
+    [".tar.xz", ".tar.gz", ".tar.zst", ".zip", ".sha256"]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
 }
 
 fn release_asset_name(path: &str) -> String {
@@ -2837,6 +2836,32 @@ mod tests {
                 archive.display().to_string()
             ]
         );
+    }
+
+    #[test]
+    fn publication_uses_archive_beside_manifest_instead_of_absolute_path() {
+        let artifacts = tempfile::tempdir().expect("artifact folder");
+        let elsewhere = tempfile::tempdir().expect("other folder");
+        let name = "homeboy-x86_64-unknown-linux-gnu.tar.xz";
+        let archive = artifacts.path().join(name);
+        let stale = elsewhere.path().join(name);
+        let manifest = artifacts.path().join("dist-manifest.json");
+        std::fs::write(&archive, b"current archive").expect("write current archive");
+        std::fs::write(&stale, b"stale archive").expect("write stale archive");
+        std::fs::write(
+            &manifest,
+            serde_json::json!({"artifacts": {name: {"path": stale}}}).to_string(),
+        )
+        .expect("write manifest");
+        let state =
+            release_state_with_artifacts(vec![artifact(&manifest, None), artifact(&archive, None)]);
+
+        let publications = github_release_publications(&state).expect("publication identity");
+        let publication = publications
+            .iter()
+            .find(|publication| publication.target_name == name)
+            .expect("archive publication");
+        assert_eq!(publication.upload_spec(), archive.display().to_string());
     }
 
     #[test]
