@@ -35,6 +35,19 @@ Adapters may describe:
 | `download_cache` | Optional package-manager object declaring the cache environment variable (`env`) for runner-owned shared downloads under gate HOME/XDG isolation. |
 | `download_auth` | Optional package-manager object declaring a credential environment variable (`env`), real-HOME-relative `file`, and injection mode (`as`: `content` or `path`). |
 
+## After restoring outputs
+
+A package manager can declare `after_restore_install: true` to replay the
+plan's install command once in the destination after restoring or copying
+outputs. The replay is included only when a declared lockfile is present;
+without one, an install could resolve new dependencies. Composer uses this to
+refresh its checkout-specific root metadata and run root lifecycle scripts
+before setup completes. A failed replay fails setup.
+
+Alternatively, npm and Yarn Berry can declare `after_restore_scripts` to rerun
+only the listed root lifecycle scripts that the project defines, in install
+order, on an output-cache hit.
+
 ## Download cache variables
 
 The bundled declarations follow the tools' configuration documentation:

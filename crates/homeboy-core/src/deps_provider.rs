@@ -674,9 +674,18 @@ impl AdapterDependencyProvider {
         dependency_install_outputs(&self.adapter.package_manager().outputs)
     }
 
-    fn after_restore(&self) -> Option<DependencyProviderCommand> {
-        let root = &self.adapter.install_path;
+    fn after_restore(
+        &self,
+        install: &DependencyProviderCommand,
+    ) -> Option<DependencyProviderCommand> {
         let manager = self.adapter.package_manager();
+        if manager.after_restore_install {
+            return self
+                .adapter
+                .has_declared_lockfile()
+                .then(|| install.clone());
+        }
+        let root = &self.adapter.install_path;
         let manifest: serde_json::Value =
             serde_json::from_slice(&fs::read(root.join("package.json")).ok()?).ok()?;
         // A restore skips the root lifecycle scripts the install ran, so rerun
@@ -796,6 +805,9 @@ impl AdapterDependencyProvider {
                         .clone()
                         .unwrap_or_else(|| "provider_declared_state_stale".to_string()),
                 });
+        let install_success_exit_codes = install.success_codes();
+        let install = self.install_command(install);
+        let after_restore = self.after_restore(&install);
         Ok(Some(DependencyProviderHydrationPlan {
             provider_id: manager.id.clone(),
             adapter_id: Some(self.adapter.id.clone()),
@@ -811,12 +823,12 @@ impl AdapterDependencyProvider {
                 cache
             }),
             download_auth: manager.download_auth.clone(),
-            install: self.install_command(install),
-            install_success_exit_codes: install.success_codes(),
+            install,
+            install_success_exit_codes,
             reusable,
             outputs,
             cache_key_files,
-            after_restore: self.after_restore(),
+            after_restore,
         }))
     }
 
@@ -1031,7 +1043,7 @@ impl InstalledDependencyAdapter {
     fn has_declared_lockfile(&self) -> bool {
         self.lockfile_priority
             .iter()
-            .any(|lockfile| self.install_path.join(lockfile).exists())
+            .any(|lockfile| self.install_path.join(lockfile).is_file())
     }
 
     fn matches(&self, path: &Path) -> bool {
@@ -1204,6 +1216,8 @@ struct AdapterPackageManager {
     /// the order the install runs them.
     #[serde(default)]
     after_restore_scripts: Vec<String>,
+    #[serde(default)]
+    after_restore_install: bool,
     #[serde(default)]
     download_cache: Option<DependencyDownloadCache>,
     #[serde(default)]
@@ -2152,7 +2166,7 @@ impl ExtensionDependencyProvider {
             {
                 (plan.outputs, plan.cache_key_files) = adapter.cache_layout()?;
                 plan.adapter_id = Some(adapter.adapter.id.clone());
-                plan.after_restore = adapter.after_restore();
+                plan.after_restore = adapter.after_restore(&plan.install);
             }
         }
         Ok(Some(plan))

@@ -212,6 +212,8 @@ try {
 
 const composerManifest = JSON.parse(fs.readFileSync(path.join(exampleDir, 'composer.json'), 'utf8'));
 assert.deepEqual(composerManifest.lockfile_priority, ['composer.lock']);
+assert.equal(composerManifest.package_managers[0].after_restore_install, true);
+assert.equal(schema.$defs.package_manager.properties.after_restore_install.type, 'boolean');
 assert.equal(composerManifest.package_managers[0].download_cache.env, 'COMPOSER_CACHE_DIR');
 assert.deepEqual(composerManifest.package_managers[0].download_auth, downloadAuth);
 
