@@ -12,6 +12,7 @@
 #   COMPONENT_NAME      - component ID override
 #   RELEASE_DRY_RUN     - if "true", preview without making changes
 #   RELEASE_HEAD        - if "true", finish release at existing HEAD/tag
+#   RELEASE_EXACT       - if "true", release exactly HEAD even when RELEASE_BRANCH moved past it
 #   RELEASE_FROM_ARTIFACTS - artifact directory passed to --from-artifacts
 #   RELEASE_SINGLE_PUSH_PATHS - newline-separated component directories to
 #                         release with one commit and push (`homeboy release --single-push`)
@@ -35,6 +36,7 @@ source "${SCRIPT_DIR}/github-release.sh"
 RELEASE_BRANCH="${RELEASE_BRANCH:-main}"
 DRY_RUN="${RELEASE_DRY_RUN:-false}"
 RELEASE_HEAD="${RELEASE_HEAD:-false}"
+RELEASE_EXACT="${RELEASE_EXACT:-false}"
 RELEASE_FROM_ARTIFACTS="${RELEASE_FROM_ARTIFACTS:-}"
 
 COMPONENT_DIR="${COMPONENT_DIR:-.}"
@@ -180,7 +182,9 @@ if [ "${RELEASE_HEAD}" != "true" ] && [ "${BRANCH_UNDETERMINABLE}" = "true" ]; t
   exit 1
 fi
 
-if [ "${RELEASE_HEAD}" != "true" ] && [ "${CURRENT_BRANCH}" != "${RELEASE_BRANCH}" ]; then
+# An exact release may be behind the branch tip. `homeboy release --exact`
+# itself requires HEAD to be on the default branch.
+if [ "${RELEASE_HEAD}" != "true" ] && [ "${RELEASE_EXACT}" != "true" ] && [ "${CURRENT_BRANCH}" != "${RELEASE_BRANCH}" ]; then
   echo "::notice::Not on ${RELEASE_BRANCH} (current: ${CURRENT_BRANCH}) - skipping release"
   write_output "released" "false"
   write_output "skipped-reason" "wrong-branch"
@@ -247,6 +251,10 @@ fi
 
 if [ "${RELEASE_HEAD}" = "true" ]; then
   RELEASE_ARGS+=(--head)
+fi
+
+if [ "${RELEASE_EXACT}" = "true" ]; then
+  RELEASE_ARGS+=(--exact)
 fi
 
 if [ -n "${RELEASE_FROM_ARTIFACTS}" ]; then

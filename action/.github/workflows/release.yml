@@ -78,9 +78,13 @@ on:
         type: string
         default: ''
       prepared-ref:
-        description: 'Optional prepared consumer source ref. It must resolve to the current release-branch tip.'
+        description: 'Optional prepared consumer source ref. It must resolve to the current release-branch tip, or with release-exact to any commit on it.'
         type: string
         default: ''
+      release-exact:
+        description: 'Release prepared-ref itself when release-branch has moved past it, instead of skipping the run. The branch receives the release through a merge.'
+        type: boolean
+        default: false
       php-version:
         description: 'PHP version override.'
         type: string
@@ -343,6 +347,7 @@ jobs:
         shell: bash
         env:
           PREPARED_REF: ${{ inputs.prepared-ref }}
+          RELEASE_EXACT: ${{ inputs.release-exact }}
           RELEASE_BRANCH: ${{ inputs.release-branch || 'main' }}
           SOURCE_TOKEN: ${{ github.token }}
         run: bash .homeboy-action/scripts/release/resolve-prepared-ref.sh
@@ -379,6 +384,7 @@ jobs:
           execution-timeout-seconds: ${{ inputs.execution-timeout-seconds }}
           release-branch: ${{ inputs.release-branch }}
           release-dry-run: 'true'
+          release-exact: ${{ inputs.release-exact }}
           release-skip-publish: 'true'
           release-skip-github-release: 'true'
           ssh-known-hosts: ${{ inputs.publisher-known-hosts }}
@@ -468,6 +474,7 @@ jobs:
         shell: bash
         env:
           PREPARED_REF: ${{ inputs.prepared-ref }}
+          RELEASE_EXACT: ${{ inputs.release-exact }}
           RELEASE_BRANCH: ${{ inputs.release-branch || 'main' }}
           SOURCE_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
         run: bash .homeboy-action/scripts/release/resolve-prepared-ref.sh
@@ -496,6 +503,7 @@ jobs:
           execution-timeout-seconds: ${{ inputs.execution-timeout-seconds }}
           release-branch: ${{ inputs.release-branch }}
           release-dry-run: ${{ inputs.dry-run }}
+          release-exact: ${{ inputs.release-exact }}
           release-skip-publish: ${{ inputs.release-skip-publish }}
           release-skip-github-release: ${{ inputs.release-skip-github-release }}
           ssh-key: ${{ secrets.PUBLISH_SSH_KEY }}

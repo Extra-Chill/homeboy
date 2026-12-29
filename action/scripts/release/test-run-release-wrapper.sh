@@ -220,6 +220,7 @@ run_wrapper() {
   RELEASE_SKIP_PUBLISH="${RELEASE_SKIP_PUBLISH:-false}" \
   RELEASE_SKIP_GITHUB_RELEASE="${RELEASE_SKIP_GITHUB_RELEASE:-false}" \
   RELEASE_HEAD="${RELEASE_HEAD:-false}" \
+  RELEASE_EXACT="${RELEASE_EXACT:-false}" \
   RELEASE_FROM_ARTIFACTS="${RELEASE_FROM_ARTIFACTS:-}" \
   EXTRA_ARGS="${EXTRA_ARGS:-}" \
   RELEASE_BRANCH="${RELEASE_BRANCH:-main}" \
@@ -249,6 +250,7 @@ run_liveness_wrapper() {
   RELEASE_SKIP_PUBLISH="${RELEASE_SKIP_PUBLISH:-false}" \
   RELEASE_SKIP_GITHUB_RELEASE="${RELEASE_SKIP_GITHUB_RELEASE:-false}" \
   RELEASE_HEAD="${RELEASE_HEAD:-false}" \
+  RELEASE_EXACT="${RELEASE_EXACT:-false}" \
   RELEASE_FROM_ARTIFACTS="${RELEASE_FROM_ARTIFACTS:-}" \
   EXTRA_ARGS="${EXTRA_ARGS:-}" \
   RELEASE_BRANCH="${RELEASE_BRANCH:-main}" \
@@ -601,6 +603,19 @@ run_wrapper >/dev/null 2>&1
 assert_contains '--head' "$(cat "${HOMEBOY_ARGS_FILE}")" "release-head still finishes an already-tagged HEAD without a resolvable branch"
 assert_output_line 'released=true' "${OUTPUT_FILE}" "release-head is unaffected by branch resolution"
 unset RELEASE_HEAD MOCK_BRANCH MOCK_HEAD_SHA MOCK_RELEASE_BRANCH_SHA
+
+# An exact release runs from a source the branch has moved past.
+setup_fixture
+HOMEBOY_MOCK_SCENARIO="released"
+RELEASE_EXACT="true"
+MOCK_BRANCH="HEAD"
+MOCK_HEAD_SHA="1111111111111111111111111111111111111111"
+MOCK_RELEASE_BRANCH_SHA="2222222222222222222222222222222222222222"
+GH_TOKEN="secret123"
+run_wrapper >/dev/null 2>&1
+assert_contains '--exact' "$(cat "${HOMEBOY_ARGS_FILE}")" "exact release is passed to homeboy from behind the branch tip"
+assert_output_line 'released=true' "${OUTPUT_FILE}" "exact release is not skipped as wrong-branch"
+unset RELEASE_EXACT MOCK_BRANCH MOCK_HEAD_SHA MOCK_RELEASE_BRANCH_SHA
 
 # Release planning and execution must use the shared liveness boundary rather
 # than calling run-release.sh directly. These mocks never publish or mutate git.
