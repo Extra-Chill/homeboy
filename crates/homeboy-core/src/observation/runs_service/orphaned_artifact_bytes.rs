@@ -19,13 +19,14 @@
 //! that are both load-bearing:
 //!
 //! 1. **The artifact root is a shared namespace, not an artifact table
-//!    projection.** At least ten subsystems own top-level subtrees under it
+//!    projection.** Other subsystems own top-level subtrees under it
 //!    that are never registered as artifact rows at those paths — `runner/`,
 //!    `runner-attach/`, `runner-exec-attach/`, `agent-task/`,
 //!    `workflows/`, `controller-scratch-recovery/`,
-//!    `recovered-runner-artifacts/`, `executor-finalized/`,
-//!    `preview-consumer/`, and `_scratch/`. A row-join reaper would classify
-//!    all of them as orphans and delete live state.
+//!    `recovered-runner-artifacts/`, `preview-consumer/`, and `_scratch/`.
+//!    Terminal-run retention owns finalized executor snapshots under
+//!    `agent-task/executor-artifacts/`; the legacy `executor-finalized/` store
+//!    is left for the operator. A row-join reaper could delete live state.
 //! 2. **Artifact bytes are created before their row exists, by design.** The
 //!    window between `copy_artifact_file`/`copy_artifact_directory` and the
 //!    INSERT is exactly when a row-join reaper would see an "orphan". Deleting

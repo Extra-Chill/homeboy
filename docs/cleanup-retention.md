@@ -109,13 +109,21 @@ it has already released, in name order, within the page size and deadline:
 - `agent-task/executor-artifacts/<run>/` and `agent-task/candidate-bundles/<run>/`
   under the configured artifact root are walked next. They use the same age
   and worktree checks as run state. Any run row whose ID sanitizes to that
-  directory name keeps it, including runs still needed by a Cook.
+  directory name keeps it, including runs still needed by a Cook. Finalized
+  executor snapshots and their digest blobs are stored under the run's
+  `executor-artifacts/<run>/.finalized/` and expire with it.
 
 The walk position is part of the same cursor, so an existing backlog drains
 over successive passes. `file_state` in the output reports the planned and
 removed directory counts and bytes. The daemon storage pass runs this category
 on its maintenance cadence; a pass whose budget is already spent still removes
 one item and saves its cursor.
+
+The legacy `artifacts/executor-finalized/` store is no longer written. Imports
+can still read `blobs/<sha256>` directly, but do not search old aliases. If
+neither the lookup nor the normal artifact recovery path finds the bytes,
+the projection stays unavailable. Retention leaves the legacy store untouched;
+operators can remove it when no retained runs need its bytes.
 
 ## Orphaned Artifact Bytes
 
@@ -140,8 +148,8 @@ It is deliberately **not** a generic "filesystem path with no database row"
 reaper. The artifact root is a shared namespace: `runner/`, `runner-attach/`,
 `runner-exec-attach/`, `agent-task/`, `workflows/`,
 `controller-scratch-recovery/`, `recovered-runner-artifacts/`,
-`executor-finalized/`, `preview-consumer/`, and `_scratch/` are all owned by
-other subsystems and carry no artifact row at those paths. Artifact bytes are
+`preview-consumer/`, and `_scratch/` are all owned by other subsystems and
+carry no artifact row at those paths. Artifact bytes are
 also written *before* their row is inserted by design, so row absence is the
 normal state of a publication that is currently succeeding. Row absence
 therefore proves nothing, and the database is not consulted.

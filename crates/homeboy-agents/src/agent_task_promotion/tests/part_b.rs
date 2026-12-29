@@ -32,9 +32,8 @@ fn bridge_reconciliation_recovers_mixed_runner_artifacts_for_local_promotion_ide
         crate::agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("submit plan");
         let finalized = homeboy_core::paths::artifact_root()
             .expect("artifact root")
-            .join("executor-finalized")
-            .join("recovered-run")
-            .join("patch");
+            .join("executor-finalized/blobs")
+            .join(sha256_hex(VALID_PATCH));
         std::fs::create_dir_all(finalized.parent().expect("finalized parent"))
             .expect("create finalized parent");
         std::fs::write(&finalized, VALID_PATCH).expect("write controller finalized patch");

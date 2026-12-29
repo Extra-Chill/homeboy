@@ -19,29 +19,33 @@ use serde_json::Value;
 #[test]
 fn bridge_reconciliation_marks_missing_or_mismatched_finalized_bytes_pending() {
     homeboy_core::test_support::with_isolated_home(|_| {
-        for (run_id, contents) in [
+        let digest = sha256_hex(VALID_PATCH);
+        for (run_id, fixture) in [
             ("recovered-missing-finalized", None),
             (
                 "recovered-mismatched-finalized",
-                Some("different patch bytes"),
+                Some((format!("blobs/{digest}"), vec![0; VALID_PATCH.len()])),
+            ),
+            (
+                "recovered-alias-only",
+                Some(("old-run/patch".to_string(), VALID_PATCH.as_bytes().to_vec())),
             ),
         ] {
             let plan = AgentTaskPlan::new("recovered-lab-plan", Vec::new());
             crate::agent_task_lifecycle::submit_plan(&plan, Some(run_id)).expect("submit plan");
-            if let Some(contents) = contents {
+            if let Some((path, contents)) = fixture {
                 let finalized = homeboy_core::paths::artifact_root()
                     .expect("artifact root")
                     .join("executor-finalized")
-                    .join(run_id)
-                    .join("patch");
+                    .join(path);
                 std::fs::create_dir_all(finalized.parent().expect("finalized parent"))
                     .expect("create finalized parent");
-                std::fs::write(finalized, contents).expect("write mismatched finalized bytes");
+                std::fs::write(finalized, contents).expect("write finalized fixture");
             }
             let aggregate: AgentTaskAggregate = serde_json::from_str(&recovered_runner_aggregate(
                 "implement",
                 "patch",
-                &sha256_hex(VALID_PATCH),
+                &digest,
                 VALID_PATCH.len(),
             ))
             .expect("recovered aggregate");

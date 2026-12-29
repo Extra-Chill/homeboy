@@ -3257,9 +3257,12 @@ fn recovery_preserves_terminal_runner_identity_before_projecting_runner_artifact
     let patch = "runner patch";
     let finalized = lifecycle_store
         .artifact_root()
-        .join("executor-finalized")
+        .join("agent-task/executor-artifacts")
         .join(run_id)
-        .join("patch.diff");
+        .join(".finalized/blobs")
+        .join(homeboy_engine_primitives::content_hash::sha256_hex(
+            patch.as_bytes(),
+        ));
     std::fs::create_dir_all(finalized.parent().expect("finalized parent"))
         .expect("create finalized parent");
     std::fs::write(&finalized, patch).expect("write finalized patch");
