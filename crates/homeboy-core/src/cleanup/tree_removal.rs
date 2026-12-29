@@ -1,4 +1,4 @@
-//! Deadline-aware deletion shared by checkout and runtime storage retention.
+//! Deadline-aware deletion shared by checkout, scratch and runtime retention.
 
 use std::ffi::OsStr;
 use std::io;
@@ -30,7 +30,10 @@ impl TreeRemoval {
     }
 }
 
-pub(crate) fn remove_tree(
+#[cfg(unix)]
+pub use platform::remove_tree;
+
+pub(crate) fn remove_tree_path(
     path: &Path,
     policy: RemovalPolicy<'_>,
     result: &mut TreeRemoval,
@@ -42,7 +45,7 @@ pub(crate) fn remove_tree(
 #[cfg(unix)]
 mod platform {
     use super::*;
-    use rustix::fd::AsFd;
+    use rustix::fd::{AsFd, BorrowedFd};
     use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags, Timespec, Timestamps, CWD};
     use rustix::io::Errno;
     use std::os::unix::ffi::OsStrExt;
@@ -53,6 +56,27 @@ mod platform {
         result: &mut TreeRemoval,
     ) -> io::Result<bool> {
         remove_at(CWD, path.as_os_str(), path, policy, result)
+    }
+
+    /// Drain already-open directories in order, keeping one named child in
+    /// each. A single budget covers all roots, with at least one unlink before
+    /// pausing. The caller owns finalization of the roots and kept entries.
+    pub fn remove_tree(
+        roots: &[(BorrowedFd<'_>, &OsStr)],
+        deadline: Option<Instant>,
+    ) -> io::Result<bool> {
+        let mut result = TreeRemoval::default();
+        for &(fd, keep) in roots {
+            let policy = RemovalPolicy {
+                deadline,
+                keep: Some(keep),
+                ..Default::default()
+            };
+            if !contents(fd, Path::new(""), policy, &mut result)? || result.paused(policy) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn remove_at(
