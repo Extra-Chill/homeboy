@@ -380,16 +380,13 @@ impl CookDeliveryRecord {
     /// Record the `pre_execution_failure` status of a run that failed before
     /// any provider work, beside the failure the same commit records.
     pub(crate) fn record_pre_execution_failure(&mut self, failure: &Value) {
-        let status =
-            super::cook_test_baseline::stop_status(&failure["details"]).unwrap_or_else(|| {
-                if failure["error_code"]
-                    == homeboy_core::ErrorCode::DependencyHydrationFailed.as_str()
-                {
-                    CookStatus::DependencyHydrationFailed
-                } else {
-                    CookStatus::PreExecutionFailure
-                }
-            });
+        let status = if failure["error_code"]
+            == homeboy_core::ErrorCode::DependencyHydrationFailed.as_str()
+        {
+            CookStatus::DependencyHydrationFailed
+        } else {
+            CookStatus::PreExecutionFailure
+        };
         self.write_outcome(Some(CookOutcome {
             status: Some(status),
             exit_code: None,
@@ -404,12 +401,7 @@ impl CookDeliveryRecord {
         self.outcome.as_ref().is_some_and(|outcome| {
             matches!(
                 outcome.status,
-                Some(
-                    CookStatus::PreExecutionFailure
-                        | CookStatus::DependencyHydrationFailed
-                        | CookStatus::BaselineRed
-                        | CookStatus::BlockedEnvironment
-                )
+                Some(CookStatus::PreExecutionFailure | CookStatus::DependencyHydrationFailed)
             )
         })
     }
@@ -1698,6 +1690,7 @@ pub(super) fn ensure_verified(
         Err(error) => {
             ctx.push_attempt(record, None);
             let selection_required = error.details["selection_required"] == Value::Bool(true);
+            let base_stop = super::cook_test_baseline::stop_status(&error.details);
             let diagnostic = bounded_error_diagnostic(&error);
             let stop_reason = if selection_required {
                 "Cook found distinct canonical patch candidates. Select one of the exact commands in failure_context before promotion.".to_string()
@@ -1706,25 +1699,38 @@ pub(super) fn ensure_verified(
                     .as_str()
                     .or_else(|| diagnostic["message"].as_str())
                     .unwrap_or("no diagnostic available");
-                let preflight = cook_recovery_command_with_prefix(
-                    &cook_recovery_command_prefix_for_record(record),
-                    &["recover", run_id, "--preflight"],
-                );
-                format!(
-                    "Promotion failed: {cause}. Cook retained this attempt and its artifacts. See failure_context for recovery, or check admission with `{preflight}`."
-                )
+                if base_stop.is_some() {
+                    super::cook_pre_execution::cook_stop_reason(
+                        "Promotion stopped during base test comparison",
+                        cause,
+                        &super::cook_pre_execution::cook_failure_next_action(&error, cook_id),
+                    )
+                } else {
+                    let preflight = cook_recovery_command_with_prefix(
+                        &cook_recovery_command_prefix_for_record(record),
+                        &["recover", run_id, "--preflight"],
+                    );
+                    format!(
+                        "Promotion failed: {cause}. Cook retained this attempt and its artifacts. See failure_context for recovery, or check admission with `{preflight}`."
+                    )
+                }
             };
             agent_task_lifecycle::record_cook_controller_failure_in_store(
                 lifecycle_store,
                 run_id,
                 &diagnostic,
             )?;
-            let status = if selection_required {
+            let status = base_stop.unwrap_or(if selection_required {
                 CookStatus::SelectionRequired
             } else {
                 CookStatus::DurableFailure
-            };
-            let report = ctx.report(status, None, Some(&stop_reason), 1);
+            });
+            let mut report = ctx.report(status, None, Some(&stop_reason), 1);
+            if base_stop.is_some() {
+                report.value.terminal_phase = Some("promotion".to_string());
+                report.value.terminal_failure_classification =
+                    error.details["classification"].as_str().map(str::to_owned);
+            }
             return Ok(ControlFlow::Break(report));
         }
     };

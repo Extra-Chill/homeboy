@@ -10,6 +10,7 @@ const VITEST_FAIL: &str = "FAIL new.test.ts > new_test\nTests  1 failed (1)\npri
 struct CandidateEdit {
     add_test: bool,
     starts: Arc<AtomicUsize>,
+    gate_runs: std::path::PathBuf,
 }
 
 impl AgentTaskExecutorAdapter for CandidateEdit {
@@ -18,6 +19,10 @@ impl AgentTaskExecutorAdapter for CandidateEdit {
         request: AgentTaskRequest,
         context: crate::agent_task_schedule::AgentTaskExecutionContext,
     ) -> crate::agent_task::AgentTaskOutcome {
+        assert!(
+            !self.gate_runs.exists(),
+            "a test gate ran before provider execution"
+        );
         let root = std::path::Path::new(request.workspace.root.as_deref().unwrap());
         std::fs::write(root.join("tracked.txt"), "candidate\n").unwrap();
         if self.add_test {
@@ -64,8 +69,8 @@ fn with_new_test_gate(
             )
         };
         let candidate_exit = i32::from(failing);
-        // Replay harness output from a shell function, but run real admission,
-        // dispatch, candidate comparison, and gate reporting.
+        // Replay harness output from a shell function, but run real provider
+        // execution, candidate comparison, and gate reporting.
         let command = format!(
             "{runner}() {{\n tr -d '\\n' < tracked.txt >> \"$GATE_RUNS\"; echo >> \"$GATE_RUNS\"\n \
              if [ -f new.test.ts ]; then printf '%s\\n' '{candidate}'; return {candidate_exit}; fi\n \
@@ -82,6 +87,7 @@ fn with_new_test_gate(
             Arc::new(CandidateEdit {
                 add_test,
                 starts: starts.clone(),
+                gate_runs: runs.clone(),
             }),
         ))
         .unwrap();
@@ -95,30 +101,35 @@ fn with_new_test_gate(
         let observed = std::fs::read_to_string(runs).unwrap();
         assert_eq!(
             observed,
-            if failing {
-                "base\ncandidate\ncandidate\n"
-            } else {
-                "base\ncandidate\n"
+            match (add_test, failing) {
+                (_, true) => "candidate\nbase\ncandidate\n",
+                (false, false) => "candidate\nbase\n",
+                (true, false) => "candidate\n",
             }
         );
         let gate = &promotion.deterministic_gates[0];
-        assert!(gate.cook_test_delta.as_ref().unwrap().base_no_tests_matched);
         let measurements = test_lifecycle_store()
             .open_observation_initialized()
             .unwrap()
             .coordination_records("cook-test-base-v1")
             .unwrap();
-        assert_eq!(measurements.len(), 1);
-        assert_eq!(
-            measurements[0].payload,
-            serde_json::json!({"ids": [], "passed": 0, "failed": 0})
-        );
+        if add_test && !failing {
+            assert!(measurements.is_empty());
+            assert!(gate.cook_test_delta.is_none());
+        } else {
+            assert!(gate.cook_test_delta.as_ref().unwrap().base_no_tests_matched);
+            assert_eq!(measurements.len(), 1);
+            assert_eq!(
+                measurements[0].payload,
+                serde_json::json!({"ids": [], "passed": 0, "failed": 0})
+            );
+        }
         check(&options, promotion, report.exit_code);
     });
 }
 
 #[test]
-fn a_gate_may_name_tests_the_base_does_not_have() {
+fn a_cook_starts_its_agent_without_testing_the_base_first() {
     for cargo in [true, false] {
         with_new_test_gate(cargo, true, false, false, |options, promotion, exit| {
             assert_eq!(exit, 0, "{promotion:#?}");
@@ -127,10 +138,7 @@ fn a_gate_may_name_tests_the_base_does_not_have() {
                 &options.identity.initial_plan,
             );
             let body = repro_pr_body(options, promotion);
-            assert!(
-                body.contains("passed (no matching tests on base)"),
-                "{body}"
-            );
+            assert!(!body.contains("no matching tests on base"), "{body}");
         });
     }
 }

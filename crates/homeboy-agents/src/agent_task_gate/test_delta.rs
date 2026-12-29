@@ -253,7 +253,7 @@ static JEST_DURATION: LazyLock<regex::Regex> =
 static JS_COUNT: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"(\d+) (passed|failed)\b").unwrap());
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct TestFailures {
     pub(crate) ids: BTreeSet<String>,
     pub(crate) passed: u64,
@@ -296,12 +296,18 @@ pub struct CookTestDelta {
 
 pub(crate) fn compare(
     base_sha: &str,
-    base: &TestFailures,
+    measure_base: impl FnOnce() -> homeboy_core::Result<TestFailures>,
     runner: TestRunner,
     run: impl Fn() -> homeboy_core::Result<AgentTaskGateReport>,
     cancelled: impl Fn() -> bool,
 ) -> homeboy_core::Result<AgentTaskGateReport> {
     let run = || super::execution::without_failure_rerun(&run);
+    let mut report = run()?;
+    let first = runner.failures(&report);
+    if first.as_ref().is_ok_and(|failures| failures.ids.is_empty()) {
+        return Ok(report);
+    }
+    let base = measure_base()?;
     let base_no_tests_matched = base.no_tests_matched();
     let new_delta = |runner_exit_code| CookTestDelta {
         base_sha: base_sha.to_owned(),
@@ -326,8 +332,7 @@ pub(crate) fn compare(
         }
         report
     };
-    let mut report = run()?;
-    let first = match runner.failures(&report) {
+    let first = match first {
         Ok(first) => first,
         Err(refusal) => return Ok(finish_refusal(report, refusal)),
     };
@@ -550,7 +555,7 @@ mod tests {
             ))
             .unwrap();
         let calls = Cell::new(0);
-        let result = compare("base", &base, TestRunner::Vitest, || {
+        let result = compare("base", || Ok(base.clone()), TestRunner::Vitest, || {
             let text = if calls.get() == 0 {
                 "\x1b[31mFAIL\x1b[0m a.test.ts > inherited\nFAIL b.test.ts > transient\nTests 2 failed | 1 passed (3)"
             } else {
@@ -569,7 +574,7 @@ mod tests {
         calls.set(0);
         let result = compare(
             "base",
-            &base,
+            || Ok(base),
             TestRunner::Vitest,
             || {
                 calls.set(calls.get() + 1);

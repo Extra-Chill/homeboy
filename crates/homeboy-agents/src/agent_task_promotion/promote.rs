@@ -3064,17 +3064,18 @@ fn run_promotion_gates_inner(
                         .source_worktree_path
                         .as_deref()
                         .unwrap_or(worktree_path);
-                    let baseline = test_base::measure(
-                        observation_store,
-                        repo,
-                        base,
-                        &options.gates,
-                        (index, command, runner),
-                        (visibility, reveal_policy),
-                    )?;
                     crate::agent_task_gate::test_delta::compare(
                         base,
-                        &baseline,
+                        || {
+                            test_base::measure(
+                                observation_store,
+                                repo,
+                                base,
+                                &options.gates,
+                                (index, command, runner),
+                                (visibility, reveal_policy),
+                            )
+                        },
                         runner,
                         run,
                         || promotion_cancellation()(),
