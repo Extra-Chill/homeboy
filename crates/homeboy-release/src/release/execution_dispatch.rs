@@ -83,9 +83,23 @@ pub(super) fn execute_release_plan_step(
                 .get("name")
                 .and_then(|value| value.as_str())
                 .filter(|value| !value.is_empty())
-                .map(str::to_string)
-                .map(Ok)
-                .unwrap_or_else(|| planned_release_tag_name(context))?;
+                .map(str::to_string);
+            let tag_name = match tag_name {
+                Some(tag_name) => tag_name,
+                None => match newer_release_of_source(context)? {
+                    // The plan skips this release, so it needs no tag.
+                    Some(newer) => {
+                        return Ok(Some(ReleaseStepResult {
+                            id: step.id.clone(),
+                            step_type: step.kind.clone(),
+                            status: ReleaseStepStatus::Success,
+                            data: Some(serde_json::json!({ "superseded_by": newer })),
+                            ..Default::default()
+                        }))
+                    }
+                    None => planned_release_tag_name(context)?,
+                },
+            };
             executor::run_tag_availability_preflight(
                 context.component,
                 context.component_id,
@@ -438,6 +452,20 @@ fn release_step_is_plan_only(step: &PlanStep) -> bool {
         || step.kind == "changelog.generate"
 }
 
+/// The release that already covers an exact release's source, if any.
+fn newer_release_of_source(context: &ReleaseExecutionContext) -> Result<Option<String>> {
+    if !context.options.pipeline.exact {
+        return Ok(None);
+    }
+    let version_info = super::version::read_component_version(context.component)?;
+    let release_scope =
+        super::scope::ReleaseScope::resolve(context.component, context.component_id)?;
+    super::planning_semver::authoritative_descendant_release_tag(
+        &release_scope,
+        &version_info.version,
+    )
+}
+
 fn planned_release_tag_name(context: &ReleaseExecutionContext) -> Result<String> {
     let version_info = super::version::read_component_version(context.component)?;
     let release_scope =
@@ -470,7 +498,7 @@ fn run_default_branch_preflight(
 ) -> ReleaseStepResult {
     match super::planning_git::check_default_branch(
         context.component,
-        super::planning_git::DefaultBranchRequirement::AtTip,
+        super::planning_git::release_source_requirement(context.options),
     ) {
         Ok(_) => ReleaseStepResult {
             id: step.id.clone(),
@@ -580,7 +608,7 @@ pub(super) fn run_remote_sync_preflight(
             },
         )
         .and_then(|()| {
-            let requirement = if context.options.pipeline.head {
+            let requirement = if context.options.pipeline.head || context.options.pipeline.exact {
                 super::planning_git::DefaultBranchRequirement::ReachableFromDefault
             } else {
                 super::planning_git::DefaultBranchRequirement::BasedOnDefault

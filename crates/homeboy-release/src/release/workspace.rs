@@ -39,9 +39,10 @@ impl ReleaseWorkspace {
         component: &Component,
         head_release: bool,
         prepared_release_pr_resume: bool,
+        exact: bool,
     ) -> Result<Self> {
         let store = OperationRecordStore::in_roots(roots);
-        if in_place_eligible(component, head_release, prepared_release_pr_resume) {
+        if !exact && in_place_eligible(component, head_release, prepared_release_pr_resume) {
             return Ok(Self {
                 component: component.clone(),
                 output: ReleaseWorkspaceOutput::in_place(&component.local_path),
@@ -51,7 +52,13 @@ impl ReleaseWorkspace {
             });
         }
 
-        let source_sha = verified_remote_default_sha(component)?;
+        // An exact release stages the checked-out commit. Remote sync then
+        // requires it to be on the default branch.
+        let source_sha = if exact {
+            git::get_head_commit(&component.local_path)?
+        } else {
+            verified_remote_default_sha(component)?
+        };
         let owner_id = Uuid::new_v4();
         let owner_run_ref = format!("release/{owner_id}");
         let branch = format!(
@@ -793,8 +800,9 @@ mod tests {
                 "dirty\n",
             )
             .expect("dirty source");
-            let workspace = ReleaseWorkspace::select(&test_roots(), &component, false, false)
-                .expect("native staging");
+            let workspace =
+                ReleaseWorkspace::select(&test_roots(), &component, false, false, false)
+                    .expect("native staging");
             let owner = workspace
                 .output
                 .owner_run_ref
@@ -851,8 +859,9 @@ mod tests {
             std::fs::write(source_root.join("README.md"), "dirty\n").expect("dirty source");
             component.local_path = package.display().to_string();
 
-            let workspace = ReleaseWorkspace::select(&test_roots(), &component, false, false)
-                .expect("native staging");
+            let workspace =
+                ReleaseWorkspace::select(&test_roots(), &component, false, false, false)
+                    .expect("native staging");
             let worktree_root = Path::new(&workspace.output.path);
             let staged = Path::new(&workspace.component.local_path);
 

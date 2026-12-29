@@ -4,6 +4,13 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.574.16] - 2026-12-29
+
+### Fixed
+- reclaim executor artifacts and candidate bundles
+- reclaim orphaned workload scratch after one day
+- reject shared gate setup after an overwrite
+
 ## [0.574.15] - 2026-12-29
 
 ### Fixed

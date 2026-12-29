@@ -221,6 +221,10 @@ inputs:
     description: 'Pass --head to homeboy release. Use for finishing a release at an existing tag or release commit, often with release-from-artifacts.'
     required: false
     default: 'false'
+  release-exact:
+    description: 'Pass --exact to homeboy release. Releases exactly the checked-out commit, even when release-branch has moved past it; the branch receives the release through a merge.'
+    required: false
+    default: 'false'
   release-from-artifacts:
     description: 'Pass --from-artifacts <path> to homeboy release. Use to publish artifacts produced by an earlier build job through the native Homeboy release pipeline.'
     required: false
@@ -920,6 +924,7 @@ runs:
         RELEASE_SKIP_PUBLISH: ${{ inputs.release-skip-publish }}
         RELEASE_SKIP_GITHUB_RELEASE: ${{ inputs.release-skip-github-release }}
         RELEASE_HEAD: ${{ inputs.release-head }}
+        RELEASE_EXACT: ${{ inputs.release-exact }}
         RELEASE_FROM_ARTIFACTS: ${{ inputs.release-from-artifacts }}
         # Consumer-supplied release flags (e.g. `--bump minor --force-lower-bump`),
         # passed to both the dry-run check and the real release so they agree.

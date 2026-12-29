@@ -2,6 +2,11 @@
 
 All notable changes to Homeboy Action will be documented in this file.
 
+## [2.33.0] - 2026-12-29
+
+### Added
+- release the prepared commit while the branch moves
+
 ## [2.32.4] - 2026-12-28
 
 ### Fixed

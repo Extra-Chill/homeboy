@@ -106,6 +106,10 @@ it has already released, in name order, within the page size and deadline:
   attempt it declares is gone from the store, it owns no live run or
   continuation, and no controller holds its driver lock. Unreadable recipes
   keep the directory.
+- `agent-task/executor-artifacts/<run>/` and `agent-task/candidate-bundles/<run>/`
+  under the configured artifact root are walked next. They use the same age
+  and worktree checks as run state. Any run row whose ID sanitizes to that
+  directory name keeps it, including runs still needed by a Cook.
 
 The walk position is part of the same cursor, so an existing backlog drains
 over successive passes. `file_state` in the output reports the planned and

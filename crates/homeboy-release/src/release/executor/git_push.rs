@@ -8,7 +8,9 @@ use homeboy_core::component::Component;
 use homeboy_core::error::{Error, Result};
 use homeboy_engine_primitives::text::short_sha;
 
-use super::super::advanced_remote::{push_release_branch, rebase_onto_advanced_remote};
+use super::super::advanced_remote::{
+    merge_into_advanced_remote, push_release_branch, rebase_onto_advanced_remote,
+};
 use super::super::types::ReleaseStepResult;
 use super::{step_failed, step_success};
 use homeboy_core::git;
@@ -18,6 +20,7 @@ pub(crate) fn run_git_push(
     component_id: &str,
     target_branch: Option<&str>,
     tag: Option<&str>,
+    exact: bool,
     prepare_retry: impl FnOnce() -> Result<()>,
 ) -> Result<ReleaseStepResult> {
     let path = &component.local_path;
@@ -25,7 +28,10 @@ pub(crate) fn run_git_push(
         Error::invalid_argument("branch", "Release push requires a checked-out branch")
     })?;
     let branch = target_branch.unwrap_or(&current_branch);
-    let mut output = push_release_branch(component, component_id, branch, tag)?;
+    if exact {
+        return push_exact_release(component, component_id, branch, tag);
+    }
+    let mut output = push_release_branch(component, component_id, "HEAD", branch, tag)?;
     let mut advance = None;
     let mut retry_error = None;
     if !output.success && is_non_fast_forward_rejection(&output.stderr) {
@@ -48,7 +54,7 @@ pub(crate) fn run_git_push(
                 }
                 prepare_retry()?;
             }
-            push_release_branch(component, component_id, branch, tag).map(Some)
+            push_release_branch(component, component_id, "HEAD", branch, tag).map(Some)
         })();
         match retry {
             Ok(Some(retry_output)) => output = retry_output,
@@ -75,6 +81,73 @@ pub(crate) fn run_git_push(
             Vec::new(),
         ))
     }
+}
+
+/// How often an exact release re-merges when the remote keeps advancing.
+const EXACT_PUSH_ATTEMPTS: usize = 5;
+
+/// Push an exact release: the tag stays on the release commit, and the branch
+/// receives that commit directly or, when the remote is ahead, through a merge.
+fn push_exact_release(
+    component: &Component,
+    component_id: &str,
+    branch: &str,
+    tag: Option<&str>,
+) -> Result<ReleaseStepResult> {
+    let path = &component.local_path;
+    let release = git::get_head_commit(path)?;
+    let name = tag.unwrap_or(&release);
+    let mut data = serde_json::json!({ "target": format!("origin/{branch}") });
+    for attempt in 1..=EXACT_PUSH_ATTEMPTS {
+        git::fetch_origin(path)?;
+        let remote = git::remote_branch_commit(path, branch)?;
+        let source = match remote {
+            Some(remote) if !git::is_ancestor(path, &remote, &release)? => {
+                homeboy_core::log_status!(
+                    "release",
+                    "Merging {} into advanced remote {} ({})...",
+                    name,
+                    branch,
+                    short_sha(&remote)
+                );
+                data["merged_into"] = serde_json::json!(remote);
+                match merge_into_advanced_remote(
+                    path,
+                    &release,
+                    &remote,
+                    &format!("Merge release {name} into {branch}"),
+                ) {
+                    Ok(merge) => merge,
+                    Err(error) => {
+                        return Ok(step_failed(
+                            "git.push",
+                            "git.push",
+                            Some(data),
+                            Some(error.message),
+                            Vec::new(),
+                        ));
+                    }
+                }
+            }
+            _ => release.clone(),
+        };
+        let output = push_release_branch(component, component_id, &source, branch, tag)?;
+        if output.success {
+            data["success"] = serde_json::json!(true);
+            return Ok(step_success("git.push", "git.push", Some(data), Vec::new()));
+        }
+        if attempt == EXACT_PUSH_ATTEMPTS || !is_non_fast_forward_rejection(&output.stderr) {
+            data["success"] = serde_json::json!(false);
+            return Ok(step_failed(
+                "git.push",
+                "git.push",
+                Some(data),
+                Some(push_error_message(&output)),
+                Vec::new(),
+            ));
+        }
+    }
+    unreachable!("the last attempt returns")
 }
 
 /// Push exactly one annotated release tag without updating any branch ref.
@@ -256,8 +329,15 @@ mod tests {
             ..Component::default()
         };
 
-        let result = run_git_push(&component, "fixture", None, Some("v1.0.0"), || Ok(()))
-            .expect("push step should return result");
+        let result = run_git_push(
+            &component,
+            "fixture",
+            None,
+            Some("v1.0.0"),
+            false,
+            || Ok(()),
+        )
+        .expect("push step should return result");
 
         assert_eq!(result.status, ReleaseStepStatus::Success);
         git(remote.path(), &["show-ref", "--verify", "refs/heads/main"]);
@@ -298,9 +378,14 @@ mod tests {
             ..Component::default()
         };
 
-        let result = run_git_push(&component, "fixture", Some("main"), Some("v1.0.0"), || {
-            Ok(())
-        })
+        let result = run_git_push(
+            &component,
+            "fixture",
+            Some("main"),
+            Some("v1.0.0"),
+            false,
+            || Ok(()),
+        )
         .expect("push step should return result");
 
         assert_eq!(result.status, ReleaseStepStatus::Success);
@@ -476,9 +561,14 @@ mod tests {
             ..Component::default()
         };
 
-        let result = run_git_push(&component, "fixture", Some("main"), Some("v1.0.0"), || {
-            Ok(())
-        })
+        let result = run_git_push(
+            &component,
+            "fixture",
+            Some("main"),
+            Some("v1.0.0"),
+            false,
+            || Ok(()),
+        )
         .expect("push step should return result");
 
         assert_eq!(
@@ -572,7 +662,7 @@ mod tests {
             ..Component::default()
         };
 
-        let result = run_git_push(&component, "fixture", None, Some("v1.0.0"), || {
+        let result = run_git_push(&component, "fixture", None, Some("v1.0.0"), false, || {
             git(local.path(), &["tag", "-d", "v1.0.0"]);
             git(
                 local.path(),
@@ -732,7 +822,7 @@ mod tests {
             changelog_target: Some("CHANGELOG.md".to_string()),
             ..Component::default()
         };
-        let result = run_git_push(&component, "fixture", None, Some("v1.0.0"), || {
+        let result = run_git_push(&component, "fixture", None, Some("v1.0.0"), false, || {
             git(local.path(), &["tag", "-d", "v1.0.0"]);
             git(
                 local.path(),
@@ -836,7 +926,7 @@ mod tests {
             local_path: local.path().to_string_lossy().to_string(),
             ..Component::default()
         };
-        let result = run_git_push(&component, "fixture", None, Some("v1.0.0"), || {
+        let result = run_git_push(&component, "fixture", None, Some("v1.0.0"), false, || {
             git(other.path(), &["push", "origin", "main"]);
             git(local.path(), &["tag", "-d", "v1.0.0"]);
             git(

@@ -251,7 +251,7 @@ pub(in crate::release) fn build_release_steps_with_reconciliation(
     let push_branch = if homeboy_core::git::is_git_repo(&component.local_path) {
         super::super::planning_git::check_default_branch(
             component,
-            super::super::planning_git::DefaultBranchRequirement::AtTip,
+            super::super::planning_git::release_source_requirement(options),
         )?
     } else {
         super::super::planning_git::default_branch(component)
