@@ -129,20 +129,18 @@ impl LabGateTransport for NativeLabGateTransport {
             .with_child_run(Some(run_id.clone()));
         let mut setup = workspace_reuse::AttemptSetup::take(request);
         let result = execute_owned(cwd, request, supervision, &run_id, setup.as_mut());
-        if let Some(setup) = setup {
-            match &result {
-                Ok(_) => setup.put(),
-                Err(_) if setup.candidate.is_some() => setup.put(),
-                Err(error) => workspace_reuse::AttemptSetup {
-                    rejection: Some(if error.details["accepted_job_unsettled"] == true {
+        if let Some(mut setup) = setup {
+            if let Err(error) = &result {
+                if setup.candidate.is_none() {
+                    setup.resources = None;
+                    setup.rejection = Some(if error.details["accepted_job_unsettled"] == true {
                         "previous_job_unsettled"
                     } else {
                         "previous_setup_failed"
-                    }),
-                    ..Default::default()
+                    });
                 }
-                .put(),
             }
+            setup.put();
         }
         span.complete(result.is_err());
         match result {
@@ -1314,9 +1312,10 @@ fn execute_owned(
     )
     .map_err(gate_candidate_materialization_error)?;
     // Capture the expected provider plan before running the gate, not from its outputs.
-    let plan = (setup.is_some() && request.environment.hydrate_dependencies && !skip_hydration)
-        .then(|| workspace_reuse::plan(cwd, request).ok())
-        .flatten();
+    let plan = setup
+        .as_deref_mut()
+        .filter(|_| request.environment.hydrate_dependencies && !skip_hydration)
+        .and_then(|setup| setup.dependency_plan(cwd, request).ok());
     let control = step("preparing the gate request")?;
     let binary = runner.settings.homeboy_path.as_deref().ok_or_else(|| {
         Error::invalid_argument(

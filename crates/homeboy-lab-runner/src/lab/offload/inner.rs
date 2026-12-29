@@ -207,7 +207,20 @@ pub(crate) fn materialize_lab_at_files_on_runner(
     }
 
     let transfer = lab_runner_file_transfer(runner_id)?;
-    for spec in specs {
+    let private: Vec<_> = specs.iter().filter(|spec| spec.private).collect();
+    if !private.is_empty() {
+        transfer
+            .upload_private_files_atomic(&private)
+            .map_err(|(index, err)| {
+                lab_at_file_materialization_error(
+                    runner_id,
+                    private[index],
+                    "failed to upload file",
+                    err,
+                )
+            })?;
+    }
+    for spec in specs.iter().filter(|spec| !spec.private) {
         let parent = spec
             .remote_path
             .rsplit_once('/')
@@ -221,18 +234,11 @@ pub(crate) fn materialize_lab_at_files_on_runner(
                 err,
             )
         })?;
-        let upload = if spec.private {
-            transfer.upload_private_file_atomic(
-                &spec.local_path.display().to_string(),
-                &spec.remote_path,
-                &spec.content_sha256,
-            )
-        } else {
-            transfer.upload_file(&spec.local_path.display().to_string(), &spec.remote_path)
-        };
-        upload.map_err(|err| {
-            lab_at_file_materialization_error(runner_id, spec, "failed to upload file", err)
-        })?;
+        transfer
+            .upload_file(&spec.local_path.display().to_string(), &spec.remote_path)
+            .map_err(|err| {
+                lab_at_file_materialization_error(runner_id, spec, "failed to upload file", err)
+            })?;
     }
 
     Ok(())
@@ -2724,6 +2730,85 @@ mod tests {
     };
     use std::collections::VecDeque;
     use std::sync::{Arc, Barrier, Mutex};
+
+    #[cfg(unix)]
+    #[test]
+    fn private_gate_inputs_use_one_connection() {
+        use homeboy_core::test_support::EnvVarGuard;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        crate::test_support::with_isolated_home(|home| {
+            let root = home.path();
+            let bin = root.join("bin");
+            fs::create_dir(&bin).unwrap();
+            let trace = root.join("ssh-trace");
+            homeboy_test_support::write_executable(
+                &bin.join("ssh"),
+                &format!(
+                    "#!/bin/sh\nset -eu\nprintf 'ssh\\n' >> {}\nfor cmd do :; done\nif [ \"${{CORRUPT_STDIN:-0}}\" = 1 ]; then\n  cat >/dev/null\n  printf 'requestbroken!' | sh -c \"$cmd\"\nelse\n  exec sh -c \"$cmd\"\nfi\n",
+                    homeboy_core::error::posix_quote_arg(trace.to_str().unwrap()),
+                ),
+                0o755,
+            ).unwrap();
+            let path = std::env::var_os("PATH").unwrap();
+            let _path = EnvVarGuard::set(
+                "PATH",
+                std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)))
+                    .unwrap(),
+            );
+            homeboy_core::server::create(
+                r#"{"id":"gate-input-server","host":"gate-input.example","user":"test"}"#,
+                false,
+            )
+            .unwrap();
+            let runner = "gate-input-server";
+            crate::create(
+                r#"{"id":"gate-input-server","kind":"ssh","server_id":"gate-input-server"}"#,
+                false,
+            )
+            .unwrap();
+            let specs = |parent: &Path| {
+                ["request", "secrets"].map(|content| {
+                    let source = root.join(content);
+                    fs::write(&source, content).unwrap();
+                    let dest = parent.join(content).display().to_string();
+                    LabAtFileSpec {
+                        original_spec: format!("@{}", source.display()),
+                        local_path: source,
+                        remote_spec: format!("@{dest}"),
+                        remote_path: dest,
+                        content_sha256: homeboy_engine_primitives::content_hash::sha256_hex(
+                            content.as_bytes(),
+                        ),
+                        private: true,
+                    }
+                })
+            };
+            let published = root.join("published inputs");
+            materialize_lab_at_files_on_runner(runner, &specs(&published)).unwrap();
+            assert_eq!(fs::read_to_string(&trace).unwrap(), "ssh\n");
+            for content in ["request", "secrets"] {
+                let path = published.join(content);
+                assert_eq!(fs::read_to_string(&path).unwrap(), content);
+                assert_eq!(
+                    fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+
+            // Alter only the second file, without changing its size or local digest.
+            let _corrupt = EnvVarGuard::set("CORRUPT_STDIN", "1");
+            let rejected = root.join("rejected inputs");
+            let error = materialize_lab_at_files_on_runner(runner, &specs(&rejected)).unwrap_err();
+            assert!(
+                error.message.contains("private input digest mismatch"),
+                "{error}"
+            );
+            assert_eq!(fs::read_to_string(&trace).unwrap(), "ssh\nssh\n");
+            assert_eq!(fs::read_dir(&rejected).unwrap().count(), 0);
+        });
+    }
 
     #[test]
     fn workspace_cleanup_policies_preserve_failed_workspaces_unless_opted_out() {

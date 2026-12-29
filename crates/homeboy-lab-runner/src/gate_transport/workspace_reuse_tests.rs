@@ -105,7 +105,7 @@ impl Fixture {
         let resource_path = PathBuf::from(&resources.workspace.sync.remote_path);
         let candidate_path = PathBuf::from(&candidate.workspace.sync.remote_path);
         let plan =
-            (!skip_hydration).then(|| workspace_reuse::plan(self.repo.path(), &request).unwrap());
+            (!skip_hydration).then(|| setup.dependency_plan(self.repo.path(), &request).unwrap());
         let job_id = uuid::Uuid::new_v4().to_string();
         let context =
             homeboy_core::runner_job_execution_context::RunnerJobExecutionContext::direct_daemon(
@@ -214,6 +214,50 @@ fn gates_of_one_attempt_share_one_setup() {
         );
         drop(owner);
         assert!(!resources.exists() && !candidate.exists());
+    });
+}
+
+#[test]
+fn gates_of_one_attempt_resolve_each_dependency_root_once() {
+    use homeboy_agents::agent_task_promotion::candidate_fingerprint;
+    use homeboy_core::deps::dependency_install_plan_resolutions;
+
+    crate::test_support::with_isolated_home(|home| {
+        let fixture = Fixture::new(home.path());
+        let repo = fixture.repo.path().canonicalize().unwrap();
+        for name in ["shared", "first-only", "second-only"] {
+            let folder = repo.join(name);
+            fs::create_dir(&folder).unwrap();
+            fs::write(folder.join("project.json"), "{}").unwrap();
+            fs::write(folder.join("fixture.lock"), "lock").unwrap();
+        }
+        let mut request = fixture.request.clone();
+        let fingerprint = || candidate_fingerprint(repo.to_str().unwrap()).unwrap();
+        request.candidate = fingerprint();
+        let _owner = NativeLabGateTransport.setup_scope();
+        let plan = |request: &LabGateRequest| {
+            let mut setup = AttemptSetup::take(request).unwrap();
+            let plan = setup.dependency_plan(&repo, request).unwrap();
+            setup.put();
+            plan.into_iter()
+                .map(|step| step.workspace_relative_root)
+                .collect::<Vec<_>>()
+        };
+        request.argv[2] = "cd shared; cd ../first-only".into();
+        assert_eq!(plan(&request), ["", "first-only", "shared"]);
+        request.argv[2] = "cd shared; cd ../second-only".into();
+        assert_eq!(plan(&request), ["", "second-only", "shared"]);
+        for name in ["", "shared", "first-only", "second-only"] {
+            assert_eq!(
+                dependency_install_plan_resolutions(&repo.join(name)),
+                1,
+                "{name}"
+            );
+        }
+        fs::write(repo.join("shared/fixture.lock"), "changed").unwrap();
+        request.candidate = fingerprint();
+        assert_eq!(plan(&request), ["", "second-only", "shared"]);
+        assert_eq!(dependency_install_plan_resolutions(&repo.join("shared")), 2);
     });
 }
 

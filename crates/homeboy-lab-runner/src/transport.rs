@@ -205,6 +205,40 @@ impl RunnerFileTransfer {
         )
     }
 
+    /// Stage and verify all private arguments on one connection before publishing any.
+    pub(crate) fn upload_private_files_atomic(
+        &self,
+        files: &[&crate::lab_args::LabAtFileSpec],
+    ) -> std::result::Result<(), (usize, Error)> {
+        let mut input = Vec::new();
+        let mut metadata = Vec::new();
+        for (index, spec) in files.iter().enumerate() {
+            let content = private_file_bytes_with_expected_digest(
+                &spec.local_path.display().to_string(),
+                &spec.content_sha256,
+                &spec.remote_path,
+            )
+            .map_err(|error| (index, error))?;
+            metadata.push((&spec.remote_path, &spec.content_sha256, content.len()));
+            input.extend(content);
+        }
+        let metadata = json!(metadata);
+        let command = format!(
+            "exec python3 -I -c {} {}",
+            posix_quote_arg(include_str!("transport/private_files.py")),
+            posix_quote_arg(&metadata.to_string())
+        );
+        self.retry_private_upload(&files[0].remote_path, "private upload", || {
+            self.client.execute_with_input_and_timeout(
+                &command,
+                &input,
+                crate::gate_transport::GATE_INPUT_TRANSFER_TIMEOUT,
+            )
+        })
+        .map(|_| ())
+        .map_err(|error| (0, error))
+    }
+
     /// Transfer a declared evidence blob from one verified, bounded snapshot.
     pub(crate) fn upload_private_evidence_atomic(
         &self,
@@ -313,24 +347,37 @@ impl RunnerFileTransfer {
         let directory_prefix = remote_path
             .rfind('/')
             .map_or("", |end| &remote_path[..=end]);
+        let mut temp_path = String::new();
+        let attempts = self.retry_private_upload(remote_path, operation, || {
+            temp_path = format!("{directory_prefix}.homeboy-{}.tmp", uuid::Uuid::new_v4());
+            let output = upload(&temp_path);
+            // Cleanup is best-effort if the runner is unreachable. Never reuse
+            // the path: an interrupted upload may still be writing to it.
+            if !private_upload_succeeded(&output) {
+                self.remove_private_temp(&temp_path);
+            }
+            output
+        })?;
+        Ok((temp_path, attempts))
+    }
+
+    fn retry_private_upload(
+        &self,
+        remote_path: &str,
+        operation: &str,
+        mut upload: impl FnMut() -> CommandOutput,
+    ) -> Result<usize> {
         for (index, delay) in PRIVATE_UPLOAD_BACKOFF
             .into_iter()
             .map(Some)
             .chain([None])
             .enumerate()
         {
-            let temp_path = format!("{directory_prefix}.homeboy-{}.tmp", uuid::Uuid::new_v4());
-            let output = upload(&temp_path);
+            let output = upload();
             let attempts = index + 1;
-            if output.success
-                && !output.timed_out
-                && output.observation == CommandObservation::Complete
-            {
-                return Ok((temp_path, attempts));
+            if private_upload_succeeded(&output) {
+                return Ok(attempts);
             }
-            // Cleanup is best-effort if the runner is unreachable. Never reuse
-            // the path: an interrupted upload may still be writing to it.
-            self.remove_private_temp(&temp_path);
             if let Some(delay) = delay.filter(|_| retryable_private_upload(&output)) {
                 std::thread::sleep(delay);
             } else {
@@ -495,6 +542,10 @@ hit() {{ [ ! -L "$parent" ] && [ -f "$p.complete" ] && verify "$p" && stamp; }}
             ""
         },
     )
+}
+
+fn private_upload_succeeded(output: &CommandOutput) -> bool {
+    output.success && !output.timed_out && output.observation == CommandObservation::Complete
 }
 
 fn retryable_private_upload(output: &CommandOutput) -> bool {
