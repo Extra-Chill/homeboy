@@ -2009,9 +2009,9 @@ pub const LAB_GATE_SETUP_LIMIT: Duration = Duration::from_secs(60 * 60);
 pub const LAB_GATE_SETUP_NO_PROGRESS_LIMIT: Duration = Duration::from_secs(15 * 60);
 pub const DEPENDENCY_SETUP_TIMEOUT: &str = "dependency_setup_timeout";
 
-/// Set to `1` when the controller verified the preceding gate's hydrated
-/// candidate and dependency inputs and outputs in the shared workspace.
-pub const LAB_GATE_REUSED_WORKSPACE_ENV: &str = "HOMEBOY_LAB_GATE_REUSED_HYDRATED_WORKSPACE";
+/// Runner job input: the install pairs from a verified shared checkout.
+/// Distinct from the declaration projected into the gate command itself.
+pub const LAB_GATE_REUSED_DEPENDENCY_ROOTS_ENV: &str = "HOMEBOY_LAB_GATE_REUSED_DEPENDENCY_ROOTS";
 
 /// Enabled by the attempt owner only for a checkout eligible for reuse.
 pub const LAB_GATE_CAPTURE_SETUP_PATHS_ENV: &str = "HOMEBOY_LAB_GATE_CAPTURE_SETUP_PATHS";
@@ -2043,10 +2043,6 @@ fn capture_lab_gate_setup_paths(root: &Path, hydrated: bool) {
         .arg(if hydrated { "hydrated" } else { "empty" })
         .arg(manifest)
         .output();
-}
-
-fn reuses_hydrated_workspace() -> bool {
-    std::env::var(LAB_GATE_REUSED_WORKSPACE_ENV).is_ok_and(|value| value == "1")
 }
 
 fn is_dependency_setup_timeout(outcome: &AgentTaskGateSetupEvidence) -> bool {
@@ -2202,8 +2198,12 @@ fn execute_with_context_and_resources(
     // finds them (#16262). The controller never hydrates its own checkout for
     // Lab placement; this receipt carries the setup evidence instead.
     let mut materialize_timing = homeboy_engine_primitives::phase_timing::PhaseTimer::new();
-    let reused_hydration = reuses_hydrated_workspace();
-    let hydrated = !request.preflight_only && environment.hydrate_dependencies && !reused_hydration;
+    use homeboy_core::deps::{DependencyHydrationRoots, PREPARED_DEPENDENCY_ROOTS_ENV};
+    let needs_hydration = !request.preflight_only && environment.hydrate_dependencies;
+    let reused_roots = needs_hydration
+        .then(|| DependencyHydrationRoots::from_environment(LAB_GATE_REUSED_DEPENDENCY_ROOTS_ENV))
+        .flatten();
+    let hydrated = needs_hydration && reused_roots.is_none();
     let setup = if !hydrated {
         Vec::new()
     } else {
@@ -2261,10 +2261,19 @@ fn execute_with_context_and_resources(
         }
         _ => None,
     };
-    if !reused_hydration && std::env::var_os(LAB_GATE_CAPTURE_SETUP_PATHS_ENV).is_some() {
+    if reused_roots.is_none() && std::env::var_os(LAB_GATE_CAPTURE_SETUP_PATHS_ENV).is_some() {
         capture_lab_gate_setup_paths(root, hydrated);
     }
     carry_setup_download_caches(&mut environment, &setup);
+    environment.variables.remove(PREPARED_DEPENDENCY_ROOTS_ENV);
+    environment.preserve.remove(PREPARED_DEPENDENCY_ROOTS_ENV);
+    if needs_hydration {
+        let roots = reused_roots.unwrap_or_else(|| setup.iter().collect());
+        environment.variables.insert(
+            PREPARED_DEPENDENCY_ROOTS_ENV.to_string(),
+            serde_json::to_string(&roots)?,
+        );
+    }
     let setup_elapsed = budget.elapsed();
     let result = if request.preflight_only {
         preflight_gate_toolchains_local(
@@ -4619,6 +4628,65 @@ mod tests {
                 "setup evidence names the runner-side gate workspace"
             );
             assert_eq!(receipt.report.setup, receipt.setup);
+        });
+    }
+
+    #[test]
+    fn gate_command_knows_the_dependency_roots_setup_prepared() {
+        use homeboy_core::deps::{DependencyHydrationStatus, PREPARED_DEPENDENCY_ROOTS_ENV};
+        use homeboy_core::test_support::EnvVarGuard;
+
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let _no_reuse = EnvVarGuard::set(LAB_GATE_REUSED_DEPENDENCY_ROOTS_ENV, "");
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            repository_with_dependency_manifest(&root);
+            let mut gate = request(&root);
+            gate.argv = vec![
+                "sh".into(),
+                "-c".into(),
+                format!("printf '%s' \"${PREPARED_DEPENDENCY_ROOTS_ENV}\""),
+            ];
+            let fresh = execute_with_context(gate.clone(), &root, &lab_context()).unwrap();
+            assert_eq!(fresh.report.status, AgentTaskGateStatus::Succeeded);
+            assert_eq!(fresh.setup.len(), 1);
+            assert_eq!(fresh.setup[0].status, DependencyHydrationStatus::Succeeded);
+            let expected = vec![(root.clone(), "fixture".to_string())];
+            let prepared = |receipt: &LabGateReceipt| {
+                serde_json::from_str::<Vec<(PathBuf, String)>>(&receipt.report.stdout).unwrap()
+            };
+            assert_eq!(prepared(&fresh), expected);
+
+            {
+                let _reuse = EnvVarGuard::set(
+                    LAB_GATE_REUSED_DEPENDENCY_ROOTS_ENV,
+                    serde_json::to_string(&expected).unwrap(),
+                );
+                // Change the argv so this launches a new command, not a reused verdict.
+                gate.argv[2].push_str("; test -f hydration-count");
+                let reused = execute_with_context(gate, &root, &lab_context()).unwrap();
+                assert_eq!(reused.report.status, AgentTaskGateStatus::Succeeded);
+                assert!(reused.setup.is_empty());
+                assert_eq!(prepared(&reused), expected);
+                assert_eq!(
+                    fs::read_to_string(root.join("hydration-count")).unwrap(),
+                    "hydrated"
+                );
+            }
+
+            let failed = tempfile::tempdir().unwrap();
+            repository_with_dependency_install(failed.path(), "exit 7");
+            let mut gate = request(failed.path());
+            gate.argv = vec![
+                "sh".into(),
+                "-c".into(),
+                format!("printf '%s' \"${PREPARED_DEPENDENCY_ROOTS_ENV}\" > hydration-count"),
+            ];
+            let receipt = execute_with_context(gate, failed.path(), &lab_context()).unwrap();
+            assert_eq!(receipt.report.status, AgentTaskGateStatus::Unavailable);
+            assert_eq!(receipt.setup.len(), 1);
+            assert_eq!(receipt.setup[0].status, DependencyHydrationStatus::Failed);
+            assert!(!failed.path().join("hydration-count").exists());
         });
     }
 

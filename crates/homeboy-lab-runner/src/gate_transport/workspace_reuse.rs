@@ -181,6 +181,22 @@ impl SharedCandidate {
         &self.workspace.sync.workspace_ref
     }
 
+    pub(super) fn prepared_dependency_roots(&self) -> Result<deps::DependencyHydrationRoots> {
+        let hydration = self
+            .hydration
+            .as_ref()
+            .expect("verified hydration to reuse");
+        let workspace = Path::new(&self.workspace.sync.remote_path);
+        hydration
+            .plan
+            .iter()
+            .map(|step| {
+                let cwd = deps::dependency_install_step_workspace_root(workspace, step)?;
+                Ok((cwd, step.provider_id.clone()))
+            })
+            .collect()
+    }
+
     pub(super) fn remember_hydration(
         &mut self,
         request: &LabGateRequest,

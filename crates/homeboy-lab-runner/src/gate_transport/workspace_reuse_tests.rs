@@ -119,10 +119,12 @@ impl Fixture {
         resources.workspace.admitted(&job_id, None);
         candidate.workspace.admitted(&job_id, None);
         let receipt = {
-            let _hydration = homeboy_core::test_support::EnvVarGuard::set(
-                placement::LAB_GATE_REUSED_WORKSPACE_ENV,
-                if skip_hydration { "1" } else { "0" },
-            );
+            let _hydration = skip_hydration.then(|| {
+                homeboy_core::test_support::EnvVarGuard::set(
+                    placement::LAB_GATE_REUSED_DEPENDENCY_ROOTS_ENV,
+                    serde_json::to_string(&candidate.prepared_dependency_roots().unwrap()).unwrap(),
+                )
+            });
             let _capture = setup
                 .should_capture_setup_paths(&request, reused, skip_hydration)
                 .then(|| {
@@ -195,7 +197,8 @@ fn gates_of_one_attempt_share_one_setup() {
         let (second_resources, second_candidate, second) = fixture.gate(
             2,
             "test -f deps/marker && test -f 'ignored/from setup' && test -f 'ignored/setup\nnewline' && \
-             test ! -e ignored/from-first && test ! -e 'ignored/gate\nnewline' && test ! -L ignored/link",
+             test ! -e ignored/from-first && test ! -e 'ignored/gate\nnewline' && test ! -L ignored/link && \
+             printf '%s' \"$HOMEBOY_PREPARED_DEPENDENCY_ROOTS\"",
         );
         assert_eq!(
             second.report.status,
@@ -203,6 +206,13 @@ fn gates_of_one_attempt_share_one_setup() {
             "{second:?}"
         );
         assert!(second.setup.is_empty(), "the second gate hydrated again");
+        assert_eq!(
+            serde_json::from_str::<Vec<(PathBuf, String)>>(&second.report.stdout).unwrap(),
+            vec![(
+                candidate.canonicalize().unwrap(),
+                first.setup[0].provider_id.clone()
+            )],
+        );
         assert_eq!(resources, second_resources, "transferred resources again");
         assert_eq!(
             candidate, second_candidate,
