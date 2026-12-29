@@ -1,11 +1,36 @@
 #!/usr/bin/env bash
-# Exercise the release packager without installing a cross-toolchain.
+# Exercise the build preflight and release packager without installing a cross-toolchain.
 set -euo pipefail
 
-packager="$(cd -- "$(dirname -- "$0")" && pwd)/macos-cross/package.py"
+script_dir="$(cd -- "$(dirname -- "$0")" && pwd)"
+builder="$script_dir/build-macos-on-linux.sh"
+packager="$script_dir/macos-cross/package.py"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 cd "$work"
+
+# Stop at the first tool setup call and record the limit it inherited.
+mkdir mock-bin
+cat > mock-bin/python3 <<'SH'
+#!/usr/bin/env bash
+ulimit -Sn
+exit 77
+SH
+chmod +x mock-bin/python3
+status=0
+(
+  ulimit -Sn 1024 && PATH="$work/mock-bin:$PATH" "$builder" unused
+) > inherited-limit || status=$?
+test "$status" -eq 77
+grep -Fx 65536 inherited-limit
+
+status=0
+(
+  ulimit -n 1024 && PATH="$work/mock-bin:$PATH" "$builder" unused
+) > inherited-limit 2> error || status=$?
+test "$status" -eq 1
+test ! -s inherited-limit
+grep -F 'raise the hard limit (currently 1024) before building' error
 
 python3 - <<'PY'
 import struct

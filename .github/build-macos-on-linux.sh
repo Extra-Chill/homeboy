@@ -7,8 +7,15 @@ if [ "$#" -ne 1 ]; then
   exit 2
 fi
 
+# Zig's linker can open more objects than the runner's default soft limit.
+if ! ulimit -Sn 65536; then
+  echo "The macOS cross-build requires an open-file limit of 65536; raise the hard limit (currently $(ulimit -Hn)) before building." >&2
+  exit 1
+fi
+
 out_dir="$1"
-support_dir="$(cd -- "$(dirname -- "$0")" && pwd)/macos-cross"
+script_dir="$(cd -- "$(dirname -- "$0")" && pwd)"
+support_dir="$script_dir/macos-cross"
 target=aarch64-apple-darwin
 rust=1.95.0
 
@@ -16,7 +23,7 @@ tools="$(mktemp -d)"
 trap 'rm -rf "$tools"' EXIT
 python3 -m venv "$tools/venv"
 "$tools/venv/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: \
-  cargo-zigbuild==0.25.1 ziglang==0.15.2
+  --require-hashes -r "$script_dir/build-macos-on-linux.requirements.txt"
 # The ziglang wheel ships Zig but need not expose a `zig` console script.
 zig_dir="$("$tools/venv/bin/python" -c 'import pathlib, ziglang; print(pathlib.Path(ziglang.__file__).parent)')"
 export PATH="$tools/venv/bin:$zig_dir:$PATH"

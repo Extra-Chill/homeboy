@@ -6,6 +6,7 @@ on:
   pull_request:
     paths:
       - '.github/build-macos-on-linux.sh'
+      - '.github/build-macos-on-linux.requirements.txt'
       - '.github/macos-cross/**'
       - '.github/workflows/macos-candidate.yml'
       - '.github/workflows/release.yml'

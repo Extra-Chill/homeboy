@@ -71,7 +71,9 @@ From the source checkout on x86_64 Linux, with `rustup` and Python 3 with `venv`
 .github/build-macos-on-linux.sh target/distrib
 ```
 
-The script installs pinned Rust, cargo-zigbuild, and Zig versions, builds the locked `dist` profile for `aarch64-apple-darwin` with a macOS 11.0 deployment target, and rejects binaries that aren't signed Mach-O arm64 executables or that link to non-system libraries. It writes the same archive layout and `.sha256` sidecar as cargo-dist, plus a local manifest that cargo-dist merges when building global assets. Release builds (including rebuilds of older tags) use the same script as the dispatchable macOS candidate workflow. Pull requests touching the build inputs run the cross-link in that workflow.
+The script raises its soft open-file limit to 65536 before setting up the toolchain. If the hard limit is lower, raise it before running the script. It installs pinned Rust, cargo-zigbuild, and Zig versions and verifies both PyPI wheel hashes against `.github/build-macos-on-linux.requirements.txt`.
+
+It builds the locked `dist` profile for `aarch64-apple-darwin` with a macOS 11.0 deployment target, and rejects binaries that aren't signed Mach-O arm64 executables or that link to non-system libraries. It writes the same archive layout and `.sha256` sidecar as cargo-dist, plus a local manifest that cargo-dist merges when building global assets. Release builds (including rebuilds of older tags) use the same script as the dispatchable macOS candidate workflow. Pull requests touching the build inputs run the cross-link in that workflow.
 
 No Apple SDK is required. Zig provides the `libSystem` stubs; the checked-in `.tbd` files under `.github/macos-cross/sdk/` declare the additional Apple framework and library exports. If a dependency adds an undefined Apple symbol, confirm its owning framework and availability on macOS 11.0, add the exact underscored symbol to the matching `symbols` list, and rerun the build. Do not enable dynamic symbol lookup or copy in a full SDK.
 

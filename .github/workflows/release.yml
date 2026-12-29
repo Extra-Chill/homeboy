@@ -874,6 +874,7 @@ jobs:
           path: target/macos-build-control
           sparse-checkout: |
             /.github/build-macos-on-linux.sh
+            /.github/build-macos-on-linux.requirements.txt
             /.github/macos-cross/
           sparse-checkout-cone-mode: false
           persist-credentials: false
