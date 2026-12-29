@@ -1279,10 +1279,6 @@ fn launch_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> 
         return Ok(Value::Null);
     };
     let scratch = WorkloadScratch::allocate(&job_id, STEP_SCRATCH_PURPOSE)?;
-    checkpoint.scratch_path = Some(scratch.path().to_path_buf());
-    checkpoint.phase = StepPhase::Spawning;
-    job.checkpoint(to_value(&checkpoint)?)?;
-
     let mut command = step_command(&request, &dir);
     command
         .current_dir(&request.cwd)
@@ -1325,6 +1321,17 @@ fn launch_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> 
             "cpu_affinity": { "cpus": cpus, "slot": capacity_permit.as_ref().map(|permit| permit.slot()), "concurrency_limit": limit },
         }))?;
     }
+    // The checkpoint can outlive this daemon, including during spawn.
+    let scratch_path = scratch.into_lease()?;
+    let release_scratch = || {
+        WorkloadScratch::release_owned(&scratch_path, &job_id, STEP_SCRATCH_PURPOSE);
+    };
+    checkpoint.scratch_path = Some(scratch_path.clone());
+    checkpoint.phase = StepPhase::Spawning;
+    to_value(&checkpoint)
+        .and_then(|value| job.checkpoint(value))
+        .inspect_err(|_| release_scratch())?;
+
     // Preserve launch errors for a missing program rather than launching a
     // wrapper that can only report shell status 127.
     let program = launchable_step_program(&request.program);
@@ -1337,6 +1344,7 @@ fn launch_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> 
             );
             error.details["classification"] = serde_json::json!("detached_launch_failed");
             write_launch_error(&log_path, &error);
+            release_scratch();
             error
         })?;
     let mut process = crate::child_reaper::ReapingChild::from(process);
@@ -1352,8 +1360,8 @@ fn launch_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> 
                 crate::process::PROCESS_TREE_SIGTERM_GRACE,
             );
             let _ = process.wait();
-            if stopped.is_err() {
-                scratch.into_lease();
+            if stopped.is_ok() {
+                release_scratch();
             }
             return Err(Error::internal_unexpected(format!(
                 "step child start identity is unavailable: {other:?}"
@@ -1371,8 +1379,8 @@ fn launch_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> 
         .processes(cgroup.as_ref())
         .expect("launched step has a child");
     let result = supervise_launched(checkpoint, spawn, &step, &mut process, job);
-    if !step.ended() {
-        scratch.into_lease();
+    if step.ended() {
+        release_scratch();
     }
     result
 }
@@ -3145,7 +3153,7 @@ mod tests {
             let mut checkpoint = StepJobCheckpoint::waiting(request);
             checkpoint.phase = StepPhase::Running;
             checkpoint.child = Some(child.clone());
-            checkpoint.scratch_path = Some(scratch.into_lease());
+            checkpoint.scratch_path = Some(scratch.into_lease().unwrap());
             harness
                 .handle()
                 .checkpoint(to_value(&checkpoint).unwrap())
