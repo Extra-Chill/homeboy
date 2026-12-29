@@ -117,8 +117,49 @@ fn planned_tips(response: PlanResponse) -> Result<Vec<String>> {
         .ok_or_else(|| io("missing gate plan root"))
 }
 
-/// `None` means this runner predates gate-tree support; no commit was sent.
-/// Repositories with validation sibling inputs also keep the snapshot path.
+pub(crate) struct GateCheckoutBase<'a> {
+    pub(crate) revision: &'a str,
+    pub(crate) required: bool,
+}
+
+/// Lint explicitly needs its comparison commit. Other gates carry the Cook
+/// base when available, but can still run from a snapshot without it.
+pub(crate) fn gate_checkout_base(request: &LabGateRequest) -> Option<GateCheckoutBase<'_>> {
+    if let Some(revision) = homeboy_agents::agent_task_gate::component_lint_base(&request.label) {
+        return Some(GateCheckoutBase {
+            revision,
+            required: true,
+        });
+    }
+    request
+        .environment
+        .base_ref
+        .as_ref()
+        .map(|base| GateCheckoutBase {
+            revision: &base.sha,
+            required: false,
+        })
+}
+
+impl GateCheckoutBase<'_> {
+    pub(crate) fn resolve(&self, cwd: &Path, control: &WorkspaceControl) -> Result<Option<String>> {
+        let revision = format!("{}^{{commit}}", self.revision);
+        let args = ["rev-parse", "--verify", "--end-of-options", &revision];
+        if self.required {
+            return control.read_git_evidence(cwd, &args).map(Some);
+        }
+        let output = control.output_exact(
+            homeboy_core::git::git_command(cwd, &args, &[]).env("GIT_NO_LAZY_FETCH", "1"),
+            "check optional gate base",
+        )?;
+        Ok(output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned()))
+    }
+}
+
+/// `None` keeps materialization on the snapshot path; no gate tree was sent.
 pub(crate) fn sync_gate_tree(
     request: &LabGateRequest,
     cwd: &Path,
@@ -142,26 +183,32 @@ pub(crate) fn sync_gate_tree(
     let Some((scratch, mut summary, mut gate)) =
         timer.time_live(format!("{phase}.prepare"), || -> Result<_> {
             let git = |args: &[&str]| control.read_git_evidence(&cwd, args);
-            let lint_base = homeboy_agents::agent_task_gate::component_lint_base(&request.label);
-            let base = request
-                .environment
-                .base_ref
-                .as_ref()
-                .map(|base| base.sha.as_str())
-                .or(lint_base)
-                .unwrap_or(&fingerprint.head);
-            if lint_base.is_some_and(|lint| {
-                lint != base || lint.len() != 40 || !lint.bytes().all(|b| b.is_ascii_hexdigit())
-            }) {
-                return Ok(None);
-            }
+            let base = if let Some(base) = gate_checkout_base(request) {
+                if base.required
+                    && (base.revision.len() != 40
+                        || !base.revision.bytes().all(|b| b.is_ascii_hexdigit())
+                        || request
+                            .environment
+                            .base_ref
+                            .as_ref()
+                            .is_some_and(|cook| cook.sha != base.revision))
+                {
+                    return Ok(None);
+                }
+                let Some(commit) = base.resolve(&cwd, control)? else {
+                    return Ok(None);
+                };
+                commit
+            } else {
+                fingerprint.head.clone()
+            };
             let gate = GateTree {
                 head: git(&[
                     "rev-parse",
                     "--verify",
                     &format!("{}^{{commit}}", fingerprint.head),
                 ])?,
-                base: git(&["rev-parse", "--verify", &format!("{base}^{{commit}}")])?,
+                base,
                 tree: git(&[
                     "rev-parse",
                     "--verify",

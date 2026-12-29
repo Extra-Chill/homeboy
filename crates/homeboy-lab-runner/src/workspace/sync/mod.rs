@@ -75,7 +75,7 @@ pub use lab_host_roots::{lab_host_runner_id, lab_host_workspace_roots, record_la
 mod materialization_failure_tests;
 mod materialization_stages;
 mod protocol;
-pub(crate) use gate_tree::sync_gate_tree;
+pub(crate) use gate_tree::{gate_checkout_base, sync_gate_tree};
 mod protocol_controller;
 #[cfg(test)]
 mod protocol_tests;

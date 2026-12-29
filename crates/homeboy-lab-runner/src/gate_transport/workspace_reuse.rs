@@ -109,7 +109,6 @@ pub(super) struct SharedCandidate {
     pub(super) workspace: GateWorkspace,
     candidate: AgentTaskPromotionCandidate,
     base_ref: Option<AgentTaskGateBaseRef>,
-    lint_base: Option<String>,
     hydration: Option<Hydration>,
     exclusive: Option<std::fs::File>,
 }
@@ -170,7 +169,6 @@ pub(super) fn select_candidate_workspace(
     control: &crate::WorkspaceControl,
     setup: Option<&mut AttemptSetup>,
 ) -> Result<(SharedCandidate, bool, bool)> {
-    let lint_base = homeboy_agents::agent_task_gate::component_lint_base(&request.label);
     if !request.preflight_only
         && matches!(request.candidate, AgentTaskPromotionCandidate::Git { .. })
     {
@@ -184,7 +182,7 @@ pub(super) fn select_candidate_workspace(
                 let phase = super::gate_materialize_phase(request);
                 match homeboy_engine_primitives::phase_timing::PhaseTimer::current()
                     .time_ok(format!("{phase}.workspace_reuse"), || {
-                        verify_workspace(request, cwd, lint_base, &mut candidate)
+                        verify_workspace(request, cwd, &mut candidate)
                     }) {
                     Ok(()) => verified = Some(candidate),
                     Err(reason) => {
@@ -227,7 +225,6 @@ pub(super) fn select_candidate_workspace(
             workspace,
             candidate: request.candidate.clone(),
             base_ref: request.environment.base_ref.clone(),
-            lint_base: lint_base.map(str::to_owned),
             hydration: None,
             exclusive: None,
         },
@@ -267,7 +264,6 @@ pub(super) fn live_workspace(workspace: &GateWorkspace) -> std::result::Result<(
 fn verify_workspace(
     request: &LabGateRequest,
     cwd: &Path,
-    lint_base: Option<&str>,
     candidate: &mut SharedCandidate,
 ) -> std::result::Result<(), &'static str> {
     let AgentTaskPromotionCandidate::Git { fingerprint } = &request.candidate else {
@@ -284,9 +280,7 @@ fn verify_workspace(
     if !differences.is_empty() {
         return Err("different_candidate");
     }
-    if candidate.base_ref != request.environment.base_ref
-        || candidate.lint_base.as_deref() != lint_base
-    {
+    if candidate.base_ref != request.environment.base_ref {
         return Err("different_sync_options");
     }
     if let Some(hydration) = &candidate.hydration {
@@ -300,8 +294,16 @@ fn verify_workspace(
     live_workspace(&candidate.workspace)?;
     let path = &sync.remote_path;
     candidate.exclusive = Some(exclusive_use(&sync.runner_id, path)?);
-    let facts =
-        run_on_runner(&sync.runner_id, path, PROBE_SCRIPT, &[]).map_err(|_| "probe_failed")?;
+    let required_base = crate::workspace::gate_checkout_base(request)
+        .filter(|base| base.required)
+        .map(|base| base.revision.to_owned());
+    let facts = run_on_runner(
+        &sync.runner_id,
+        path,
+        PROBE_SCRIPT,
+        required_base.as_slice(),
+    )
+    .map_err(|_| "probe_failed")?;
     let mut lines = facts.lines();
     if lines.next() != Some(path) {
         return Err("not_repository_root");
@@ -312,8 +314,16 @@ fn verify_workspace(
     if lines.next() != Some(&fingerprint.tree) {
         return Err("tree_mismatch");
     }
+    let base_available = match lines.next() {
+        Some("base_ready") => true,
+        Some("base_missing") => false,
+        _ => return Err("probe_failed"),
+    };
     if lines.next().is_some() {
         return Err("dirty");
+    }
+    if !base_available {
+        return Err("different_sync_options");
     }
     if let Some(hydration) = &candidate.hydration {
         let mut args = Vec::new();
@@ -385,6 +395,11 @@ export GIT_OPTIONAL_LOCKS=0
 git rev-parse --show-toplevel
 git rev-parse --verify HEAD
 git rev-parse --verify 'HEAD^{tree}'
+if [ "$#" -eq 0 ] || GIT_NO_LAZY_FETCH=1 git rev-parse --verify --quiet --end-of-options "$1^{commit}" >/dev/null; then
+    printf 'base_ready\n'
+else
+    printf 'base_missing\n'
+fi
 git status --porcelain=v1 --untracked-files=all
 "#;
 
