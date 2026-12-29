@@ -189,6 +189,8 @@ fn gates_of_one_attempt_share_one_setup() {
             "{first:?}"
         );
         assert_eq!(first.setup.len(), 1);
+        // Gate 1 only added ignored entries inside a setup directory. Its
+        // changed directory timestamps must not prevent reuse and cleanup.
         assert!(candidate.join("ignored/from-first").exists());
         let (second_resources, second_candidate, second) = fixture.gate(
             2,
@@ -243,6 +245,38 @@ fn missing_ignored_setup_path_requires_fresh_hydration() {
             &store,
             serde_json::json!({"gate":"gate-2","outcome":"rejected","reason":"setup_paths_missing"}),
         );
+    });
+}
+
+#[test]
+fn overwritten_setup_path_requires_fresh_hydration() {
+    crate::test_support::with_isolated_home(|home| {
+        let fixture = Fixture::new(home.path());
+        let store = observe_reuse();
+        let _observations = homeboy_core::observation::phase_context::for_run(&store, COOK);
+        let _owner = NativeLabGateTransport.setup_scope();
+        let (resources, candidate, first) = fixture.gate(1, "printf overwritten > deps/marker");
+        assert_eq!(
+            first.report.status,
+            AgentTaskGateStatus::Succeeded,
+            "{first:?}"
+        );
+        assert_eq!(first.setup.len(), 1);
+        let (next_resources, next_candidate, next) =
+            fixture.gate(2, "test \"$(cat deps/marker)\" = installed");
+        assert_last_reuse(
+            &store,
+            serde_json::json!({"gate":"gate-2","outcome":"rejected","reason":"setup_paths_changed"}),
+        );
+        assert_eq!(
+            next.report.status,
+            AgentTaskGateStatus::Succeeded,
+            "{next:?}"
+        );
+        assert_eq!(next.setup.len(), 1);
+        assert_eq!(resources, next_resources);
+        assert_ne!(candidate, next_candidate);
+        assert!(!candidate.exists());
     });
 }
 

@@ -2029,7 +2029,7 @@ fn capture_lab_gate_setup_paths(root: &Path, hydrated: bool) {
         return;
     };
     let manifest = lab_gate_setup_paths_file(root_str);
-    // Invalidate the empty list from a previous unhydrated gate first. A
+    // Invalidate the empty manifest from a previous unhydrated gate first. A
     // capture failure must not change this gate's verdict or allow reuse.
     match fs::remove_file(&manifest) {
         Ok(()) => (),

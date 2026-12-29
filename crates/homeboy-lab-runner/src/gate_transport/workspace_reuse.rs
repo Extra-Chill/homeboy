@@ -374,6 +374,7 @@ fn verify_workspace(
         "ready" => Ok(()),
         "setup_paths_unavailable" => Err("setup_paths_unavailable"),
         "setup_paths_missing" => Err("setup_paths_missing"),
+        "setup_paths_changed" => Err("setup_paths_changed"),
         _ => Err("cleanup_failed"),
     }
 }
