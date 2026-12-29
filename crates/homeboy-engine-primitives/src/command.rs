@@ -521,14 +521,19 @@ pub fn process_group_is_running(pgid: u32) -> std::result::Result<bool, String> 
 
 /// Whether a PID still names a process that can execute work.
 ///
-/// A permission-denied signal probe still establishes existence. On Linux
-/// and macOS, a process known to be a zombie is not running.
+/// On Unix, a permission-denied lookup or signal probe still establishes
+/// existence. On macOS and Linux, zombies do not count as running.
 pub fn process_is_running(pid: u32) -> bool {
     if pid == 0 || pid > i32::MAX as u32 {
         return false;
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    {
+        crate::process_table::macos_process_is_running(pid)
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0
             && io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
@@ -537,14 +542,6 @@ pub fn process_is_running(pid: u32) -> bool {
         }
         #[cfg(target_os = "linux")]
         if linux_process_state(pid) == Some('Z') {
-            return false;
-        }
-        #[cfg(target_os = "macos")]
-        if Command::new("/bin/ps")
-            .args(["-o", "stat=", "-p", &pid.to_string()])
-            .output()
-            .is_ok_and(|output| output.stdout.trim_ascii_start().starts_with(b"Z"))
-        {
             return false;
         }
         true
@@ -930,7 +927,12 @@ impl ControllerChildGuard {
                 root_pid,
                 &self.owned_processes,
                 self.adopted_guard()?,
-            )
+            )?;
+            // Cleanup is complete. Tell the watcher to exit instead of
+            // letting Drop's pipe EOF trigger controller-death cleanup.
+            #[cfg(target_os = "macos")]
+            let _ = write_all_fd(self.controller_liveness_fd, &[1]);
+            Ok(())
         }
 
         #[cfg(not(unix))]
@@ -1202,6 +1204,10 @@ fn controller_death_guard_loop(
     let mut byte = 0_u8;
     loop {
         let read = unsafe { libc::read(read_fd, (&mut byte as *mut u8).cast(), 1) };
+        #[cfg(target_os = "macos")]
+        if read > 0 {
+            unsafe { libc::_exit(0) };
+        }
         if read == 0 {
             controller_death_cleanup(process_group);
         }
@@ -2954,7 +2960,7 @@ fn supervisor_finish(protocol_fd: RawFd, tag: u8, wait_status: libc::c_int) -> !
     unsafe { libc::_exit(0) };
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn write_all_fd(fd: RawFd, bytes: &[u8]) -> bool {
     let mut offset = 0;
     while offset < bytes.len() {
@@ -3131,10 +3137,15 @@ fn unix_descendant_activity(
 /// Containment needs kernel start identity; rows libproc cannot identify are not owned.
 #[cfg(all(unix, not(target_os = "linux")))]
 fn identity_snapshot() -> io::Result<Vec<ProcessRow>> {
-    Ok(crate::process_table::snapshot(false)?
-        .into_iter()
-        .filter(|row| row.started_at != (0, 0))
-        .collect())
+    #[cfg(target_os = "macos")]
+    {
+        crate::process_table::macos_identity_snapshot()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // The wide snapshot never provides kernel identities on other Unix systems.
+        Ok(Vec::new())
+    }
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -3557,6 +3568,77 @@ mod death_watcher_reaping_tests {
             sibling.wait().expect("wait unrelated sibling").code(),
             Some(42)
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn completed_execution_observes_descendants_without_ps() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Stdio;
+
+        const PS_MARKER: &str = "HOMEBOY_SUPERVISION_PS_MARKER";
+        if std::env::var_os(PS_MARKER).is_none() {
+            // Only the isolated test harness sees the sentinel executable.
+            let temp = tempfile::tempdir().expect("tempdir");
+            let ps = temp.path().join("ps");
+            let marker = temp.path().join("ps-ran");
+            std::fs::write(&ps, format!("#!/bin/sh\n: > \"${PS_MARKER}\"\nexit 1\n"))
+                .expect("write ps sentinel");
+            std::fs::set_permissions(&ps, std::fs::Permissions::from_mode(0o755))
+                .expect("make ps sentinel executable");
+            let status = Command::new(std::env::current_exe().expect("test executable"))
+                .args([
+                    "--exact",
+                    concat!(
+                        module_path!(),
+                        "::completed_execution_observes_descendants_without_ps"
+                    )
+                    .split_once("::")
+                    .expect("crate-qualified test path")
+                    .1,
+                ])
+                .env("PATH", temp.path())
+                .env(PS_MARKER, &marker)
+                .status()
+                .expect("run isolated test");
+            assert!(!marker.exists(), "supervision started ps");
+            assert!(status.success(), "isolated supervision test failed");
+            return;
+        }
+
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "/bin/sleep 30 & read -r line"])
+            .stdin(Stdio::piped());
+        let mut owner = ExecutionOwner::spawn(&mut command).expect("spawn supervised command");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let descendant = loop {
+            assert!(owner.try_wait().expect("poll command").is_none());
+            if let Some(&(pid, _)) = owner.descendant_activity().counters.keys().next() {
+                break pid;
+            }
+            assert!(std::time::Instant::now() < deadline, "descendant not found");
+            thread::sleep(Duration::from_millis(10));
+        };
+        owner
+            .take_stdin()
+            .expect("root stdin")
+            .write_all(b"exit\n")
+            .expect("release root to exit normally");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = owner.try_wait().expect("poll command through cleanup") {
+                break status;
+            }
+            assert!(std::time::Instant::now() < deadline, "root did not exit");
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(status.success());
+        assert!(!process_is_running(descendant), "descendant not drained");
+        // While the owner still holds the pipe open, the watcher must exit
+        // without entering its controller-death shell (which uses /bin/ps).
+        let watcher = owner.guard.death_watcher.take().expect("watcher waiter");
+        assert_reaped(watcher);
     }
 
     #[test]
