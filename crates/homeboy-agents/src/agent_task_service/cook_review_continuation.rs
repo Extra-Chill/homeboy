@@ -74,7 +74,7 @@ fn run_review_continuation(
     }
     // A read-only turn cannot restore what a stopped agent left broken, so it
     // must not vouch for that candidate (#21118).
-    if super::cook::unconfirmed_timeout_candidate(&aggregate).is_some() {
+    if crate::agent_task_cook_loop::provider_left_partial_work(&aggregate) {
         return Ok(false);
     }
     let plan = lifecycle_store.read_controller_plan(run_id)?;

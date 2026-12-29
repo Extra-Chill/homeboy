@@ -26,7 +26,7 @@ homeboy config set /agent_task/prompt_templates/no_change prompt:cook-no-change
 | Purpose | Rendered for | Purpose-specific facts |
 | --- | --- | --- |
 | `attempt` | The first provider attempt of a Cook. | `inputs.homeboy` |
-| `follow_up` | A gate-fix attempt after deterministic gates failed on the candidate. | `inputs.cook_loop` (`failed_gates`, `failure_progression`, `retry_policy`, `current_diff`, `changed_files`) |
+| `follow_up` | A gate repair or a continuation from an interrupted provider's candidate. | `inputs.cook_loop` (`failed_gates`, `failure_progression`, `retry_policy`, `current_diff`, `changed_files`, and `continue_original_task: true` for an interrupted provider) |
 | `no_change` | A retry after an attempt that changed no files. | `inputs.cook_loop` (`no_change_feedback: true`, `failed_gates` observed on the unchanged workspace) |
 | `review_form` | A read-only attempt whose remaining work is the review form. | `inputs.cook_loop` (`review_form_feedback`, `changed_files`, `current_diff`) |
 
@@ -73,13 +73,11 @@ After you finish, the controller runs these gates: {{ inputs.homeboy.gates.verif
 ```markdown
 ## Cook attempt {{ inputs.cook_loop.next_attempt }} of {{ inputs.cook_loop.max_attempts }}
 
-The previous candidate is in this workspace. These deterministic gates failed
-on it:
+The previous candidate is in this workspace. Follow the Cook instructions
+below to continue the task or repair the candidate. Address any recorded gate
+failures:
 
 {{ inputs.cook_loop.failed_gates }}
-
-Fix the cause shown in each gate's output so every gate passes, keeping the
-candidate's intent. Done means a committed change on top of the candidate.
 ```
 
 `no_change`:
