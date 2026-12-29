@@ -53,6 +53,16 @@ resolve_exact "${first_sha}" >/dev/null
 grep -Fqx "source-sha=${first_sha}" "${TMP_DIR}/exact-output"
 grep -Fqx 'stale=false' "${TMP_DIR}/exact-output"
 printf 'PASS: exact release keeps a prepared source the branch moved past\n'
+# actions/checkout leaves origin/main at the commit that triggered the run, so a
+# source pushed during the run is ahead of it.
+second_sha="$(git -C "${TMP_DIR}/work" rev-parse HEAD)"
+printf 'three\n' >> "${TMP_DIR}/work/file"
+git -C "${TMP_DIR}/work" commit -qam newest
+git -C "${TMP_DIR}/work" push -q origin HEAD:main
+git -C "${TMP_DIR}/work" update-ref refs/remotes/origin/main "${first_sha}"
+resolve_exact "${second_sha}" >/dev/null
+grep -Fqx "source-sha=${second_sha}" "${TMP_DIR}/exact-output"
+printf 'PASS: exact release accepts a source pushed after the run was triggered\n'
 unmerged_sha="$(git -C "${TMP_DIR}/work" commit-tree -m unmerged "${first_sha}^{tree}")"
 if resolve_exact "${unmerged_sha}" >/dev/null; then
   printf 'FAIL: exact release must refuse a source that is not on the branch\n'
