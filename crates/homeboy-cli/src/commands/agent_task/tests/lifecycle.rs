@@ -8628,9 +8628,13 @@ fn bridge_resume_reprojects_historical_lab_artifacts_and_preserves_status_cursor
 
         let finalized = homeboy::core::paths::artifact_root()
             .expect("artifact root")
-            .join("executor-finalized")
-            .join(run_id)
-            .join(artifact_id);
+            .join("executor-finalized/blobs")
+            .join(
+                aggregate.outcomes[0].artifacts[0]
+                    .sha256
+                    .as_deref()
+                    .expect("patch digest"),
+            );
         std::fs::create_dir_all(finalized.parent().expect("finalized parent"))
             .expect("create finalized parent");
         std::fs::write(&finalized, patch).expect("write controller-finalized bytes");

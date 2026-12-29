@@ -12,6 +12,14 @@ use crate::agent_task::{
 };
 use homeboy_core::{Error, Result};
 
+/// Keep finalized snapshots in the same terminal-retention scope as executor output.
+pub(crate) fn finalized_artifact_root(artifact_root: &Path, run_id: &str) -> PathBuf {
+    artifact_root
+        .join("agent-task/executor-artifacts")
+        .join(homeboy_core::paths::sanitize_path_segment(run_id))
+        .join(".finalized")
+}
+
 /// Identity captured after Homeboy creates the executor root and before the
 /// provider starts. The root itself must never be a symlink.
 #[derive(Debug, Clone)]
@@ -844,7 +852,7 @@ fn outside_root_error(declared: &Path) -> Error {
     )
 }
 
-fn reject_symlink_path_components(root: &Path, candidate: &Path) -> Result<()> {
+pub(crate) fn reject_symlink_path_components(root: &Path, candidate: &Path) -> Result<()> {
     let Ok(relative) = candidate.strip_prefix(root) else {
         return Ok(());
     };

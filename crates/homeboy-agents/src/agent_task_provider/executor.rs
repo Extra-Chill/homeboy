@@ -698,13 +698,11 @@ fn materialize_executor_request_at_root(
     context: &AgentTaskExecutionContext,
     root: PathBuf,
 ) -> Result<AgentTaskExecutorRequest, (AgentTaskRequest, PathBuf, std::io::Error)> {
-    let finalized_root = root.join("executor-finalized");
-    let path = root
-        .join("agent-task")
-        .join("executor-artifacts")
-        .join(homeboy_core::paths::sanitize_path_segment(
-            context.run_id.as_deref().unwrap_or(&context.plan_id),
-        ))
+    let run_id = context.run_id.as_deref().unwrap_or(&context.plan_id);
+    let finalized_root = super::artifact_finalization::finalized_artifact_root(&root, run_id);
+    let path = finalized_root
+        .parent()
+        .expect("finalized root is under the executor run directory")
         .join(homeboy_core::paths::sanitize_path_segment(&request.task_id))
         .join(format!("attempt-{}", context.attempt));
 

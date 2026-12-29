@@ -1879,7 +1879,6 @@ fn project_terminal_artifacts_in_store(
     let mut projection_error = None;
     for outcome in &aggregate.outcomes {
         for artifact in &outcome.artifacts {
-            let actionable = requires_durable_lab_projection(artifact);
             let remote_runner = record.runner_id().filter(|runner_id| {
                 super::lifecycle_ops::execution_runner_id().as_deref() != Some(*runner_id)
             });
@@ -1889,10 +1888,9 @@ fn project_terminal_artifacts_in_store(
             if !requires_durable_lab_projection(artifact) {
                 continue;
             }
-            if actionable
-                && (artifact.size_bytes.is_none()
-                    || artifact.sha256.is_none()
-                    || (artifact.path.is_none() && remote_runner.is_none()))
+            if artifact.size_bytes.is_none()
+                || artifact.sha256.is_none()
+                || (artifact.path.is_none() && remote_runner.is_none())
             {
                 return Err(Error::validation_invalid_argument(
                     "artifact_projection",
@@ -1903,13 +1901,6 @@ fn project_terminal_artifacts_in_store(
                     Some(artifact.id.clone()),
                     None,
                 ));
-            }
-            if artifact.path.is_none() && remote_runner.is_none() {
-                continue;
-            }
-            if artifact.size_bytes.is_none() || artifact.sha256.is_none() {
-                // Unreadable/remote declarations remain visible to review only.
-                continue;
             }
             crate::agent_task_provider::artifact_finalization::validate_token(
                 "artifact.id",
@@ -1940,7 +1931,7 @@ fn project_terminal_artifacts_in_store(
             // import. The import remains evidence, while the finalized
             // projection keeps its established derived controller identity.
             let finalized_path = remote_runner
-                .map(|_| controller_finalized_artifact_path(store, artifact))
+                .map(|_| controller_finalized_artifact_path(store, &record.run_id, artifact))
                 .transpose()?
                 .flatten();
             if finalized_path.is_some() {
@@ -2458,72 +2449,35 @@ fn controller_owned_artifact_path_at(path: &Path, root: &Path) -> bool {
     path.starts_with(root)
 }
 
-/// Find finalized bytes already copied into the controller artifact root. Lab
-/// aggregate paths describe runner provenance and are never read after recovery.
+/// Lab paths are runner provenance, not controller paths. Probe only the
+/// digest-addressed bytes under controller ownership.
 fn controller_finalized_artifact_path(
     store: &homeboy_core::observation::ObservationStore,
+    run_id: &str,
     artifact: &AgentTaskArtifact,
 ) -> Result<Option<PathBuf>> {
-    let Some(expected_sha256) = artifact.sha256.as_deref() else {
-        return Ok(None);
+    use crate::agent_task_provider::artifact_finalization::{
+        finalized_artifact_root, reject_symlink_path_components,
     };
-    let Some(expected_size) = artifact.size_bytes else {
-        return Ok(None);
-    };
-    let root = store.artifact_root()?.join("executor-finalized");
-    if !root.is_dir() {
-        return Ok(None);
-    }
-    let mut matches = Vec::new();
-    collect_matching_finalized_artifacts(&root, expected_sha256, expected_size, &mut matches)?;
-    matches.sort();
-    Ok(matches.into_iter().next())
-}
 
-fn collect_matching_finalized_artifacts(
-    directory: &Path,
-    expected_sha256: &str,
-    expected_size: u64,
-    matches: &mut Vec<PathBuf>,
-) -> Result<()> {
-    for entry in std::fs::read_dir(directory).map_err(|error| {
-        Error::internal_io(
-            error.to_string(),
-            Some(format!(
-                "read controller finalized artifact directory {}",
-                directory.display()
-            )),
-        )
-    })? {
-        let entry = entry.map_err(|error| {
-            Error::internal_io(
-                error.to_string(),
-                Some("read controller finalized artifact entry".to_string()),
-            )
-        })?;
-        let path = entry.path();
-        let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
-            Error::internal_io(
-                error.to_string(),
-                Some(format!(
-                    "inspect controller finalized artifact {}",
-                    path.display()
-                )),
-            )
-        })?;
-        if metadata.file_type().is_symlink() {
-            continue;
-        }
-        if metadata.is_dir() {
-            collect_matching_finalized_artifacts(&path, expected_sha256, expected_size, matches)?;
-        } else if metadata.is_file()
-            && metadata.len() == expected_size
-            && homeboy_core::artifact_metadata::sha256_file(&path)? == expected_sha256
-        {
-            matches.push(path);
-        }
+    let (Some(digest), Some(size)) = (artifact.sha256.as_deref(), artifact.size_bytes) else {
+        return Ok(None);
+    };
+    if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Ok(None);
     }
-    Ok(())
+    let root = store.artifact_root()?;
+    Ok([
+        finalized_artifact_root(&root, run_id),
+        root.join("executor-finalized"),
+    ]
+    .into_iter()
+    .map(|directory| directory.join("blobs").join(digest))
+    .find(|path| {
+        std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == size)
+            && reject_symlink_path_components(&root, path).is_ok()
+            && homeboy_core::artifact_metadata::sha256_file(path).is_ok_and(|hash| hash == digest)
+    }))
 }
 
 /// Locate the controller-owned copy of a lifecycle artifact. Aggregate paths
@@ -2598,9 +2552,11 @@ pub fn verified_controller_artifact_projection_path_in_store(
         )
     })?;
     let path = PathBuf::from(&candidate.path);
-    let actual_size = std::fs::metadata(&path)
-        .ok()
-        .and_then(|metadata| i64::try_from(metadata.len()).ok());
+    let actual_size = match std::fs::metadata(&path) {
+        Ok(metadata) => i64::try_from(metadata.len()).ok(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => None,
+    };
     let actual_sha256 = homeboy_core::artifact_metadata::sha256_file(&path).ok();
     if candidate.sha256.as_deref() != Some(expected_sha256)
         || candidate.size_bytes != Some(expected_size)

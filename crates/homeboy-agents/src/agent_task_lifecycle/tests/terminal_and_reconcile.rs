@@ -1347,10 +1347,6 @@ fn transport_only_reconciliation_stays_pending_until_foreground_projection_or_in
     let command = vec!["homeboy".to_string(), "agent-task".to_string()];
     let inner_patch = b"late aggregate patch";
     let inner_patch_sha256 = format!("{:x}", sha2::Sha256::digest(inner_patch));
-    let finalized_dir = lifecycle_store.artifact_root().join("executor-finalized");
-    std::fs::create_dir_all(&finalized_dir).expect("controller finalized artifact directory");
-    std::fs::write(finalized_dir.join("inner-patch"), inner_patch)
-        .expect("controller finalized artifact bytes");
     let mut record = record_detached_lab_run_in_store(
         &lifecycle_store,
         DetachedLabRunRecord {
