@@ -23,6 +23,8 @@ use homeboy_core::gate::{HomeboyGateResult, HomeboyGateStatus};
 
 pub const AGENT_TASK_COOK_FEEDBACK_REPORT_SCHEMA: &str =
     "homeboy/agent-task-cook-feedback-report/v1";
+pub(crate) const PROVIDER_FAILURE_RECOVERABLE_CANDIDATE: &str =
+    "agent_task.provider_failure_recoverable_candidate";
 const RISKY_CHANGED_FILE_THRESHOLD: usize = 20;
 const MAX_FAILURE_DIAGNOSTICS: usize = 8;
 const MAX_FAILURE_DELTA_IDENTITIES: usize = 8;
@@ -48,6 +50,8 @@ pub struct AgentTaskCookLoopOptions {
     /// did not track them, so the source request's recorded set applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_failure_set: Option<Vec<String>>,
+    /// Controller observations, including `provider_left_partial_work` when
+    /// the recorded provider outcome shows an interrupted candidate.
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub metadata: Value,
 }
@@ -224,6 +228,30 @@ pub struct AgentTaskCookLoopFailureDiagnostic {
     pub full_evidence_ref: String,
 }
 
+/// The selected provider outcome, not the review form or gate verdict, says
+/// whether the provider was interrupted after leaving workspace changes.
+pub(crate) fn provider_left_partial_work(
+    aggregate: &crate::agent_task_schedule::AgentTaskAggregate,
+) -> bool {
+    aggregate
+        .selected_outcome()
+        .or(match &aggregate.outcomes[..] {
+            [only] => Some(only),
+            _ => None,
+        })
+        .is_some_and(|outcome| {
+            outcome.metadata["timeout_recovery"]["incomplete"] == true
+                || outcome
+                    .diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.class == PROVIDER_FAILURE_RECOVERABLE_CANDIDATE)
+        })
+}
+
+fn continuing_original_task(options: &AgentTaskCookLoopOptions) -> bool {
+    options.metadata["provider_left_partial_work"] == true
+}
+
 pub fn evaluate_cook_loop(options: AgentTaskCookLoopOptions) -> AgentTaskCookLoopReport {
     let failures: Vec<_> = options
         .promotion_report
@@ -330,7 +358,9 @@ pub fn evaluate_cook_loop(options: AgentTaskCookLoopOptions) -> AgentTaskCookLoo
     let title_policy = crate::agent_task_review_dossier::PrTitlePolicy::from_declarations(
         &options.source_request.output_declarations,
     );
+    let unfinished = continuing_original_task(&options);
     let agent_reported_incomplete = gates_green_with_changes
+        && !unfinished
         && options.review_form.as_ref().is_some_and(|form| {
             form.validate(title_policy).is_ok() && form.incomplete_reason().is_some()
         });
@@ -343,7 +373,9 @@ pub fn evaluate_cook_loop(options: AgentTaskCookLoopOptions) -> AgentTaskCookLoo
         && options.metadata["pending_operator_feedback"] == true
         && retry_budget_remaining > 0;
 
-    let follow_up_request = if should_retry {
+    let follow_up_request = if should_retry
+        || (unfinished && gates_green_with_changes && retry_budget_remaining > 0)
+    {
         // Repair the first failure and every lint failure together, but do
         // not widen feedback to unrelated later failures.
         let repair_failures: Vec<_> = failures
@@ -404,7 +436,17 @@ pub fn evaluate_cook_loop(options: AgentTaskCookLoopOptions) -> AgentTaskCookLoo
         AgentTaskCookLoopStatus::IntentionalNoChange
     } else if quality.classification == AgentTaskCookLoopQualityClassification::NoChanges {
         AgentTaskCookLoopStatus::Gate(GateVerdict::NoChanges)
-    } else if !failed_gates.is_empty() {
+    } else if unfinished || !failed_gates.is_empty() {
+        if unfinished {
+            let reason = if retry_budget_remaining == 0 {
+                "attempt budget exhausted before a provider finished the task"
+            } else {
+                "Cook could not retry the unfinished provider attempt"
+            };
+            quality.summary = format!(
+                "{reason}; the partial candidate was kept for review and recovery, not published"
+            );
+        }
         AgentTaskCookLoopStatus::RetriesExhausted
     } else {
         AgentTaskCookLoopStatus::GreenCompleted
@@ -555,38 +597,46 @@ fn build_follow_up_request(
         .parent_plan_id
         .clone()
         .or_else(|| options.source_run_id.clone());
+    let unfinished = continuing_original_task(options);
     let homeboy_facts = request.inputs[HOMEBOY_CONTEXT_INPUT_KEY].clone();
-    request.inputs = json!({
-        "cook_loop": {
-            "source_run_id": options.source_run_id,
-            "source_task_id": options.source_request.task_id,
-            "source_patch_task_id": options.promotion_report.source.task_id,
-            "promotion_status": options.promotion_report.status,
-            "attempt": options.attempt,
-            "next_attempt": next_attempt,
-            "max_attempts": options.max_attempts,
-            "retry_budget_remaining_after_dispatch": options.max_attempts.saturating_sub(next_attempt),
-            "to_worktree": options.promotion_report.to_worktree,
-            "changed_files": options.promotion_report.changed_files,
-            "candidate": options.promotion_report.candidate,
-            "failed_gates": agent_visible_failed_gates,
-            "failure_set": failure_set(failed_gates),
-            "failure_progression": failure_progression,
-            "retry_policy": retry_policy(failure_progression),
-            "current_diff": options.current_diff,
-            "candidate_commit": options.promotion_report.provenance.get("candidate_commit"),
-            "candidate_ref": options.promotion_report.candidate_ref,
-            "remediation_scope": remediation_scope(options, gate_failure_paths(failed_gates)),
-            // The attempt's workspace starts from this candidate (#18916).
-            "gate_guided_candidate": gate_guided_candidate,
-        }
+    if !unfinished || !request.inputs.is_object() {
+        request.inputs = json!({});
+    }
+    request.inputs["cook_loop"] = json!({
+        "source_run_id": options.source_run_id,
+        "source_task_id": options.source_request.task_id,
+        "source_patch_task_id": options.promotion_report.source.task_id,
+        "promotion_status": options.promotion_report.status,
+        "attempt": options.attempt,
+        "next_attempt": next_attempt,
+        "max_attempts": options.max_attempts,
+        "retry_budget_remaining_after_dispatch": options.max_attempts.saturating_sub(next_attempt),
+        "to_worktree": options.promotion_report.to_worktree,
+        "changed_files": options.promotion_report.changed_files,
+        "candidate": options.promotion_report.candidate,
+        "failed_gates": agent_visible_failed_gates,
+        "failure_set": failure_set(failed_gates),
+        "failure_progression": failure_progression,
+        "retry_policy": retry_policy(failure_progression),
+        "current_diff": options.current_diff,
+        "candidate_commit": options.promotion_report.provenance.get("candidate_commit"),
+        "candidate_ref": options.promotion_report.candidate_ref,
+        // The attempt's workspace starts from this candidate (#18916).
+        "gate_guided_candidate": gate_guided_candidate,
     });
+    if unfinished {
+        request.inputs["cook_loop"]["continue_original_task"] = json!(true);
+    } else {
+        request.inputs["cook_loop"]["remediation_scope"] =
+            json!(remediation_scope(options, gate_failure_paths(failed_gates)));
+    }
     restore_homeboy_facts(&mut request, homeboy_facts);
     request.instructions = strip_gate_failure_prompt_section(&request.instructions).to_string();
     apply_prompt_template(&mut request, PromptPurpose::FollowUp);
     if let Some(section) = gate_failure_prompt_section(
         &agent_visible_failed_gates,
         gate_guided_candidate.map(|candidate| candidate.candidate_sha.as_str()),
+        unfinished,
     ) {
         request.instructions = format!("{}\n\n{section}", request.instructions.trim_end());
     }
@@ -886,12 +936,13 @@ const GATE_FAILURE_PROMPT_HEADING_PREFIX: &str = "## Homeboy cook loop: ";
 /// Heading of the gate failure section appended to a gate-fix prompt.
 const GATE_FAILURE_PROMPT_HEADING: &str = "## Homeboy cook loop: deterministic gate failure output";
 
-/// The gate-fix prompt section carrying each failed gate's bounded output
-/// excerpt (#16218), preceded by its non-empty agent feedback (#19754), or
-/// `None` when no agent-visible excerpt exists.
+/// Candidate follow-up instructions with any visible gate excerpts (#16218)
+/// and agent feedback (#19754). A gate-only repair with no visible excerpt
+/// needs no section, but an interrupted provider still needs to finish the task.
 fn gate_failure_prompt_section(
     failed_gates: &[AgentTaskCookLoopGateFailure],
     candidate_sha: Option<&str>,
+    unfinished: bool,
 ) -> Option<String> {
     let excerpts = failed_gates
         .iter()
@@ -904,6 +955,27 @@ fn gate_failure_prompt_section(
             }
         })
         .collect::<Vec<_>>();
+    if unfinished {
+        let workspace = match candidate_sha {
+            Some(sha) => format!("The workspace holds its partial work in candidate `{sha}`, checked out on the Cook base."),
+            None => "The workspace holds its partial work.".to_string(),
+        };
+        let task = if failed_gates.is_empty() {
+            "Complete the original task. Passing gates do not mean the task is finished."
+        } else if excerpts.is_empty() {
+            "Complete the original task and also address the reported gate failures."
+        } else {
+            "Complete the original task and also fix the gate failures shown below."
+        };
+        let mut section = format!(
+            "{GATE_FAILURE_PROMPT_HEADING_PREFIX}continue the original task\n\nThe previous attempt ended before finishing the task. {workspace} {task}"
+        );
+        if !excerpts.is_empty() {
+            section.push_str("\n\n");
+            section.push_str(&excerpts.join("\n\n"));
+        }
+        return Some(section);
+    }
     let workspace = match candidate_sha {
         Some(sha) => format!(
             "The workspace already contains the previous candidate `{sha}`, checked out on the Cook base. It failed these deterministic gates. Make the smallest change to it that fixes the failure shown in the output below; do not guess from the command alone."
@@ -1367,6 +1439,82 @@ mod tests {
         AgentTaskPromotionNotification, AgentTaskPromotionSource, AgentTaskPromotionTarget,
         AGENT_TASK_PROMOTION_REPORT_SCHEMA,
     };
+
+    #[test]
+    fn cook_provider_completion_controls_candidate_follow_up() {
+        for gate_passed in [false, true] {
+            let promotion = if gate_passed {
+                promotion_report(AgentTaskPromotionStatus::Applied, vec![green_gate()])
+            } else {
+                promotion_report(
+                    AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed),
+                    vec![failed_gate()],
+                )
+            };
+            let mut source = source_request();
+            source.inputs = json!({
+                "task_input": "original context",
+                "cook_loop": {"remediation_scope": ["old-scope.rs"]},
+            });
+            // Another interruption still needs a continuation. Once the provider
+            // completes, Cook goes back to ordinary gate handling.
+            for (attempt, unfinished) in [(1, true), (2, true), (3, false)] {
+                let report = evaluate_cook_loop(AgentTaskCookLoopOptions {
+                    source_request: source.clone(),
+                    promotion_report: promotion.clone(),
+                    attempt,
+                    max_attempts: 4,
+                    source_run_id: None,
+                    current_diff: String::new(),
+                    review_form: None,
+                    previous_failure_set: None,
+                    metadata: json!({"provider_left_partial_work": unfinished}),
+                });
+                if gate_passed && !unfinished {
+                    assert_eq!(report.status, AgentTaskCookLoopStatus::GreenCompleted);
+                    assert!(report.follow_up_request.is_none());
+                    continue;
+                }
+                assert_eq!(report.status, AgentTaskCookLoopStatus::RetryRequested);
+                source = report.follow_up_request.expect("candidate follow-up");
+                assert_eq!(
+                    source_gate_guided_candidate(&source),
+                    Some(json!(promotion.candidate))
+                );
+                assert!(source.instructions.contains("Cook the issue"));
+                assert_eq!(
+                    source.inputs["cook_loop"]["remediation_scope"].is_null(),
+                    unfinished
+                );
+                assert_eq!(
+                    source.instructions.contains("Make the smallest change"),
+                    !unfinished
+                );
+                assert_eq!(
+                    source
+                        .instructions
+                        .matches(GATE_FAILURE_PROMPT_HEADING_PREFIX)
+                        .count(),
+                    1
+                );
+                if unfinished {
+                    assert_eq!(source.inputs["task_input"], "original context");
+                    assert!(source
+                        .instructions
+                        .contains("The previous attempt ended before finishing the task"));
+                    assert!(source
+                        .instructions
+                        .contains("workspace holds its partial work"));
+                    assert!(source.instructions.contains("Complete the original task"));
+                    assert_eq!(
+                        source.instructions.contains("also fix the gate failures"),
+                        !gate_passed
+                    );
+                }
+                assert_eq!(source.instructions.contains("boom"), !gate_passed);
+            }
+        }
+    }
 
     /// #18916: a gate-fix retry hands the agent the previous candidate's gate
     /// output, so its workspace must contain that candidate. The destination

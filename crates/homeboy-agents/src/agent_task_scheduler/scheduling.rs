@@ -913,7 +913,7 @@ impl AgentTaskScheduleSupport {
                 .to_string(),
         );
         outcome.diagnostics.push(AgentTaskDiagnostic {
-            class: "agent_task.provider_failure_recoverable_candidate".to_string(),
+            class: crate::agent_task_cook_loop::PROVIDER_FAILURE_RECOVERABLE_CANDIDATE.to_string(),
             message: "a non-empty base-bound patch was retained without treating it as verified or promotable"
                 .to_string(),
             data: serde_json::json!({

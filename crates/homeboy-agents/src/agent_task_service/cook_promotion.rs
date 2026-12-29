@@ -3283,7 +3283,7 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
                 Err(_) => None,
             };
             if supplied.is_none() {
-                super::cook::refuse_unconfirmed_timeout_candidate(
+                super::cook::refuse_unfinished_provider_candidate(
                     lifecycle_store,
                     &options.identity.cook_id,
                     run_or_cook_id,
@@ -3304,6 +3304,14 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
                 // Newer ungated attempts must not hide the latest gate-failed candidate.
                 let recipe = recipe_store.load_recipe(run_or_cook_id)?;
                 for attempt in recipe.attempts.iter().rev() {
+                    if lifecycle_store
+                        .read_aggregate(&attempt.run_id)
+                        .as_ref()
+                        .is_ok_and(crate::agent_task_cook_loop::provider_left_partial_work)
+                    {
+                        // A stopped provider never authorized publication of its partial work.
+                        break;
+                    }
                     if let Some(promotion) =
                         persisted_promotion_for_attempt_in_store(lifecycle_store, &attempt.run_id)?
                             .filter(failed_draft_candidate)
@@ -3484,7 +3492,7 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
         && request.evidence.is_none()
         && supplied_review_form(&lifecycle_store.read_record(&run_id)?).is_none()
     {
-        super::cook::refuse_unconfirmed_timeout_candidate(
+        super::cook::refuse_unfinished_provider_candidate(
             lifecycle_store,
             &recipe.cook_id,
             &run_id,

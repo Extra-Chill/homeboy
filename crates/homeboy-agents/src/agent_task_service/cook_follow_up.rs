@@ -68,16 +68,17 @@ pub(super) fn cook_remediation_same_provider(
     follow_up: &crate::agent_task::AgentTaskExecutor,
 ) -> Option<bool> {
     // A gate result authenticates the durable candidate and identifies this as
-    // same-provider gate remediation, even when a timed-out provider omitted
-    // its terminal executor identity. A Homeboy-verified unchanged attempt is
+    // same-provider gate remediation. Continuing interrupted work also reuses
+    // the source request's route, even without a terminal executor identity.
+    // A Homeboy-verified unchanged attempt is
     // likewise authenticated by Homeboy's own checkout proof: its follow-up
     // re-runs the same task, so it is a same-provider retry unless a rotation
     // route is available (`no_change_rotation_route`, #15881).
-    (promotion.status.gate_failed() || no_change_remediation(promotion, aggregate))
-        .then_some(true)
-        .or_else(|| {
-            terminal_executor_matches(aggregate, plan, durable_provider_executions, follow_up)
-        })
+    (promotion.status.gate_failed()
+        || crate::agent_task_cook_loop::provider_left_partial_work(aggregate)
+        || no_change_remediation(promotion, aggregate))
+    .then_some(true)
+    .or_else(|| terminal_executor_matches(aggregate, plan, durable_provider_executions, follow_up))
 }
 
 /// The provider rotation entry a verified no-change follow-up runs next

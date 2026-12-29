@@ -2041,6 +2041,14 @@ By default, a green candidate whose agent explicitly declares `completion: incom
 routes record their receipts only after the candidate and PR dossier pass
 validation and the body has rendered.
 
+If a provider stops before completing and leaves a candidate, Cook starts the
+next attempt from that partial work, even if all deterministic gates pass. The
+next attempt must complete the original task and address any gate failures; it
+is not limited to the files named by the gates. A completed provider attempt
+returns to normal gate handling. If no provider completes before the attempt
+budget runs out, Cook keeps the candidate for review and recovery without
+publishing it, even with `--publish-incomplete-draft`.
+
 When a remediation builds on an earlier Cook candidate, publication follows the recorded candidate lineage. The first contributing attempt with a valid review form supplies the default PR title and commit subject; the Summary, What changed, and Delivery sections include later remediation contributions. A later explicit delivery verdict replaces an earlier verdict for the same item. Completion and verification still come from the final attempt, and explicit operator titles and commit messages still take precedence.
 
 Once deterministic gates pass, a missing or failed review form never blocks publication: Cook opens a draft PR with deterministic task, diff-stat and gate evidence plus the review failure reason.
@@ -2055,9 +2063,9 @@ blocker.
 
 The flag also preserves a non-empty candidate when the attempt budget is
 exhausted. In that case, Cook selects the most recent
-non-empty candidate that ran and failed a deterministic gate, ignoring later
-timeouts, provider failures, or empty diffs. Without such a candidate, nothing
-is published. Cook pushes the candidate branch and requests a **draft** PR
+non-empty candidate from a completed provider attempt that ran and failed a
+deterministic gate, ignoring later empty diffs or failures without a candidate.
+Without such a candidate, nothing is published. Cook pushes the candidate branch and requests a **draft** PR
 linked to the task URL (source refs). Its body names the source attempt and later
 attempt outcomes, names the failed gates, includes
 the last 40 lines of their output, and records the review form's

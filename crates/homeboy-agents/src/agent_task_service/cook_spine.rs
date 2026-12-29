@@ -3157,6 +3157,7 @@ fn decide_cook_attempt(
         .and_then(|feedback| feedback.follow_up_request.as_ref())
         .map(crate::agent_task_cook_loop::recorded_failure_set)
         .unwrap_or_default();
+    let unfinished = crate::agent_task_cook_loop::provider_left_partial_work(&aggregate);
     let feedback_promotion = promotion.clone();
     let loop_options = AgentTaskCookLoopOptions {
         source_request: source_request.clone(),
@@ -3172,6 +3173,7 @@ fn decide_cook_attempt(
         metadata: serde_json::json!({
             "intentional_no_change": intentional_no_change,
             "pending_operator_feedback": crate::agent_task_feedback::has_new_feedback(lifecycle_store, &cook_id),
+            "provider_left_partial_work": unfinished,
         }),
     };
     let mut feedback = evaluate_cook_loop(loop_options.clone());
@@ -3593,6 +3595,18 @@ fn decide_cook_attempt(
                     })));
                 }
             }
+        }
+        AgentTaskCookLoopStatus::RetriesExhausted if unfinished => {
+            return Ok(ControlFlow::Break(stores.report(CookReportInput {
+                cook_id,
+                status: CookStatus::CandidateRecoverable,
+                disposition: CookDisposition::Terminal,
+                attempts,
+                finalization: None,
+                stop_reason: Some(feedback.quality.summary),
+                exit_code: 1,
+                invocation_latest_run_id: Some(&run_id),
+            })));
         }
         AgentTaskCookLoopStatus::RetriesExhausted => {
             publish_cook_candidate(

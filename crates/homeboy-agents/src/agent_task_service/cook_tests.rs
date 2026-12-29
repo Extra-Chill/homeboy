@@ -1247,6 +1247,61 @@ fn verified_unchanged_attempt_ends_as_no_changes_with_the_provider_message() {
 }
 
 #[test]
+fn cook_provider_completion_exhaustion_retains_green_candidate_without_publishing() {
+    homeboy_core::test_support::with_isolated_home(|home| {
+        use crate::agent_task::{AgentTaskDiagnostic, AgentTaskOutcomeStatus};
+        use crate::agent_task_scheduler::AgentTaskAggregateTotals;
+
+        let cook_id = "cook-provider-exhausted";
+        let run_id = format!("{cook_id}-attempt-1");
+        let (options, mut applied) = seed_moving_base_attempt_with(cook_id, &run_id, |options| {
+            options.retry_policy.max_attempts = 1;
+            options.finalization.publish_incomplete_draft = true;
+        });
+        let store = test_lifecycle_store();
+        let mut aggregate = store.read_aggregate(&run_id).unwrap();
+        let candidate = committed_fixture_candidate(&home.path().join("candidate-repo"), &run_id);
+        let outcome = &mut aggregate.outcomes[0];
+        outcome.status = AgentTaskOutcomeStatus::CandidateRecoverable;
+        outcome.candidate = Some(candidate.clone());
+        outcome.diagnostics.push(AgentTaskDiagnostic {
+            class: "agent_task.provider_failure_recoverable_candidate".into(),
+            message: "provider interrupted".into(),
+            data: Value::Null,
+        });
+        aggregate.totals = AgentTaskAggregateTotals::from_outcomes(1, &aggregate.outcomes);
+        store
+            .record_run_aggregate(&run_id, &options.identity.initial_plan, &aggregate)
+            .unwrap();
+        applied.candidate = Some(candidate.clone());
+        applied.source.task_id = aggregate.outcomes[0].task_id.clone();
+        let result = run_cook(CookContext {
+            side_effects: Some(CookSideEffects::for_test(
+                move |store, _, id| {
+                    store.record_promotion(id, serde_json::to_value(&applied).unwrap())?;
+                    Ok(applied.clone())
+                },
+                |_, _, _, _| panic!("a green partial candidate must not finalize"),
+            )),
+            ..CookContext::new(options, Arc::new(UnusedExecutor))
+        })
+        .unwrap();
+        assert_eq!(result.value.status, CookStatus::CandidateRecoverable);
+        assert_eq!(result.exit_code, 1);
+        assert!(result.value.finalization.is_none());
+        assert!(result
+            .value
+            .stop_reason
+            .unwrap()
+            .contains("attempt budget exhausted before a provider finished"));
+        assert_eq!(
+            store.read_aggregate(&run_id).unwrap().outcomes[0].candidate,
+            Some(candidate)
+        );
+    });
+}
+
+#[test]
 fn cook_promotion_failure_reports_cause_and_retains_successful_candidate() {
     homeboy_core::test_support::with_isolated_home(|home| {
         let cook_id = "cook-promotion-failure-diagnostic";
