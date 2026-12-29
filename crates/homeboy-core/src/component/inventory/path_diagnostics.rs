@@ -118,12 +118,8 @@ pub(super) fn detect_git_root(path: &Path) -> Option<PathBuf> {
         return Some(path.to_path_buf());
     }
 
-    if !crate::git::discovery_overridden() {
-        if let Ok(Some(checkout)) = crate::git::checkout_files(path) {
-            if checkout.ordinary_worktree() {
-                return Some(checkout.root);
-            }
-        }
+    if let Ok(Some(checkout)) = crate::git::ordinary_checkout_files(path, true) {
+        return Some(checkout.root);
     }
     crate::git::repo_root(path)
 }

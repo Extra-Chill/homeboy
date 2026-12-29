@@ -178,6 +178,31 @@ pub fn remote_origin_url(git_root: &Path) -> Option<String> {
     remote_url(git_root, "origin")
 }
 
+pub(crate) fn remote_repository_name(remote: &str) -> String {
+    let remote = remote.trim_end_matches(['/', '\\']).to_ascii_lowercase();
+    let name = remote.rsplit(['/', '\\', ':']).next().unwrap_or_default();
+    name.strip_suffix(".git").unwrap_or(name).to_owned()
+}
+
+/// Rule out unrelated origins without interpreting Git config. Git still
+/// decides whether a potential match has the same effective origin URL.
+pub(crate) fn origin_may_match(common_dir: Option<&Path>, repo_name: &str) -> bool {
+    let Some(config) =
+        common_dir.and_then(|dir| super::read_small_git_metadata(&dir.join("config")).ok())
+    else {
+        return true;
+    };
+    let config = config.to_ascii_lowercase();
+    // A prefix rewrite normally leaves the repository name in the local text.
+    // The exception is a global insteadOf prefix covering the entire URL.
+    config.contains(repo_name)
+        || config.lines().any(|line| {
+            super::checkout_files::section_header(line)
+                .is_some_and(|section| section.starts_with("include"))
+                || line.contains("insteadof")
+        })
+}
+
 /// Get the short HEAD revision from a git directory.
 pub fn short_head_revision(dir: &Path) -> Option<String> {
     head_sha_short(dir)

@@ -34,7 +34,6 @@ mod operations_changes;
 mod operations_commit;
 mod operations_push;
 mod operations_tags;
-mod origin_config;
 mod patch_preservation;
 mod pr_land;
 mod pr_policy;
@@ -57,7 +56,7 @@ pub use changes::{
     get_uncommitted_changes, resolve_merge_base, ChangeSet, ChangedFile, ChangedFileState,
     UncommittedChanges, CHANGED_SINCE_REF_UNRESOLVED,
 };
-pub(crate) use checkout_files::{checkout_files, discovery_overridden};
+pub(crate) use checkout_files::{checkout_files, ordinary_checkout_files, read_small_git_metadata};
 pub use combined_release::{combined_release_message, CombinedRelease};
 pub use commits::{
     categorize_commits, find_version_commit, find_version_release_commit, get_commits_in_range,
@@ -118,7 +117,6 @@ pub use operations_tags::{
     is_ancestor, remote_branch_commit, remote_tag_commit, short_head_revision_at, tag, tag_at,
     tag_exists_locally, tag_exists_on_remote, tags_pointing_at_commit,
 };
-pub(crate) use origin_config::{configured_origin, OriginConfig};
 pub use patch_preservation::{
     preserve_worktree_patch, restore_worktree_patch, PatchPreservationEvidence,
     PatchPreservationState, PreservedPatchArtifact,
@@ -152,6 +150,7 @@ pub use primitives_query::{
     rev_parse, short_head_revision, status_porcelain, status_porcelain_bytes,
     status_porcelain_scoped, toplevel, BoundedGitRead, DEFAULT_GIT_READ_PROBE_TIMEOUT,
 };
+pub(crate) use primitives_query::{origin_may_match, remote_repository_name};
 pub use push_transport::{
     classify_git_push_failure, non_interactive_push_env, redact_push_url,
     remote_branch_head_over_push_transport, resolve_effective_push_url, GitPushRemote,

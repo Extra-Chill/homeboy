@@ -30,12 +30,10 @@ fn resolve_common_dir(
             .ok_or_else(|| Error::git_command_failed(format!("{context}: deadline exhausted")))?,
         None => DEFAULT_GIT_READ_PROBE_TIMEOUT,
     };
-    if !super::discovery_overridden() {
-        match super::checkout_files(repository) {
-            Ok(Some(checkout)) => return Ok(Some(checkout.common_dir)),
-            Ok(None) if skip_missing => return Ok(None),
-            _ => {}
-        }
+    match super::ordinary_checkout_files(repository, false) {
+        Ok(Some(checkout)) => return Ok(Some(checkout.common_dir)),
+        Ok(None) if skip_missing => return Ok(None),
+        _ => {}
     }
     git_common_dir_via_git(repository, timeout).map(Some)
 }
@@ -108,7 +106,7 @@ mod tests {
 
         for path in [repo.clone(), linked, subdir, repo.join("submodule"), alias] {
             let expected = git_common_dir_via_git(&path, DEFAULT_GIT_READ_PROBE_TIMEOUT).unwrap();
-            let files = super::super::checkout_files(&path)
+            let files = super::super::ordinary_checkout_files(&path, false)
                 .unwrap()
                 .expect("file layout");
             assert_eq!(files.common_dir, expected, "{}", path.display());

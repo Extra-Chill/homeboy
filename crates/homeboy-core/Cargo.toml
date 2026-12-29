@@ -44,7 +44,6 @@ uuid = { version = "1.11", features = ["v4", "v5", "serde"] }
 shellexpand = "3.1"
 regex = "1.11"
 glob-match = "0.2"
-gix-config = { version = "0.63", features = ["sha1"] }
 glob = "0.3"
 zip = "0.6"
 keyring = { version = "3.6", features = ["apple-native"] }

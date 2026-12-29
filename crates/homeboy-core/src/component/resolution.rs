@@ -287,11 +287,37 @@ struct StaticGitCheckout {
 fn static_git_checkout(path: &Path) -> Option<StaticGitCheckout> {
     let start = if path.is_dir() { path } else { path.parent()? };
     let checkout = crate::git::checkout_files(start).ok()??;
-    let remote = crate::git::configured_origin(&checkout);
+    if !checkout.git_dir.join("HEAD").is_file() {
+        return None;
+    }
+    let remote = crate::git::read_small_git_metadata(&checkout.common_dir.join("config"))
+        .ok()
+        .and_then(|config| origin_url_from_git_config(&config));
     Some(StaticGitCheckout {
         root: checkout.root,
         remote,
     })
+}
+
+fn origin_url_from_git_config(config: &str) -> Option<String> {
+    let mut origin = false;
+    for line in config.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            origin = line
+                .to_ascii_lowercase()
+                .strip_prefix("[remote")
+                .and_then(|line| line.strip_suffix(']'))
+                .is_some_and(|line| line.trim().trim_matches('"') == "origin");
+        } else if origin {
+            if let Some((key, value)) = line.split_once('=') {
+                if key.trim().eq_ignore_ascii_case("url") {
+                    return Some(value.trim().trim_matches('"').to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 fn remotes_match(left: Option<&str>, right: Option<&str>) -> bool {
@@ -1273,9 +1299,13 @@ fn registered_component_for_worktree_path(
     }
     let input_common_dir = git_common_dir(&cwd_git_root, None).ok();
     let input_remote = crate::git::remote_origin_url(&cwd_git_root);
-    let origin_config = (expected_id.is_none() && input_remote.is_some())
-        .then(crate::git::OriginConfig::read)
-        .flatten();
+    let repo_name = if expected_id.is_none() {
+        input_remote
+            .as_deref()
+            .map(crate::git::remote_repository_name)
+    } else {
+        None
+    };
     let mut candidates = Vec::new();
     for registered in registrations {
         let registered_path =
@@ -1288,15 +1318,19 @@ fn registered_component_for_worktree_path(
         if path_is_at_or_inside(&cwd_git_root, &registered_path) {
             continue;
         }
-        if input_common_dir.as_ref().is_some_and(|common_dir| {
-            crate::git::checkout_common_dir(&registered_path).as_ref() == Some(common_dir)
-        }) || is_named_component_worktree(&registered.id, &registered_path, &cwd_git_root)
-            || input_remote.is_some()
-                && input_remote
-                    == match &origin_config {
-                        Some(config) => config.origin(&registered_path),
-                        None => crate::git::remote_origin_url(&registered_path),
-                    }
+        if is_named_component_worktree(&registered.id, &registered_path, &cwd_git_root) {
+            candidates.push(registered);
+            continue;
+        }
+        let registered_common_dir = (input_common_dir.is_some() || repo_name.is_some())
+            .then(|| crate::git::checkout_common_dir(&registered_path))
+            .flatten();
+        if (input_common_dir.is_some() && input_common_dir == registered_common_dir)
+            || (input_remote.is_some()
+                && repo_name.as_deref().is_none_or(|name| {
+                    crate::git::origin_may_match(registered_common_dir.as_deref(), name)
+                })
+                && input_remote == crate::git::remote_origin_url(&registered_path))
         {
             candidates.push(registered);
         }
@@ -2878,6 +2912,8 @@ mod tests {
             "path_only_resolution_git_calls_do_not_grow_with_registrations",
             || {
                 crate::test_support::with_isolated_home(|home| {
+                    let global_config = home.path().join("gitconfig");
+                    let _global = EnvVarGuard::set("GIT_CONFIG_GLOBAL", &global_config);
                     let primary = home.path().join("primary");
                     let worktree = home.path().join("linked");
                     fs::create_dir(&primary).unwrap();
@@ -2940,13 +2976,37 @@ mod tests {
                         );
                         write_standalone_registration(home.path(), &id, &checkout);
                     };
+                    let conditional_config =
+                        "[includeIf \"gitdir:~/primary/.git/\"]\n\tpath = included.gitconfig\n";
+                    fs::write(
+                        home.path().join("included.gitconfig"),
+                        "[url \"https://rewritten.test/\"]\n\tinsteadOf = https://example.test/\n",
+                    )
+                    .unwrap();
+                    let measure = || {
+                        [
+                            ("", "https://example.test/main.git"),
+                            (conditional_config, "https://rewritten.test/main.git"),
+                        ]
+                        .map(|(config, origin)| {
+                            fs::write(&global_config, config).unwrap();
+                            assert_eq!(
+                                crate::git::remote_origin_url(&worktree).as_deref(),
+                                Some(origin)
+                            );
+                            calls()
+                        })
+                    };
                     register(0);
-                    let few = calls();
-                    assert!(few > 0, "Git trace captured no commands");
+                    let few = measure();
+                    assert!(
+                        few.into_iter().all(|count| count > 0),
+                        "Git trace captured no commands"
+                    );
                     for i in 1..32 {
                         register(i);
                     }
-                    assert_eq!(calls(), few, "Git calls must not scale with registrations");
+                    assert_eq!(measure(), few, "Git calls must not scale with registrations, with or without global includeIf");
                 });
             },
         );

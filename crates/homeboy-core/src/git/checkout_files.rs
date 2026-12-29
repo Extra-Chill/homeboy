@@ -8,16 +8,6 @@ pub(crate) struct CheckoutFiles {
     pub root: PathBuf,
     pub git_dir: PathBuf,
     pub common_dir: PathBuf,
-    pub(super) config: gix_config::File,
-}
-
-impl CheckoutFiles {
-    pub(crate) fn ordinary_worktree(&self) -> bool {
-        self.config.raw_value("core.worktree").is_err()
-            && matches!(self.config.boolean("core.bare"), Ok(None | Some(false)))
-            && self.config.sections_by_name("include").is_none()
-            && self.config.sections_by_name("includeif").is_none()
-    }
 }
 
 /// `Ok(None)` means no repository was found; an error leaves discovery to Git.
@@ -30,7 +20,7 @@ pub(crate) fn checkout_files(path: &Path) -> io::Result<Option<CheckoutFiles>> {
     if !start.is_dir() {
         return Ok(None);
     }
-    let unsupported = || io::Error::other("Git layout requires Git discovery");
+    let unsupported = unsupported_layout;
     for root in start.ancestors() {
         let marker = root.join(".git");
         let git_dir = match fs::symlink_metadata(&marker) {
@@ -68,54 +58,84 @@ pub(crate) fn checkout_files(path: &Path) -> io::Result<Option<CheckoutFiles>> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => git_dir.clone(),
             Err(error) => return Err(error),
         };
-        let head = read_small_git_metadata(&git_dir.join("HEAD"))?;
-        let head = head.trim_end_matches(['\n', '\r']);
-        if !(head.starts_with("ref: refs/")
-            || matches!(head.len(), 40 | 64) && head.bytes().all(|byte| byte.is_ascii_hexdigit()))
-            || !common_dir.join("objects").is_dir()
-            || !common_dir.join("refs").is_dir()
-        {
-            return Err(unsupported());
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let entry = fs::metadata(root.join(".git"))?;
-            let worktree = fs::metadata(root)?;
-            let checkout = fs::metadata(&start)?;
-            let git = fs::metadata(&git_dir)?;
-            let common = fs::metadata(&common_dir)?;
-            let uid = rustix::process::geteuid().as_raw();
-            if worktree.dev() != checkout.dev()
-                || [entry, worktree, git, common]
-                    .iter()
-                    .any(|m| m.uid() != uid)
-            {
-                return Err(unsupported());
-            }
-        }
-        let common_dir = common_dir.canonicalize()?;
-        let config = read_git_config(&common_dir.join("config")).ok_or_else(unsupported)?;
-        // Repository extensions and explicit work trees can change discovery.
-        // Keep the file path limited to layouts with ordinary Git semantics.
-        if config
-            .raw_values("core.repositoryformatversion")
-            .is_ok_and(|versions| versions.iter().any(|v| v.as_slice() != b"0"))
-            || config.sections_by_name("extensions").is_some()
-        {
-            return Err(unsupported());
-        }
         return Ok(Some(CheckoutFiles {
             root: root.to_path_buf(),
             git_dir,
             common_dir,
-            config,
         }));
     }
     Ok(None)
 }
 
-pub(crate) fn discovery_overridden() -> bool {
+/// Use file discovery only where the layout and config indicate an ordinary
+/// worktree. Leave other layouts and explicit discovery overrides to Git.
+pub(crate) fn ordinary_checkout_files(
+    path: &Path,
+    require_worktree_root: bool,
+) -> io::Result<Option<CheckoutFiles>> {
+    if discovery_overridden() {
+        return Err(unsupported_layout());
+    }
+    let Some(mut checkout) = checkout_files(path)? else {
+        return Ok(None);
+    };
+    let head = read_small_git_metadata(&checkout.git_dir.join("HEAD"))?;
+    let head = head.trim_end_matches(['\n', '\r']);
+    if !(head.starts_with("ref: refs/")
+        || matches!(head.len(), 40 | 64) && head.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        || !checkout.common_dir.join("objects").is_dir()
+        || !checkout.common_dir.join("refs").is_dir()
+    {
+        return Err(unsupported_layout());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let worktree = fs::metadata(&checkout.root)?;
+        let entry = fs::metadata(checkout.root.join(".git"))?;
+        let git = fs::metadata(&checkout.git_dir)?;
+        let common = fs::metadata(&checkout.common_dir)?;
+        let uid = rustix::process::geteuid().as_raw();
+        if worktree.dev() != fs::metadata(path)?.dev()
+            || [entry, worktree, git, common]
+                .iter()
+                .any(|m| m.uid() != uid)
+        {
+            return Err(unsupported_layout());
+        }
+    }
+    checkout.common_dir = checkout.common_dir.canonicalize()?;
+    let config = read_small_git_metadata(&checkout.common_dir.join("config"))?;
+    if config.to_ascii_lowercase().lines().any(|line| {
+        let line = line.trim();
+        if let Some(section) = section_header(line) {
+            return section.starts_with("extensions")
+                || require_worktree_root && section.starts_with("include");
+        }
+        let (key, value) = line.split_once('=').unwrap_or((line, ""));
+        match key.trim() {
+            // core.worktree (normally present for submodules) and core.bare
+            // can change --show-toplevel, but don't change the common dir.
+            "worktree" => require_worktree_root,
+            "bare" => require_worktree_root && value.trim() != "false",
+            "repositoryformatversion" => value.trim() != "0",
+            _ => false,
+        }
+    }) {
+        return Err(unsupported_layout());
+    }
+    Ok(Some(checkout))
+}
+
+pub(super) fn section_header(line: &str) -> Option<&str> {
+    line.trim_start().strip_prefix('[').map(str::trim_start)
+}
+
+fn unsupported_layout() -> io::Error {
+    io::Error::other("Git layout requires Git discovery")
+}
+
+fn discovery_overridden() -> bool {
     [
         "GIT_DIR",
         "GIT_COMMON_DIR",
@@ -129,22 +149,7 @@ pub(crate) fn discovery_overridden() -> bool {
     .any(|key| std::env::var_os(key).is_some())
 }
 
-fn read_git_config(path: &Path) -> Option<gix_config::File> {
-    use gix_config::{file::Metadata, Source};
-    let text = match read_small_git_metadata(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
-        Err(_) => return None,
-    };
-    gix_config::File::from_bytes_no_includes(
-        text.as_bytes(),
-        Metadata::from(Source::Local).at(path.to_path_buf()),
-        Default::default(),
-    )
-    .ok()
-}
-
-fn read_small_git_metadata(path: &Path) -> io::Result<String> {
+pub(crate) fn read_small_git_metadata(path: &Path) -> io::Result<String> {
     const MAX_BYTES: u64 = 1024 * 1024;
     if !fs::metadata(path)?.is_file() {
         return Err(io::Error::other("Git metadata is not a regular file"));
