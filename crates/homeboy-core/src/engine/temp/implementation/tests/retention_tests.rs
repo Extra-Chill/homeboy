@@ -45,45 +45,41 @@ fn runtime_tmp_entry_removed_during_the_scan_does_not_fail_the_pass() {
 }
 
 #[test]
-fn short_budget_plans_succeeded_dead_owners_after_expensive_retained_entries() {
+fn bounded_dry_run_plans_succeeded_dead_owner_before_measuring_retained_run() {
     with_isolated_home(|_| {
         let root = owned_runtime_tmp_root();
         env::set_var(runtime_tmpdir_env(), root.path());
 
-        let mut succeeded = Vec::new();
-        for _ in 0..3 {
-            let (path, pin) = managed_run_temp_dir("homeboy-succeeded-dead").expect("managed");
-            let mut owner = read_run_owner(&path).expect("owner");
-            owner.state = "succeeded".to_string();
-            owner.owner_pid = u32::MAX;
-            owner.completed_at = Some("2000-01-01T00:00:00Z".to_string());
-            write_run_owner(&path, &owner).expect("write completed owner");
-            drop(pin);
-            succeeded.push(path);
-        }
-        // Newer failed entries sort before the older succeeded entries. Deep
-        // trees make the pre-fix eager retention measurements consume budget.
-        for index in 0..4 {
-            let path = failed_run(&format!("homeboy-slow-{index}"), 0);
-            for file_index in 0..20_000 {
-                fs::write(path.join(format!("tree-{file_index}")), b"payload")
-                    .expect("write slow tree entry");
-            }
-        }
+        // Explicit timestamp suffixes put the failed run first in managed order.
+        let succeeded = root.path().join("succeeded-1");
+        let retained = root.path().join("retained-2");
+        fs::rename(eligible_entry("homeboy-succeeded-dead", 0), &succeeded)
+            .expect("name succeeded run");
+        fs::rename(failed_run("homeboy-retained", 1), &retained).expect("name failed run");
 
+        // One candidate fills the page. The failed run must not produce a
+        // measured retention row until the sweep resumes, regardless of speed.
         let mut options = bounded_options(false, None);
-        options.limit = 1_000;
-        options.deadline = Some(Instant::now() + Duration::from_millis(50));
-        let output = cleanup_runtime_tmp_bounded(options).expect("short-budget sweep");
-        for path in succeeded {
-            assert!(
-                output.rows.iter().any(|row| {
-                    row.path == path.display().to_string() && row.action == "remove"
-                }),
-                "succeeded dead-owner entry was not planned: {}",
-                path.display()
-            );
-        }
+        options.limit = 1;
+        let first = cleanup_runtime_tmp_bounded(options).expect("first page");
+        assert_eq!(first.planned_count, 1);
+        assert_eq!(
+            first.rows.len(),
+            1,
+            "retention measurement ran on the first page"
+        );
+        assert_eq!(first.rows[0].path, succeeded.to_string_lossy());
+        assert_eq!(first.rows[0].action, "remove");
+
+        options.cursor = Some(first.next_cursor.as_deref().expect("retention remains"));
+        let resumed = cleanup_runtime_tmp_bounded(options).expect("resumed page");
+        assert_eq!(resumed.rows.len(), 1);
+        assert_eq!(resumed.rows[0].path, retained.to_string_lossy());
+        assert_eq!(resumed.rows[0].action, "skip");
+        assert!(
+            resumed.rows[0].size_bytes > 0,
+            "retained run was not measured"
+        );
     });
 }
 
