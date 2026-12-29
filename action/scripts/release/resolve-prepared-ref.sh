@@ -11,14 +11,18 @@ release_branch="${release_branch#refs/heads/}"
 # installation tokens. It rejects a Bearer header with "invalid credentials",
 # and git then falls back to prompting for a username, which fails in CI as
 # "could not read Username". Bearer is correct for the REST API, not for Git.
-remote_ls() {
+remote_git() {
   if [ -n "${SOURCE_TOKEN:-}" ]; then
     local basic_credentials
     basic_credentials="$(printf 'x-access-token:%s' "${SOURCE_TOKEN}" | base64 | tr -d '\n')"
-    git -c "http.extraheader=AUTHORIZATION: basic ${basic_credentials}" ls-remote origin "$@"
+    git -c "http.extraheader=AUTHORIZATION: basic ${basic_credentials}" "$@"
   else
-    git ls-remote origin "$@"
+    git "$@"
   fi
+}
+
+remote_ls() {
+  remote_git ls-remote origin "$@"
 }
 
 if [ -z "${prepared_ref}" ]; then
@@ -51,9 +55,11 @@ fi
 
 # The branch may move past the prepared source while it is being tested. With
 # RELEASE_EXACT the release ships that source alone, so being on the branch is
-# enough. The checkout already fetched the branch after the source was on it.
+# enough. Fetch the branch to check that: actions/checkout sets its
+# remote-tracking ref to the commit that triggered the run, not to the tip.
 if [ "${source_sha}" != "${branch_sha}" ] && [ "${RELEASE_EXACT:-false}" = "true" ]; then
-  if ! git merge-base --is-ancestor "${source_sha}" "refs/remotes/origin/${release_branch}"; then
+  remote_git fetch --quiet --no-tags origin "refs/heads/${release_branch}"
+  if ! git merge-base --is-ancestor "${source_sha}" FETCH_HEAD; then
     echo "::error::prepared-ref '${prepared_ref}' resolved to ${source_sha}, which is not on origin/${release_branch}."
     exit 1
   fi
