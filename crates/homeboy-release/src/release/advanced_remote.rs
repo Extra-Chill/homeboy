@@ -52,11 +52,12 @@ impl ConcurrentAdvance {
     }
 }
 
-/// Push the release branch (HEAD), atomically with its tags for a live release.
+/// Push `source` to the release branch, atomically with its tags for a live release.
 /// Branch reconciliation for `--recover` does not publish tags.
 pub(crate) fn push_release_branch(
     component: &Component,
     component_id: &str,
+    source: &str,
     branch: &str,
     tag: Option<&str>,
 ) -> Result<git::GitOutput> {
@@ -77,11 +78,46 @@ pub(crate) fn push_release_branch(
             // (issues #13529, #13677, #14139).
             atomic: true,
             force_with_lease: false,
-            refspec: Some(format!("HEAD:refs/heads/{branch}")),
+            refspec: Some(format!("{source}:refs/heads/{branch}")),
             ..Default::default()
         },
         Some(&component.local_path),
     )
+}
+
+/// Merge the release commit into the advanced remote head and return the merge.
+///
+/// The checkout and the tag stay on the release commit, so the tag names
+/// exactly the source that was released and packaged. The commits the remote
+/// gained are not in this release; the next one starts after the tag and
+/// includes them.
+pub(crate) fn merge_into_advanced_remote(
+    path: &str,
+    release_commit: &str,
+    remote_commit: &str,
+    message: &str,
+) -> Result<String> {
+    let repo = std::path::Path::new(path);
+    let tree = git::run_git(
+        repo,
+        &["merge-tree", "--write-tree", remote_commit, release_commit],
+        "merge release commit into advanced remote",
+    )?;
+    git::run_git(
+        repo,
+        &[
+            "commit-tree",
+            tree.trim(),
+            "-p",
+            remote_commit,
+            "-p",
+            release_commit,
+            "-m",
+            message,
+        ],
+        "commit release merge",
+    )
+    .map(|commit| commit.trim().to_string())
 }
 
 /// Rebase onto the advanced remote head and update the changelog, without

@@ -8,6 +8,7 @@ enum Race {
     GateFails,
     SecondAdvance,
     Supplied,
+    Exact,
 }
 
 #[test]
@@ -25,6 +26,12 @@ fn failed_rebuild_gate_and_second_advance_do_not_publish() {
     for race in [Race::BuildFails, Race::GateFails, Race::SecondAdvance] {
         release_during_advance(race);
     }
+}
+
+/// The branch is ahead before the release starts and advances again during it.
+#[test]
+fn an_exact_release_ships_only_its_source_while_the_branch_advances() {
+    release_during_advance(Race::Exact);
 }
 
 fn release_during_advance(race: Race) {
@@ -79,6 +86,7 @@ esac
         ":"
     };
     std::fs::write(repo.join("build.sh"), format!("set -eu\n{build_failure}\nmkdir -p build\ngit archive --format=zip HEAD > build/fixture.zip\n")).unwrap();
+    let exact = matches!(race, Race::Exact);
     let on_second_gate = match race {
         Race::SecondAdvance => format!("git -C '{}' push origin HEAD:main", other.display()),
         Race::GateFails => "exit 9".into(),
@@ -95,11 +103,12 @@ if git cat-file -e HEAD:advance.txt 2>/dev/null; then
 else
     if unzip -Z1 "$1" | grep -qx advance.txt; then exit 1; fi
     echo original >> '{gate}'
-    git -C '{other}' push origin HEAD~:main
+    git -C '{other}' push origin {advance}:main
 fi
 "#,
             gate = gate_log.display(),
-            other = other.display()
+            other = other.display(),
+            advance = if exact { "HEAD" } else { "HEAD~" }
         ),
     )
     .unwrap();
@@ -126,6 +135,10 @@ fi
         &["commit", "--allow-empty", "-m", "fix: second advance"],
     );
     let second = git(&other, &["rev-parse", "HEAD"]);
+    if exact {
+        git(&other, &["push", "origin", "HEAD~:main"]);
+        git(repo, &["fetch", "origin"]);
+    }
 
     let roots = homeboy_core::paths::PathRoots::new(
         root.join("config"),
@@ -141,6 +154,7 @@ fi
         ..Default::default()
     };
     options.bump_policy.bump_type_explicit = true;
+    options.pipeline.exact = exact;
     if supplied {
         let dir = root.join("supplied");
         std::fs::create_dir(&dir).unwrap();
@@ -173,6 +187,35 @@ fi
         assert_eq!(std::fs::read_to_string(gate_log).unwrap(), "original\n");
         assert_eq!(git(&remote, &["rev-parse", "v1.2.4^{commit}"]), original);
         assert_eq!(branch, first);
+    } else if exact {
+        assert_eq!(run.result.status, ReleaseStepStatus::Success, "{run:#?}");
+        assert!(publication.exists());
+        let archive = zip::ZipArchive::new(std::fs::File::open(published).unwrap()).unwrap();
+        assert!(!archive.file_names().any(|name| name == "advance.txt"));
+        assert_eq!(std::fs::read_to_string(gate_log).unwrap(), "original\n");
+        // The tag is the version commit on the source; the branch merges it.
+        let tagged = git(&remote, &["rev-parse", "v1.2.4^{commit}"]);
+        assert_eq!(git(&remote, &["rev-parse", "v1.2.4^"]), original);
+        assert_eq!(
+            git(&remote, &["show", "-s", "--format=%P", "main"]),
+            format!("{second} {tagged}")
+        );
+        assert_eq!(git(&remote, &["show", "main:VERSION"]), "1.2.4");
+        // The commits it left out are what the next release starts from.
+        assert_eq!(
+            git(
+                &remote,
+                &["log", "--no-merges", "--format=%s", "v1.2.4..main"]
+            ),
+            "fix: second advance\nfix: include new file"
+        );
+        // Releasing the same source again defers to the release that covers it.
+        git(repo, &["checkout", "--detach", &original]);
+        let (plan, _, _) = run_with_plan(&roots, "fixture", &options).unwrap();
+        assert_eq!(
+            plan.plan.steps[0].inputs["reason"], "release-superseded",
+            "{plan:#?}"
+        );
     } else if matches!(race, Race::Rebuild) {
         assert_eq!(run.result.status, ReleaseStepStatus::Success, "{run:#?}");
         assert!(publication.exists());

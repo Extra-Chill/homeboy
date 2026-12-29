@@ -55,6 +55,17 @@ pub(super) enum DefaultBranchRequirement {
     ReachableFromDefault,
 }
 
+/// What a release that creates its own version commit requires of HEAD.
+pub(super) fn release_source_requirement(
+    options: &super::types::ReleaseOptions,
+) -> DefaultBranchRequirement {
+    if options.pipeline.exact {
+        DefaultBranchRequirement::ReachableFromDefault
+    } else {
+        DefaultBranchRequirement::AtTip
+    }
+}
+
 /// Resolve the default-branch facts once and apply `requirement`.
 ///
 /// Returns the branch a release push should target (the repo default branch).

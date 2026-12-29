@@ -181,6 +181,7 @@ pub(super) fn execute_plan_steps_at_source(
                     component_id,
                     branch,
                     context.state.tag.clone().as_deref(),
+                    options.pipeline.exact,
                     || {
                         replay_rebased_release(
                             prefix,

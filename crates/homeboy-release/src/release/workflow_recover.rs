@@ -1125,7 +1125,8 @@ pub(super) fn reconcile_release_branch(
             "Pushing release commit to remote {} (remote did not advance)...",
             branch
         );
-        let push = advanced_remote::push_release_branch(component, component_id, &branch, None)?;
+        let push =
+            advanced_remote::push_release_branch(component, component_id, "HEAD", &branch, None)?;
         if !push.success {
             return Err(Error::git_command_failed(format!(
                 "Failed to push release branch {}: {}",
@@ -1147,7 +1148,7 @@ pub(super) fn reconcile_release_branch(
     );
     match advanced_remote::rebase_onto_advanced_remote(component, component_id, &head_commit, &remote_commit)? {
         Some(_) => {
-            let push = advanced_remote::push_release_branch(component, component_id, &branch, None)?;
+            let push = advanced_remote::push_release_branch(component, component_id, "HEAD", &branch, None)?;
             if !push.success {
                 return Err(Error::git_command_failed(format!(
                     "Failed to push rebased release branch {}: {}",

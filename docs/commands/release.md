@@ -122,6 +122,7 @@ Use independent releases for CI-owned, protected-branch, or staged releases.
 - `--tag <TAG>`: Existing release tag to use with `--package-only`
 - `--head`: Finish a release at its tagged commit or tag and finish a verified protected-branch release PR merge
 - `--single-push`: Release several components of one repository with one release commit and one push; see [Release several components with one push](#release-several-components-with-one-push)
+- `--exact`: Release exactly the checked-out commit, even when the default branch has moved past it; see [Release a tested commit while the default branch moves](#release-a-tested-commit-while-the-default-branch-moves)
 - `--from-artifacts <DIR>`: With `--head`, attach/publish existing artifacts from a source-authority manifest in this directory instead of running `release.package`
 - `--skip-checks`: Skip pre-release lint/test checks
 - `--bump <BUMP>`: Force `major`, `minor`, `patch`, or an explicit version like `2.0.0`
@@ -300,6 +301,26 @@ homeboy release <component_id> --head --package-only --tag v1.2.3 --apply
 # GitHub Release and run publish hooks without re-tagging.
 homeboy release <component_id> --head --from-artifacts ./artifacts --skip-checks --apply
 ```
+
+### Release a tested commit while the default branch moves
+
+```bash
+git switch --detach <tested-sha>
+homeboy release <component_id> --exact
+```
+
+By default a release fast-forwards to the default branch tip, and rebases onto
+it when the push loses a race, so it ships commits that landed after the source
+was tested. `--exact` ships only the checked-out commit:
+
+- The version commit and tag go directly on top of it, and artifacts are built
+  from there.
+- When the default branch is ahead, it receives the release through a merge
+  commit. A push that loses a race merges again, up to five times.
+- Commits that landed meanwhile are left for the next release, including their
+  changelog entries and version bump.
+- The commit must be on the default branch. If a newer release already contains
+  it, the command skips with `release-superseded` and exits 0.
 
 ### Release several components with one push
 
