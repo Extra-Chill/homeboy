@@ -466,6 +466,7 @@ fn fails_when_post_upload_inventory_does_not_match_rebuilt_digests() {
 #[test]
 fn release_workflow_shell_tests_pass() {
     for script in [
+        ".github/build-macos-on-linux.test.sh",
         ".github/release-tag-recovery.test.sh",
         ".github/extension-release-compatibility.test.sh",
     ] {

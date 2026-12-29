@@ -1,15 +1,7 @@
 #!/usr/bin/env bash
 #
-# Retry the newest core release that was tagged but never published because
-# GitHub had no runner for one of its builds (#21272).
-#
-# `release.yml` dispatches one recovery after a push run fails. A recovery run
-# calls this script from `verify-published` to retry without waiting for the
-# scheduled sweep in `release-integrity.yml`. Only a build that never got a
-# runner is retried; any other failure is left for a person to inspect.
-#
-# Usage: release-tag-recovery.sh [calling recovery run ID]
-# Without an ID, inspect the latest attempt at publishing the newest core tag.
+# Scheduled sweep for the newest core tag when a cargo-dist Linux build
+# never got a runner. Other failures are left for a person to inspect.
 #
 # Environment:
 #   GITHUB_REPOSITORY  (required) owner/repo
@@ -21,7 +13,6 @@
 
 set -euo pipefail
 
-CALLING_RUN="${1:-}"
 RELEASE_BRANCH="${RELEASE_BRANCH:-main}"
 API="repos/${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is required}"
 
@@ -65,7 +56,7 @@ fi
 lookup "the Release runs" "actions/workflows/release.yml/runs?per_page=100" \
   '.workflow_runs | sort_by(.run_started_at) | reverse | .[]
    | [.id, .status, .conclusion // "none", .head_sha, .display_title] | @tsv' > "${WORK}/runs"
-ACTIVE="$(awk -F '\t' -v calling="${CALLING_RUN}" '$1 != calling && $2 != "completed" { print $1; exit }' "${WORK}/runs")"
+ACTIVE="$(awk -F '\t' '$2 != "completed" { print $1; exit }' "${WORK}/runs")"
 if [ -n "${ACTIVE}" ]; then
   echo "::notice::${TAG} is not published, but Release run ${ACTIVE} is still active."
   exit 0
@@ -76,11 +67,7 @@ fi
 # parent when the run created the release commit itself.
 lookup "the commit of ${TAG}" "commits/${TAG}" '.sha, .parents[].sha' > "${WORK}/commits"
 
-while IFS=$'\t' read -r RUN STATUS CONCLUSION HEAD TITLE; do
-  # A calling recovery may retry only its own attempt at the newest tag.
-  if [ -n "${CALLING_RUN}" ] && { [ "${RUN}" != "${CALLING_RUN}" ] || [ "${TITLE}" != "Release ${TAG}" ]; }; then
-    continue
-  fi
+while IFS=$'\t' read -r RUN _ CONCLUSION HEAD TITLE; do
   if [ "${TITLE}" != "Release ${TAG}" ]; then
     # A run titled for another tag never published this one.
     if [[ "${TITLE}" =~ ^Release\ v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
@@ -90,11 +77,12 @@ while IFS=$'\t' read -r RUN STATUS CONCLUSION HEAD TITLE; do
   fi
 
   # `attempted`: `verify-published` runs exactly when the run had a tag to
-  # publish. `unassigned`: cancelled builds that never got a runner. `other`:
-  # builds that did not succeed for any other reason.
+  # publish. Only the cargo-dist Linux builds qualify for a runner retry;
+  # a failing macOS build (including a historical run) cannot trigger one.
   lookup "the jobs of Release run ${RUN}" "actions/runs/${RUN}/jobs?per_page=100" '
     [.jobs[] | select(.name | startswith("build ("))] as $builds
-    | def unassigned: .conclusion == "cancelled" and (.runner_id // 0) == 0;
+    | def unassigned: (.name | endswith("-unknown-linux-gnu)"))
+        and .conclusion == "cancelled" and (.runner_id // 0) == 0;
     [ any(.jobs[]; .name == "Verify GitHub Release published" and .conclusion != "skipped"),
       ([$builds[] | select(unassigned)] | length),
       ([$builds[] | select(.conclusion != "success" and (unassigned | not))] | length)
@@ -106,10 +94,8 @@ while IFS=$'\t' read -r RUN STATUS CONCLUSION HEAD TITLE; do
   fi
 
   # A run someone cancelled concludes `cancelled`; a runner shortage concludes
-  # `failure`, because `verify-published` fails. When that job is calling us,
-  # the run has no conclusion yet, so the finished builds decide.
-  if { [ "${CONCLUSION}" != "failure" ] &&
-    ! [[ "${RUN}" == "${CALLING_RUN}" && "${STATUS}" == "in_progress" && "${CONCLUSION}" == "none" ]]; } ||
+  # `failure`, because `verify-published` fails.
+  if [ "${CONCLUSION}" != "failure" ] ||
     [ "${UNASSIGNED}" -eq 0 ] || [ "${OTHER}" -ne 0 ]; then
     echo "::warning::${TAG} is not published, and Release run ${RUN} (${CONCLUSION}) did not fail only for want of a runner. Inspect it, then recover with a workflow_dispatch Release run using release_tag=${TAG}."
     exit 0

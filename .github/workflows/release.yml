@@ -4,7 +4,7 @@
 # conventional commits since the last tag. If found:
 #   1. Quality gate (lint, test)
 #   2. Version bump + changelog generation from conventional commits
-#   3. Cross-platform binary builds via cargo-dist
+#   3. Platform binaries via cargo-dist and the macOS cross-build script
 #   4. Publish GitHub Release assets and the Homebrew formula
 #
 # No human input needed — version is computed from commit types:
@@ -839,7 +839,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.plan.outputs.val).ci.github.artifacts_matrix }}
-    runs-on: ${{ matrix.runner }}
+    # Historical release tags still plan this row with a native macOS runner.
+    runs-on: ${{ contains(matrix.targets, 'aarch64-apple-darwin') && 'ubuntu-22.04' || matrix.runner }}
     container: ${{ matrix.container && matrix.container.image || null }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -863,10 +864,46 @@ jobs:
             echo "$HOME/.cargo/bin" >> $GITHUB_PATH
           fi
 
+      # Use the invoking workflow's tooling even for a source tag that
+      # predates the cross-builder. Keep the tagged worktree clean.
+      - name: Check out macOS cross-build tooling
+        if: contains(matrix.targets, 'aarch64-apple-darwin')
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          path: target/macos-build-control
+          sparse-checkout: |
+            /.github/build-macos-on-linux.sh
+            /.github/build-macos-on-linux.requirements.txt
+            /.github/macos-cross/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        if: contains(matrix.targets, 'aarch64-apple-darwin')
+        with:
+          python-version: '3.12'
+
+      - name: Build macOS artifacts on Linux
+        if: contains(matrix.targets, 'aarch64-apple-darwin')
+        env:
+          HOMEBOY_RELEASE_ARTIFACT: '1'
+        run: target/macos-build-control/.github/build-macos-on-linux.sh target/distrib
+
+      - name: Upload macOS artifacts
+        if: contains(matrix.targets, 'aarch64-apple-darwin')
+        uses: actions/upload-artifact@v7
+        with:
+          name: artifacts-build-local-${{ join(matrix.targets, '_') }}
+          path: target/distrib/
+          if-no-files-found: error
+
       - name: Install dist
+        if: ${{ !contains(matrix.targets, 'aarch64-apple-darwin') }}
         run: ${{ matrix.install_dist.run }}
 
       - name: Fetch local artifacts
+        if: ${{ !contains(matrix.targets, 'aarch64-apple-darwin') }}
         uses: actions/download-artifact@v7
         with:
           pattern: artifacts-*
@@ -874,10 +911,12 @@ jobs:
           merge-multiple: true
 
       - name: Install dependencies
+        if: ${{ !contains(matrix.targets, 'aarch64-apple-darwin') }}
         run: |
           ${{ matrix.packages_install }}
 
       - name: Build artifacts
+        if: ${{ !contains(matrix.targets, 'aarch64-apple-darwin') }}
         shell: bash
         env:
           HOMEBOY_RELEASE_ARTIFACT: '1'
@@ -896,6 +935,7 @@ jobs:
 
       - id: cargo-dist
         name: Post-build
+        if: ${{ !contains(matrix.targets, 'aarch64-apple-darwin') }}
         shell: bash
         run: |
           echo "paths<<EOF" >> "$GITHUB_OUTPUT"
@@ -904,6 +944,7 @@ jobs:
           cp dist-manifest.json "$BUILD_MANIFEST_NAME"
 
       - name: Upload artifacts
+        if: ${{ !contains(matrix.targets, 'aarch64-apple-darwin') }}
         uses: actions/upload-artifact@v7
         with:
           name: artifacts-build-local-${{ join(matrix.targets, '_') }}
@@ -1497,24 +1538,6 @@ jobs:
         run: |
           gh workflow run release.yml --repo "${GITHUB_REPOSITORY}" --ref "${RELEASE_BRANCH}" -f release_tag="${RELEASE_TAG}"
           echo "::warning::Dispatched recovery for ${RELEASE_TAG}: gh run list --workflow release.yml --event workflow_dispatch"
-
-      # Recovery runs use the same runner-shortage check as the scheduled sweep.
-      # Fetch just that script from the default branch after verification; old
-      # release tags may predate it.
-      - name: Check out release recovery script
-        id: recovery-script
-        if: ${{ failure() && !cancelled() && inputs.release_tag != '' }}
-        uses: actions/checkout@v6
-        with:
-          ref: ${{ github.event.repository.default_branch }}
-          path: release-recovery
-          sparse-checkout: /.github/release-tag-recovery.sh
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-
-      - name: Retry a recovery that got no runner
-        if: ${{ failure() && !cancelled() && steps.recovery-script.outcome == 'success' }}
-        run: bash release-recovery/.github/release-tag-recovery.sh "${GITHUB_RUN_ID}"
 
   publish-homebrew:
     name: Publish Homebrew formula

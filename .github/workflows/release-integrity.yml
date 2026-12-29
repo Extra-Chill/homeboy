@@ -20,7 +20,7 @@
 # backstop for the case where even the release event is missed.
 #
 # The scheduled sweep also retries the newest core tag when it was never
-# published because a build got no runner (#21272). The asset audit cannot see
+# published because a Linux build got no runner. The asset audit cannot see
 # that case: it starts from a published release.
 #
 # This workflow is deliberately off the merge path: it triggers on release
@@ -172,7 +172,7 @@ jobs:
           exit 1
 
   recover-tag:
-    name: Retry a tagged release that got no runner
+    name: Retry a tagged release that got no Linux runner
     if: github.event_name == 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 10

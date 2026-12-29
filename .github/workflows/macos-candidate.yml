@@ -1,9 +1,18 @@
-# Short-lived native binary for a macOS control-plane recovery. This workflow
-# deliberately has no release or CI quality jobs: dispatch selects the ref.
+# Check the Apple Silicon link on relevant PRs; dispatch to keep the binary.
 name: macOS Candidate Artifact
 
 on:
   workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/build-macos-on-linux.sh'
+      - '.github/build-macos-on-linux.requirements.txt'
+      - '.github/macos-cross/**'
+      - '.github/workflows/macos-candidate.yml'
+      - '.github/workflows/release.yml'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'dist-workspace.toml'
 
 permissions:
   contents: read
@@ -11,24 +20,33 @@ permissions:
 jobs:
   macos-candidate:
     name: homeboy / macOS Candidate Binary
-    runs-on: macos-15
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.sha }}
-      - uses: dtolnay/rust-toolchain@1.95.0
-      - name: Build native candidate binary
-        run: cargo build --locked --release -p homeboy --bin homeboy
-      - name: Verify candidate source identity
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Build and verify macOS binary
         run: |
-          identity="$(target/release/homeboy --version)"
-          case "${identity}" in
-            *"${GITHUB_SHA:0:12}"*) ;;
-            *) echo "Candidate identity '${identity}' does not contain ${GITHUB_SHA:0:12}" >&2; exit 1 ;;
-          esac
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          .github/build-macos-on-linux.sh target/distrib
+      - name: Extract candidate binary
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          tar -xJf target/distrib/homeboy-aarch64-apple-darwin.tar.xz \
+            -C target/distrib --strip-components=1 homeboy-aarch64-apple-darwin/homeboy
+          # The ELF host cannot execute Mach-O; check the embedded full SHA.
+          if ! grep -aFq -- "$GITHUB_SHA" target/distrib/homeboy; then
+            echo "Candidate binary does not contain the source SHA $GITHUB_SHA" >&2
+            exit 1
+          fi
       - uses: actions/upload-artifact@v7
+        if: github.event_name == 'workflow_dispatch'
         with:
           name: homeboy-macos-aarch64-candidate-${{ github.sha }}
-          path: target/release/homeboy
+          path: target/distrib/homeboy
           if-no-files-found: error
           retention-days: 1

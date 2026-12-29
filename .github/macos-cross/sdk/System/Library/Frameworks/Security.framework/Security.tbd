@@ -1,0 +1,16 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-macos ]
+install-name: /System/Library/Frameworks/Security.framework/Versions/A/Security
+exports:
+  - targets: [ arm64-macos ]
+    symbols: [ _SecAccessCreate, _SecCopyErrorMessageString,
+               _SecKeychainAddGenericPassword,
+               _SecKeychainCopyDomainDefault,
+               _SecKeychainFindGenericPassword,
+               _SecKeychainItemDelete,
+               _SecKeychainItemFreeContent,
+               _SecKeychainItemModifyAttributesAndData,
+               _SecKeychainItemSetAccess,
+               _SecTrustedApplicationCreateFromPath ]
+...
