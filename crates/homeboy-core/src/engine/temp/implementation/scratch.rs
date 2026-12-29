@@ -4,13 +4,16 @@
 //! [`SCRATCH_PRODUCER`] and a [`ScratchLease`] in its owner record. It lives
 //! under the same root, and goes through the same cleanup, automatic retention
 //! and `retained-storage` inventory, as every other runtime-temp owner. The
-//! lease protects it until its TTL passes or while it is pinned. After that,
-//! runtime-temp cleanup removes it.
+//! lease protects it until its TTL passes or while it is pinned. Workload
+//! scratch also stays protected while its supervising process may be alive.
 
 use super::*;
 
 pub const SCRATCH_PRODUCER: &str = "scratch";
 const SCRATCH_PREFIX: &str = "scratch";
+const WORKLOAD_SCRATCH_STATE: &str = "workload-scratch";
+const WORKLOAD_TTL: Duration = Duration::from_secs(86_400);
+const JOB_TTL: chrono::Duration = chrono::Duration::days(7);
 
 /// Who owns a scratch allocation, why it exists, and how long it is kept.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -27,7 +30,7 @@ pub struct ScratchLease {
 
 impl ScratchLease {
     /// Why cleanup must keep this allocation now, if it must.
-    pub(super) fn protection(&self) -> Option<String> {
+    pub(super) fn protection(&self, owner: &RuntimeRunOwner) -> Option<String> {
         if let Some(reason) = &self.pinned {
             return Some(format!(
                 "scratch for {} is pinned: {reason}; release with `homeboy scratch unpin`",
@@ -38,12 +41,29 @@ impl ScratchLease {
             .expires_at
             .parse::<chrono::DateTime<chrono::Utc>>()
             .is_ok_and(|expires| expires > chrono::Utc::now());
-        unexpired.then(|| {
-            format!(
+        if unexpired {
+            return Some(format!(
                 "scratch for {} ({}) is kept until {}",
                 self.owner, self.purpose, self.expires_at
-            )
-        })
+            ));
+        }
+        // Operator, durable-job, and legacy leases expire independently of the allocator.
+        if owner.state != WORKLOAD_SCRATCH_STATE {
+            return None;
+        }
+        use crate::process::ProcessIdentityState::{Dead, IdentityMismatch, Live, Unverifiable};
+        match owner_process_identity_state(owner) {
+            Dead | IdentityMismatch => None,
+            Live if owner.process_start_identity.is_some()
+                || owner.linux_starttime_ticks.is_some() =>
+            {
+                Some(format!("scratch owner PID {} is running", owner.owner_pid))
+            }
+            Live | Unverifiable => Some(format!(
+                "cannot verify that scratch owner PID {} has ended",
+                owner.owner_pid
+            )),
+        }
     }
 }
 
@@ -66,7 +86,12 @@ pub fn allocate_scratch(owner: &str, purpose: &str, ttl: Duration) -> Result<Scr
     allocate(owner, purpose, ttl, false)
 }
 
-fn allocate(owner: &str, purpose: &str, ttl: Duration, short: bool) -> Result<ScratchAllocation> {
+fn allocate(
+    owner: &str,
+    purpose: &str,
+    ttl: Duration,
+    workload: bool,
+) -> Result<ScratchAllocation> {
     for (field, value) in [("owner", owner), ("purpose", purpose)] {
         if value.trim().is_empty() {
             return Err(Error::validation_invalid_argument(
@@ -80,7 +105,7 @@ fn allocate(owner: &str, purpose: &str, ttl: Duration, short: bool) -> Result<Sc
     let ttl = chrono::Duration::from_std(ttl).map_err(|_| {
         Error::validation_invalid_argument("ttl", "scratch TTL is too large", None, None)
     })?;
-    let (path, pin) = if short {
+    let (path, pin) = if workload {
         // Leave room for IPC socket names without moving bytes onto /tmp.
         managed_run_temp_dir_in_root(
             &ensure_runtime_tmp_dir()?,
@@ -100,7 +125,12 @@ fn allocate(owner: &str, purpose: &str, ttl: Duration, short: bool) -> Result<Sc
     };
     // The allocating pin protects the directory until the lease is durable.
     let leased = update_lease(&path, |owner| {
-        owner.state = SCRATCH_PRODUCER.to_string();
+        owner.state = if workload {
+            WORKLOAD_SCRATCH_STATE
+        } else {
+            SCRATCH_PRODUCER
+        }
+        .to_string();
         owner.scratch = Some(lease);
         Ok(())
     });
@@ -197,7 +227,7 @@ pub struct WorkloadScratch(PathBuf);
 
 impl WorkloadScratch {
     pub fn allocate(owner: &str, purpose: &str) -> Result<Self> {
-        let allocation = allocate(owner, purpose, Duration::from_secs(7 * 86400), true)?;
+        let allocation = allocate(owner, purpose, WORKLOAD_TTL, true)?;
         let scratch = Self(PathBuf::from(allocation.path));
         #[cfg(unix)]
         {
@@ -218,9 +248,15 @@ impl WorkloadScratch {
         ["TMPDIR", "TMP", "TEMP"].map(|name| (name.to_string(), path.clone()))
     }
 
-    /// Transfer release responsibility to durable job custody.
-    pub fn into_lease(mut self) -> PathBuf {
-        std::mem::take(&mut self.0)
+    /// Extend the lease durably before transferring release responsibility to a job.
+    /// On failure, this allocation is released rather than handed off.
+    pub fn into_lease(mut self) -> Result<PathBuf> {
+        update_lease(&self.0, |owner| {
+            lease_mut(owner)?.expires_at = (chrono::Utc::now() + JOB_TTL).to_rfc3339();
+            owner.state = SCRATCH_PRODUCER.to_string();
+            Ok(())
+        })?;
+        Ok(std::mem::take(&mut self.0))
     }
 
     /// Release a persisted allocation, checking its owner before removal.
@@ -263,7 +299,7 @@ fn allocation(path: &Path, owner: &RuntimeRunOwner, measure: bool) -> ScratchAll
             .unwrap_or_default(),
         path: path.display().to_string(),
         created_at: owner.created_at.clone(),
-        reclaimable: lease.protection().is_none(),
+        reclaimable: lease.protection(owner).is_none(),
         lease,
         size_bytes: measure
             .then(|| path_storage_measure(path).ok().flatten())
@@ -298,7 +334,11 @@ fn update_lease(
     })?;
     let mut owner = read_run_owner(path)?;
     change(&mut owner)?;
-    write_run_owner(path, &owner)?;
+    crate::engine::local_files::write_file_atomic(
+        &path.join(RUN_OWNER_FILE),
+        serialize_run_owner(&owner)?,
+        "update scratch owner record",
+    )?;
     Ok(owner)
 }
 
@@ -395,6 +435,70 @@ mod tests {
             release_scratch(&live.id).unwrap();
             assert!(!Path::new(&live.path).exists());
             assert!(list_scratch(false).unwrap().is_empty());
+        });
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn cleanup_reclaims_workload_scratch_after_a_day_only_without_custody() {
+        with_isolated_home(|_| {
+            let mut child = std::process::Command::new("true").spawn().unwrap();
+            let dead_pid = child.id();
+            child.wait().unwrap();
+
+            let cases = [
+                ("live supervisor", false, None, true),
+                ("dead supervisor", false, Some(dead_pid), false),
+                ("reused PID", false, Some(std::process::id()), false),
+                ("unverifiable supervisor", false, Some(u32::MAX), true),
+                ("durable job", true, Some(dead_pid), true),
+            ];
+            let mut paths = Vec::new();
+            let mut supervisors = Vec::new();
+            for (purpose, handed_off, pid, keep) in cases {
+                let scratch = WorkloadScratch::allocate("retention-test", purpose).unwrap();
+                let path = if handed_off {
+                    scratch.into_lease().unwrap()
+                } else {
+                    let path = scratch.path().to_path_buf();
+                    supervisors.push(scratch);
+                    path
+                };
+                // Advance the lease clock by 25 hours without replacing the
+                // expiry written by allocate or into_lease with a fixture.
+                update_lease(&path, |owner| {
+                    if let Some(pid) = pid {
+                        owner.owner_pid = pid;
+                        if pid == std::process::id() {
+                            // A live PID with start evidence from a different process.
+                            use crate::process::ProcessStartIdentity;
+                            match owner.process_start_identity.as_mut().unwrap() {
+                                ProcessStartIdentity::Linux { starttime_ticks } => {
+                                    *starttime_ticks += 1;
+                                }
+                                ProcessStartIdentity::Macos {
+                                    start_microseconds, ..
+                                } => {
+                                    *start_microseconds += 1;
+                                }
+                            }
+                        }
+                    }
+                    let lease = lease_mut(owner)?;
+                    let expires = lease
+                        .expires_at
+                        .parse::<chrono::DateTime<chrono::Utc>>()
+                        .unwrap();
+                    lease.expires_at = (expires - chrono::Duration::hours(25)).to_rfc3339();
+                    Ok(())
+                })
+                .unwrap();
+                paths.push((purpose, path, keep));
+            }
+            retention_pass();
+            for (purpose, path, keep) in paths {
+                assert_eq!(path.exists(), keep, "{purpose}");
+            }
         });
     }
 
