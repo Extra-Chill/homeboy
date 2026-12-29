@@ -118,8 +118,12 @@ pub(super) fn detect_git_root(path: &Path) -> Option<PathBuf> {
         return Some(path.to_path_buf());
     }
 
-    // Fall back to `rev-parse --show-toplevel` via the canonical `repo_root`
-    // helper (trimmed, non-empty toplevel as a `PathBuf`) instead of assembling
-    // the raw arg-vector. The `.git`-exists fast path above is preserved.
+    if !crate::git::discovery_overridden() {
+        if let Ok(Some(checkout)) = crate::git::checkout_files(path) {
+            if checkout.ordinary_worktree() {
+                return Some(checkout.root);
+            }
+        }
+    }
     crate::git::repo_root(path)
 }

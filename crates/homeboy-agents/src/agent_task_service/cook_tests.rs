@@ -19157,7 +19157,8 @@ fn partial_delivery_unpins_the_closing_directive_of_its_source_issue_only() {
         crate::agent_task_service::cook_promotion::cook_task_issue_relationships(
             &[source.to_string()],
             &plan,
-            target.path(),
+            None,
+            target.path().to_str().unwrap(),
             partial_source,
         )
         .into_iter()

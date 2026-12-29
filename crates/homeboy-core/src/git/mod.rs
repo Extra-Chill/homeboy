@@ -25,6 +25,7 @@ pub use pr_merge_when_green::{pr_merge_when_green, MergeHold, MergeWhenGreenOutp
 mod baseline_run;
 mod bounded_pack;
 pub use bounded_pack::bounded_pack_args;
+mod checkout_files;
 mod common_dir;
 mod github_types;
 mod operation_output;
@@ -33,6 +34,7 @@ mod operations_changes;
 mod operations_commit;
 mod operations_push;
 mod operations_tags;
+mod origin_config;
 mod patch_preservation;
 mod pr_land;
 mod pr_policy;
@@ -55,6 +57,7 @@ pub use changes::{
     get_uncommitted_changes, resolve_merge_base, ChangeSet, ChangedFile, ChangedFileState,
     UncommittedChanges, CHANGED_SINCE_REF_UNRESOLVED,
 };
+pub(crate) use checkout_files::{checkout_files, discovery_overridden};
 pub use combined_release::{combined_release_message, CombinedRelease};
 pub use commits::{
     categorize_commits, find_version_commit, find_version_release_commit, get_commits_in_range,
@@ -72,6 +75,7 @@ pub use commits::{
     find_version_release_commit_with_prefix, find_version_release_in_log, matches_release_message,
     matches_release_subject, release_commit_subject, RELEASE_LOG_FORMAT,
 };
+pub(crate) use common_dir::checkout_common_dir;
 pub use common_dir::git_common_dir;
 pub use gh_client::{github_cli_env, retry_transient_github_failures, BranchCheckPolicy, GhClient};
 pub use github::push_markdown_body_file_arg;
@@ -114,6 +118,7 @@ pub use operations_tags::{
     is_ancestor, remote_branch_commit, remote_tag_commit, short_head_revision_at, tag, tag_at,
     tag_exists_locally, tag_exists_on_remote, tags_pointing_at_commit,
 };
+pub(crate) use origin_config::{configured_origin, OriginConfig};
 pub use patch_preservation::{
     preserve_worktree_patch, restore_worktree_patch, PatchPreservationEvidence,
     PatchPreservationState, PreservedPatchArtifact,
@@ -423,10 +428,8 @@ pub(crate) fn run_resolved_git(
 mod identity_tests {
     use super::*;
     use crate::defaults::{save_config, GitHostConfig, HomeboyConfig};
-    use crate::test_support::with_isolated_home;
+    use crate::test_support::{with_isolated_home, with_isolated_signal_test, EnvVarGuard};
     use std::collections::HashMap;
-
-    use std::sync::{Mutex, MutexGuard, OnceLock};
 
     #[test]
     fn parse_git_identity_resolves_bot_custom_and_name_only_specs() {
@@ -489,6 +492,15 @@ mod identity_tests {
     /// author and committer must each match.
     #[test]
     fn publication_identity_configured_host_enforces_the_expected_identity() {
+        // Empty identity overrides must not leak into other tests' Git commands.
+        with_isolated_signal_test(
+            module_path!(),
+            "publication_identity_configured_host_enforces_the_expected_identity",
+            check_configured_host_publication_identities,
+        );
+    }
+
+    fn check_configured_host_publication_identities() {
         const EXPECTED: (&str, &str) = ("Expected Author", "expected@example.test");
         const WRONG: (&str, &str) = ("Wrong Author", "wrong@example.test");
         type Env = Option<((&'static str, &'static str), (&'static str, &'static str))>;
@@ -533,14 +545,15 @@ mod identity_tests {
                     run_identity_git(temp.path(), &["config", "user.name", name]);
                     run_identity_git(temp.path(), &["config", "user.email", email]);
                 }
-                let validate =
-                    || validate_publication_identity(temp.path().to_str().expect("path"));
-                let result = match env {
-                    Some((author, committer)) => {
-                        with_identity_environment(author, committer, validate)
-                    }
-                    None => validate(),
-                };
+                let _identity = env.map(|(author, committer)| {
+                    [
+                        EnvVarGuard::set("GIT_AUTHOR_NAME", author.0),
+                        EnvVarGuard::set("GIT_AUTHOR_EMAIL", author.1),
+                        EnvVarGuard::set("GIT_COMMITTER_NAME", committer.0),
+                        EnvVarGuard::set("GIT_COMMITTER_EMAIL", committer.1),
+                    ]
+                });
+                let result = validate_publication_identity(temp.path().to_str().expect("path"));
                 match (result, rejection) {
                     (Ok(proof), None) => {
                         assert_eq!(proof.name, EXPECTED.0, "{case}");
@@ -620,64 +633,6 @@ mod identity_tests {
             .map(|output| output.status)
             .expect("run git");
         assert!(status.success());
-    }
-
-    fn with_identity_environment<R>(
-        author: (&str, &str),
-        committer: (&str, &str),
-        test: impl FnOnce() -> R,
-    ) -> R {
-        let _environment = IdentityEnvironment::new(author, committer);
-        test()
-    }
-
-    static IDENTITY_ENVIRONMENT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-
-    struct IdentityEnvironment {
-        _lock: MutexGuard<'static, ()>,
-        previous: [Option<String>; 4],
-    }
-
-    impl IdentityEnvironment {
-        fn new(author: (&str, &str), committer: (&str, &str)) -> Self {
-            let lock = IDENTITY_ENVIRONMENT_LOCK
-                .get_or_init(|| Mutex::new(()))
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let values = [
-                ("GIT_AUTHOR_NAME", author.0),
-                ("GIT_AUTHOR_EMAIL", author.1),
-                ("GIT_COMMITTER_NAME", committer.0),
-                ("GIT_COMMITTER_EMAIL", committer.1),
-            ];
-            let previous = values.map(|(key, _)| std::env::var(key).ok());
-            for (key, value) in values {
-                std::env::set_var(key, value);
-            }
-            Self {
-                _lock: lock,
-                previous,
-            }
-        }
-    }
-
-    impl Drop for IdentityEnvironment {
-        fn drop(&mut self) {
-            for (key, value) in [
-                "GIT_AUTHOR_NAME",
-                "GIT_AUTHOR_EMAIL",
-                "GIT_COMMITTER_NAME",
-                "GIT_COMMITTER_EMAIL",
-            ]
-            .into_iter()
-            .zip(self.previous.iter())
-            {
-                match value {
-                    Some(value) => std::env::set_var(key, value),
-                    None => std::env::remove_var(key),
-                }
-            }
-        }
     }
 }
 
