@@ -1213,6 +1213,7 @@ fn cook_task_proof_decides_closes_or_refs_and_draft_state_together() {
     let complete = Some(Completion::Complete);
     // (case, repro, undelivered, completion, existing PR (draft, body),
     //  task relationship kind, expected body line, expected draft)
+    let explicit_refs = "rework keeps the requester's explicit refs";
     #[allow(clippy::type_complexity)]
     let cases: &[(
         &str,
@@ -1325,6 +1326,16 @@ fn cook_task_proof_decides_closes_or_refs_and_draft_state_together() {
             false,
         ),
         (
+            explicit_refs,
+            verified,
+            false,
+            complete,
+            Some((false, "Original context.\n\nCloses: extra-chill/homeboy#3678.\n\n<!-- homeboy:publication:start -->\nCloses #3678\n<!-- homeboy:publication:end -->\n\nFixes https://github.com/Extra-Chill/homeboy/issues/3678")),
+            Kind::Refs,
+            "Refs #3678",
+            false,
+        ),
+        (
             "cross repo",
             Some(Repro::None),
             false,
@@ -1360,7 +1371,7 @@ fn cook_task_proof_decides_closes_or_refs_and_draft_state_together() {
             } else {
                 "#3678".into()
             },
-            explicit_close: false,
+            explicit: case == explicit_refs,
         }];
 
         let report = finalize_pr_with_backend(finalization, &mut backend).expect(case);
@@ -1381,6 +1392,17 @@ fn cook_task_proof_decides_closes_or_refs_and_draft_state_together() {
             backend.last_body
         );
         assert_eq!(report.pr_draft, Some(draft), "{case}");
+        if case == explicit_refs {
+            assert!(backend.last_body.starts_with("Original context."));
+            assert!(backend
+                .last_body
+                .contains("issue extra-chill/homeboy#3678."));
+            assert!(backend
+                .last_body
+                .contains("issue https://github.com/Extra-Chill/homeboy/issues/3678"));
+            assert!(!backend.last_body.contains("Closes:"));
+            assert!(!backend.last_body.contains("Fixes "));
+        }
     }
 }
 

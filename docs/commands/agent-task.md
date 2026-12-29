@@ -257,21 +257,23 @@ why.
 
 ### Cook PR bodies
 
-A Cook PR closes its task issue (the source ref) and any issue the operator
-prompt or task instructions direct it to close. Cook renders an explicit
-`Closes`, `Fixes`, or `Resolves` directive from the prompt or instructions as
-`Closes #N`. Use `#N` or a GitHub issue URL for the destination repository.
+Cook renders an explicit `Closes`, `Fixes`, or `Resolves` directive from the
+requester's instructions as `Closes #N`. Use `Refs #N` to keep an issue open
+regardless of the review form or later rework. Both directives accept `#N` or
+a GitHub issue URL for the destination repository. If the instructions give
+both directives for the same issue, the closing directive wins.
 Without a directive, Cook also uses `Closes #N` for a same-repository task issue
 when the agent reports the task complete, every gate passed, nothing is listed
 as undelivered, and no declared repro failed. Otherwise it uses `Refs #N`. A
 missing repro does not prevent `Closes`, but the PR still opens as a draft. A
-closing directive changes the wording, not the PR's draft state.
+relationship directive changes the wording, not the PR's draft state.
 
-Closing phrases in the task issue's body are not directives: prose such as
-"PR #10 fixes #7" describes the issue's context and closes nothing. An issue
+Relationship phrases in the task issue's body are not directives: prose such
+as "PR #10 fixes #7" describes the issue's context and closes nothing. An issue
 that should close others when its Cook PR merges (for example an umbrella
 issue) lists them on a marker line in its body, such as `Cook-Closes: #7, #8`.
-Each `#N` or same-repository issue URL on that line renders as `Closes #N`.
+Each `#N` or same-repository issue URL on that line renders as `Closes #N`
+unless the requester's instructions say otherwise.
 
 When the destination has a PR template, Cook omits sections it did not fill,
 including prompts, HTML comments, and unchecked boxes. The review form can

@@ -2866,7 +2866,11 @@ fn cook_finalization_options_with_receipt(
     {
         // An incomplete draft must not close its task, even when explicitly requested.
         for relationship in &mut review_dossier.source_relationships {
-            relationship.explicit_close = false;
+            if relationship.kind
+                == crate::agent_task_review_dossier::AgentTaskReviewIssueRelationshipKind::Closes
+            {
+                relationship.explicit = false;
+            }
         }
     }
     let targeted_checks_run = review_dossier
@@ -3022,8 +3026,8 @@ fn cook_published_head(
 }
 
 /// Source relationships for the Cook PR: the task's source refs mapped against
-/// the GitHub repository the PR is published to, plus the closing directives
-/// in the requester's instructions. A task issue body closes only what it
+/// the GitHub repository the PR is published to, plus the relationship
+/// directives in the requester's instructions. A task issue body closes only what it
 /// lists on an explicit `Cook-Closes:` marker line; closing phrases in its
 /// prose describe context, not this publication (#20433).
 pub(super) fn cook_task_issue_relationships(
@@ -3033,14 +3037,22 @@ pub(super) fn cook_task_issue_relationships(
     partial_source: Option<&str>,
 ) -> Vec<crate::agent_task_review_dossier::AgentTaskReviewIssueRelationship> {
     use crate::agent_task_review_dossier::{
-        explicit_task_closures, marked_task_closures, task_issue_relationship,
-        AgentTaskReviewIssueRelationship,
+        instructed_task_relationships, marked_task_closures, task_issue_relationship,
+        AgentTaskReviewIssueRelationship, AgentTaskReviewIssueRelationshipKind as Kind,
     };
 
     let destination =
         homeboy_core::git::publication_repository(None, &worktree.display().to_string()).ok();
     let destination = destination.as_ref();
-    let candidates = plan.tasks.iter().flat_map(|task| {
+    let mut instructed: Vec<_> = plan
+        .tasks
+        .iter()
+        .flat_map(|task| instructed_task_relationships(&task.instructions, destination))
+        .collect();
+    // Requester closings win over requester refs, regardless of prompt order.
+    // Both outrank issue-body markers and defaults.
+    instructed.sort_by_key(|relationship| relationship.kind != Kind::Closes);
+    let marked = plan.tasks.iter().flat_map(|task| {
         let source = &task.inputs[crate::agent_task_prompt_template::HOMEBOY_CONTEXT_INPUT_KEY]
             [crate::agent_task_source_snapshot::TASK_SOURCE_INPUT_KEY];
         // A reworked PR's old body is not a task instruction. Use the
@@ -3050,14 +3062,9 @@ pub(super) fn cook_task_issue_relationships(
         } else {
             source
         };
-        explicit_task_closures(&task.instructions, destination)
-            .chain(marked_task_closures(
-                issue["body"].as_str().unwrap_or_default(),
-                destination,
-            ))
-            .collect::<Vec<_>>()
+        marked_task_closures(issue["body"].as_str().unwrap_or_default(), destination)
     });
-    let candidates = candidates.chain(
+    let candidates = instructed.into_iter().chain(marked).chain(
         source_refs
             .iter()
             .filter_map(|source_ref| task_issue_relationship(source_ref, destination)),
@@ -3077,8 +3084,8 @@ pub(super) fn cook_task_issue_relationships(
         partial_source.and_then(|source| task_issue_relationship(source, destination))
     {
         for relationship in &mut relationships {
-            if relationship.reference == source.reference {
-                relationship.explicit_close = false;
+            if relationship.reference == source.reference && relationship.kind == Kind::Closes {
+                relationship.explicit = false;
             }
         }
     }
