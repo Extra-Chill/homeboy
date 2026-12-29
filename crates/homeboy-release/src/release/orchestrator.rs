@@ -52,12 +52,14 @@ pub(crate) fn run_with_plan(
         .then(|| super::control_plane::ReleaseControlPlaneObservation::start(roots, component_id))
         .transpose()?;
     workspace_options.control_plane = control_plane.as_ref().map(|run| run.context());
+    let exact_prepare = options.pipeline.exact && options.pipeline.prepare_only;
     let mut workspace = super::workspace::ReleaseWorkspace::select(
         roots,
         &component,
         options.pipeline.head,
         options.pipeline.protected_branch_resume,
         options.pipeline.exact,
+        exact_prepare,
     )?;
     workspace_options.path_override = Some(workspace.component.local_path.clone());
     super::execution_plan::infer_protected_head(
@@ -68,12 +70,16 @@ pub(crate) fn run_with_plan(
     let checkout_guard =
         super::checkout_guard::ReleaseCheckoutGuard::capture(&workspace.component)?;
 
-    let staging_source_sha = workspace.source_sha().or_else(|| {
-        options
-            .cascade_source
-            .as_ref()
-            .map(|(source, _)| source.clone())
-    });
+    let staging_source_sha = if exact_prepare {
+        Some(homeboy_core::git::get_head_commit(&component.local_path)?)
+    } else {
+        workspace.source_sha().or_else(|| {
+            options
+                .cascade_source
+                .as_ref()
+                .map(|(source, _)| source.clone())
+        })
+    };
     match run_with_plan_inner(
         roots,
         component_id,
@@ -272,7 +278,7 @@ fn ensure_readiness_passed(options: &ReleaseOptions) -> Result<()> {
 
 /// Wrap the accumulated step results into a `ReleaseRun` with an overall
 /// status and a human-friendly summary.
-fn finalize(component_id: &str, results: Vec<ReleaseStepResult>) -> ReleaseRun {
+pub(super) fn finalize(component_id: &str, results: Vec<ReleaseStepResult>) -> ReleaseRun {
     let status = derive_overall_status(&results);
     let summary = build_summary(component_id, &results, &status);
     let warnings = results

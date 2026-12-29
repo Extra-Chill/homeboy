@@ -92,17 +92,47 @@ pub(crate) fn push_release_branch(
 /// gained are not in this release; the next one starts after the tag and
 /// includes them.
 pub(crate) fn merge_into_advanced_remote(
-    path: &str,
+    component: &Component,
+    component_id: &str,
     release_commit: &str,
     remote_commit: &str,
     message: &str,
 ) -> Result<String> {
-    let repo = std::path::Path::new(path);
-    let tree = git::run_git(
+    let scope = super::scope::ReleaseScope::resolve(component, component_id)?;
+    let repo = std::path::Path::new(&scope.git_root);
+    let output = git::run_git_output(
         repo,
-        &["merge-tree", "--write-tree", remote_commit, release_commit],
+        &[
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "-z",
+            "--no-messages",
+            remote_commit,
+            release_commit,
+        ],
         "merge release commit into advanced remote",
     )?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut fields = stdout.split('\0');
+    let tree = fields.next().unwrap_or_default();
+    let tree = if output.status.success() {
+        tree.to_string()
+    } else if output.status.code() == Some(1) {
+        merge_release_metadata(
+            component,
+            &scope,
+            release_commit,
+            remote_commit,
+            tree,
+            fields,
+        )?
+    } else {
+        return Err(homeboy_core::Error::git_command_failed(format!(
+            "Could not merge exact release: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    };
     git::run_git(
         repo,
         &[
@@ -118,6 +148,135 @@ pub(crate) fn merge_into_advanced_remote(
         "commit release merge",
     )
     .map(|commit| commit.trim().to_string())
+}
+
+/// Resolve conflicts caused solely by an already-integrated release. Preserve
+/// its changelog history and refuse conflicts in source or independently edited
+/// version files. The temporary index does not touch the tagged checkout.
+fn merge_release_metadata<'a>(
+    component: &Component,
+    scope: &super::scope::ReleaseScope,
+    release: &str,
+    remote: &str,
+    tree: &str,
+    conflicts: impl Iterator<Item = &'a str>,
+) -> Result<String> {
+    use homeboy_core::Error;
+    use std::path::Path;
+
+    let repo = Path::new(&scope.git_root);
+    let conflict =
+        || Error::git_command_failed("Exact release conflicts with changes on the remote branch");
+    let candidate = super::version::read_component_version(component)?.version;
+    // The local candidate is not reachable from the remote tip yet.
+    let prior = git::run_git_trimmed(
+        repo,
+        &[
+            "tag",
+            "--merged",
+            remote,
+            "--list",
+            &scope.tag_name("*"),
+            "--sort=-version:refname",
+        ],
+    )?
+    .lines()
+    .next()
+    .map(str::to_string)
+    .ok_or_else(conflict)?;
+    let prior_version = git::extract_version_from_tag(&prior).ok_or_else(conflict)?;
+    if semver::Version::parse(&prior_version).ok() >= semver::Version::parse(&candidate).ok()
+        || !super::planning_semver::integrated_release_tag(scope, &prior, &prior_version)?
+    {
+        return Err(conflict());
+    }
+    let changelog = changelog::resolve_changelog_path(component)?;
+    let targets = component
+        .version_targets
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|target| {
+            Path::new(&component.local_path)
+                .join(&target.file)
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect::<Vec<_>>();
+    let allowed = super::planning_worktree::get_release_allowed_files(&changelog, &targets, repo);
+    let source = format!("{release}^");
+    let prior_parent = format!("refs/tags/{prior}^{{commit}}^");
+    let prior = format!("refs/tags/{prior}^{{commit}}");
+    let index = git::private_index(repo)?;
+    let env = [(
+        "GIT_INDEX_FILE".to_string(),
+        index.path().to_string_lossy().into_owned(),
+    )];
+    let index_git = |args: &[&str]| git::run_git_trimmed_with_env(repo, args, &env);
+    index_git(&["read-tree", tree])?;
+    for path in conflicts.filter(|path| !path.is_empty()) {
+        if !allowed.iter().any(|allowed| allowed == path) {
+            return Err(conflict());
+        }
+        let object = |rev: &str| {
+            git::run_git_trimmed(repo, &["rev-parse", "--verify", &format!("{rev}:{path}")])
+        };
+        let blob = if changelog.strip_prefix(repo).ok() == Some(Path::new(path)) {
+            let read = |rev: &str| {
+                git::run_git(
+                    repo,
+                    &["show", &format!("{rev}:{path}")],
+                    "read release changelog",
+                )
+            };
+            let before = read(&source)?;
+            let prepared = read(release)?;
+            let published = read(remote)?;
+            let heading = format!("\n## [{candidate}]");
+            let start = prepared.find(&heading).ok_or_else(conflict)?;
+            let next = prepared[start + 1..]
+                .find("\n## [")
+                .map_or(prepared.len(), |offset| start + 1 + offset);
+            let without = format!("{}{}", &prepared[..start], &prepared[next..]);
+            if without.trim() != before.trim() {
+                return Err(conflict());
+            }
+            let insert = published.find("\n## [").ok_or_else(conflict)?;
+            let merged = format!(
+                "{}{}{}",
+                &published[..insert],
+                &prepared[start..next],
+                &published[insert..]
+            );
+            let file = tempfile::NamedTempFile::new()
+                .map_err(|e| Error::internal_io(e.to_string(), None))?;
+            std::fs::write(file.path(), merged)
+                .map_err(|e| Error::internal_io(e.to_string(), None))?;
+            git::run_git_trimmed(
+                repo,
+                &["hash-object", "-w", "--", &file.path().to_string_lossy()],
+            )?
+        } else {
+            if object(&prior)? != object(remote)? || object(&prior_parent)? != object(&source)? {
+                return Err(conflict());
+            }
+            object(release)?
+        };
+        // Only regular metadata files are resolved here; retain the mode from
+        // the remote tree and reject deletions or type changes.
+        let entry = git::run_git_trimmed(repo, &["ls-tree", remote, "--", path])?;
+        let mode = entry
+            .split_whitespace()
+            .next()
+            .filter(|mode| matches!(*mode, "100644" | "100755"))
+            .ok_or_else(conflict)?;
+        index_git(&[
+            "update-index",
+            "--cacheinfo",
+            &format!("{mode},{blob},{path}"),
+        ])?;
+    }
+    index_git(&["write-tree"])
 }
 
 /// Rebase onto the advanced remote head and update the changelog, without

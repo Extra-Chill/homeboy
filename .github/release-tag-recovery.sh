@@ -80,7 +80,10 @@ while IFS=$'\t' read -r RUN _ CONCLUSION HEAD TITLE; do
   # publish. Only the cargo-dist Linux builds qualify for a runner retry;
   # a failing macOS build (including a historical run) cannot trigger one.
   lookup "the jobs of Release run ${RUN}" "actions/runs/${RUN}/jobs?per_page=100" '
-    [.jobs[] | select(.name | startswith("build ("))] as $builds
+    [.jobs[] | select(.name | startswith("build-late / build ("))] as $late
+    | (if ($late | length) > 0 then $late else
+        [.jobs[] | select(.name | startswith("build-early / build (") or startswith("build ("))]
+      end) as $builds
     | def unassigned: (.name | endswith("-unknown-linux-gnu)"))
         and .conclusion == "cancelled" and (.runner_id // 0) == 0;
     [ any(.jobs[]; .name == "Verify GitHub Release published" and .conclusion != "skipped"),

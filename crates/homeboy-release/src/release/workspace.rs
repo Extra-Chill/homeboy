@@ -40,9 +40,12 @@ impl ReleaseWorkspace {
         head_release: bool,
         prepared_release_pr_resume: bool,
         exact: bool,
+        exact_prepare: bool,
     ) -> Result<Self> {
         let store = OperationRecordStore::in_roots(roots);
-        if !exact && in_place_eligible(component, head_release, prepared_release_pr_resume) {
+        if exact_prepare
+            || (!exact && in_place_eligible(component, head_release, prepared_release_pr_resume))
+        {
             return Ok(Self {
                 component: component.clone(),
                 output: ReleaseWorkspaceOutput::in_place(&component.local_path),
@@ -801,7 +804,7 @@ mod tests {
             )
             .expect("dirty source");
             let workspace =
-                ReleaseWorkspace::select(&test_roots(), &component, false, false, false)
+                ReleaseWorkspace::select(&test_roots(), &component, false, false, false, false)
                     .expect("native staging");
             let owner = workspace
                 .output
@@ -860,7 +863,7 @@ mod tests {
             component.local_path = package.display().to_string();
 
             let workspace =
-                ReleaseWorkspace::select(&test_roots(), &component, false, false, false)
+                ReleaseWorkspace::select(&test_roots(), &component, false, false, false, false)
                     .expect("native staging");
             let worktree_root = Path::new(&workspace.output.path);
             let staged = Path::new(&workspace.component.local_path);

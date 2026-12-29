@@ -470,8 +470,12 @@ fn planned_release_tag_name(context: &ReleaseExecutionContext) -> Result<String>
     let version_info = super::version::read_component_version(context.component)?;
     let release_scope =
         super::scope::ReleaseScope::resolve(context.component, context.component_id)?;
-    let (version_floor_base, _) =
-        super::planning_semver::release_version_floor_base(&release_scope, &version_info.version)?;
+    let version_floor_base = if context.options.pipeline.exact {
+        super::planning_semver::exact_release_baseline(&release_scope, &version_info.version)?
+            .authoritative
+    } else {
+        super::planning_semver::release_version_floor_base(&release_scope, &version_info.version)?.0
+    };
     let new_version =
         super::version::increment_version(&version_floor_base, &context.options.bump_type)
             .ok_or_else(|| {

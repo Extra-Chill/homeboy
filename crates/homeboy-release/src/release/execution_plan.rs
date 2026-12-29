@@ -403,7 +403,7 @@ fn resolve_head_release(
 ///
 /// Returns `None` when the tag does not carry a valid semver version. A tag
 /// that fails to parse is never silently coerced into a version.
-fn release_tag_version(tag: &str, tag_prefix: Option<&str>) -> Option<Version> {
+pub(super) fn release_tag_version(tag: &str, tag_prefix: Option<&str>) -> Option<Version> {
     let tag = match tag_prefix {
         Some(prefix) => tag.strip_prefix(&format!("{}-", prefix))?,
         None => tag,
@@ -412,7 +412,10 @@ fn release_tag_version(tag: &str, tag_prefix: Option<&str>) -> Option<Version> {
     Version::parse(version).ok()
 }
 
-fn latest_remote_release_tag(local_path: &str, tag_prefix: Option<&str>) -> Result<Option<String>> {
+pub(super) fn latest_remote_release_tag(
+    local_path: &str,
+    tag_prefix: Option<&str>,
+) -> Result<Option<String>> {
     let remote = git::resolve_default_remote(std::path::Path::new(local_path));
     let output = git::execute_git_for_release(local_path, &["ls-remote", "--tags", &remote])
         .map_err(|e| {

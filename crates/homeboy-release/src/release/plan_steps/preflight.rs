@@ -93,7 +93,7 @@ pub(in crate::release) fn build_preflight_steps(
 
     // Earlier components' unpushed release commits are ahead of the remote, so
     // syncing here would fail as soon as the remote moves.
-    let remote_sync_step = if options.pipeline.prepare_only {
+    let remote_sync_step = if options.pipeline.prepare_only && !options.pipeline.exact {
         disabled_step(
             "preflight.remote_sync",
             "preflight.remote_sync",
