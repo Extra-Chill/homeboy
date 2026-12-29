@@ -469,6 +469,7 @@ fn release_workflow_shell_tests_pass() {
         ".github/build-macos-on-linux.test.sh",
         ".github/release-tag-recovery.test.sh",
         ".github/import-release-candidate.test.sh",
+        ".github/push-release-candidate.test.sh",
         ".github/extension-release-compatibility.test.sh",
     ] {
         let output = Command::new("bash")
