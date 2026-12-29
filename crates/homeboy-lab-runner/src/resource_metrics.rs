@@ -908,7 +908,7 @@ impl ResourceMetricsCollector {
         }
         let duration_ms = duration.as_millis().try_into().unwrap_or(u64::MAX);
         RunnerResourceMetrics {
-            usage: job_usage(&state, duration_ms),
+            usage: job_usage(&state, duration_ms, isolated),
             duration_ms,
             cpu_user_ms: (state.sample_count > 0).then_some(state.cpu_user_ms),
             cpu_system_ms: (state.sample_count > 0).then_some(state.cpu_system_ms),
@@ -936,6 +936,7 @@ impl ResourceMetricsCollector {
 fn job_usage(
     state: &MetricsState,
     duration_ms: u64,
+    isolated: bool,
 ) -> Option<homeboy_engine_primitives::resource_usage::ResourceUsage> {
     if let Some(usage) = &state.job_usage {
         return Some(homeboy_engine_primitives::resource_usage::ResourceUsage {
@@ -945,7 +946,7 @@ fn job_usage(
             ..usage.clone()
         });
     }
-    (state.sample_count > 0).then(|| {
+    (!isolated && state.sample_count > 0).then(|| {
         let mut usage = homeboy_engine_primitives::resource_usage::ResourceUsage::from_process_tree(
             state.cpu_user_ms.saturating_mul(1000),
             state.cpu_system_ms.saturating_mul(1000),

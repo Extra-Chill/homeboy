@@ -1,11 +1,9 @@
 //! What one job, workflow step or Cook phase consumed, recorded when it ends.
 //!
 //! The kernel keeps exact accounting for a runner job in its own cgroup
-//! (`cpu.stat`, `memory.peak`, `io.stat`). Work without one is measured from
-//! `getrusage` deltas around the phase and marked `estimated`: the calling
-//! thread's own CPU is Homeboy's (`homeboy_cpu_usec`), and the CPU of children
-//! reaped meanwhile is the workload's. Reaped-child CPU is process-wide, so
-//! phases running at once on other threads can share it.
+//! (`cpu.stat`, `memory.peak`, `io.stat`). A timing scope measures only the
+//! calling thread's own CPU. Workload usage must come from its job or step,
+//! not from the shared daemon's process-wide waited-child counters.
 //!
 //! Phases nest. Each [`UsageScope`] records its *self* usage: CPU a nested
 //! scope on the same thread measured is subtracted from its parent, so the
@@ -20,8 +18,8 @@ use serde::{Deserialize, Serialize};
 pub const USAGE_SOURCE_JOB_CGROUP: &str = "job_cgroup";
 /// Usage summed over the process tree's `/proc` totals at finish: estimated.
 pub const USAGE_SOURCE_PROCESS_TREE: &str = "process_tree";
-/// Usage from `getrusage` deltas around a phase: estimated.
-pub const USAGE_SOURCE_RUSAGE: &str = "rusage";
+/// Exclusive Homeboy CPU from a calling thread's `getrusage` delta.
+pub const USAGE_SOURCE_THREAD: &str = "rusage_thread";
 
 /// CPU scheduling and throttling observed in the job's own cgroup.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,7 +75,7 @@ pub struct ResourceUsage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub io_write_bytes: Option<u64>,
     /// [`USAGE_SOURCE_JOB_CGROUP`], [`USAGE_SOURCE_PROCESS_TREE`] or
-    /// [`USAGE_SOURCE_RUSAGE`].
+    /// [`USAGE_SOURCE_THREAD`] for CPU; other sources can carry non-CPU evidence.
     pub source: String,
     /// Not the kernel's exact per-job accounting.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -89,6 +87,15 @@ fn is_zero(value: &u64) -> bool {
 }
 
 impl ResourceUsage {
+    /// Whether this source measured CPU. Legacy `rusage` can include children
+    /// reaped by unrelated jobs and is not safe to sum.
+    pub fn measures_cpu(&self) -> bool {
+        matches!(
+            self.source.as_str(),
+            USAGE_SOURCE_THREAD | USAGE_SOURCE_JOB_CGROUP | USAGE_SOURCE_PROCESS_TREE
+        )
+    }
+
     /// Usage of a process tree from its user and system CPU totals at finish.
     pub fn from_process_tree(cpu_user_usec: u64, cpu_system_usec: u64, wall_ms: u64) -> Self {
         Self {
@@ -103,13 +110,11 @@ impl ResourceUsage {
     }
 }
 
-/// CPU in microseconds: the calling thread's own and its reaped children's.
+/// The calling thread's CPU in microseconds.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct CpuTimes {
     own_user: u64,
     own_system: u64,
-    children_user: u64,
-    children_system: u64,
 }
 
 impl CpuTimes {
@@ -117,8 +122,6 @@ impl CpuTimes {
         CpuTimes {
             own_user: self.own_user.saturating_sub(start.own_user),
             own_system: self.own_system.saturating_sub(start.own_system),
-            children_user: self.children_user.saturating_sub(start.children_user),
-            children_system: self.children_system.saturating_sub(start.children_system),
         }
     }
 
@@ -126,44 +129,31 @@ impl CpuTimes {
         CpuTimes {
             own_user: self.own_user.saturating_add(other.own_user),
             own_system: self.own_system.saturating_add(other.own_system),
-            children_user: self.children_user.saturating_add(other.children_user),
-            children_system: self.children_system.saturating_add(other.children_system),
         }
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 fn cpu_times() -> Option<CpuTimes> {
-    fn read(who: libc::c_int) -> Option<(u64, u64)> {
-        let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
-        // SAFETY: getrusage initializes the supplied rusage on success.
-        if unsafe { libc::getrusage(who, usage.as_mut_ptr()) } != 0 {
-            return None;
-        }
-        // SAFETY: initialized by the successful call above.
-        let usage = unsafe { usage.assume_init() };
-        let micros = |time: libc::timeval| {
-            (time.tv_sec as u64)
-                .saturating_mul(1_000_000)
-                .saturating_add(time.tv_usec as u64)
-        };
-        Some((micros(usage.ru_utime), micros(usage.ru_stime)))
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: getrusage initializes the supplied rusage on success.
+    if unsafe { libc::getrusage(libc::RUSAGE_THREAD, usage.as_mut_ptr()) } != 0 {
+        return None;
     }
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    let own = libc::RUSAGE_THREAD;
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    let own = libc::RUSAGE_SELF;
-    let (own_user, own_system) = read(own)?;
-    let (children_user, children_system) = read(libc::RUSAGE_CHILDREN)?;
+    // SAFETY: initialized by the successful call above.
+    let usage = unsafe { usage.assume_init() };
+    let micros = |time: libc::timeval| {
+        (time.tv_sec as u64)
+            .saturating_mul(1_000_000)
+            .saturating_add(time.tv_usec as u64)
+    };
     Some(CpuTimes {
-        own_user,
-        own_system,
-        children_user,
-        children_system,
+        own_user: micros(usage.ru_utime),
+        own_system: micros(usage.ru_stime),
     })
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
 fn cpu_times() -> Option<CpuTimes> {
     None
 }
@@ -207,7 +197,7 @@ impl UsageScope {
         self.close(true)
     }
 
-    /// Close without recording; the parent keeps this scope's CPU as its own.
+    /// Close without recording; the parent keeps this scope's exclusive CPU.
     pub fn discard(mut self) {
         self.close(false);
     }
@@ -225,10 +215,12 @@ impl UsageScope {
                 .then(|| frames.drain(self.depth - 1..).next())
                 .flatten()
                 .unwrap_or_default();
-            if let (true, Some(start), Some(end), Some(parent)) =
-                (record, self.start, end, frames.last_mut())
-            {
-                parent.nested = parent.nested.plus(end.since(start));
+            if let Some(parent) = frames.last_mut() {
+                let nested = match (record, self.start, end) {
+                    (true, Some(start), Some(end)) => end.since(start),
+                    _ => frame.nested,
+                };
+                parent.nested = parent.nested.plus(nested);
             }
             frame
         });
@@ -236,20 +228,19 @@ impl UsageScope {
             return None;
         }
         let own = end?.since(self.start?).since(frame.nested);
-        let user = own.own_user.saturating_add(own.children_user);
-        let system = own.own_system.saturating_add(own.children_system);
+        let cpu = own.own_user.saturating_add(own.own_system);
         Some(ResourceUsage {
-            cpu_usage_usec: user.saturating_add(system),
-            cpu_user_usec: user,
-            cpu_system_usec: system,
-            homeboy_cpu_usec: own.own_user.saturating_add(own.own_system),
+            cpu_usage_usec: cpu,
+            cpu_user_usec: own.own_user,
+            cpu_system_usec: own.own_system,
+            homeboy_cpu_usec: cpu,
             wall_ms: self
                 .started
                 .elapsed()
                 .as_millis()
                 .try_into()
                 .unwrap_or(u64::MAX),
-            source: USAGE_SOURCE_RUSAGE.to_string(),
+            source: USAGE_SOURCE_THREAD.to_string(),
             estimated: true,
             ..ResourceUsage::default()
         })
@@ -266,12 +257,14 @@ impl Drop for UsageScope {
 mod tests {
     use super::*;
 
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     fn burn(iterations: u64) -> u64 {
         (0..iterations).fold(0_u64, |acc, value| {
             std::hint::black_box(acc.wrapping_mul(31).wrapping_add(value))
         })
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     #[test]
     fn nested_scopes_record_self_usage_without_double_counting() {
         let outer = usage_scope();
@@ -281,15 +274,14 @@ mod tests {
         let inner = inner.finish().expect("inner usage");
         let outer = outer.finish().expect("outer usage");
         assert!(inner.estimated);
-        assert_eq!(inner.source, USAGE_SOURCE_RUSAGE);
+        assert_eq!(inner.source, USAGE_SOURCE_THREAD);
         assert!(inner.cpu_usage_usec > outer.cpu_usage_usec);
         assert_eq!(
             inner.cpu_usage_usec,
             inner.cpu_user_usec + inner.cpu_system_usec
         );
-        // The thread's own CPU is Homeboy's; reaped children's are not.
         assert!(inner.homeboy_cpu_usec > 0);
-        assert!(inner.homeboy_cpu_usec <= inner.cpu_usage_usec);
+        assert_eq!(inner.homeboy_cpu_usec, inner.cpu_usage_usec);
         assert!(FRAMES.with(|frames| frames.borrow().is_empty()));
     }
 
@@ -301,7 +293,7 @@ mod tests {
         }
         usage_scope().discard();
         let _ = usage_scope();
-        assert!(outer.finish().is_some());
+        outer.finish();
         assert!(FRAMES.with(|frames| frames.borrow().is_empty()));
     }
 

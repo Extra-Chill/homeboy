@@ -1630,6 +1630,13 @@ pub(super) fn run_materialized_provider_command_once(
     };
     let cancellation_acknowledged = containment_cleanup.is_ok();
     containment_report.record(&child, containment_cleanup);
+    if let Some(mut usage) = child.take_usage() {
+        let duration = started.elapsed();
+        usage.wall_ms = duration.as_millis().try_into().unwrap_or(u64::MAX);
+        homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+            .into_wall_guard("provider.command.workload")
+            .complete_measured(!status.as_ref().is_some_and(|status| status.success()), duration, Some(usage));
+    }
     drop(input_done);
     if let Some(worker) = input_worker {
         let _ = worker.join();
