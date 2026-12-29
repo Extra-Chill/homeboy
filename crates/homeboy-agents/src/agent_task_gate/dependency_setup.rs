@@ -1,4 +1,6 @@
 use super::*;
+use homeboy_core::deps::{DependencyDiscovery, DependencyInstallPlanStep};
+use std::collections::HashMap;
 
 /// Hydrate the checkout, admitted package, and any other dependency roots
 /// named by the gates, without changing their execution directory.
@@ -61,13 +63,13 @@ pub(crate) fn plan_gate_dependency_setup(
     let (checkout, component_root) = gate_dependency_roots(checkout, environment)?;
     let mut steps = Vec::new();
     walk_gate_dependency_roots(
-        &checkout,
-        &component_root,
+        (&checkout, &component_root),
         "dependency_setup_preview",
         &homeboy_core::deps::DependencyHydrationPolicy::default(),
         environment.admitted_component_id.as_deref(),
         gate_commands,
-        |component, root, _| {
+        &mut GateDependencySelections::default(),
+        |component, root, _, _| {
             let mut commands = homeboy_core::deps::plan_declared_dependency_setup(
                 component, root, &checkout, lab,
             )?;
@@ -79,24 +81,39 @@ pub(crate) fn plan_gate_dependency_setup(
     Ok(steps)
 }
 
+/// Successful root resolutions for one pinned candidate and environment.
+/// The caller owns that scope; command-specific root ordering and ancestor
+/// suppression are still evaluated on every walk.
+#[derive(Default)]
+pub struct LabGateDependencyPlans {
+    selections: GateDependencySelections,
+    steps: HashMap<PathBuf, Vec<DependencyInstallPlanStep>>,
+}
+
 pub(super) fn gate_dependency_install_plan(
     checkout: &Path,
     environment: &AgentTaskGateEnvironmentPolicy,
     gate_commands: &[String],
-) -> Result<Vec<homeboy_core::deps::DependencyInstallPlanStep>> {
+    cache: &mut LabGateDependencyPlans,
+) -> Result<Vec<DependencyInstallPlanStep>> {
     let (checkout, component_root) = gate_dependency_roots(checkout, environment)?;
     let mut plan = Vec::new();
     walk_gate_dependency_roots(
-        &checkout,
-        &component_root,
+        (&checkout, &component_root),
         "lab_gate_workspace",
         &homeboy_core::deps::DependencyHydrationPolicy::default(),
         environment.admitted_component_id.as_deref(),
         Some(gate_commands),
-        |component, root, _| {
-            let steps = homeboy_core::deps::dependency_install_plan_at(&checkout, root, component)?;
+        &mut cache.selections,
+        |component, root, _, discovery| {
+            let steps = match cache.steps.entry(root.to_path_buf()) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(discovery.install_plan_at(&checkout, root, component)?)
+                }
+            };
             let hydrated = !steps.is_empty();
-            plan.extend(steps);
+            plan.extend(steps.iter().cloned());
             Ok((hydrated, false))
         },
     )?;
@@ -112,13 +129,13 @@ pub(crate) fn preflight_gate_dependency_tools(
     let (checkout, component_root) = gate_dependency_roots(checkout, environment)?;
     let mut findings = Vec::new();
     walk_gate_dependency_roots(
-        &checkout,
-        &component_root,
+        (&checkout, &component_root),
         "dependency_tool_preflight",
         &homeboy_core::deps::DependencyHydrationPolicy::default(),
         component_id,
         Some(gate_commands),
-        |component, root, relative| {
+        &mut GateDependencySelections::default(),
+        |component, root, relative, _| {
             let (mut tools, planned) =
                 homeboy_core::deps::missing_dependency_tools(component, root, relative);
             findings.append(&mut tools);
@@ -166,13 +183,13 @@ fn hydrate_dependency_roots(
                 let mut evidence = Vec::new();
                 let mut roots = homeboy_core::deps::DependencyHydrationRoots::default();
                 if let Some(outcome) = walk_gate_dependency_roots(
-                    checkout,
-                    component_root,
+                    (checkout, component_root),
                     workspace,
                     policy,
                     component_id,
                     gate_commands,
-                    |component, root, relative| {
+                    &mut GateDependencySelections::default(),
+                    |component, root, relative, _| {
                         let mut outcomes =
                             homeboy_core::deps::hydrate_declared_dependencies_with_component(
                                 component, root, workspace, relative, policy, &mut roots,
@@ -202,14 +219,21 @@ fn hydrate_dependency_roots(
         )
 }
 
+type GateDependencySelections = HashMap<PathBuf, (Vec<PathBuf>, bool)>;
+
 fn walk_gate_dependency_roots(
-    checkout: &Path,
-    component_root: &Path,
+    (checkout, component_root): (&Path, &Path),
     workspace: &str,
     policy: &homeboy_core::deps::DependencyHydrationPolicy,
     component_id: Option<&str>,
     gate_commands: Option<&[String]>,
-    mut visit: impl FnMut(&homeboy_core::component::Component, &Path, &str) -> Result<(bool, bool)>,
+    selections_by_root: &mut GateDependencySelections,
+    mut visit: impl FnMut(
+        &homeboy_core::component::Component,
+        &Path,
+        &str,
+        &mut DependencyDiscovery,
+    ) -> Result<(bool, bool)>,
 ) -> Result<Option<AgentTaskGateSetupEvidence>> {
     let component = match homeboy_core::deps::resolve_dependency_hydration_component(
         component_root,
@@ -294,6 +318,7 @@ fn walk_gate_dependency_roots(
     // candidate path. A component-owned setup script must not run at the
     // repository root or in a sibling merely because a gate names that path.
     let unscoped_component = homeboy_core::component::Component::default();
+    let mut discovery = DependencyDiscovery::default();
     for candidate in candidates {
         let relative = checkout_relative_path(checkout, &candidate);
         // Gate setup hydrates a descendant root only when a gate names it, as
@@ -313,7 +338,12 @@ fn walk_gate_dependency_roots(
         if let Some(outcome) = expired(relative) {
             return Ok(Some(outcome));
         }
-        let selections = homeboy_core::deps::dependency_selection_roots(&candidate, true)?;
+        let (selections, explicit) = match selections_by_root.entry(candidate.clone()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(discovery.selection_roots(&candidate)?)
+            }
+        };
         // An installed adapter's default fallback declares the walk's own root
         // only. A descendant that only a default selects (a fixture's bare
         // package.json, a workspace member) is not a dependency root (#16670);
@@ -321,7 +351,7 @@ fn walk_gate_dependency_roots(
         if candidate != checkout
             && candidate != component_root
             && !selections.is_empty()
-            && homeboy_core::deps::dependency_selection_roots(&candidate, false)?.is_empty()
+            && !*explicit
         {
             continue;
         }
@@ -337,7 +367,7 @@ fn walk_gate_dependency_roots(
         } else {
             &unscoped_component
         };
-        let (hydrated, stop) = visit(setup_component, &candidate, relative)?;
+        let (hydrated, stop) = visit(setup_component, &candidate, relative, &mut discovery)?;
         if hydrated {
             hydrated_roots.insert(candidate);
         }

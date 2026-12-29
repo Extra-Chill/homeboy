@@ -313,118 +313,149 @@ pub(crate) fn resolve_dependency_providers_optional_with_control(
     path: &Path,
     control: &CooperativeControl,
 ) -> Result<Vec<DependencyProvider>> {
-    if control.is_cancelled() {
-        return Ok(Vec::new());
-    }
-    let mut providers = Vec::new();
+    DependencyDiscovery::default().providers(component, path, control)
+}
 
-    let local_adapter_providers = AdapterDependencyProvider::load_local(path)?;
-    if !local_adapter_providers.is_empty() {
-        return Ok(local_adapter_providers
-            .into_iter()
-            .map(DependencyProvider::Adapter)
-            .collect());
+/// Installed dependency declarations shared by the roots of one discovery walk.
+#[derive(Default)]
+pub struct DependencyDiscovery {
+    adapters: Option<Vec<InstalledDependencyAdapter>>,
+    pub(super) extension_roots: Option<Vec<(String, PathBuf)>>,
+}
+
+impl DependencyDiscovery {
+    fn adapters_at(&mut self, path: &Path) -> Result<Vec<AdapterDependencyProvider>> {
+        if self.adapters.is_none() {
+            self.adapters = Some(AdapterDependencyProvider::load_catalog()?);
+        }
+        Ok(self
+            .adapters
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter(|adapter| adapter.matches(path))
+            .flat_map(|adapter| adapter.providers(path))
+            .map(|adapter| AdapterDependencyProvider { adapter })
+            .collect())
     }
 
-    if let Some(provider) = ManifestDependencyProvider::load(path)? {
-        providers.push(DependencyProvider::Manifest(provider));
-        return Ok(providers);
-    }
-
-    if component
-        .extensions
-        .as_ref()
-        .map(|extensions| !extensions.is_empty())
-        .unwrap_or(false)
-    {
+    pub(super) fn providers(
+        &mut self,
+        component: &Component,
+        path: &Path,
+        control: &CooperativeControl,
+    ) -> Result<Vec<DependencyProvider>> {
         if control.is_cancelled() {
             return Ok(Vec::new());
         }
-        if let Some(context) = crate::extension::resolve::resolve_execution_context_if_available(
-            component,
-            ExtensionCapability::Deps,
-        )? {
-            // An extension's deps script describes the project roots its
-            // discovery markers identify. Directories it does not describe
-            // (a checkout's `src/` or `docs/`) have nothing for it to hydrate,
-            // so its script is not run there.
-            let applies = crate::extension::catalog::load_extension(&context.extension_id)
-                .map(|manifest| crate::context::extension_applies_to(&manifest, path))
-                .unwrap_or(true);
-            if applies {
-                // Extension setup may include work beyond a generic package-manager
-                // install. Keep that setup extension-owned rather than bypassing it
-                // when an installed adapter also recognizes this project.
-                if component.has_script(ExtensionCapability::Deps) {
-                    providers.push(DependencyProvider::ComponentScript(
-                        ComponentScriptDependencyProvider,
-                    ));
+        let mut providers = Vec::new();
+
+        let local_adapter_providers = AdapterDependencyProvider::load_local(path)?;
+        if !local_adapter_providers.is_empty() {
+            return Ok(local_adapter_providers
+                .into_iter()
+                .map(DependencyProvider::Adapter)
+                .collect());
+        }
+
+        if let Some(provider) = ManifestDependencyProvider::load(path)? {
+            providers.push(DependencyProvider::Manifest(provider));
+            return Ok(providers);
+        }
+
+        if component
+            .extensions
+            .as_ref()
+            .map(|extensions| !extensions.is_empty())
+            .unwrap_or(false)
+        {
+            if control.is_cancelled() {
+                return Ok(Vec::new());
+            }
+            if let Some(context) =
+                crate::extension::resolve::resolve_execution_context_if_available(
+                    component,
+                    ExtensionCapability::Deps,
+                )?
+            {
+                // An extension's deps script describes the project roots its
+                // discovery markers identify. Directories it does not describe
+                // (a checkout's `src/` or `docs/`) have nothing for it to hydrate,
+                // so its script is not run there.
+                let applies = crate::extension::catalog::load_extension(&context.extension_id)
+                    .map(|manifest| crate::context::extension_applies_to(&manifest, path))
+                    .unwrap_or(true);
+                if applies {
+                    // Extension setup may include work beyond a generic package-manager
+                    // install. Keep that setup extension-owned rather than bypassing it
+                    // when an installed adapter also recognizes this project.
+                    if component.has_script(ExtensionCapability::Deps) {
+                        providers.push(DependencyProvider::ComponentScript(
+                            ComponentScriptDependencyProvider,
+                        ));
+                    }
+                    providers.push(DependencyProvider::Extension(Box::new(
+                        ExtensionDependencyProvider { context },
+                    )));
+                    return Ok(providers);
                 }
-                providers.push(DependencyProvider::Extension(Box::new(
-                    ExtensionDependencyProvider { context },
-                )));
-                return Ok(providers);
             }
         }
+
+        let adapter_providers = self.adapters_at(path)?;
+        if !adapter_providers.is_empty() {
+            return Ok(adapter_providers
+                .into_iter()
+                .map(DependencyProvider::Adapter)
+                .collect());
+        }
+
+        if component.has_script(ExtensionCapability::Deps) {
+            providers.push(DependencyProvider::ComponentScript(
+                ComponentScriptDependencyProvider,
+            ));
+        }
+
+        Ok(providers)
     }
 
-    let adapter_providers = AdapterDependencyProvider::load(path)?;
-    if !adapter_providers.is_empty() {
-        return Ok(adapter_providers
-            .into_iter()
-            .map(DependencyProvider::Adapter)
-            .collect());
-    }
+    /// The directories where the providers resolved at `path` would run their
+    /// install commands. Dependency adapters whose selection searches upward
+    /// report the matched selection root — an ancestor of `path` — so a workspace
+    /// member resolves to the ancestor that carries its lockfile; adapters whose
+    /// selection matches `path`, and manifest providers, report `path` itself.
+    /// Provider kinds resolved only through an admitted component (component
+    /// scripts, extensions) install at `path` and report no roots here.
+    /// Also report whether any provider was selected explicitly (not solely by
+    /// an installed adapter's default fallback).
+    pub fn selection_roots(&mut self, path: &Path) -> Result<(Vec<PathBuf>, bool)> {
+        let local_adapter_providers = AdapterDependencyProvider::load_local(path)?;
+        if !local_adapter_providers.is_empty() {
+            return Ok((
+                local_adapter_providers
+                    .into_iter()
+                    .map(|provider| provider.adapter.install_path)
+                    .collect(),
+                true,
+            ));
+        }
 
-    if component.has_script(ExtensionCapability::Deps) {
-        providers.push(DependencyProvider::ComponentScript(
-            ComponentScriptDependencyProvider,
-        ));
-    }
+        if ManifestDependencyProvider::load(path)?.is_some() {
+            return Ok((vec![path.to_path_buf()], true));
+        }
 
-    Ok(providers)
-}
-
-/// The directories where the providers resolved at `path` would run their
-/// install commands. Dependency adapters whose selection searches upward
-/// report the matched selection root — an ancestor of `path` — so a workspace
-/// member resolves to the ancestor that carries its lockfile; adapters whose
-/// selection matches `path`, and manifest providers, report `path` itself.
-/// Provider kinds resolved only through an admitted component (component
-/// scripts, extensions) install at `path` and report no roots here.
-/// A directory no provider matches reports no roots. When `allow_default` is
-/// false, installed adapters must match their declared selection files; a
-/// default fallback alone does not declare a descendant dependency root.
-pub fn dependency_selection_roots(path: &Path, allow_default: bool) -> Result<Vec<PathBuf>> {
-    let local_adapter_providers = AdapterDependencyProvider::load_local(path)?;
-    if !local_adapter_providers.is_empty() {
-        return Ok(local_adapter_providers
+        let adapters = self.adapters_at(path)?;
+        let explicit = adapters
             .iter()
-            .map(|provider| provider.adapter.install_path.clone())
-            .collect());
+            .any(|provider| provider.adapter.explicit_selection);
+        Ok((
+            adapters
+                .into_iter()
+                .map(|provider| provider.adapter.install_path)
+                .collect(),
+            explicit,
+        ))
     }
-
-    if ManifestDependencyProvider::load(path)?.is_some() {
-        return Ok(vec![path.to_path_buf()]);
-    }
-
-    let adapter_providers = AdapterDependencyProvider::load(path)?;
-    if !adapter_providers.is_empty() {
-        return Ok(adapter_providers
-            .iter()
-            .filter(|provider| {
-                allow_default
-                    || provider
-                        .adapter
-                        .package_manager()
-                        .selection_root(path)
-                        .is_some()
-            })
-            .map(|provider| provider.adapter.install_path.clone())
-            .collect());
-    }
-
-    Ok(Vec::new())
 }
 
 pub(crate) fn dependency_provider_snapshot(
@@ -544,6 +575,10 @@ impl AdapterDependencyProvider {
     }
 
     fn load(path: &Path) -> Result<Vec<Self>> {
+        DependencyDiscovery::default().adapters_at(path)
+    }
+
+    fn load_catalog() -> Result<Vec<InstalledDependencyAdapter>> {
         let extensions_dir = paths::extensions()?;
         let Ok(entries) = fs::read_dir(&extensions_dir) else {
             return Ok(Vec::new());
@@ -584,15 +619,10 @@ impl AdapterDependencyProvider {
                         None,
                     ));
                 }
-                if adapter.matches(path) {
-                    adapters.extend(adapter.providers(path));
-                }
+                adapters.push(adapter);
             }
         }
-        Ok(adapters
-            .into_iter()
-            .map(|adapter| Self { adapter })
-            .collect())
+        Ok(adapters)
     }
 
     fn status_with_filter(&self, package_filter: Option<&str>) -> Result<ProviderDependencyStatus> {
@@ -959,6 +989,8 @@ struct InstalledDependencyAdapter {
     project_path: PathBuf,
     #[serde(skip)]
     install_path: PathBuf,
+    #[serde(skip)]
+    explicit_selection: bool,
 }
 
 impl InstalledDependencyAdapter {
@@ -1022,19 +1054,20 @@ impl InstalledDependencyAdapter {
             .find_map(|manager| {
                 manager
                     .selection_root(path)
-                    .map(|root| (manager.clone(), root))
+                    .map(|root| (manager.clone(), root, true))
             })
             .or_else(|| {
                 package_managers
                     .iter()
                     .find(|manager| manager.selection.default)
-                    .map(|manager| (manager.clone(), path.to_path_buf()))
+                    .map(|manager| (manager.clone(), path.to_path_buf(), false))
             });
         selected
-            .map(|(package_manager, install_path)| {
+            .map(|(package_manager, install_path, explicit_selection)| {
                 let mut adapter = self.clone();
                 adapter.project_path = path.to_path_buf();
                 adapter.install_path = install_path;
+                adapter.explicit_selection = explicit_selection;
                 adapter.package_managers = vec![package_manager];
                 adapter
             })

@@ -2479,13 +2479,21 @@ fn emit_lab_gate_phase(phase: &str) {
     );
 }
 
+pub use super::dependency_setup::LabGateDependencyPlans;
+
 /// Describe the dependency installs selected by the same root walk as a Lab gate.
 pub fn lab_gate_dependency_plan(
     cwd: &Path,
     request: &LabGateRequest,
+    cache: &mut LabGateDependencyPlans,
 ) -> Result<Vec<homeboy_core::deps::DependencyInstallPlanStep>> {
     let commands = lab_gate_hydration_commands(cwd, request);
-    super::dependency_setup::gate_dependency_install_plan(cwd, &request.environment, &[commands])
+    super::dependency_setup::gate_dependency_install_plan(
+        cwd,
+        &request.environment,
+        &[commands],
+        cache,
+    )
 }
 
 fn lab_gate_hydration_commands(cwd: &Path, request: &LabGateRequest) -> String {

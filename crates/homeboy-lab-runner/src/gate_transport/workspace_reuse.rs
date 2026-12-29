@@ -6,7 +6,9 @@
 use std::cell::RefCell;
 use std::path::Path;
 
-use homeboy_agents::agent_task_gate::placement::{lab_gate_dependency_plan, LabGateRequest};
+use homeboy_agents::agent_task_gate::placement::{
+    lab_gate_dependency_plan, LabGateDependencyPlans, LabGateRequest,
+};
 use homeboy_agents::agent_task_gate::{AgentTaskGateBaseRef, AgentTaskGateEnvironmentPolicy};
 use homeboy_agents::agent_task_promotion::AgentTaskPromotionCandidate;
 use homeboy_control_plane_contract::cook_summary::GateWorkspaceReuse;
@@ -25,6 +27,15 @@ pub(super) struct AttemptSetup {
     pub(super) resources: Option<GateResources>,
     pub(super) candidate: Option<SharedCandidate>,
     pub(super) rejection: Option<&'static str>,
+    dependency_plans: Vec<AttemptDependencyPlans>,
+}
+
+struct AttemptDependencyPlans {
+    candidate: AgentTaskPromotionCandidate,
+    runner_id: String,
+    checkout: std::path::PathBuf,
+    environment: AgentTaskGateEnvironmentPolicy,
+    roots: LabGateDependencyPlans,
 }
 
 struct SetupScope(Option<AttemptSetup>);
@@ -98,6 +109,53 @@ impl AttemptSetup {
         self.candidate.is_none()
             && matches!(request.candidate, AgentTaskPromotionCandidate::Git { .. })
             && (!reused || (request.environment.hydrate_dependencies && !skip_hydration))
+    }
+
+    pub(super) fn dependency_plan(
+        &mut self,
+        cwd: &Path,
+        request: &LabGateRequest,
+    ) -> Result<Vec<DependencyInstallPlanStep>> {
+        let phase = super::gate_materialize_phase(request);
+        homeboy_engine_primitives::phase_timing::PhaseTimer::current().time_ok(
+            format!("{phase}.dependency_plan"),
+            || {
+                let root = homeboy_core::git::repo_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+                let checkout = request.gate_cwd(&root)?;
+                // The non-Git disposition does not pin a content tree.
+                if !matches!(request.candidate, AgentTaskPromotionCandidate::Git { .. }) {
+                    return lab_gate_dependency_plan(&checkout, request, &mut Default::default());
+                }
+                let environment = hydration_environment(request);
+                let index =
+                    self.dependency_plans
+                        .iter()
+                        .position(|entry| {
+                            entry.checkout == checkout
+                        && entry.runner_id == request.runner_id
+                        && entry.environment == environment
+                        && homeboy_agents::agent_task_promotion::candidate_identity_differences(
+                            &entry.candidate, &request.candidate,
+                        ).is_empty()
+                        })
+                        .unwrap_or_else(|| {
+                            let index = self.dependency_plans.len();
+                            self.dependency_plans.push(AttemptDependencyPlans {
+                                candidate: request.candidate.clone(),
+                                runner_id: request.runner_id.clone(),
+                                checkout: checkout.clone(),
+                                environment,
+                                roots: Default::default(),
+                            });
+                            index
+                        });
+                lab_gate_dependency_plan(
+                    &checkout,
+                    request,
+                    &mut self.dependency_plans[index].roots,
+                )
+            },
+        )
     }
 
     pub(super) fn put(self) {
@@ -182,7 +240,7 @@ pub(super) fn select_candidate_workspace(
                 let phase = super::gate_materialize_phase(request);
                 match homeboy_engine_primitives::phase_timing::PhaseTimer::current()
                     .time_ok(format!("{phase}.workspace_reuse"), || {
-                        verify_workspace(request, cwd, &mut candidate)
+                        verify_workspace(request, cwd, &mut candidate, setup)
                     }) {
                     Ok(()) => verified = Some(candidate),
                     Err(reason) => {
@@ -233,11 +291,6 @@ pub(super) fn select_candidate_workspace(
     ))
 }
 
-pub(super) fn plan(cwd: &Path, request: &LabGateRequest) -> Result<Vec<DependencyInstallPlanStep>> {
-    let root = homeboy_core::git::repo_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
-    lab_gate_dependency_plan(&request.gate_cwd(&root)?, request)
-}
-
 pub(super) fn live_workspace(workspace: &GateWorkspace) -> std::result::Result<(), &'static str> {
     let sync = &workspace.sync;
     let resolved =
@@ -265,6 +318,7 @@ fn verify_workspace(
     request: &LabGateRequest,
     cwd: &Path,
     candidate: &mut SharedCandidate,
+    setup: &mut AttemptSetup,
 ) -> std::result::Result<(), &'static str> {
     let AgentTaskPromotionCandidate::Git { fingerprint } = &request.candidate else {
         unreachable!("only Git candidates are eligible for workspace reuse");
@@ -286,7 +340,10 @@ fn verify_workspace(
     if let Some(hydration) = &candidate.hydration {
         if request.environment.hydrate_dependencies
             && (hydration.environment != hydration_environment(request)
-                || plan(cwd, request).map_err(|_| "dependency_plan_unavailable")? != hydration.plan)
+                || setup
+                    .dependency_plan(cwd, request)
+                    .map_err(|_| "dependency_plan_unavailable")?
+                    != hydration.plan)
         {
             return Err("dependency_plan_changed");
         }

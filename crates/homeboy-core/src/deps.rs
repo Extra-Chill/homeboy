@@ -489,14 +489,7 @@ pub fn hydrate_declared_dependencies_for_component(
     }
 }
 
-/// The directories where the dependency providers resolved at `path` would run
-/// their install commands. Adapter selections that search upward report the
-/// matched selection root, so callers can hydrate each selection root once at
-/// that root instead of once per directory that resolves to it. Set
-/// `allow_default` only for the walk's own root: installed adapters selected
-/// solely by default do not declare descendant roots. Local provider
-/// declarations remain explicit roots regardless of this flag.
-pub use provider::dependency_selection_roots;
+pub use provider::DependencyDiscovery;
 
 /// Component resolution preserves the hydration deadline and unavailable-component
 /// behavior without requiring callers to repeat resolution for each package root.
@@ -2006,59 +1999,121 @@ pub fn dependency_install_plan_for_component(
     let (component, resolved_path) =
         resolve_component_path(component_id, Some(&path.display().to_string()))?;
     let workspace = dependency_install_workspace_root(path)?;
-    dependency_install_plan_at(&workspace, &resolved_path, &component)
+    DependencyDiscovery::default().install_plan_at(&workspace, &resolved_path, &component)
 }
 
-/// Describe the provider plans at an already resolved dependency root.
-pub fn dependency_install_plan_at(
-    workspace: &Path,
-    path: &Path,
-    component: &Component,
-) -> Result<Vec<DependencyInstallPlanStep>> {
-    let control = CooperativeControl::unbounded();
-    let providers = match provider::resolve_dependency_providers_optional_with_control(
-        component, path, &control,
-    ) {
-        Ok(providers) => providers,
-        Err(error) => {
-            if !crate::extension::resolve::has_linked_extension_for_capability(
-                component,
-                homeboy_extension_contract::ExtensionCapability::Deps,
-            )? {
-                Vec::new()
-            } else {
-                return Err(error);
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static INSTALL_PLAN_RESOLUTIONS: std::cell::RefCell<std::collections::HashMap<PathBuf, usize>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn dependency_install_plan_resolutions(path: &Path) -> usize {
+    INSTALL_PLAN_RESOLUTIONS.with(|counts| counts.borrow().get(path).copied().unwrap_or(0))
+}
+
+impl DependencyDiscovery {
+    /// Describe the provider plans at an already resolved dependency root.
+    pub fn install_plan_at(
+        &mut self,
+        workspace: &Path,
+        path: &Path,
+        component: &Component,
+    ) -> Result<Vec<DependencyInstallPlanStep>> {
+        let control = CooperativeControl::unbounded();
+        #[cfg(any(test, feature = "test-support"))]
+        INSTALL_PLAN_RESOLUTIONS
+            .with(|counts| *counts.borrow_mut().entry(path.to_path_buf()).or_default() += 1);
+        let providers = match self.providers(component, path, &control) {
+            Ok(providers) => providers,
+            Err(error) => {
+                if !crate::extension::resolve::has_linked_extension_for_capability(
+                    component,
+                    homeboy_extension_contract::ExtensionCapability::Deps,
+                )? {
+                    Vec::new()
+                } else {
+                    return Err(error);
+                }
+            }
+        };
+        let mut steps = Vec::new();
+        let mut roots = HashSet::new();
+        for provider in providers {
+            for plan in provider.hydration_plans(component, path, &control)? {
+                if !roots.insert((plan.install.cwd.clone(), plan.provider_id.clone())) {
+                    continue;
+                }
+                steps.push(DependencyInstallPlanStep {
+                    provider_id: plan.provider_id,
+                    adapter_id: plan.adapter_id,
+                    invocation: self.install_invocation(plan.install.argv())?,
+                    workspace_relative_root: dependency_workspace_relative_root(
+                        workspace,
+                        &plan.install.cwd,
+                    )?,
+                    outputs: plan.outputs,
+                    cache_key_files: plan
+                        .cache_key_files
+                        .iter()
+                        .map(|file| file.strip_prefix(&plan.install.cwd).map(Path::to_path_buf))
+                        .collect::<std::result::Result<_, _>>()
+                        .unwrap_or_default(),
+                    download_cache_env: plan.download_cache.map(|cache| cache.env),
+                    after_restore: plan.after_restore.map(|command| command.argv()),
+                });
             }
         }
-    };
-    let mut steps = Vec::new();
-    let mut roots = HashSet::new();
-    for provider in providers {
-        for plan in provider.hydration_plans(component, path, &control)? {
-            if !roots.insert((plan.install.cwd.clone(), plan.provider_id.clone())) {
-                continue;
-            }
-            steps.push(DependencyInstallPlanStep {
-                provider_id: plan.provider_id,
-                adapter_id: plan.adapter_id,
-                invocation: dependency_install_invocation(plan.install.argv())?,
-                workspace_relative_root: dependency_workspace_relative_root(
-                    workspace,
-                    &plan.install.cwd,
-                )?,
-                outputs: plan.outputs,
-                cache_key_files: plan
-                    .cache_key_files
-                    .iter()
-                    .map(|file| file.strip_prefix(&plan.install.cwd).map(Path::to_path_buf))
-                    .collect::<std::result::Result<_, _>>()
-                    .unwrap_or_default(),
-                download_cache_env: plan.download_cache.map(|cache| cache.env),
-                after_restore: plan.after_restore.map(|command| command.argv()),
-            });
-        }
+        Ok(steps)
     }
-    Ok(steps)
+
+    fn install_invocation(&mut self, argv: Vec<String>) -> Result<DependencyInstallInvocation> {
+        for (entrypoint_index, value) in argv.iter().enumerate() {
+            if let Some((extension_id, entrypoint)) =
+                installed_extension_entrypoint(Path::new(value))
+            {
+                return Ok(extension_install_invocation(
+                    argv,
+                    entrypoint_index,
+                    extension_id,
+                    entrypoint,
+                ));
+            }
+        }
+        if !argv.iter().any(|value| Path::new(value).is_absolute()) {
+            return Ok(DependencyInstallInvocation::Argv { argv });
+        }
+        if self.extension_roots.is_none() {
+            self.extension_roots = Some(
+                crate::extension::catalog::load_all_extensions()?
+                    .into_iter()
+                    .filter_map(|extension| {
+                        Some((extension.id, PathBuf::from(extension.extension_path?)))
+                    })
+                    .collect(),
+            );
+        }
+        for (id, root) in self.extension_roots.as_deref().unwrap_or_default() {
+            for (entrypoint_index, value) in argv.iter().enumerate() {
+                let path = Path::new(value);
+                if !path.is_absolute() {
+                    continue;
+                }
+                if let Ok(entrypoint) = path.strip_prefix(root) {
+                    let entrypoint = entrypoint.to_string_lossy().to_string();
+                    return Ok(extension_install_invocation(
+                        argv,
+                        entrypoint_index,
+                        id.clone(),
+                        entrypoint,
+                    ));
+                }
+            }
+        }
+        Ok(DependencyInstallInvocation::Argv { argv })
+    }
 }
 
 /// Return the repository root materialized by a runner for a source path.
@@ -2202,40 +2257,6 @@ fn dependency_workspace_relative_root(workspace: &Path, root: &Path) -> Result<S
     };
     dependency_install_step_workspace_root(&workspace, &step)?;
     Ok(step.workspace_relative_root)
-}
-
-fn dependency_install_invocation(argv: Vec<String>) -> Result<DependencyInstallInvocation> {
-    for (entrypoint_index, value) in argv.iter().enumerate() {
-        if let Some((extension_id, entrypoint)) = installed_extension_entrypoint(Path::new(value)) {
-            return Ok(extension_install_invocation(
-                argv,
-                entrypoint_index,
-                extension_id,
-                entrypoint,
-            ));
-        }
-    }
-    for extension in crate::extension::catalog::load_all_extensions()? {
-        let Some(root) = extension.extension_path else {
-            continue;
-        };
-        for (entrypoint_index, value) in argv.iter().enumerate() {
-            let path = Path::new(value);
-            if !path.is_absolute() {
-                continue;
-            }
-            if let Ok(entrypoint) = path.strip_prefix(&root) {
-                let entrypoint = entrypoint.to_string_lossy().to_string();
-                return Ok(extension_install_invocation(
-                    argv,
-                    entrypoint_index,
-                    extension.id,
-                    entrypoint,
-                ));
-            }
-        }
-    }
-    Ok(DependencyInstallInvocation::Argv { argv })
 }
 
 fn installed_extension_entrypoint(path: &Path) -> Option<(String, String)> {
@@ -2806,7 +2827,7 @@ esac
                         .to_string(),
                 ),
             ] {
-                let invocation = dependency_install_invocation(vec![
+                let invocation = DependencyDiscovery::default().install_invocation(vec![
                     program.to_string(),
                     script,
                     "install".to_string(),
