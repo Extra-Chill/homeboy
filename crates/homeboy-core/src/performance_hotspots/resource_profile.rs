@@ -20,9 +20,9 @@ const MAX_RUNS: i64 = 1000;
 pub struct PhaseUsageRow {
     pub phase: String,
     pub instances: usize,
-    pub cpu_seconds: f64,
-    pub cpu_user_seconds: f64,
-    pub cpu_system_seconds: f64,
+    pub cpu_seconds: Option<f64>,
+    pub cpu_user_seconds: Option<f64>,
+    pub cpu_system_seconds: Option<f64>,
     /// Homeboy's own share (daemon, controller) of `cpu_seconds`.
     #[serde(skip_serializing_if = "is_zero")]
     pub homeboy_cpu_seconds: f64,
@@ -51,7 +51,9 @@ pub struct CpuOverhead {
 /// `runs show`: usage per step or phase, sorted by CPU.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RunResources {
-    pub cpu_seconds: f64,
+    pub cpu_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub estimated: bool,
     pub cooks: Vec<CookUsage>,
     pub overhead: CpuOverhead,
     pub phases: Vec<PhaseUsageRow>,
@@ -94,7 +96,9 @@ pub struct ResourceProfile {
     pub cooks: Vec<CookUsage>,
     pub runs_inspected: usize,
     pub runs_with_usage: usize,
-    pub cpu_seconds: f64,
+    /// Runs whose CPU total includes at least one estimate.
+    pub runs_with_estimated_usage: usize,
+    pub cpu_seconds: Option<f64>,
     pub overhead: CpuOverhead,
     pub phases: Vec<PhaseProfileRow>,
     #[serde(skip_serializing_if = "is_zero_count")]
@@ -125,10 +129,12 @@ fn is_staging(phase: &str) -> bool {
     phase.starts_with("stage") || phase.contains("staging")
 }
 
-fn measured(span: &PhaseSpan) -> Option<&homeboy_engine_primitives::resource_usage::ResourceUsage> {
-    (span.status != PhaseStatus::Skipped)
-        .then_some(span.usage.as_ref())
-        .flatten()
+pub(super) fn measured(
+    span: &PhaseSpan,
+) -> Option<&homeboy_engine_primitives::resource_usage::ResourceUsage> {
+    span.usage
+        .as_ref()
+        .filter(|usage| span.status != PhaseStatus::Skipped && usage.measures_cpu())
 }
 
 fn add_overhead(overhead: &mut CpuOverhead, phase: &str, cpu: f64, homeboy: f64) {
@@ -140,42 +146,9 @@ fn add_overhead(overhead: &mut CpuOverhead, phase: &str, cpu: f64, homeboy: f64)
     }
 }
 
-/// Homeboy's own and staging CPU in the Cooks a workflow instance launched
-/// (`<instance>-<step>-i…`). Their step's usage counts the Cook process as
-/// workload; the Cook's own spans say which part of it was Homeboy (#18461).
-fn launched_cook_overhead(store: &ObservationStore, instance: &str) -> Result<CpuOverhead> {
-    let mut overhead = CpuOverhead::default();
-    for run_id in store.run_ids_with_prefix(&format!("{instance}-"), MAX_RUNS)? {
-        for span in store.phase_spans(&run_id)?.spans {
-            if let Some(usage) = measured(&span) {
-                add_overhead(
-                    &mut overhead,
-                    phase_name(&span.id),
-                    seconds(usage.cpu_usage_usec),
-                    seconds(usage.homeboy_cpu_usec),
-                );
-            }
-        }
-    }
-    Ok(overhead)
-}
-
-/// Move the launched Cooks' Homeboy and staging CPU out of the instance's
-/// workload, never past what the instance measured.
-fn attribute_launched(overhead: &mut CpuOverhead, launched: &CpuOverhead) {
-    for (share, total) in [
-        (
-            launched.homeboy_cpu_seconds,
-            &mut overhead.homeboy_cpu_seconds,
-        ),
-        (
-            launched.staging_cpu_seconds,
-            &mut overhead.staging_cpu_seconds,
-        ),
-    ] {
-        let moved = share.min(overhead.workload_cpu_seconds).max(0.0);
-        overhead.workload_cpu_seconds -= moved;
-        *total += moved;
+impl CpuOverhead {
+    fn total(&self) -> f64 {
+        self.homeboy_cpu_seconds + self.staging_cpu_seconds + self.workload_cpu_seconds
     }
 }
 
@@ -213,15 +186,22 @@ fn cook_usage(
     }
 }
 
-/// Usage recorded on one run's spans; `None` when nothing was measured.
+/// Usage recorded on one run's spans, with Cook timing as a separate drill-down.
 pub fn run_resources(store: &ObservationStore, run_id: &str) -> Result<Option<RunResources>> {
     let mut rows: BTreeMap<String, PhaseUsageRow> = BTreeMap::new();
     let mut overhead = CpuOverhead::default();
     let spans = store.phase_spans(run_id)?.spans;
     let cooks = cook_usage(store, run_id, &spans)?;
     let mut runner_jobs = BTreeMap::new();
+    let mut estimated = false;
+    let mut has_cpu = false;
     for span in &spans {
-        let Some(usage) = measured(&span) else {
+        let Some(usage) = span.usage.as_ref().filter(|usage| {
+            span.status != PhaseStatus::Skipped
+                && (usage.measures_cpu()
+                    || usage.io_read_bytes.is_some()
+                    || usage.io_write_bytes.is_some())
+        }) else {
             continue;
         };
         if let Some(id) = &usage.runner_job_id {
@@ -231,9 +211,9 @@ pub fn run_resources(store: &ObservationStore, run_id: &str) -> Result<Option<Ru
         let row = rows.entry(phase.clone()).or_insert_with(|| PhaseUsageRow {
             phase,
             instances: 0,
-            cpu_seconds: 0.0,
-            cpu_user_seconds: 0.0,
-            cpu_system_seconds: 0.0,
+            cpu_seconds: None,
+            cpu_user_seconds: None,
+            cpu_system_seconds: None,
             homeboy_cpu_seconds: 0.0,
             wall_ms: 0,
             memory_peak_bytes: None,
@@ -242,10 +222,20 @@ pub fn run_resources(store: &ObservationStore, run_id: &str) -> Result<Option<Ru
             estimated: false,
         });
         row.instances += 1;
-        row.cpu_seconds += seconds(usage.cpu_usage_usec);
-        row.cpu_user_seconds += seconds(usage.cpu_user_usec);
-        row.cpu_system_seconds += seconds(usage.cpu_system_usec);
-        row.homeboy_cpu_seconds += seconds(usage.homeboy_cpu_usec);
+        if usage.measures_cpu() {
+            has_cpu = true;
+            estimated |= usage.estimated;
+            *row.cpu_seconds.get_or_insert(0.0) += seconds(usage.cpu_usage_usec);
+            *row.cpu_user_seconds.get_or_insert(0.0) += seconds(usage.cpu_user_usec);
+            *row.cpu_system_seconds.get_or_insert(0.0) += seconds(usage.cpu_system_usec);
+            row.homeboy_cpu_seconds += seconds(usage.homeboy_cpu_usec);
+            add_overhead(
+                &mut overhead,
+                &row.phase,
+                seconds(usage.cpu_usage_usec),
+                seconds(usage.homeboy_cpu_usec),
+            );
+        }
         row.wall_ms = row.wall_ms.saturating_add(usage.wall_ms);
         row.memory_peak_bytes = row.memory_peak_bytes.max(usage.memory_peak_bytes);
         for (total, value) in [
@@ -257,21 +247,18 @@ pub fn run_resources(store: &ObservationStore, run_id: &str) -> Result<Option<Ru
             }
         }
         row.estimated |= usage.estimated;
-        add_overhead(
-            &mut overhead,
-            &row.phase,
-            seconds(usage.cpu_usage_usec),
-            seconds(usage.homeboy_cpu_usec),
-        );
     }
     if rows.is_empty() && cooks.is_empty() {
         return Ok(None);
     }
-    if workflow_of(run_id).is_some() {
-        attribute_launched(&mut overhead, &launched_cook_overhead(store, run_id)?);
-    }
+    let cpu_seconds = has_cpu.then(|| overhead.total());
     let mut phases = rows.into_values().collect::<Vec<_>>();
-    phases.sort_by(|a, b| by_cpu_then_name((a.cpu_seconds, &a.phase), (b.cpu_seconds, &b.phase)));
+    phases.sort_by(|a, b| {
+        by_cpu_then_name(
+            (a.cpu_seconds.unwrap_or(-1.0), &a.phase),
+            (b.cpu_seconds.unwrap_or(-1.0), &b.phase),
+        )
+    });
     let omitted_phases = phases.len().saturating_sub(MAX_ROWS);
     phases.truncate(MAX_ROWS);
     let mut runner_jobs: Vec<_> = runner_jobs.into_values().collect();
@@ -284,7 +271,8 @@ pub fn run_resources(store: &ObservationStore, run_id: &str) -> Result<Option<Ru
     Ok(Some(RunResources {
         runner_jobs,
         cooks,
-        cpu_seconds: phases.iter().map(|row| row.cpu_seconds).sum(),
+        cpu_seconds,
+        estimated,
         overhead,
         phases,
         omitted_phases,
@@ -337,7 +325,7 @@ pub fn resource_profile(
     let mut groups: BTreeMap<String, Samples> = BTreeMap::new();
     let mut cooks = BTreeMap::new();
     let mut overhead = CpuOverhead::default();
-    let (mut runs_inspected, mut runs_with_usage) = (0, 0);
+    let (mut runs_inspected, mut runs_with_usage, mut runs_with_estimated_usage) = (0, 0, 0);
     for run in runs {
         if since.is_some_and(|since| {
             chrono::DateTime::parse_from_rfc3339(&run.started_at)
@@ -371,34 +359,23 @@ pub fn resource_profile(
             cooks.insert(cook.run_id.clone(), cook);
         }
         let mut has_usage = false;
-        let mut run_overhead = CpuOverhead::default();
+        let mut estimated = false;
         for span in &spans {
             let Some(usage) = measured(span) else {
                 continue;
             };
             has_usage = true;
+            estimated |= usage.estimated;
             let phase = phase_name(&span.id);
             let cpu = seconds(usage.cpu_usage_usec);
-            add_overhead(
-                &mut run_overhead,
-                phase,
-                cpu,
-                seconds(usage.homeboy_cpu_usec),
-            );
+            add_overhead(&mut overhead, phase, cpu, seconds(usage.homeboy_cpu_usec));
             let group = groups.entry(phase.to_string()).or_default();
             group.cpu.push(cpu);
             group.wall.push(usage.wall_ms as f64);
             group.estimated += usize::from(usage.estimated);
         }
-        // With `--workflow`, only instances are listed, so their launched
-        // Cooks are counted once, here.
-        if has_usage && query.workflow.is_some() {
-            attribute_launched(&mut run_overhead, &launched_cook_overhead(store, &run.id)?);
-        }
-        overhead.homeboy_cpu_seconds += run_overhead.homeboy_cpu_seconds;
-        overhead.staging_cpu_seconds += run_overhead.staging_cpu_seconds;
-        overhead.workload_cpu_seconds += run_overhead.workload_cpu_seconds;
         runs_with_usage += usize::from(has_usage);
+        runs_with_estimated_usage += usize::from(estimated);
     }
     let mut phases = groups
         .into_iter()
@@ -426,7 +403,7 @@ pub fn resource_profile(
         cook.attempts
             .iter()
             .flat_map(|attempt| &attempt.buckets)
-            .map(|bucket| bucket.cpu_seconds)
+            .filter_map(|bucket| bucket.cpu_seconds)
             .sum()
     };
     cooks.sort_by(|a, b| by_cpu_then_name((cook_cpu(a), &a.run_id), (cook_cpu(b), &b.run_id)));
@@ -435,9 +412,8 @@ pub fn resource_profile(
         cooks,
         runs_inspected,
         runs_with_usage,
-        cpu_seconds: overhead.homeboy_cpu_seconds
-            + overhead.staging_cpu_seconds
-            + overhead.workload_cpu_seconds,
+        runs_with_estimated_usage,
+        cpu_seconds: (runs_with_usage > 0).then(|| overhead.total()),
         overhead,
         phases,
         omitted_phases,
@@ -490,18 +466,21 @@ mod tests {
         assert_eq!(resources.cooks.len(), 2);
         let lab = &resources.cooks[0].attempts[0];
         assert_eq!(lab.attempt_id, None); // The recorded spans have no attempt tag.
-        assert!((lab.buckets[1].cpu_seconds - 1104.490406).abs() < 1e-6);
-        assert_eq!(lab.buckets[4].cpu_seconds, 0.0);
+        assert_eq!(resources.cpu_seconds, None);
+        assert_eq!(lab.buckets[1].child_cpu_seconds, None);
+        assert_eq!(lab.buckets[4].cpu_seconds, None);
         assert_eq!(lab.buckets[4].wall_ms, 0.0);
         assert!(lab.other_spans.is_empty());
 
-        let report = serde_json::to_value(resources).unwrap();
-        let rows = &report["cooks"][1]["attempts"][0]["other_spans"];
-        assert_eq!(rows.as_array().unwrap().len(), 2);
-        assert_eq!(rows[0]["id"], "controller.job.driver");
-        assert_eq!(rows[0]["cpu_seconds"], 16856.464393);
-        assert_eq!(rows[0]["wall_ms"], 0.0);
-        assert_eq!(rows[1]["id"], "controller.job");
+        let promotion = &resources.cooks[1].attempts[0];
+        assert!(promotion
+            .buckets
+            .iter()
+            .all(|bucket| bucket.child_cpu_seconds.is_none()));
+        assert!(promotion
+            .other_spans
+            .iter()
+            .all(|span| span.cpu_seconds.is_none()));
     }
 
     #[test]

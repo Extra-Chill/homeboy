@@ -58,217 +58,164 @@ pub(crate) fn runs_profile(
     ))
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::collections::BTreeMap;
+    use std::time::{Duration, Instant};
 
-    use homeboy::core::daemon::step_job::recorded_step_usage;
-    use homeboy::core::daemon::step_job::StepJobRequest;
+    use homeboy::core::api_jobs::{JobStatus, JobStore};
+    use homeboy::core::daemon::step_job::{
+        recorded_step_usage, StepJobRequest, STEP_RECEIPT_CONSUMER,
+    };
     use homeboy::core::workflow::{
-        advance, Command, Event, FinishedStatus, InstanceState, StepResult, SubmissionKind,
-        WorkflowDefinition,
+        advance, Command, Event, FinishedStatus, InstanceState, StepResult, WorkflowDefinition,
     };
     use homeboy::test_support::with_isolated_home;
     use serde_json::json;
 
     use super::*;
 
-    /// A shell loop of `iterations` steps: CPU cost proportional to its size.
-    fn burn(iterations: u32) -> serde_json::Value {
-        json!({"program": "/bin/sh", "args": ["-c",
-            format!("i=0; while [ $i -lt {iterations} ]; do i=$((i+1)); done")]})
-    }
-
     #[test]
-    fn workflow_step_cpu_is_attributed_by_runs_show_and_runs_profile() {
+    fn concurrent_workflow_steps_charge_only_their_own_cpu() {
         with_isolated_home(|home| {
             let definition = WorkflowDefinition::from_value(json!({
                 "schema": "homeboy/workflow/v1", "id": "cpu-proof",
-                "steps": [
-                    {"id": "light", "exec": {"program": "/bin/sh", "args": ["-c",
-                        "if [ ! -f retried ]; then touch retried; exit 1; fi; i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done"]},
-                        "retry": {"max": 1, "on": ["failed"]}},
-                    {"id": "heavy", "needs": ["light"], "exec": burn(400_000)},
-                ]
+                "steps": [{"id": "work", "exec": {"program": "/bin/sh"}}]
             }))
             .unwrap();
-            definition.validate(&|_| true).unwrap();
-            let instance = definition.instance_id(&BTreeMap::new(), None);
-            let mut state = InstanceState::new(&definition, &instance, BTreeMap::new());
-            let jobs = homeboy::core::api_jobs::JobStore::open_without_reconciliation(
-                &home.path().join("step-jobs.db"),
-            )
-            .unwrap();
+            let jobs =
+                JobStore::open_without_reconciliation(&home.path().join("step-jobs.db")).unwrap();
             homeboy::core::daemon::step_job::register_step_job_driver();
             let service = homeboy::core::daemon::DaemonControllerJobService::new(jobs.clone());
-            let mut event = Event::Start;
-            let started = std::time::Instant::now();
-            let now = || started.elapsed().as_millis() as u64;
-            // Drive the real engine; each step child runs in the real step
-            // wrapper, which records its CPU at finish.
-            for _ in 0..8 {
-                let (next, commands) = advance(&definition, &state, &event, now());
-                state = next;
-                let Some(submission) = commands.iter().find_map(|command| match command {
-                    Command::SubmitStep(submission) => Some(submission.clone()),
-                    _ => None,
-                }) else {
-                    break;
-                };
-                let SubmissionKind::Exec { program, args, .. } = &submission.kind else {
-                    panic!("exec steps only");
-                };
-
-                let request = StepJobRequest::new(
-                    &submission.key,
-                    program,
-                    args.clone(),
+            let store = ObservationStore::open_initialized().unwrap();
+            let start = |id: &str, script: &str| {
+                let state = InstanceState::new(&definition, id, BTreeMap::new());
+                let (state, commands) = advance(&definition, &state, &Event::Start, 0);
+                let key = commands
+                    .into_iter()
+                    .find_map(|command| match command {
+                        Command::SubmitStep(step) => Some(step.key),
+                        _ => None,
+                    })
+                    .unwrap();
+                store
+                    .record_workflow_timing("cpu-proof", false, &state)
+                    .unwrap();
+                let mut request = StepJobRequest::new(
+                    &key,
+                    "/bin/sh",
+                    vec!["-c".into(), script.into()],
                     home.path().display().to_string(),
                     Default::default(),
-                    homeboy::core::daemon::step_job::STEP_RECEIPT_CONSUMER,
+                    STEP_RECEIPT_CONSUMER,
                 )
                 .without_capacity_slot();
-                let spawned = std::time::Instant::now();
+                request.root_durable_run_id = Some(id.into());
                 let job = service
                     .submit_with_disposition(request.submission().unwrap())
                     .unwrap()
                     .job;
-                let job = loop {
-                    let job = jobs.get(job.id).unwrap();
-                    if job.status.is_terminal() {
-                        break job;
+                (state, key, job.id)
+            };
+            let light = start("wf-cpu-proof-000000000001",
+                "touch light-ready; for i in $(seq 400); do [ ! -f release-light ] || exit 0; sleep 0.05; done; exit 1");
+            let heavy = start("wf-cpu-proof-000000000002",
+                "for i in $(seq 400); do [ ! -f light-ready ] || break; sleep 0.05; done; [ -f light-ready ] || exit 1; i=0; while [ $i -lt 1000000 ]; do i=$((i+1)); done");
+            let started = Instant::now();
+            let wait = |(state, key, job_id): (InstanceState, String, _)| {
+                loop {
+                    let job = jobs.get(job_id).unwrap();
+                    let phases = store.recorded_phase_spans(&state.instance).unwrap();
+                    if job.status.is_terminal() && phases.span("controller.job").is_some() {
+                        assert_eq!(job.status, JobStatus::Succeeded);
+                        break;
                     }
-                    assert!(spawned.elapsed().as_secs() < 20);
-                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    assert!(
+                        started.elapsed() < Duration::from_secs(20),
+                        "{}: {:?}",
+                        state.instance,
+                        job.status
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let now = started.elapsed().as_millis() as u64;
+                let usage = recorded_step_usage(&job_id.to_string(), now).unwrap();
+                let cpu = usage.cpu_usage_usec as f64 / 1_000_000.0;
+                let (state, _) = advance(
+                    &definition,
+                    &state,
+                    &Event::StepFinished(StepResult {
+                        key,
+                        status: FinishedStatus::Succeeded,
+                        usage: Some(usage),
+                        error: None,
+                        blocker_code: None,
+                        recovery: None,
+                        outcome: None,
+                        output: None,
+                        run_id: None,
+                        failure_fingerprint: None,
+                        started_at_ms: None,
+                        finished_at_ms: None,
+                    }),
+                    now,
+                );
+                assert!(state.status.is_terminal());
+                store
+                    .record_workflow_timing("cpu-proof", false, &state)
+                    .unwrap();
+                (state.instance, cpu)
+            };
+            // The heavy child has been reaped by this same process while the
+            // light child's controller spans are still open.
+            let heavy = wait(heavy);
+            std::fs::write(home.path().join("release-light"), "").unwrap();
+            let light = wait(light);
+            assert!(
+                heavy.1 > 0.05 && heavy.1 > 4.0 * light.1,
+                "{heavy:?} {light:?}"
+            );
+
+            let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-9, "{a} != {b}");
+            let mut total = 0.0;
+            for (instance, step_cpu) in [light, heavy] {
+                let (RunsOutput::Show(show), _) =
+                    super::super::handlers::show_run_in_store(&store, &instance).unwrap()
+                else {
+                    panic!("runs show output");
                 };
-                let usage =
-                    recorded_step_usage(&job.id.to_string(), spawned.elapsed().as_millis() as u64)
-                        .unwrap();
-                event = Event::StepFinished(StepResult {
-                    key: submission.key.clone(),
-                    error: None,
-                    status: if job.status == homeboy::core::api_jobs::JobStatus::Succeeded {
-                        FinishedStatus::Succeeded
-                    } else {
-                        FinishedStatus::Failed
-                    },
-                    blocker_code: None,
-                    recovery: None,
-                    outcome: None,
-                    output: None,
-                    run_id: None,
-                    failure_fingerprint: None,
-                    usage: (job.status == homeboy::core::api_jobs::JobStatus::Succeeded)
-                        .then_some(usage),
-                    started_at_ms: None,
-                    finished_at_ms: None,
-                });
+                let resources = show.run.resources.unwrap();
+                let reported = serde_json::to_value(&resources).unwrap();
+                let phases = reported["phases"].as_array().unwrap();
+                assert!(phases
+                    .iter()
+                    .any(|row| row["phase"] == "controller.step.wait_for_child"));
+                for row in phases
+                    .iter()
+                    .filter(|row| row["phase"].as_str().unwrap().starts_with("controller."))
+                {
+                    close(
+                        row["cpu_seconds"].as_f64().unwrap(),
+                        row["homeboy_cpu_seconds"].as_f64().unwrap_or_default(),
+                    );
+                }
+                let cpu = reported["cpu_seconds"].as_f64().unwrap();
+                close(cpu, step_cpu + resources.overhead.homeboy_cpu_seconds);
+                close(
+                    cpu,
+                    phases
+                        .iter()
+                        .filter_map(|row| row["cpu_seconds"].as_f64())
+                        .sum(),
+                );
+                close(resources.overhead.workload_cpu_seconds, step_cpu);
+                total += cpu;
             }
-            assert!(state.status.is_terminal(), "{:?}", state.status);
-            let store = ObservationStore::open_initialized().unwrap();
-            store
-                .record_workflow_timing("fixture", false, &state)
-                .unwrap();
-            // A Cook the instance launched records which part of its CPU was
-            // Homeboy's own and which was staging.
-            let cook = store
-                .start_run_with_id(
-                    homeboy::core::observation::NewRunRecordBuilder::new("agent-task").build(),
-                    format!("{instance}-heavy-i1-a1-attempt-1-0123abcd"),
-                )
-                .unwrap();
-            let span = |id: &str, cpu: u64, homeboy: u64| {
-                json!({"id": id, "attempt_id": "attempt-1", "status": "ok", "started_at": "2026-11-19T00:00:00.000Z",
-                    "usage": {"cpu_usage_usec": cpu, "cpu_user_usec": cpu, "cpu_system_usec": 0, "homeboy_cpu_usec": homeboy, "wall_ms": 1,
-                        "source": "rusage", "estimated": true}})
-            };
-            let report = serde_json::from_value(json!({"spans": [
-                span("publish.aggregate", 20_000, 20_000),
-                span("stage.workspace", 10_000, 0),
-                span("provider.command", 0, 0),
-                span("gate.test", 0, 0),
-                span("unknown", 0, 0),
-                ({ let mut value = span("gate.retry", 0, 0);
-                  value["attempt_id"] = json!("attempt-2"); value }),
-                ({ let mut value = span("schedule", 0, 0);
-                  value.as_object_mut().unwrap().remove("attempt_id"); value }),
-            ]}))
-            .unwrap();
-            store
-                .record_phase_spans(&cook.id, "attempt", &report)
-                .unwrap();
-
-            let (RunsOutput::Show(show), _) =
-                super::super::handlers::show_run_in_store(&store, &instance).unwrap()
-            else {
-                panic!("runs show output");
-            };
-            let resources = show.run.resources.expect("step usage on runs show");
-            let phases = resources
-                .phases
-                .iter()
-                .map(|row| (row.phase.as_str(), row.cpu_seconds))
-                .collect::<Vec<_>>();
-            assert_eq!(
-                phases.iter().map(|(phase, _)| *phase).collect::<Vec<_>>(),
-                ["workflow.step.heavy", "workflow.step.light"],
-                "sorted by CPU: {phases:?}"
-            );
-            let (heavy, light) = (phases[0].1, phases[1].1);
-            assert!(heavy > 4.0 * light && heavy > 0.05, "{phases:?}");
-            assert!(resources
-                .phases
-                .iter()
-                .all(|row| row.estimated && row.instances == 1));
-            assert!((resources.cpu_seconds - heavy - light).abs() < 1e-9);
-            let split = |overhead: &homeboy::core::performance_hotspots::CpuOverhead| {
-                assert!(
-                    (overhead.homeboy_cpu_seconds - 0.02).abs() < 1e-9,
-                    "{overhead:?}"
-                );
-                assert!(
-                    (overhead.staging_cpu_seconds - 0.01).abs() < 1e-9,
-                    "{overhead:?}"
-                );
-                assert!(
-                    (overhead.workload_cpu_seconds - (heavy + light - 0.03)).abs() < 1e-9,
-                    "{overhead:?}"
-                );
-            };
-            split(&resources.overhead);
-            let cooks = &resources.cooks;
-            assert_eq!(cooks.len(), 1);
-            assert_eq!(cooks[0].run_id, cook.id);
-            assert_eq!(cooks[0].attempts.len(), 3);
-            assert_eq!(cooks[0].attempts[0].attempt_id, None);
-            assert_eq!(
-                cooks[0].attempts[2].attempt_id.as_deref(),
-                Some("attempt-2")
-            );
-            let attempt = &cooks[0].attempts[1];
-            assert_eq!(attempt.attempt_id.as_deref(), Some("attempt-1"));
-            assert_eq!(attempt.buckets[0].bucket, "setup");
-            assert_eq!(attempt.buckets[0].child_cpu_seconds, Some(0.01));
-            assert_eq!(attempt.buckets[3].bucket, "finalize");
-            assert_eq!(attempt.buckets[3].homeboy_cpu_seconds, 0.02);
-            assert_eq!(
-                attempt.buckets.iter().map(|b| b.bucket).collect::<Vec<_>>(),
-                ["setup", "agent", "verify", "finalize", "other"]
-            );
-            // The five spans ran concurrently for 1 ms: elapsed time counts once.
-            assert_eq!(attempt.buckets.iter().map(|b| b.wall_ms).sum::<f64>(), 1.0);
-            let (RunsOutput::Show(cook_show), _) =
-                super::super::handlers::show_run_in_store(&store, &cook.id).unwrap()
-            else {
-                panic!("Cook runs show output");
-            };
-            assert_eq!(cook_show.run.resources.unwrap().cooks, *cooks);
-
             let (RunsOutput::Profile(profile), _) = runs_profile(
                 &store,
                 RunsProfileArgs {
-                    since: "24h".to_string(),
-                    workflow: Some("cpu-proof".to_string()),
+                    since: "24h".into(),
+                    workflow: Some("cpu-proof".into()),
                     component: None,
                     limit: 30,
                 },
@@ -276,23 +223,22 @@ mod tests {
             .unwrap() else {
                 panic!("runs profile output");
             };
-            assert_eq!(profile.profile.runs_with_usage, 1);
-            let rows = &profile.profile.phases;
-            assert_eq!(
-                rows.iter()
-                    .map(|row| row.phase.as_str())
-                    .collect::<Vec<_>>(),
-                ["workflow.step.heavy", "workflow.step.light"]
+            assert_eq!(profile.profile.runs_with_usage, 2);
+            close(
+                serde_json::to_value(&profile.profile).unwrap()["cpu_seconds"]
+                    .as_f64()
+                    .unwrap(),
+                total,
             );
-            assert_eq!(rows[0].instances, 1);
-            assert_eq!(rows[0].cpu_seconds_total, heavy);
-            assert_eq!(
-                (rows[0].cpu_seconds.p50, rows[0].cpu_seconds.p95),
-                (heavy, heavy)
+            close(
+                profile
+                    .profile
+                    .phases
+                    .iter()
+                    .map(|row| row.cpu_seconds_total)
+                    .sum(),
+                total,
             );
-            assert!(rows[0].wall_ms.p50 > 0.0);
-            split(&profile.profile.overhead);
-            assert_eq!(profile.profile.cooks, *cooks);
         });
     }
 }

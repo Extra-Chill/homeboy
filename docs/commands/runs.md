@@ -53,6 +53,7 @@ homeboy runs hotspots --coverage <run-id>... [--limit <count>]
 homeboy runs hotspots --baseline-run <run-id> --candidate-run <run-id> [--limit <count>]
 homeboy runs logs <run-id> [--from-start | --cursor <cursor>] [--include-heartbeats]
 homeboy runs show <run-id> [--human | --format json | --json]
+homeboy runs profile [--since 24h] [--workflow <id>] [--component <id>] [--limit 30]
 homeboy runs evidence <run-id> [--proof|--dossier] [--full] [--kind <kind>] [--task <task-id>] [--failure-only] [--format json|--json] [-q <jsonpath>...]
 homeboy runs artifacts <run-id> [--runner <runner-id>] [--pull] [--pull-dir <dir>] [--limit <count>] [--offset <count>] [--full]
 homeboy runs refs [--kind bench] [--component <id>] [--rig <id>] [--status <status>] [--since 24h] [--artifact-kind <kind>] [--aggregate-artifact-kind <kind>]
@@ -82,7 +83,24 @@ homeboy runs report failure-digest --output-dir <dir> --results <json>
 
 `homeboy runs` is the inspection and maintenance surface for Homeboy's local observation store. Producers such as `bench`, `rig`, and `trace` write run and artifact records; this command lets humans and agents inspect that evidence without opening SQLite directly, export/import portable bundles, render typed report projections, and run explicit cleanup or reconciliation tasks.
 
-### Cook usage
+### CPU and Cook usage
+
+`runs show` adds the CPU measured for each workflow step to Homeboy's own
+exclusive CPU. `runs profile` aggregates the same exclusive phase figures
+across runs. Totals cover all measured phases even when the row limit hides
+some of them. The profile reports how many runs had CPU data and how many of
+those included estimates.
+
+Steps and runner jobs prefer their own cgroup measurements, which include
+CPU used by descendants that detach. Without a cgroup, step wrapper and
+runner process-tree estimates remain labelled. Homeboy's own measurements
+use thread CPU; waiting for a workload does not charge that workload to the
+waiter. Model and tool timing projected from provider metadata is wall time
+only.
+
+Old `rusage` spans are kept in storage and still contribute wall time, but
+are excluded from CPU reports because their child usage cannot be attributed
+reliably. With no usable CPU measurement, the total is unrecorded, not zero.
 
 `runs show` groups recorded Cook usage into setup, agent, verify, finalize,
 and other. A workflow instance includes the usage of the Cooks it launched.
@@ -90,8 +108,8 @@ For each attempt, the `other` breakdown (`resources.cooks[].attempts[].other_spa
 in JSON) shows the union of the top five unclassified span IDs by wall time
 and the top five by CPU. Repeated IDs are grouped within an attempt. Wall time
 is exclusive: intervals already owned by known work or another span ID are
-not counted again. CPU sums recorded span measurements, which can overlap;
-unmeasured CPU is shown as unrecorded, not zero. For large workflows, use
+not counted again. Cook breakdowns are drill-downs, not additional CPU to
+add to a workflow total. For large workflows, use
 `runs show <run-id> --output <path>` to save the full report.
 
 ### Finding runs by handle

@@ -561,15 +561,22 @@ fn resource_lines(run: &Value) -> Vec<String> {
         return Vec::new();
     };
     let overhead = &resources["overhead"];
-    let mut lines = vec![format!(
-        "CPU: {:.2}s (homeboy {:.2}s, staging {:.2}s, workload {:.2}s)",
-        resources["cpu_seconds"].as_f64().unwrap_or_default(),
-        overhead["homeboy_cpu_seconds"].as_f64().unwrap_or_default(),
-        overhead["staging_cpu_seconds"].as_f64().unwrap_or_default(),
-        overhead["workload_cpu_seconds"]
-            .as_f64()
-            .unwrap_or_default(),
-    )];
+    let mut lines = Vec::new();
+    if let Some(cpu) = resources["cpu_seconds"].as_f64() {
+        let estimated = if resources["estimated"].as_bool() == Some(true) {
+            " (estimated)"
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "CPU: {cpu:.2}s (homeboy {:.2}s, staging {:.2}s, workload {:.2}s){estimated}",
+            overhead["homeboy_cpu_seconds"].as_f64().unwrap_or_default(),
+            overhead["staging_cpu_seconds"].as_f64().unwrap_or_default(),
+            overhead["workload_cpu_seconds"]
+                .as_f64()
+                .unwrap_or_default(),
+        ));
+    }
     for cook in resources["cooks"].as_array().into_iter().flatten() {
         for attempt in cook["attempts"].as_array().into_iter().flatten() {
             lines.push(format!(
@@ -582,10 +589,17 @@ fn resource_lines(run: &Value) -> Vec<String> {
                     .as_f64()
                     .map(|cpu| format!("{cpu:.2}s"))
                     .unwrap_or_else(|| "unrecorded".to_string());
+                let homeboy = bucket["homeboy_cpu_seconds"]
+                    .as_f64()
+                    .map_or_else(|| "unrecorded".to_string(), |cpu| format!("{cpu:.2}s"));
+                let estimated = if bucket["estimated"].as_bool() == Some(true) {
+                    " (estimated)"
+                } else {
+                    ""
+                };
                 lines.push(format!(
-                    "  {}: homeboy={:.2}s child={} wall={:.3}s",
+                    "  {}: homeboy={homeboy} child={} wall={:.3}s{estimated}",
                     bucket["bucket"].as_str().unwrap_or_default(),
-                    bucket["homeboy_cpu_seconds"].as_f64().unwrap_or_default(),
                     child,
                     bucket["wall_ms"].as_f64().unwrap_or_default() / 1000.0,
                 ));
@@ -613,10 +627,12 @@ fn resource_lines(run: &Value) -> Vec<String> {
             .as_u64()
             .map(|bytes| format!(" peak={:.1}MiB", bytes as f64 / (1024.0 * 1024.0)))
             .unwrap_or_default();
+        let cpu = phase["cpu_seconds"]
+            .as_f64()
+            .map_or_else(|| "unrecorded".to_string(), |cpu| format!("{cpu:.2}s"));
         lines.push(format!(
-            "  {}: cpu={:.2}s wall={:.1}s{memory}{}",
+            "  {}: cpu={cpu} wall={:.1}s{memory}{}",
             phase["phase"].as_str().unwrap_or_default(),
-            phase["cpu_seconds"].as_f64().unwrap_or_default(),
             phase["wall_ms"].as_u64().unwrap_or_default() as f64 / 1000.0,
             if phase["estimated"].as_bool() == Some(true) {
                 " (estimated)"

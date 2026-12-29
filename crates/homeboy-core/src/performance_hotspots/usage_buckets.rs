@@ -5,11 +5,13 @@ use std::collections::BTreeMap;
 use homeboy_engine_primitives::phase_timing::{PhaseSpan, PhaseStatus};
 use serde::Serialize;
 
+use super::resource_profile::measured;
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct BucketUsage {
     pub bucket: &'static str,
-    pub cpu_seconds: f64,
-    pub homeboy_cpu_seconds: f64,
+    pub cpu_seconds: Option<f64>,
+    pub homeboy_cpu_seconds: Option<f64>,
     /// Total minus Homeboy CPU, only when usage was recorded.
     pub child_cpu_seconds: Option<f64>,
     /// Elapsed time this bucket owned: overlapping spans count once, and time
@@ -32,7 +34,7 @@ pub struct AttemptUsage {
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct OtherSpanUsage {
     pub id: String,
-    /// Inclusive CPU across occurrences of this id; null if unmeasured.
+    /// Exclusive CPU across occurrences of this id; null if unmeasured.
     pub cpu_seconds: Option<f64>,
     /// Exclusive share of the `other` bucket's wall time.
     pub wall_ms: f64,
@@ -172,8 +174,8 @@ fn span_wall_ms(span: &PhaseSpan) -> f64 {
 }
 
 /// Partition all non-skipped spans without inventing attempt identities or
-/// measurements. Every span belongs to exactly one bucket. CPU totals are
-/// inclusive span sums; wall time is elapsed time per [`exclusive_wall_ms`].
+/// measurements. Every span belongs to exactly one bucket. Wall time is
+/// elapsed time per [`exclusive_wall_ms`].
 pub fn usage_buckets(spans: &[PhaseSpan]) -> Vec<AttemptUsage> {
     let mut attempts = BTreeMap::<Option<String>, Vec<PhaseSpan>>::new();
     for span in spans
@@ -196,15 +198,16 @@ pub fn usage_buckets(spans: &[PhaseSpan]) -> Vec<AttemptUsage> {
             for span in &spans {
                 let class = span_class(&span.id);
                 let bucket = &mut buckets[class.bucket];
-                if let Some(usage) = &span.usage {
+                if let Some(usage) = measured(span) {
                     let cpu_seconds = usage.cpu_usage_usec as f64 / 1_000_000.0;
                     if class.bucket == OTHER_BUCKET {
                         let row = other.entry(&span.id).or_default();
                         *row.cpu_seconds.get_or_insert(0.0) += cpu_seconds;
                         row.estimated |= usage.estimated;
                     }
-                    bucket.cpu_seconds += cpu_seconds;
-                    bucket.homeboy_cpu_seconds += usage.homeboy_cpu_usec as f64 / 1_000_000.0;
+                    *bucket.cpu_seconds.get_or_insert(0.0) += cpu_seconds;
+                    *bucket.homeboy_cpu_seconds.get_or_insert(0.0) +=
+                        usage.homeboy_cpu_usec as f64 / 1_000_000.0;
                     *bucket.child_cpu_seconds.get_or_insert(0.0) +=
                         usage.cpu_usage_usec.saturating_sub(usage.homeboy_cpu_usec) as f64
                             / 1_000_000.0;
@@ -281,7 +284,7 @@ mod tests {
             "started_at": started_at, "duration_ms": duration_ms,
             "usage": {"cpu_usage_usec": 10, "cpu_user_usec": 8,
                 "cpu_system_usec": 2, "homeboy_cpu_usec": 4,
-                "wall_ms": 2, "source": "rusage", "estimated": true}
+                "wall_ms": 2, "source": "process_tree", "estimated": true}
         }))
         .unwrap()
     }
@@ -348,8 +351,8 @@ mod tests {
         for attempt in result {
             for (index, bucket) in attempt.buckets.iter().enumerate() {
                 let count = cases.iter().filter(|(_, bucket)| *bucket == index).count() as f64;
-                assert!((bucket.cpu_seconds - count * 0.000010).abs() < 1e-12);
-                assert!((bucket.homeboy_cpu_seconds - count * 0.000004).abs() < 1e-12);
+                assert!((bucket.cpu_seconds.unwrap() - count * 0.000010).abs() < 1e-12);
+                assert!((bucket.homeboy_cpu_seconds.unwrap() - count * 0.000004).abs() < 1e-12);
                 assert!((bucket.child_cpu_seconds.unwrap() - count * 0.000006).abs() < 1e-12);
                 assert_eq!(bucket.wall_ms, count * 2.5);
                 assert!(bucket.estimated);

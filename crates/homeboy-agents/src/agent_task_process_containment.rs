@@ -62,6 +62,7 @@ pub(crate) struct AgentTaskProcessContainment {
     identity: Option<ExecutionIdentity>,
     reaped: bool,
     cgroup: Option<JobCgroup>,
+    usage: Option<homeboy_engine_primitives::resource_usage::ResourceUsage>,
     sweep: DescendantSweep,
     swept: Vec<SweptProcess>,
     swept_done: bool,
@@ -103,6 +104,7 @@ impl AgentTaskProcessContainment {
             identity: None,
             reaped: false,
             cgroup,
+            usage: None,
             sweep: DescendantSweep::default(),
             swept: Vec::new(),
             swept_done: false,
@@ -207,7 +209,10 @@ impl AgentTaskProcessContainment {
         }
         self.swept_done = true;
         self.swept = match self.cgroup.take() {
-            Some(cgroup) => sweep_cgroup(&cgroup),
+            Some(cgroup) => {
+                self.usage = cgroup.counters().usage(0);
+                sweep_cgroup(&cgroup)
+            }
             None => self.sweep.sweep(),
         };
         let survivors: Vec<String> = self
@@ -339,6 +344,12 @@ pub(crate) struct AgentTaskProcessSupervisor {
 }
 
 impl AgentTaskProcessSupervisor {
+    pub(crate) fn take_usage(
+        &mut self,
+    ) -> Option<homeboy_engine_primitives::resource_usage::ResourceUsage> {
+        self.containment.usage.take()
+    }
+
     pub(crate) fn leader_pid(&self) -> Option<u32> {
         self.containment.leader_pid()
     }

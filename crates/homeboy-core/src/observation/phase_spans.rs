@@ -310,6 +310,8 @@ fn project_provider(report: &mut PhaseTimingReport, metadata: &serde_json::Value
         if !report.spans.iter().any(|s| s.id == id) {
             let mut span = commands[0].clone();
             span.id = id;
+            // Metadata apportions elapsed time, not the command's measured CPU.
+            span.usage = None;
             span.duration_ms = Some(ms);
             span.started_at = (start + chrono::Duration::microseconds((offset * 1000.0) as i64))
                 .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
@@ -343,11 +345,23 @@ mod tests {
                 timer.record_ok(anchor, std::time::Duration::from_millis(100));
             }
             let mut report = timer.into_report();
+            for span in &mut report.spans {
+                span.usage = Some(
+                    homeboy_engine_primitives::resource_usage::ResourceUsage::from_process_tree(
+                        10, 5, 100,
+                    ),
+                );
+            }
             let outcome = serde_json::json!({"metadata": {"model_ms": model_ms, "tool_ms_by_name": {"bash": 30}}});
             let metadata = serde_json::json!({"agent_task_aggregate": {"outcomes": vec![outcome; outcome_count]}});
             project_provider(&mut report, &metadata);
             assert_eq!(report.span("provider.model").is_some(), expected);
             assert_eq!(report.span("provider.tool.bash").is_some(), expected);
+            assert!(report
+                .spans
+                .iter()
+                .filter(|span| span.id.starts_with("provider."))
+                .all(|span| span.usage.is_none()));
         }
     }
 
