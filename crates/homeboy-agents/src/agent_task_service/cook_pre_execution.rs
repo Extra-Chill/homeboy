@@ -369,6 +369,7 @@ fn materialize_cook_attempt_with_stores_and_runtime(
                     execution_runner_id,
                     mission_placement.as_ref(),
                     retry_lineage,
+                    recipe.admitted_repository_component(),
                     admit_runtime,
                 )
             });
@@ -1403,11 +1404,17 @@ mod tests {
 
     #[test]
     fn cook_component_is_recorded_on_mission_and_attempt_and_filters_hotspots() {
+        use crate::agent_task_service::RetryPreparation;
         use homeboy_core::performance_hotspots::{phase_hotspots, PhaseHotspotQuery};
+        use homeboy_engine_primitives::phase_timing::{PhaseSpan, PhaseStatus, PhaseTimingReport};
 
         let context = homeboy_core::test_support::HermeticTestContext::new();
         let store = AgentTaskLifecycleStore::new(context.path_roots());
+        let recipes = CookRecipeStore::new(context.path_roots());
         let cook_id = "component-cook";
+        let first_id = "component-cook-attempt-1-initial";
+        let second_id = "component-cook-attempt-2-followup";
+        let retry_id = "retry-00000000-0000-4000-8000-000000000001";
         agent_task_lifecycle::record_unmaterialized_cook_admission_in_store(
             &store,
             cook_id,
@@ -1419,29 +1426,101 @@ mod tests {
             "test",
         )
         .unwrap();
-        let mut attempt = plan("component-plan", "component attribution");
-        attempt.metadata["cook_repository_identity"] = serde_json::json!({
+        let mut initial = plan("component-plan", "component attribution");
+        initial.metadata["cook_repository_identity"] = serde_json::json!({
             "component_id": "x", "component_registered": true
         });
-        store
-            .submit_plan_with_runtime_admission(&attempt, "component-attempt", |_| {
-                Ok(serde_json::json!({}))
-            })
-            .unwrap();
-        agent_task_lifecycle::record_cook_attempt_in_store(&store, cook_id, 1, "component-attempt")
-            .unwrap();
+        let followup = plan("followup-plan", "no admission identity on derived plan");
+        let mut recipe = recipe(cook_id, first_id, initial.clone());
+        recipe.attempts.push(AgentTaskCookRecipeAttempt {
+            attempt: 2,
+            run_id: second_id.to_string(),
+            plan: followup.clone(),
+            lineage: None,
+        });
+        recipes.persist_recipe(&recipe).unwrap();
+        for (id, attempt_plan) in [(first_id, &initial), (second_id, &followup)] {
+            CookExecutionPreparation::new(&recipes, &store)
+                .materialize_with_admission(
+                    cook_id,
+                    id,
+                    attempt_plan,
+                    |_| Ok(serde_json::json!({})),
+                    |_| Ok(()),
+                )
+                .unwrap();
+        }
+        agent_task_lifecycle::retry_with_force_and_metadata_and_preflight_in_store(
+            &store,
+            second_id,
+            Some(retry_id),
+            true,
+            agent_task_lifecycle::RetryReservation {
+                cook_placement: None,
+                preparation: RetryPreparation {
+                    cook_id: cook_id.to_string(),
+                    source_run_id: second_id.to_string(),
+                    attempt: 3,
+                    replaces_source_attempt: false,
+                    source_recipe_revision: homeboy_engine_primitives::content_hash::sha256_hex(
+                        &serde_json::to_vec(&recipe.attempts[1]).unwrap(),
+                    ),
+                    plan: followup,
+                },
+            },
+            &|_| Ok(()),
+        )
+        .unwrap();
+
         let observation = store.open_observation_initialized().unwrap();
-        for id in [cook_id, "component-attempt"] {
+        for (id, mission, phase, second, duration_ms) in [
+            (cook_id, None, "cook", 0, 4_000.0),
+            (first_id, Some(cook_id), "provider.model", 1, 1_000.0),
+            (second_id, Some(cook_id), "provider.model", 2, 1_000.0),
+            (retry_id, Some(cook_id), "provider.model", 3, 1_000.0),
+        ] {
+            // Hotspots clips child coverage to the run's lifetime.
+            store
+                .rewrite_record_for_test(id, |record| {
+                    record.submitted_at = "2026-01-01T00:00:00Z".to_string();
+                    true
+                })
+                .unwrap();
+            let run = observation.get_run(id).unwrap().unwrap();
+            assert_eq!(run.component_id.as_deref(), Some("x"), "{id}");
             assert_eq!(
-                observation
-                    .get_run(id)
-                    .unwrap()
-                    .unwrap()
-                    .component_id
-                    .as_deref(),
-                Some("x")
+                observation.get_run_mission(id).unwrap().as_deref(),
+                mission,
+                "{id}"
             );
-            let _phase = observation.phase_timer(id).into_guard("admit");
+            if let Some(cook_id) = mission {
+                let attempt = store.read_record(id).unwrap();
+                assert_eq!(
+                    attempt.repository_component().unwrap().admitted_id(),
+                    Some("x")
+                );
+                assert_eq!(run.metadata_json["parent_run_id"], cook_id);
+            }
+            observation
+                .record_phase_spans(
+                    id,
+                    "component-test",
+                    &PhaseTimingReport {
+                        spans: vec![PhaseSpan {
+                            id: phase.to_string(),
+                            attempt_id: None,
+                            status: PhaseStatus::Ok,
+                            duration_ms: Some(duration_ms),
+                            started_at: format!("2026-01-01T00:00:0{second}Z"),
+                            homeboy_version: String::new(),
+                            usage: None,
+                            blocking_reason: None,
+                            child_run_id: None,
+                            attributes: Default::default(),
+                        }],
+                    },
+                )
+                .unwrap();
         }
         let query = |component: &str| PhaseHotspotQuery {
             kind: Some("agent-task".into()),
@@ -1450,17 +1529,14 @@ mod tests {
             ..Default::default()
         };
         let included = phase_hotspots(&observation, &query("x")).unwrap();
-        assert_eq!(included.run_ids.len(), 2);
-        assert_eq!(included.runs_with_spans, 2);
-        assert_eq!(
-            included
-                .reliability
-                .versions
-                .iter()
-                .map(|version| version.runs)
-                .sum::<usize>(),
-            2
-        );
+        assert_eq!(included.run_ids.len(), 4);
+        assert_eq!(included.runs_with_spans, 4);
+        let cook = included
+            .phases
+            .iter()
+            .find(|phase| phase.phase == "cook")
+            .unwrap();
+        assert_eq!(cook.self_ms_total, 1_000.0);
         let excluded = phase_hotspots(&observation, &query("y")).unwrap();
         assert!(excluded.run_ids.is_empty());
         assert!(excluded.phases.is_empty());

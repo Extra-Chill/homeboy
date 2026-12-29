@@ -25,6 +25,44 @@ fn record(store: &AgentTaskLifecycleStore, run_id: &str, marker: &str) -> AgentT
     }
 }
 
+#[test]
+fn lab_phase_is_not_a_component_and_cook_membership_preserves_fanout() {
+    use crate::agent_task_lifecycle::LabRecordKind;
+
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    let observation = store.open_observation_initialized().unwrap();
+    for (run_id, attempt, fanout) in [
+        ("retry-no-fanout", 1, None),
+        ("retry-fanout", 2, Some("portfolio")),
+    ] {
+        let mut plan = test_plan();
+        if let Some(fanout) = fanout {
+            plan.metadata["fanout"] = json!({"id": fanout});
+        }
+        store
+            .submit_plan_with_runtime_admission(&plan, run_id, |_| Ok(json!({})))
+            .unwrap();
+        store
+            .rewrite_record_for_test(run_id, |record| {
+                record.runner_phase_for_test().kind =
+                    Some(LabRecordKind::LabOffloadDetachedHandoff);
+                true
+            })
+            .unwrap();
+        store
+            .record_cook_attempt("owner-cook", attempt, run_id)
+            .unwrap();
+        let run = observation.get_run(run_id).unwrap().unwrap();
+        assert_eq!(run.component_id, None);
+        assert_eq!(run.metadata_json["parent_run_id"], "owner-cook");
+        assert_eq!(
+            observation.get_run_mission(run_id).unwrap().as_deref(),
+            fanout.or(Some("owner-cook")),
+        );
+    }
+}
+
 /// The metadata cap can move any large value of a row to the payload store,
 /// such as a gate log inside the typed Cook baseline. Every reader follows it.
 #[test]

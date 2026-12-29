@@ -206,6 +206,7 @@ pub fn record_detached_cook_handoff_parent_in_store(
         None,
         Some(handoff),
         None,
+        None,
     )?;
     record_cook_progress_in_store(
         lifecycle_store,
@@ -465,6 +466,7 @@ fn submit_unmaterialized_cook_root(
         None,
         Some(|_: &str| Ok(homeboy_core::controller_runtime::current())),
         Some(handoff),
+        None,
         None,
     )
 }
@@ -2166,6 +2168,7 @@ where
         Some(admit_runtime),
         None,
         None,
+        None,
     )
 }
 
@@ -2180,6 +2183,7 @@ pub(crate) fn submit_cook_attempt_in_store<F>(
     execution_runner_id: Option<String>,
     mission_placement: Option<&homeboy_lab_contract::ExecutionPlacementDecision>,
     retry_lineage: Option<super::RetryLineage>,
+    cook_repository: Option<super::CookRepositoryComponent>,
     admit_runtime: F,
 ) -> Result<AgentTaskRunRecord>
 where
@@ -2206,6 +2210,7 @@ where
             preparation: None,
             notification_route: None,
         }),
+        cook_repository,
     )
 }
 
@@ -2246,6 +2251,7 @@ fn submit_plan_with_runtime_admission_in_store_without_runtime(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -2263,6 +2269,7 @@ fn submit_plan_with_runtime_admission_in_store_optional<F>(
     admit_runtime: Option<F>,
     detached_handoff: Option<DetachedHandoff>,
     retry: Option<RetrySubmission>,
+    cook_repository: Option<super::CookRepositoryComponent>,
 ) -> Result<AgentTaskRunRecord>
 where
     F: FnOnce(&str) -> Result<Value>,
@@ -2414,10 +2421,11 @@ where
         });
     let mut submission = super::RunSubmission {
         controller_identity: homeboy_core::build_identity::current().display,
-        repository: plan
-            .metadata
-            .get("cook_repository_identity")
-            .and_then(super::CookRepositoryComponent::from_admission),
+        repository: cook_repository.or_else(|| {
+            plan.metadata
+                .get("cook_repository_identity")
+                .and_then(super::CookRepositoryComponent::from_admission)
+        }),
         fanout: canonical_fanout_mission(plan)?,
         control_plane,
     };
@@ -2433,9 +2441,10 @@ where
         Some(existing) => existing.detached_handoff().cloned(),
         None => detached_handoff,
     };
-    // A resubmission also keeps the fanout mission and control-plane request
-    // the run is bound to, unless it names its own.
+    // A resubmission keeps its admitted repository and merges its existing
+    // fanout mission and control-plane request bindings.
     if let Some(bound) = existing.as_ref().and_then(AgentTaskRunRecord::submission) {
+        submission.repository = bound.repository.clone().or(submission.repository);
         if bound.fanout.is_some()
             && submission.fanout.is_some()
             && bound.fanout != submission.fanout
@@ -5588,16 +5597,19 @@ where
         lineage.cook_placement = reservation.cook_placement;
         reservation.preparation
     });
-    // A Cook retry inherits its mission's routed decision (#19181).
-    let mission_placement = source
-        .cook_id()
-        .and_then(|cook_id| {
-            crate::agent_task_service::CookRecipeStore::for_lifecycle_store(lifecycle_store)
-                .load_recipe(cook_id)
-                .ok()
-        })
+    // A Cook retry inherits its admission's component and routed decision (#19181).
+    let recipe = source.cook_id().and_then(|cook_id| {
+        crate::agent_task_service::CookRecipeStore::for_lifecycle_store(lifecycle_store)
+            .load_recipe(cook_id)
+            .ok()
+    });
+    let mission_placement = recipe
         .as_ref()
         .and_then(crate::agent_task_service::cook_pre_execution::recipe_attempt_dispatch_placement);
+    let cook_repository = recipe
+        .as_ref()
+        .and_then(|recipe| recipe.admitted_repository_component())
+        .or_else(|| source.repository_component().cloned());
     let mut record = submit_plan_with_runtime_admission_in_store_optional(
         lifecycle_store,
         &plan,
@@ -5615,6 +5627,7 @@ where
             preparation,
             notification_route: source.notification_route(),
         }),
+        cook_repository,
     )?;
     if let Some(mut acceptance) = source.acceptance().cloned() {
         // A repair is a new candidate, but it retains the rejected verdict and

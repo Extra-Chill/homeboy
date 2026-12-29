@@ -136,16 +136,6 @@ pub enum LabRecordKind {
     LabOffloadRemoteDispatchFailure,
 }
 
-impl LabRecordKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::LabOffloadControllerProxy => "lab_offload_controller_proxy",
-            Self::LabOffloadDetachedHandoff => "lab_offload_detached_handoff",
-            Self::LabOffloadRemoteDispatchFailure => "lab_offload_remote_dispatch_failure",
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ManagedRecovery {
     pub action: String,
