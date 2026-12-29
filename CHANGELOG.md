@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.575.3] - 2026-12-29
+
+### Fixed
+- let gates share setup with the lint gate when the base is the same
+- continue the original task after a provider interruption
+
 ## [0.575.2] - 2026-12-29
 
 ### Fixed
