@@ -1921,7 +1921,7 @@ mod tests {
         for (flag, expected) in [(None, None), (Some("high"), Some("high"))] {
             let mut argv = vec!["--repo", "scratch", "--verify", "true"];
             argv.push("--withhold-gate-output");
-            argv.extend(["--moved-target", "pr-checks"]);
+            argv.extend(["--moved-target", "reverify"]);
             if let Some(lane) = flag {
                 argv.extend(["--priority", lane]);
             }
@@ -1935,7 +1935,7 @@ mod tests {
                 "{flag:?}"
             );
             assert_eq!(child.get("withhold-gate-output"), Some(&json!(true)));
-            assert_eq!(child.get("moved-target"), Some(&json!("pr-checks")));
+            assert_eq!(child.get("moved-target"), Some(&json!("reverify")));
         }
     }
 

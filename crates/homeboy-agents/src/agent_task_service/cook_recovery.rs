@@ -149,7 +149,9 @@ impl CookRecoveryStep {
                     show: false,
                 },
                 CookRecoveryNextAction {
-                    label: "publish a clean replay and defer verification to required PR CI".into(),
+                    label:
+                        "publish a clean replay and leave verification to the pull request's checks"
+                            .into(),
                     command: format!("{prefix} agent-task recover {id} --publish --verify-ci"),
                     show: false,
                 },
@@ -1256,7 +1258,7 @@ pub struct CookPublishRequest {
     pub partial: bool,
     /// Operator attestation that the incomplete acceptance has been verified.
     pub evidence: Option<String>,
-    /// Explicitly defer moved-target verification to required PR checks.
+    /// Explicitly defer moved-target verification to the pull request's checks.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub verify_ci: bool,
     /// Complete review form for a candidate whose provider outcome recorded

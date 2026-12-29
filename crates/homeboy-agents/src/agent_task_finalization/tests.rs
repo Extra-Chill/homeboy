@@ -55,6 +55,8 @@ pub(crate) fn finalize_moved_target_fixture(
     let mut options = options();
     options.run_id = run_id.into();
     options.path = path.display().to_string();
+    options.reverification_skip =
+        crate::agent_task_gate::MovedTargetPolicy::Reverify.reverification_skip();
     options.head = Some("feature".into());
     options.manual_finalization = false;
     options.verified_base_sha = Some(candidate.base_sha.clone());

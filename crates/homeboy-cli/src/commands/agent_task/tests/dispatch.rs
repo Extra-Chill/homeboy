@@ -1012,7 +1012,7 @@ fn cook_replay_preserves_exact_component_when_repository_has_multiple_components
 #[test]
 fn cook_replay_preserves_prepared_base_sha() {
     let sha = "0123456789abcdef0123456789abcdef01234567";
-    let mut args = cook_args_from_cli(vec![
+    let mut argv = vec![
         "homeboy".to_string(),
         "agent-task".to_string(),
         "cook".to_string(),
@@ -1025,10 +1025,14 @@ fn cook_replay_preserves_prepared_base_sha() {
         "--base".to_string(),
         "main".to_string(),
         "--withhold-gate-output".to_string(),
-        "--moved-target".to_string(),
-        "pr-checks".to_string(),
         "--no-finalize".to_string(),
-    ]);
+    ];
+    assert_eq!(
+        cook_args_from_cli(argv.clone()).moved_target.as_str(),
+        "pr-checks"
+    );
+    argv.extend(["--moved-target".to_string(), "reverify".to_string()]);
+    let mut args = cook_args_from_cli(argv);
     args.prepared_base_sha = Some(sha.to_string());
 
     let replay = super::super::run::cook_replay_argv(&args);
@@ -1039,7 +1043,7 @@ fn cook_replay_preserves_prepared_base_sha() {
     assert_eq!(replayed.prepared_base_sha.as_deref(), Some(sha));
     assert!(replayed.withhold_gate_output);
     assert_eq!(replayed.moved_target, args.moved_target);
-    assert_eq!(replayed.moved_target.as_str(), "pr-checks");
+    assert_eq!(replayed.moved_target.as_str(), "reverify");
 }
 
 #[test]

@@ -71,15 +71,15 @@ pub struct CookOptionValues {
     #[arg(long)]
     pub withhold_gate_output: bool,
     /// Who judges a candidate that passed its gates when the target branch has
-    /// since moved onto its files. `reverify` runs the gates again on the new
-    /// tip. `pr-checks` publishes a clean replay without running them and
-    /// leaves it to the pull request's checks; the Cook does not wait for
-    /// those. A replay conflict or a rewritten target is handled the same way
-    /// under both.
+    /// advanced onto its files. By default, `pr-checks` publishes a clean
+    /// replay without rerunning the gates or waiting for pull request checks.
+    /// Choose `reverify` to rerun the gates when the repository has no useful
+    /// pull request checks. Replay conflicts and rewritten targets are handled
+    /// the same way under both policies.
     #[arg(
         long = "moved-target",
         value_name = "POLICY",
-        default_value = "reverify",
+        default_value = MovedTargetPolicy::default().as_str(),
         value_parser = moved_target_parser()
     )]
     pub moved_target: MovedTargetPolicy,
@@ -1455,7 +1455,7 @@ mod tests {
             ("gate-input", gate_input.as_str()),
             ("isolate-gate-home", "false"), ("isolate-gate-xdg", "false"),
             ("self-review", "fixture-reviewer"),
-            ("moved-target", "pr-checks"),
+            ("moved-target", "reverify"),
             ("after", "https://github.com/Extra-Chill/homeboy/pull/20586"),
             ("after-timeout", "3600"),
         ].into_iter().collect::<BTreeMap<_, _>>();

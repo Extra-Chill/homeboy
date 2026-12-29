@@ -244,9 +244,9 @@ pub struct VerifyGateOptions {
 #[serde(rename_all = "kebab-case")]
 pub enum MovedTargetPolicy {
     /// The Cook re-runs its gates on the replay.
-    #[default]
     Reverify,
-    /// The pull request's checks judge the replay; the Cook does not wait.
+    /// Leave the replay to the pull request's checks without waiting for them.
+    #[default]
     PrChecks,
 }
 
