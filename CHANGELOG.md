@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.575.0] - 2026-12-29
+
+### Added
+- release a tested commit while the default branch moves
+
 ## [0.574.16] - 2026-12-29
 
 ### Fixed
