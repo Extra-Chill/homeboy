@@ -2634,7 +2634,7 @@ fn publish_cook_finalization<B: AgentTaskPrFinalizationBackend + ?Sized>(
     finalization: AgentTaskPrFinalizationOptions,
     backend: &mut B,
     (preflight, recovery): (bool, bool),
-    receipt: Option<&RecoveryPublicationReceipt>,
+    (receipt, incomplete_draft_prs): (Option<&RecoveryPublicationReceipt>, Option<&[String]>),
 ) -> Result<Value> {
     if preflight {
         return preflight_pr_with_backend(finalization, backend, lifecycle_store)
@@ -2644,24 +2644,30 @@ fn publish_cook_finalization<B: AgentTaskPrFinalizationBackend + ?Sized>(
         run_id,
         serde_json::to_value(promotion).unwrap_or(Value::Null),
     )?;
-    let report = finalize_pr_with_checkpoint(finalization, backend, lifecycle_store, |push| {
-        if recovery {
-            lifecycle_store.supersede_continuation_cancellation(run_id)?;
-        }
-        match receipt {
-            Some(RecoveryPublicationReceipt::OperatorAcceptance(acceptance)) => {
-                lifecycle_store.record_operator_acceptance(run_id, acceptance)?
+    let report = finalize_pr_with_checkpoint(
+        finalization,
+        backend,
+        lifecycle_store,
+        incomplete_draft_prs,
+        |push| {
+            if recovery {
+                lifecycle_store.supersede_continuation_cancellation(run_id)?;
             }
-            Some(RecoveryPublicationReceipt::Partial(partial)) => {
-                lifecycle_store.record_partial_delivery(run_id, partial)?
+            match receipt {
+                Some(RecoveryPublicationReceipt::OperatorAcceptance(acceptance)) => {
+                    lifecycle_store.record_operator_acceptance(run_id, acceptance)?
+                }
+                Some(RecoveryPublicationReceipt::Partial(partial)) => {
+                    lifecycle_store.record_partial_delivery(run_id, partial)?
+                }
+                None => {}
             }
-            None => {}
-        }
-        if let Some(push) = push {
-            agent_task_lifecycle::record_cook_push_in_store(lifecycle_store, run_id, &push)?;
-        }
-        Ok(())
-    })?;
+            if let Some(push) = push {
+                agent_task_lifecycle::record_cook_push_in_store(lifecycle_store, run_id, &push)?;
+            }
+            Ok(())
+        },
+    )?;
     let mut value = serde_json::to_value(&report).unwrap_or(Value::Null);
     if let Some(override_receipt) = promotion
         .provenance
@@ -2688,6 +2694,7 @@ fn publish_linked_cook_finalization<B: AgentTaskPrFinalizationBackend + ?Sized>(
     backend: &mut B,
     linked: Option<&crate::agent_task_linked_components::AgentTaskLinkedComponents>,
     mut value: Value,
+    incomplete_draft_prs: Option<&[String]>,
 ) -> Result<Value> {
     let Some(linked) = linked else {
         return Ok(value);
@@ -2698,7 +2705,7 @@ fn publish_linked_cook_finalization<B: AgentTaskPrFinalizationBackend + ?Sized>(
     let (Some(number), Some(url)) = (report.pr_number, report.pr_url) else {
         return Ok(value);
     };
-    let publication = crate::agent_task_linked_components::publish_linked_pull_requests(
+    let publication = crate::agent_task_linked_components::publish_linked_pull_requests_guarded(
         backend,
         linked,
         crate::agent_task_linked_components::AgentTaskLinkedPrimary {
@@ -2710,6 +2717,7 @@ fn publish_linked_cook_finalization<B: AgentTaskPrFinalizationBackend + ?Sized>(
             },
             title: &report.title,
         },
+        incomplete_draft_prs,
     )?;
     value["linked_pull_requests"] = serde_json::to_value(publication)
         .map_err(|error| Error::internal_json(error.to_string(), None))?;
@@ -3187,6 +3195,34 @@ pub(crate) enum CookPublication<'a> {
     },
 }
 
+/// A publication receipt for an update proves delivery, not that Cook opened the PR.
+fn cook_created_prs(stores: CookStores<'_>, cook_id: &str) -> Result<Vec<String>> {
+    let mut urls = Vec::new();
+    for attempt in stores.recipe.load_recipe(cook_id)?.attempts {
+        let record = stores.lifecycle.read_record(&attempt.run_id)?;
+        let Some(receipt) = &record.cook_delivery().artifacts().finalization else {
+            continue;
+        };
+        if let Some(url) = receipt["pr_url"].as_str().filter(|_| {
+            receipt["pr_action"] == "created" || receipt["created_by_this_attempt"] == true
+        }) {
+            urls.push(url.to_string());
+        }
+        if let Some(linked) = receipt
+            .pointer("/linked_pull_requests/merge_order")
+            .and_then(Value::as_array)
+        {
+            urls.extend(
+                linked
+                    .iter()
+                    .filter(|pr| pr["status"] == "created")
+                    .filter_map(|pr| pr["pr_url"].as_str().map(str::to_string)),
+            );
+        }
+    }
+    Ok(urls)
+}
+
 /// Derive the proof, build the dossier, and open or load the candidate's PR.
 pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>(
     run_or_cook_id: &str,
@@ -3250,25 +3286,56 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
                 "operator_supplied_recovery",
             )?;
         }
-        let value = publish_cook_finalization(
+        let incomplete_draft = !recovery
+            && (finalization.gate_failed_draft
+                || (allow_incomplete_review
+                    && finalization.review_dossier.completion
+                        == Some(crate::agent_task_review_dossier::AiReviewCompletion::Incomplete)));
+        let owned_prs = incomplete_draft
+            .then(|| cook_created_prs(stores, &options.identity.cook_id))
+            .transpose()?;
+        let result = publish_cook_finalization(
             lifecycle_store,
             run_id,
             promotion,
             finalization,
             backend,
             (preflight, recovery),
-            receipt,
-        )?;
-        if preflight {
-            return Ok(value);
-        }
-        publish_linked_cook_finalization(
-            lifecycle_store,
-            run_id,
-            backend,
-            options.gates.linked_components.as_ref(),
-            value,
+            (receipt, owned_prs.as_deref()),
         )
+        .and_then(|value| {
+            if preflight {
+                return Ok(value);
+            }
+            publish_linked_cook_finalization(
+                lifecycle_store,
+                run_id,
+                backend,
+                options.gates.linked_components.as_ref(),
+                value,
+                owned_prs.as_deref(),
+            )
+        });
+        match result {
+            Err(error)
+                if incomplete_draft && error.details["incomplete_draft_foreign_pr"].is_string() =>
+            {
+                let pr = error.details["incomplete_draft_foreign_pr"]
+                    .as_str()
+                    .unwrap_or_default();
+                let command = if failed_draft_candidate(promotion) {
+                    format!(
+                        "homeboy agent-task recover {} --regate",
+                        homeboy_core::error::posix_quote_arg(run_id)
+                    )
+                } else {
+                    super::cook_recovery::incomplete_review_recovery_command(run_id)
+                };
+                let message = format!("Cook left {pr} unchanged because it did not open that pull request. The candidate was retained. To publish deliberately, run `{command}`.");
+                Ok(json!({"incomplete_draft_skipped": message}))
+            }
+            result => result,
+        }
     };
     let default_request = super::CookPublishRequest::default();
     let (request, preflight, tracker) = match scope_input {

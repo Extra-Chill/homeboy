@@ -192,6 +192,15 @@ pub fn publish_linked_pull_requests<B: AgentTaskPrFinalizationBackend + ?Sized>(
     components: &AgentTaskLinkedComponents,
     primary: AgentTaskLinkedPrimary<'_>,
 ) -> Result<AgentTaskLinkedPublication> {
+    publish_linked_pull_requests_guarded(backend, components, primary, None)
+}
+
+pub(crate) fn publish_linked_pull_requests_guarded<B: AgentTaskPrFinalizationBackend + ?Sized>(
+    backend: &mut B,
+    components: &AgentTaskLinkedComponents,
+    primary: AgentTaskLinkedPrimary<'_>,
+    incomplete_draft_prs: Option<&[String]>,
+) -> Result<AgentTaskLinkedPublication> {
     let mut merge_order = vec![AgentTaskLinkedPullRequest {
         position: 1,
         component: components.primary.clone(),
@@ -228,18 +237,25 @@ pub fn publish_linked_pull_requests<B: AgentTaskPrFinalizationBackend + ?Sized>(
         };
         if head_sha != component.base_sha {
             let expected = backend.publication_head_sha(&component.path, &component.branch)?;
+            let existing = backend.find_open_pr(
+                Some(&component.component),
+                &component.path,
+                &component.base,
+                &component.branch,
+            )?;
+            if let Some(pr) = &existing {
+                crate::agent_task_finalization::guard_incomplete_draft_target(
+                    incomplete_draft_prs,
+                    pr,
+                )?;
+            }
             backend.push_branch(
                 &component.path,
                 &head_sha,
                 &component.branch,
                 expected.as_deref(),
             )?;
-            let (status, pr) = match backend.find_open_pr(
-                Some(&component.component),
-                &component.path,
-                &component.base,
-                &component.branch,
-            )? {
+            let (status, pr) = match existing {
                 Some(existing) => ("updated", existing),
                 None => (
                     "created",
@@ -250,7 +266,7 @@ pub fn publish_linked_pull_requests<B: AgentTaskPrFinalizationBackend + ?Sized>(
                         &component.branch,
                         primary.title,
                         &linked_pr_intro(&primary.pr.url),
-                        primary.pr.is_draft,
+                        primary.pr.is_draft || incomplete_draft_prs.is_some(),
                     )?,
                 ),
             };
