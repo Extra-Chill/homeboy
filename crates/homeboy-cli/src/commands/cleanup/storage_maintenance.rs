@@ -96,6 +96,9 @@ fn has_reclamation_backlog(row: &CleanupInventoryCategory) -> bool {
     if !is_bounded_continuation(row) {
         return false;
     }
+    if row.category == "runtime_tmp" {
+        return row.output["unlinked_count"].as_u64().unwrap_or_default() > 1;
+    }
     let trees = &row.output["dependency_trees"];
     if trees["paused_tree"].as_bool() == Some(true) {
         return row.applied_count > 0
@@ -106,8 +109,6 @@ fn has_reclamation_backlog(row: &CleanupInventoryCategory) -> bool {
     row.applied_count > 0
         || row.reclaimed_bytes > 0
         || row.reclaimed_inodes.unwrap_or_default() > 0
-        || (row.category == "runtime_tmp"
-            && row.output["unlinked_count"].as_u64().unwrap_or_default() > 0)
         || trees["removed_count"].as_u64().unwrap_or_default() > 0
 }
 
@@ -474,19 +475,9 @@ mod tests {
             let idle_cursor = read_cursor();
             assert!(entries.iter().all(|path| path.exists()));
 
-            // Unlinking an empty file counts as progress even though the
-            // directory is still present and no logical bytes were reclaimed.
-            let leaf = entries[0].join("empty");
-            std::fs::File::create(&leaf).unwrap();
             for path in &entries {
                 age_directory(path);
             }
-            let partial = reclaim(Duration::from_secs(4));
-            partial.health.unwrap();
-            assert!(partial.backlog);
-            assert!(!leaf.exists());
-            assert!(entries[0].exists());
-
             let productive = reclaim(Duration::from_secs(60));
             productive.health.unwrap();
             assert!(productive.backlog);
@@ -495,6 +486,31 @@ mod tests {
             assert_ne!(productive_cursor, idle_cursor);
             assert!(!entries[0].exists());
             assert!(entries[limit].exists(), "next page must still have work");
+        });
+    }
+
+    #[test]
+    fn runtime_tree_is_reclaimed_in_one_daemon_pass() {
+        use homeboy::core::daemon::storage_maintenance::PASS_BUDGET;
+        use homeboy::core::test_support::EnvVarGuard;
+
+        homeboy::test_support::with_isolated_home(|_| {
+            let runtime = tempfile::tempdir_in("/tmp").unwrap();
+            let _runtime = EnvVarGuard::set("HOMEBOY_RUNTIME_TMPDIR", runtime.path());
+            let stale = runtime.path().join("homeboy-stray-expired");
+            std::fs::create_dir(&stale).unwrap();
+            for index in 0..4 {
+                std::fs::write(stale.join(format!("payload-{index}")), "expired").unwrap();
+            }
+            age_directory(&stale);
+
+            let result = reclaim_per_attempt_storage(Instant::now() + PASS_BUDGET);
+            result.health.expect("maintenance pass");
+            assert!(
+                !stale.exists(),
+                "one daemon pass must remove the entire tree"
+            );
+            assert!(!result.backlog);
         });
     }
 
@@ -527,6 +543,13 @@ mod tests {
         assert!(!has_reclamation_backlog(&row(0, 1)));
         assert!(has_reclamation_backlog(&row(2, 0)));
         assert!(has_reclamation_backlog(&row(0, 2)));
+
+        let mut runtime = row(0, 1);
+        runtime.category = "runtime_tmp".into();
+        runtime.output = serde_json::json!({"unlinked_count": 1});
+        assert!(!has_reclamation_backlog(&runtime));
+        runtime.output["unlinked_count"] = 2.into();
+        assert!(has_reclamation_backlog(&runtime));
     }
 
     /// Persist a Cook recipe declaring one attempt, as Cook admission does.

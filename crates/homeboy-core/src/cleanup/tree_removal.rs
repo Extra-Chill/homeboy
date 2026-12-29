@@ -46,7 +46,9 @@ pub(crate) fn remove_tree_path(
 mod platform {
     use super::*;
     use rustix::fd::{AsFd, BorrowedFd};
-    use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags, Timespec, Timestamps, CWD};
+    use rustix::fs::{
+        self, Access, AtFlags, Dir, FileType, Mode, OFlags, Timespec, Timestamps, CWD,
+    };
     use rustix::io::Errno;
     use std::os::unix::ffi::OsStrExt;
 
@@ -114,7 +116,7 @@ mod platform {
             // Unlinking children changes the root's age. Preserve it on pause
             // or error so unmanaged and quarantined trees stay eligible.
             if policy.preserve_mtime && result.unlinked != before && !matches!(removed, Ok(true)) {
-                fs::futimens(
+                let restored = fs::futimens(
                     &fd,
                     &Timestamps {
                         last_access: Timespec {
@@ -126,7 +128,10 @@ mod platform {
                             tv_nsec: stat.st_mtime_nsec as _,
                         },
                     },
-                )?;
+                );
+                if removed.is_ok() {
+                    restored?;
+                }
             }
             if !removed? {
                 return Ok(false);
@@ -166,22 +171,44 @@ mod platform {
             }
         }
         allow_owner_unlink(&fd)?;
+        // Unlink needs write and search access to the containing directory.
+        // Check on the no-follow descriptor rather than failing on every child.
+        #[cfg(not(target_os = "android"))]
+        let access_flags = AtFlags::EACCESS;
+        #[cfg(target_os = "android")]
+        let access_flags = AtFlags::empty();
+        match fs::accessat(&fd, ".", Access::WRITE_OK | Access::EXEC_OK, access_flags) {
+            Ok(()) | Err(Errno::NOSYS) => {}
+            Err(error) => return Err(error.into()),
+        }
         let child_policy = RemovalPolicy {
             last: None,
             keep: None,
             preserve_mtime: false,
             ..policy
         };
+        let mut first_error = None;
         for entry in Dir::read_from(&fd)? {
-            let entry = entry?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => return Err(first_error.unwrap_or_else(|| error.into())),
+            };
             let name = OsStr::from_bytes(entry.file_name().to_bytes());
             if name == "." || name == ".." || Some(name) == policy.keep || Some(name) == policy.last
             {
                 continue;
             }
-            if !remove_at(&fd, name, &path.join(name), child_policy, result)? {
-                return Ok(false);
+            match remove_at(&fd, name, &path.join(name), child_policy, result) {
+                Ok(true) => {}
+                Ok(false) => return first_error.map_or(Ok(false), Err),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
             }
+        }
+        if let Some(error) = first_error {
+            // The owner must stay with a tree that could not be removed.
+            return Err(error);
         }
         if let Some(name) = policy.last {
             if !remove_at(&fd, name, &path.join(name), child_policy, result)? {
@@ -255,15 +282,28 @@ mod platform {
                 ..policy
             };
             let mut children = || {
+                let mut first_error = None;
                 for entry in fs::read_dir(path)? {
-                    let entry = entry?;
+                    let entry = match entry {
+                        Ok(entry) => entry,
+                        Err(error) => return Err(first_error.unwrap_or(error)),
+                    };
                     let name = entry.file_name();
-                    if Some(name.as_os_str()) != policy.last
-                        && Some(name.as_os_str()) != policy.keep
-                        && !remove(&entry.path(), child_policy, result)?
+                    if Some(name.as_os_str()) == policy.last
+                        || Some(name.as_os_str()) == policy.keep
                     {
-                        return Ok(false);
+                        continue;
                     }
+                    match remove(&entry.path(), child_policy, result) {
+                        Ok(true) => {}
+                        Ok(false) => return first_error.map_or(Ok(false), Err),
+                        Err(error) => {
+                            first_error.get_or_insert(error);
+                        }
+                    }
+                }
+                if let Some(error) = first_error {
+                    return Err(error);
                 }
                 if let Some(name) = policy.last {
                     return remove(&path.join(name), child_policy, result);
@@ -274,7 +314,12 @@ mod platform {
                 .map(|complete| complete && (policy.last.is_some() || !result.paused(policy)));
             if !matches!(removed, Ok(true)) {
                 if let Some(directory) = directory {
-                    directory.set_modified(metadata.modified()?)?;
+                    let restored = metadata
+                        .modified()
+                        .and_then(|time| directory.set_modified(time));
+                    if removed.is_ok() {
+                        restored?;
+                    }
                 }
             }
             if !removed? {

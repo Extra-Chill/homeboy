@@ -345,8 +345,24 @@ fn an_interrupted_temp_removal_keeps_its_owner_record() {
         let path = fs::read_link(&exported).expect("managed invocation temp target");
         #[cfg(not(unix))]
         let path = exported;
-        let blocked = path.join("payload");
-        fs::write(&blocked, b"payload").expect("temp payload");
+        for name in ["payload-a", "payload-b"] {
+            fs::write(path.join(name), b"payload").expect("temp payload");
+        }
+        // Fail the first payload visited, regardless of directory entry order.
+        let payloads: Vec<_> = fs::read_dir(&path)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|child| {
+                child
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("payload-")
+            })
+            .collect();
+        let [blocked, sibling] = payloads.as_slice() else {
+            panic!("expected two payloads");
+        };
 
         BLOCKED_REMOVAL.with(|slot| slot.replace(Some(blocked.clone())));
         drop(invocation);
@@ -356,6 +372,10 @@ fn an_interrupted_temp_removal_keeps_its_owner_record() {
         );
 
         assert!(blocked.exists());
+        assert!(
+            !sibling.exists(),
+            "a failed child must not strand its siblings"
+        );
         let owner = read_run_owner(&path).expect("owner survives failed removal");
         assert_eq!(owner.state, "succeeded");
         assert!(!path.join(RUNTIME_TEMP_PIN_FILE).exists());

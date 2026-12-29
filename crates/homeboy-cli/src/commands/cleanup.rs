@@ -2975,10 +2975,7 @@ fn run_cleanup_category(
                             run_max_bytes: policy.runtime_run_max_bytes,
                             run_max_count: policy.runtime_run_max_count,
                             cursor: args.cursor.as_deref(),
-                            // Stop at an entry boundary while there is still time to
-                            // report, rather than being killed at the category wall
-                            // with the cleanup lock still on disk (#14221).
-                            deadline: runtime_tmp_scan_deadline(deadline),
+                            deadline: cleanup_tree_scan_deadline(deadline, RUNTIME_TMP_METADATA),
                         },
                     )?;
                     let has_more = output.has_more;
@@ -3126,15 +3123,7 @@ fn run_cleanup_category(
                                 .map(|days| days.saturating_mul(86_400)),
                         },
                         args.cursor.as_deref(),
-                        if storage_maintenance::categories_run_in_process() {
-                            // There is no category supervisor to reserve reporting time for.
-                            deadline.map(|end| {
-                                Instant::now()
-                                    + end.duration_since(SystemTime::now()).unwrap_or_default()
-                            })
-                        } else {
-                            runtime_tmp_scan_deadline(deadline)
-                        },
+                        cleanup_tree_scan_deadline(deadline, CONTROLLER_SCRATCH_METADATA),
                     )?;
                     // Trees inside retained workspaces are not candidates of their
                     // own here, but the capacity they free is part of the total.
@@ -4756,23 +4745,21 @@ fn repo_artifact_roots(
     collection
 }
 
-/// Share the category's remaining wall-clock across the roots it must visit.
-///
-/// A single large root can exceed the whole category budget on its own, so
-/// every root gets a bounded slice and stops at a worktree boundary with its
-/// progress intact. Previously each root scanned unbounded until the category
-/// wall killed the process, discarding everything it had reclaimed (#12727).
-/// Convert the aggregate's category wall into a sweep budget that expires
-/// early enough for runtime-temp to release its lock and report.
-///
-/// Reaching the category wall itself is fatal to the lock: the supervisor
-/// SIGKILLs the category child, no destructor runs, and the `.cleanup.lock`
-/// directory survives with a now-dead owner PID recorded in it (#14221).
-fn runtime_tmp_scan_deadline(deadline: Option<SystemTime>) -> Option<Instant> {
+/// Give in-process sweeps the full category deadline. Only supervised children
+/// need time to release their locks and report before the supervisor kills
+/// them at the category wall (#14221).
+fn cleanup_tree_scan_deadline(
+    deadline: Option<SystemTime>,
+    metadata: CleanupInventoryCategoryMetadata,
+) -> Option<Instant> {
     let remaining = deadline?
         .duration_since(SystemTime::now())
-        .unwrap_or(Duration::ZERO)
-        .saturating_sub(RUNTIME_TMP_REPORTING_HEADROOM);
+        .unwrap_or(Duration::ZERO);
+    let remaining = if is_cleanup_category_child(metadata) {
+        remaining.saturating_sub(RUNTIME_TMP_REPORTING_HEADROOM)
+    } else {
+        remaining
+    };
     Instant::now().checked_add(remaining)
 }
 

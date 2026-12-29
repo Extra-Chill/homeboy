@@ -38,7 +38,8 @@ homeboy_engine_primitives::provider_registry! {
     with: pub fn with_provider,
 }
 
-const PASS_BUDGET: Duration = Duration::from_secs(10);
+/// Total time allotted to one daemon storage maintenance pass.
+pub const PASS_BUDGET: Duration = Duration::from_secs(10);
 const BACKLOG_PAUSE: Duration = Duration::from_secs(1);
 const IDLE_INTERVAL: Duration = Duration::from_secs(60);
 
