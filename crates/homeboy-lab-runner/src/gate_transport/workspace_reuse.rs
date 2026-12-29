@@ -1,419 +1,411 @@
-//! Lab gates run in the agent stage's workspace when it still holds exactly
-//! the candidate (#20749).
-//!
-//! An agent stage on a Lab runner has already materialized the repository and
-//! hydrated its dependencies there. A gate for the candidate it produced on the
-//! same runner runs in that workspace instead of transferring, preparing and
-//! hydrating a fresh one. Reuse never weakens candidate integrity: the
-//! workspace must be a live registered runner workspace whose repository root
-//! HEAD is the candidate commit, whose HEAD tree is the candidate tree, and
-//! whose worktree has no tracked or untracked (non-ignored) changes. Ignored
-//! hydration outputs are the only extra content allowed, and nothing is ever
-//! committed from the workspace. The runner verifies the candidate again
-//! before the gate command runs.
-//!
-//! When the gate hydrates dependencies, the stage's hydration must still be
-//! valid for the candidate: every provider declares its lockfile inputs and
-//! outputs, the candidate did not change those inputs since the workspace was
-//! hydrated, and the outputs are present.
-//!
-//! Anything else falls back to a fresh materialization, and the decision is
-//! recorded as `gate.workspace_reuse` (`reused` or `rejected` with its reason).
+//! In-memory setup owned by one synchronous list of candidate gates. A job
+//! borrows ownership by taking the setup out of the list; only a verified,
+//! settled job can return it. Unwinding and early returns use normal workspace
+//! cleanup and reconciliation, just like a standalone gate.
 
+use std::cell::RefCell;
 use std::path::Path;
 
-use homeboy_agents::agent_task_gate::placement::LabGateRequest;
+use homeboy_agents::agent_task_gate::placement::{lab_gate_dependency_plan, LabGateRequest};
+use homeboy_agents::agent_task_gate::{AgentTaskGateBaseRef, AgentTaskGateEnvironmentPolicy};
 use homeboy_agents::agent_task_promotion::AgentTaskPromotionCandidate;
 use homeboy_control_plane_contract::cook_summary::GateWorkspaceReuse;
+use homeboy_core::deps::{self, DependencyInstallPlanStep};
 use homeboy_core::error::posix_quote_arg;
 use homeboy_core::{Error, Result};
 
-/// The runner workspace an agent stage produced its candidate in.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct AgentStageWorkspace {
-    pub(super) runner_id: String,
-    pub(super) remote_path: String,
+use super::{GateResources, GateWorkspace};
+
+thread_local! {
+    static SETUP: RefCell<Option<AttemptSetup>> = const { RefCell::new(None) };
 }
 
-impl AgentStageWorkspace {
-    /// The current Cook attempt's agent-stage workspace, from its run record.
-    pub(super) fn of_current_attempt() -> Option<Self> {
-        let (_, run_id) = homeboy_core::observation::phase_context::current()?;
-        let record = homeboy_agents::agent_task_lifecycle::status(&run_id).ok()?;
-        let remote_path = record
-            .metadata()
-            .get("remote_workspace")?
-            .as_str()?
-            .trim()
-            .to_string();
-        if !remote_path.starts_with('/') {
+#[derive(Default)]
+pub(super) struct AttemptSetup {
+    pub(super) resources: Option<GateResources>,
+    pub(super) candidate: Option<SharedCandidate>,
+    pub(super) rejection: Option<&'static str>,
+}
+
+struct SetupScope(Option<AttemptSetup>);
+
+impl Drop for SetupScope {
+    fn drop(&mut self) {
+        SETUP.with(|slot| drop(slot.replace(self.0.take())));
+    }
+}
+
+pub(super) fn scope() -> Box<dyn std::any::Any> {
+    Box::new(SetupScope(
+        SETUP.with(|slot| slot.replace(Some(AttemptSetup::default()))),
+    ))
+}
+
+impl AttemptSetup {
+    pub(super) fn take(request: &LabGateRequest) -> Option<Self> {
+        if request.preflight_only {
             return None;
         }
-        Some(Self {
-            runner_id: record.runner_id()?.to_string(),
-            remote_path,
-        })
-    }
-}
-
-/// A verified agent-stage workspace a gate runs in. The agent stage owns its
-/// lifecycle, so the gate never reaps it. The lock keeps a second gate on this
-/// controller from running in it at the same time.
-pub(super) struct ReusedWorkspace {
-    pub(super) workspace_ref: String,
-    pub(super) snapshot_identity: String,
-    _exclusive: std::fs::File,
-}
-
-/// The candidate workspace a gate job runs in.
-pub(super) enum CandidateWorkspace {
-    Materialized(Box<super::GateWorkspace>),
-    Reused(ReusedWorkspace),
-}
-
-impl CandidateWorkspace {
-    pub(super) fn workspace_ref(&self) -> &str {
-        match self {
-            Self::Materialized(workspace) => &workspace.sync.workspace_ref,
-            Self::Reused(workspace) => &workspace.workspace_ref,
-        }
+        SETUP.with(|slot| slot.borrow_mut().as_mut().map(std::mem::take))
     }
 
-    pub(super) fn evidence(&self) -> (String, String) {
-        match self {
-            Self::Materialized(workspace) => (
-                workspace.sync.snapshot_identity.clone(),
-                workspace.sync.workspace_cleanliness.clone(),
-            ),
-            Self::Reused(workspace) => (
-                workspace.snapshot_identity.clone(),
-                "agent_workspace_reused".to_string(),
-            ),
-        }
-    }
-
-    pub(super) fn is_reused(&self) -> bool {
-        matches!(self, Self::Reused(_))
-    }
-
-    pub(super) fn admitted(&mut self, job_id: &str, daemon_generation: Option<&str>) {
-        if let Self::Materialized(workspace) = self {
-            workspace.admitted(job_id, daemon_generation);
-        }
-    }
-
-    pub(super) fn terminal(&mut self, outcome: crate::WorkspaceTerminalOutcome) {
-        if let Self::Materialized(workspace) = self {
-            workspace.terminal(outcome);
-        }
-    }
-
-    pub(super) fn settled_setup(
+    pub(super) fn settle_candidate(
         &mut self,
-        setup: &[homeboy_agents::agent_task_gate::AgentTaskGateSetupEvidence],
+        request: &LabGateRequest,
+        mut candidate: SharedCandidate,
+        receipt: &super::LabGateReceipt,
+        plan: Option<Vec<DependencyInstallPlanStep>>,
+        skip_hydration: bool,
     ) {
-        if let Self::Materialized(workspace) = self {
-            workspace.settled_setup(setup);
+        // An incompatible gate ran in a disposable checkout, not the one
+        // parked in the attempt. It cannot replace or invalidate that setup.
+        if self.candidate.is_some() {
+            return;
         }
+        use homeboy_agents::agent_task_gate::{AgentTaskGateStatus, AgentTaskGateTermination};
+        let completed = matches!(
+            receipt.report.status,
+            AgentTaskGateStatus::Succeeded | AgentTaskGateStatus::Failed
+        ) && receipt.report.termination == AgentTaskGateTermination::Completed;
+        if !completed
+            || receipt
+                .setup
+                .iter()
+                .any(|step| step.status == deps::DependencyHydrationStatus::Failed)
+        {
+            self.rejection = Some("previous_setup_failed");
+            self.resources = None;
+            return;
+        }
+        if request.environment.hydrate_dependencies
+            && !skip_hydration
+            && !candidate.remember_hydration(request, plan, receipt)
+        {
+            self.rejection = Some("dependency_plan_unavailable");
+            return;
+        }
+        candidate.exclusive = None;
+        self.candidate = Some(candidate);
+        self.rejection = None;
+    }
+
+    pub(super) fn should_capture_setup_paths(
+        &self,
+        request: &LabGateRequest,
+        reused: bool,
+        skip_hydration: bool,
+    ) -> bool {
+        self.candidate.is_none()
+            && matches!(request.candidate, AgentTaskPromotionCandidate::Git { .. })
+            && (!reused || (request.environment.hydrate_dependencies && !skip_hydration))
+    }
+
+    pub(super) fn put(self) {
+        SETUP.with(|slot| *slot.borrow_mut() = Some(self));
     }
 }
 
-/// Choose the gate's candidate workspace: the verified agent-stage workspace,
-/// else a fresh materialization. Returns the recorded reuse decision, if the
-/// gate was eligible for one.
+pub(super) struct SharedCandidate {
+    pub(super) workspace: GateWorkspace,
+    candidate: AgentTaskPromotionCandidate,
+    base_ref: Option<AgentTaskGateBaseRef>,
+    lint_base: Option<String>,
+    hydration: Option<Hydration>,
+    exclusive: Option<std::fs::File>,
+}
+
+struct Hydration {
+    environment: AgentTaskGateEnvironmentPolicy,
+    plan: Vec<DependencyInstallPlanStep>,
+}
+
+impl SharedCandidate {
+    pub(super) fn workspace_ref(&self) -> &str {
+        &self.workspace.sync.workspace_ref
+    }
+
+    pub(super) fn remember_hydration(
+        &mut self,
+        request: &LabGateRequest,
+        plan: Option<Vec<DependencyInstallPlanStep>>,
+        receipt: &super::LabGateReceipt,
+    ) -> bool {
+        // A controller-side plan alone does not prove that these installs ran
+        // on the executing runner (which resolves its own provider manifests).
+        let Some(plan) = plan else { return false };
+        let root = Path::new(&self.workspace.sync.remote_path);
+        if plan.len() != receipt.setup.len()
+            || plan.iter().any(|step| {
+                let Ok(cwd) = deps::dependency_install_step_workspace_root(root, step) else {
+                    return true;
+                };
+                !receipt.setup.iter().any(|outcome| {
+                    outcome.provider_id == step.provider_id && Path::new(&outcome.cwd) == cwd
+                })
+            })
+        {
+            return false;
+        }
+        self.hydration = Some(Hydration {
+            environment: hydration_environment(request),
+            plan,
+        });
+        true
+    }
+}
+
+fn hydration_environment(request: &LabGateRequest) -> AgentTaskGateEnvironmentPolicy {
+    let mut environment = request.environment.clone();
+    environment.hydrate_dependencies = true;
+    environment.timeout_source = None;
+    environment.cpu_weights.clear();
+    environment.lab_priority = None;
+    environment
+}
+
 pub(super) fn select_candidate_workspace(
     request: &LabGateRequest,
     cwd: &Path,
     run_id: &str,
     control: &crate::WorkspaceControl,
-    agent: Option<AgentStageWorkspace>,
-) -> Result<(CandidateWorkspace, Option<GateWorkspaceReuse>)> {
-    // Readiness probes run no gate and non-Git candidates are refused by the
-    // materializer; neither has a reuse decision to record.
-    let eligible = !request.preflight_only
-        && matches!(request.candidate, AgentTaskPromotionCandidate::Git { .. });
-    let mut decision = None;
-    if eligible {
-        let phase = super::gate_materialize_phase(request);
-        let verified = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
-            .time_ok(format!("{phase}.workspace_reuse"), || {
-                verify_agent_workspace(request, cwd, agent.as_ref())
-            });
-        let record = GateWorkspaceReuse {
-            gate: request.label.clone(),
-            outcome: if verified.is_ok() {
-                "reused"
-            } else {
-                "rejected"
+    setup: Option<&mut AttemptSetup>,
+) -> Result<(SharedCandidate, bool, bool)> {
+    let lint_base = homeboy_agents::agent_task_gate::component_lint_base(&request.label);
+    if !request.preflight_only
+        && matches!(request.candidate, AgentTaskPromotionCandidate::Git { .. })
+    {
+        let mut previous = setup
+            .as_ref()
+            .and_then(|s| s.rejection)
+            .unwrap_or("no_shared_workspace");
+        let mut verified = None;
+        if let Some(setup) = setup {
+            if let Some(mut candidate) = setup.candidate.take() {
+                let phase = super::gate_materialize_phase(request);
+                match homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+                    .time_ok(format!("{phase}.workspace_reuse"), || {
+                        verify_workspace(request, cwd, lint_base, &mut candidate)
+                    }) {
+                    Ok(()) => verified = Some(candidate),
+                    Err(reason) => {
+                        previous = reason;
+                        if matches!(
+                            reason,
+                            "different_candidate"
+                                | "different_sync_options"
+                                | "different_runner"
+                                | "dependency_plan_changed"
+                        ) {
+                            candidate.exclusive = None;
+                            setup.candidate = Some(candidate);
+                        }
+                    }
+                }
             }
-            .to_string(),
-            reason: verified.as_ref().err().map(|reason| reason.to_string()),
-        };
-        homeboy_core::observation::phase_context::record_gate_workspace_reuse(&record);
-        decision = Some(record);
-        if let Ok(workspace) = verified {
-            return Ok((CandidateWorkspace::Reused(workspace), decision));
+        }
+        homeboy_core::observation::phase_context::record_gate_workspace_reuse(
+            &GateWorkspaceReuse {
+                gate: request.label.clone(),
+                outcome: if verified.is_some() {
+                    "reused"
+                } else {
+                    "rejected"
+                }
+                .into(),
+                reason: verified.is_none().then(|| previous.to_string()),
+            },
+        );
+        if let Some(candidate) = verified {
+            let skip_hydration =
+                request.environment.hydrate_dependencies && candidate.hydration.is_some();
+            return Ok((candidate, true, skip_hydration));
         }
     }
     let workspace = super::materialize_gate_candidate(request, cwd, run_id, control)?;
     Ok((
-        CandidateWorkspace::Materialized(Box::new(workspace)),
-        decision,
+        SharedCandidate {
+            workspace,
+            candidate: request.candidate.clone(),
+            base_ref: request.environment.base_ref.clone(),
+            lint_base: lint_base.map(str::to_owned),
+            hydration: None,
+            exclusive: None,
+        },
+        false,
+        false,
     ))
 }
 
-/// Why a gate did not reuse the agent-stage workspace.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Rejection {
-    NoAgentWorkspace,
-    DifferentRunner,
-    WorkspaceMissing,
-    WorkspaceUnavailable(String),
-    WorkspaceBusy,
-    NotRepositoryRoot,
-    HeadMismatch,
-    TreeMismatch,
-    Dirty,
-    DependencyPlanUnavailable,
-    DependencyInputsUndeclared,
-    DependencyInputsChanged,
-    DependencyOutputsMissing,
-    ProbeFailed,
+pub(super) fn plan(cwd: &Path, request: &LabGateRequest) -> Result<Vec<DependencyInstallPlanStep>> {
+    let root = homeboy_core::git::repo_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    lab_gate_dependency_plan(&request.gate_cwd(&root)?, request)
 }
 
-impl std::fmt::Display for Rejection {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let reason = match self {
-            Self::NoAgentWorkspace => "no_agent_workspace",
-            Self::DifferentRunner => "different_runner",
-            Self::WorkspaceMissing => "workspace_missing",
-            Self::WorkspaceUnavailable(reason) => return f.write_str(reason),
-            Self::WorkspaceBusy => "workspace_busy",
-            Self::NotRepositoryRoot => "not_repository_root",
-            Self::HeadMismatch => "head_mismatch",
-            Self::TreeMismatch => "tree_mismatch",
-            Self::Dirty => "dirty",
-            Self::DependencyPlanUnavailable => "dependency_plan_unavailable",
-            Self::DependencyInputsUndeclared => "dependency_inputs_undeclared",
-            Self::DependencyInputsChanged => "dependency_inputs_changed",
-            Self::DependencyOutputsMissing => "dependency_outputs_missing",
-            Self::ProbeFailed => "probe_failed",
-        };
-        f.write_str(reason)
+pub(super) fn live_workspace(workspace: &GateWorkspace) -> std::result::Result<(), &'static str> {
+    let sync = &workspace.sync;
+    let resolved =
+        crate::resolve_workspace_ref(&sync.runner_id, &sync.workspace_ref).map_err(|error| {
+            match error.details["reason"].as_str() {
+                Some("workspace_ref_missing") => "workspace_missing",
+                Some("workspace_ref_expired") => "workspace_expired",
+                Some("workspace_ref_refused") => "workspace_refused",
+                _ => "probe_failed",
+            }
+        })?;
+    if resolved.remote_path != sync.remote_path
+        || resolved
+            .source_snapshot
+            .workspace_snapshot_identity
+            .as_deref()
+            != Some(&sync.snapshot_identity)
+    {
+        return Err("workspace_refused");
     }
+    Ok(())
 }
 
-fn verify_agent_workspace(
+fn verify_workspace(
     request: &LabGateRequest,
     cwd: &Path,
-    agent: Option<&AgentStageWorkspace>,
-) -> std::result::Result<ReusedWorkspace, Rejection> {
+    lint_base: Option<&str>,
+    candidate: &mut SharedCandidate,
+) -> std::result::Result<(), &'static str> {
     let AgentTaskPromotionCandidate::Git { fingerprint } = &request.candidate else {
         unreachable!("only Git candidates are eligible for workspace reuse");
     };
-    let agent = agent.ok_or(Rejection::NoAgentWorkspace)?;
-    if agent.runner_id != request.runner_id {
-        return Err(Rejection::DifferentRunner);
+    let sync = &candidate.workspace.sync;
+    if sync.runner_id != request.runner_id {
+        return Err("different_runner");
     }
-    let snapshot =
-        crate::workspace::workspace_snapshot_at_path(&agent.runner_id, &agent.remote_path)
-            .map_err(|_| Rejection::ProbeFailed)?
-            .ok_or(Rejection::WorkspaceMissing)?;
-    let lease = snapshot
-        .workspace_lease
-        .as_deref()
-        .ok_or_else(|| Rejection::WorkspaceUnavailable("workspace_unregistered".into()))?;
-    // The same resolution the runner applies to the gate job's workspace ref:
-    // a reaped, expired or terminal workspace is refused here, not mid-gate.
-    let resolved = crate::resolve_workspace_ref(&agent.runner_id, lease).map_err(|error| {
-        match error.details["reason"].as_str() {
-            Some("workspace_ref_missing") => Rejection::WorkspaceMissing,
-            Some(reason) => {
-                Rejection::WorkspaceUnavailable(reason.replacen("workspace_ref_", "workspace_", 1))
+    let differences = homeboy_agents::agent_task_promotion::candidate_identity_differences(
+        &candidate.candidate,
+        &request.candidate,
+    );
+    if !differences.is_empty() {
+        return Err("different_candidate");
+    }
+    if candidate.base_ref != request.environment.base_ref
+        || candidate.lint_base.as_deref() != lint_base
+    {
+        return Err("different_sync_options");
+    }
+    if let Some(hydration) = &candidate.hydration {
+        if request.environment.hydrate_dependencies
+            && (hydration.environment != hydration_environment(request)
+                || plan(cwd, request).map_err(|_| "dependency_plan_unavailable")? != hydration.plan)
+        {
+            return Err("dependency_plan_changed");
+        }
+    }
+    live_workspace(&candidate.workspace)?;
+    let path = &sync.remote_path;
+    candidate.exclusive = Some(exclusive_use(&sync.runner_id, path)?);
+    let facts =
+        run_on_runner(&sync.runner_id, path, PROBE_SCRIPT, &[]).map_err(|_| "probe_failed")?;
+    let mut lines = facts.lines();
+    if lines.next() != Some(path) {
+        return Err("not_repository_root");
+    }
+    if lines.next() != Some(&fingerprint.head) {
+        return Err("head_mismatch");
+    }
+    if lines.next() != Some(&fingerprint.tree) {
+        return Err("tree_mismatch");
+    }
+    if lines.next().is_some() {
+        return Err("dirty");
+    }
+    if let Some(hydration) = &candidate.hydration {
+        let mut args = Vec::new();
+        // The verified clean HEAD/tree is the same tree the install ran on.
+        // Require the declared inputs to actually be tracked by that tree.
+        for step in &hydration.plan {
+            if step.cache_key_files.is_empty() {
+                return Err("dependency_inputs_undeclared");
             }
-            None => Rejection::ProbeFailed,
+            for file in &step.cache_key_files {
+                args.push(
+                    Path::new(&step.workspace_relative_root)
+                        .join(file)
+                        .display()
+                        .to_string(),
+                );
+            }
         }
-    })?;
-    let exclusive = exclusive_use(&agent.runner_id, &resolved.remote_path)?;
-    let dependencies = if request.environment.hydrate_dependencies {
-        Some(dependency_checks(cwd, &resolved.remote_path)?)
-    } else {
-        None
+        if !args.is_empty() {
+            run_on_runner(
+                &sync.runner_id,
+                path,
+                "for file do git cat-file -e \"HEAD:$file\" || exit 1; done",
+                &args,
+            )
+            .map_err(|_| "dependency_inputs_changed")?;
+        }
+        let checks =
+            crate::lab::offload::declared_output_checks_for_complete_plan(path, &hydration.plan)
+                .map_err(|_| "dependency_plan_unavailable")?
+                .ok_or("dependency_outputs_undeclared")?;
+        if !checks.is_empty() {
+            run_on_runner(&sync.runner_id, path, &checks.join(" && "), &[])
+                .map_err(|_| "dependency_outputs_missing")?;
+        }
+    }
+    use homeboy_agents::agent_task_gate::placement::{
+        lab_gate_setup_paths_file, LAB_GATE_SETUP_PATHS_SCRIPT,
     };
-    let facts = probe(
-        &agent.runner_id,
-        &resolved.remote_path,
-        snapshot.source_commit.as_deref(),
-        dependencies.as_ref(),
+    let result = run_on_runner(
+        &sync.runner_id,
+        path,
+        "exec python3 -I -c \"$@\"",
+        &[
+            LAB_GATE_SETUP_PATHS_SCRIPT.to_string(),
+            "clean".to_string(),
+            if candidate.hydration.is_some() {
+                "hydrated"
+            } else {
+                "empty"
+            }
+            .to_string(),
+            lab_gate_setup_paths_file(path),
+        ],
     )
-    .map_err(|_| Rejection::ProbeFailed)?;
-    if facts.top != resolved.remote_path {
-        return Err(Rejection::NotRepositoryRoot);
+    .map_err(|_| "cleanup_failed")?;
+    match result.trim() {
+        "ready" => Ok(()),
+        "setup_paths_unavailable" => Err("setup_paths_unavailable"),
+        "setup_paths_missing" => Err("setup_paths_missing"),
+        _ => Err("cleanup_failed"),
     }
-    if facts.head != fingerprint.head {
-        return Err(Rejection::HeadMismatch);
-    }
-    if facts.tree != fingerprint.tree {
-        return Err(Rejection::TreeMismatch);
-    }
-    if facts.dirty {
-        return Err(Rejection::Dirty);
-    }
-    if dependencies.is_some() {
-        match facts.inputs_unchanged {
-            Some(true) => {}
-            Some(false) => return Err(Rejection::DependencyInputsChanged),
-            None => return Err(Rejection::DependencyInputsUndeclared),
-        }
-        if !facts.outputs_present {
-            return Err(Rejection::DependencyOutputsMissing);
-        }
-    }
-    Ok(ReusedWorkspace {
-        workspace_ref: resolved.workspace_ref,
-        snapshot_identity: snapshot.snapshot_identity,
-        _exclusive: exclusive,
-    })
 }
 
-/// Hold a controller-local lock on the workspace for this gate's lifetime. A
-/// workspace another gate is using is not shared; this gate materializes its
-/// own.
+const PROBE_SCRIPT: &str = r#"
+set -e
+export GIT_OPTIONAL_LOCKS=0
+git rev-parse --show-toplevel
+git rev-parse --verify HEAD
+git rev-parse --verify 'HEAD^{tree}'
+git status --porcelain=v1 --untracked-files=all
+"#;
+
 fn exclusive_use(
     runner_id: &str,
     remote_path: &str,
-) -> std::result::Result<std::fs::File, Rejection> {
+) -> std::result::Result<std::fs::File, &'static str> {
     let directory = std::env::temp_dir().join("homeboy-gate-workspace-reuse");
-    std::fs::create_dir_all(&directory).map_err(|_| Rejection::ProbeFailed)?;
+    std::fs::create_dir_all(&directory).map_err(|_| "probe_failed")?;
     let key = homeboy_engine_primitives::content_hash::sha256_hex(
         format!("{runner_id}\0{remote_path}").as_bytes(),
     );
-    let file = std::fs::File::create(directory.join(format!("{key}.lock")))
-        .map_err(|_| Rejection::ProbeFailed)?;
+    let file =
+        std::fs::File::create(directory.join(format!("{key}.lock"))).map_err(|_| "probe_failed")?;
     match file.try_lock() {
         Ok(()) => Ok(file),
-        Err(std::fs::TryLockError::WouldBlock) => Err(Rejection::WorkspaceBusy),
-        Err(std::fs::TryLockError::Error(_)) => Err(Rejection::ProbeFailed),
+        Err(std::fs::TryLockError::WouldBlock) => Err("workspace_busy"),
+        Err(std::fs::TryLockError::Error(_)) => Err("probe_failed"),
     }
 }
 
-/// Dependency inputs (repository-relative lockfile paths) and output checks
-/// the provider plan declares for this repository.
-struct DependencyChecks {
-    inputs: Vec<String>,
-    output_checks: Vec<String>,
-}
-
-fn dependency_checks(
-    cwd: &Path,
-    remote_path: &str,
-) -> std::result::Result<DependencyChecks, Rejection> {
-    let plan = homeboy_core::deps::dependency_install_plan(cwd)
-        .map_err(|_| Rejection::DependencyPlanUnavailable)?;
-    let mut inputs = Vec::new();
-    for step in &plan {
-        if step.cache_key_files.is_empty() {
-            return Err(Rejection::DependencyInputsUndeclared);
-        }
-        for file in &step.cache_key_files {
-            let path = Path::new(&step.workspace_relative_root).join(file);
-            inputs.push(path.display().to_string());
-        }
-    }
-    let output_checks =
-        crate::lab::offload::declared_output_checks_for_complete_plan(remote_path, &plan)
-            .map_err(|_| Rejection::DependencyPlanUnavailable)?
-            .ok_or(Rejection::DependencyInputsUndeclared)?;
-    Ok(DependencyChecks {
-        inputs,
-        output_checks,
-    })
-}
-
-/// What the runner observed in the workspace.
-#[derive(Debug)]
-struct ProbeFacts {
-    top: String,
-    head: String,
-    tree: String,
-    dirty: bool,
-    /// `None` when the hydrated base is unknown or the inputs cannot be diffed.
-    inputs_unchanged: Option<bool>,
-    outputs_present: bool,
-}
-
-/// Observe the workspace with one runner-side script. `$1` is the commit the
-/// workspace was materialized (and hydrated) at; later arguments are the
-/// dependency input paths.
-const PROBE_SCRIPT: &str = r#"
-top=$(git rev-parse --show-toplevel) || exit 3
-head=$(git rev-parse --verify HEAD) || exit 3
-tree=$(git rev-parse --verify 'HEAD^{tree}') || exit 3
-printf 'top=%s\nhead=%s\ntree=%s\n' "$top" "$head" "$tree"
-if [ -n "$(git status --porcelain=v1 --untracked-files=all)" ]; then echo dirty=1; else echo dirty=0; fi
-base=$1
-shift
-if [ -z "$base" ]; then
-  echo inputs=unknown
-elif git diff --quiet "$base" HEAD -- "$@" 2>/dev/null; then
-  echo inputs=unchanged
-elif [ $? -eq 1 ]; then
-  echo inputs=changed
-else
-  echo inputs=unknown
-fi
-"#;
-
-fn probe(
-    runner_id: &str,
-    remote_path: &str,
-    hydrated_at: Option<&str>,
-    dependencies: Option<&DependencyChecks>,
-) -> Result<ProbeFacts> {
-    let output_checks = dependencies
-        .map(|checks| checks.output_checks.join(" && "))
-        .filter(|checks| !checks.is_empty())
-        .unwrap_or_else(|| "true".to_string());
-    let script = format!(
-        "{PROBE_SCRIPT}if {{ {output_checks}; }} >/dev/null 2>&1; then echo outputs=1; else echo outputs=0; fi\n"
-    );
-    let mut args = vec![hydrated_at.unwrap_or_default().to_string()];
-    if let Some(dependencies) = dependencies {
-        // No inputs means no provider: nothing the candidate could change.
-        if dependencies.inputs.is_empty() {
-            args = vec![String::new()];
-        } else {
-            args.extend(dependencies.inputs.iter().cloned());
-        }
-    }
-    let stdout = run_on_runner(runner_id, remote_path, &script, &args)?;
-    let field = |name: &str| {
-        stdout
-            .lines()
-            .find_map(|line| line.strip_prefix(&format!("{name}=")))
-            .map(str::to_string)
-            .ok_or_else(|| {
-                Error::internal_unexpected(format!("workspace probe did not report `{name}`"))
-            })
-    };
-    let inputs = field("inputs")?;
-    Ok(ProbeFacts {
-        top: field("top")?,
-        head: field("head")?,
-        tree: field("tree")?,
-        dirty: field("dirty")? != "0",
-        inputs_unchanged: match inputs.as_str() {
-            "unchanged" => Some(true),
-            "changed" => Some(false),
-            _ => dependencies
-                .is_some_and(|checks| checks.inputs.is_empty())
-                .then_some(true),
-        },
-        outputs_present: field("outputs")? == "1",
-    })
-}
-
-fn run_on_runner(
+pub(super) fn run_on_runner(
     runner_id: &str,
     remote_path: &str,
     script: &str,
@@ -449,7 +441,7 @@ fn run_on_runner(
                 args.iter()
                     .map(|arg| posix_quote_arg(arg))
                     .collect::<Vec<_>>()
-                    .join(" "),
+                    .join(" ")
             );
             let output = client.execute_with_timeout(&command, std::time::Duration::from_secs(60));
             if !output.success {

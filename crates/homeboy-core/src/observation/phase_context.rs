@@ -88,8 +88,8 @@ pub fn record_materialization_retry(
     );
 }
 
-/// Record whether a Lab gate reused the agent stage's workspace or why it fell
-/// back to a fresh materialization, so `status` and `diagnose` show it.
+/// Record whether a Lab gate reused its list's candidate workspace or why it
+/// needed a fresh materialization, so `status` and `diagnose` show it.
 pub fn record_gate_workspace_reuse(
     reuse: &homeboy_control_plane_contract::cook_summary::GateWorkspaceReuse,
 ) {

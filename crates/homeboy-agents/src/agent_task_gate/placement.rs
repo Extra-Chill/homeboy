@@ -865,6 +865,12 @@ pub trait LabGateTransport: Send + Sync {
     ) -> Result<Option<LabGateReceipt>> {
         Ok(None)
     }
+    /// Own any reusable setup for a synchronous list of candidate gates.
+    /// Dropping the guard ends the list, including on early return.
+    fn setup_scope(&self) -> Option<Box<dyn std::any::Any>> {
+        None
+    }
+
     fn execute(
         &self,
         cwd: &Path,
@@ -2003,11 +2009,41 @@ pub const LAB_GATE_SETUP_LIMIT: Duration = Duration::from_secs(60 * 60);
 pub const LAB_GATE_SETUP_NO_PROGRESS_LIMIT: Duration = Duration::from_secs(15 * 60);
 pub const DEPENDENCY_SETUP_TIMEOUT: &str = "dependency_setup_timeout";
 
-/// Set (to `1`) on a Lab gate job the controller placed in the agent stage's
-/// workspace after verifying it holds exactly the candidate, its declared
-/// dependency outputs, and unchanged dependency inputs (#20749). That
-/// workspace is already hydrated, so the runner does not hydrate it again.
+/// Set to `1` when the controller verified the preceding gate's hydrated
+/// candidate and dependency inputs and outputs in the shared workspace.
 pub const LAB_GATE_REUSED_WORKSPACE_ENV: &str = "HOMEBOY_LAB_GATE_REUSED_HYDRATED_WORKSPACE";
+
+/// Enabled by the attempt owner only for a checkout eligible for reuse.
+pub const LAB_GATE_CAPTURE_SETUP_PATHS_ENV: &str = "HOMEBOY_LAB_GATE_CAPTURE_SETUP_PATHS";
+pub const LAB_GATE_SETUP_PATHS_SCRIPT: &str = include_str!("placement/ignored_setup_paths.py");
+
+pub fn lab_gate_setup_paths_file(root: &str) -> String {
+    format!(
+        "{}/gate-setup-paths",
+        homeboy_lab_contract::lab::handoff::runner_workspace_state_dir(root)
+    )
+}
+
+fn capture_lab_gate_setup_paths(root: &Path, hydrated: bool) {
+    let Some(root_str) = root.to_str() else {
+        return;
+    };
+    let manifest = lab_gate_setup_paths_file(root_str);
+    // Invalidate the empty list from a previous unhydrated gate first. A
+    // capture failure must not change this gate's verdict or allow reuse.
+    match fs::remove_file(&manifest) {
+        Ok(()) => (),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(_) => return,
+    }
+    let _ = std::process::Command::new("python3")
+        .current_dir(root)
+        .args(["-I", "-c", LAB_GATE_SETUP_PATHS_SCRIPT])
+        .arg("capture")
+        .arg(if hydrated { "hydrated" } else { "empty" })
+        .arg(manifest)
+        .output();
+}
 
 fn reuses_hydrated_workspace() -> bool {
     std::env::var(LAB_GATE_REUSED_WORKSPACE_ENV).is_ok_and(|value| value == "1")
@@ -2166,10 +2202,9 @@ fn execute_with_context_and_resources(
     // finds them (#16262). The controller never hydrates its own checkout for
     // Lab placement; this receipt carries the setup evidence instead.
     let mut materialize_timing = homeboy_engine_primitives::phase_timing::PhaseTimer::new();
-    let setup = if request.preflight_only
-        || !environment.hydrate_dependencies
-        || reuses_hydrated_workspace()
-    {
+    let reused_hydration = reuses_hydrated_workspace();
+    let hydrated = !request.preflight_only && environment.hydrate_dependencies && !reused_hydration;
+    let setup = if !hydrated {
         Vec::new()
     } else {
         emit_lab_gate_phase("gate.lab.materialize.dependency_hydration");
@@ -2226,6 +2261,9 @@ fn execute_with_context_and_resources(
         }
         _ => None,
     };
+    if !reused_hydration && std::env::var_os(LAB_GATE_CAPTURE_SETUP_PATHS_ENV).is_some() {
+        capture_lab_gate_setup_paths(root, hydrated);
+    }
     carry_setup_download_caches(&mut environment, &setup);
     let setup_elapsed = budget.elapsed();
     let result = if request.preflight_only {
@@ -2441,6 +2479,20 @@ fn emit_lab_gate_phase(phase: &str) {
     );
 }
 
+/// Describe the dependency installs selected by the same root walk as a Lab gate.
+pub fn lab_gate_dependency_plan(
+    cwd: &Path,
+    request: &LabGateRequest,
+) -> Result<Vec<homeboy_core::deps::DependencyInstallPlanStep>> {
+    let commands = lab_gate_hydration_commands(cwd, request);
+    super::dependency_setup::gate_dependency_install_plan(cwd, &request.environment, &[commands])
+}
+
+fn lab_gate_hydration_commands(cwd: &Path, request: &LabGateRequest) -> String {
+    super::gate_secret_env::changed_component_hydration_commands(cwd, &request.argv)
+        .unwrap_or_else(|| request.argv.join(" "))
+}
+
 fn hydrate_lab_gate_workspace(
     cwd: &Path,
     environment: &AgentTaskGateEnvironmentPolicy,
@@ -2457,9 +2509,7 @@ fn hydrate_lab_gate_workspace(
         ..Default::default()
     };
     let workspace = "lab_gate_workspace";
-    let hydration_commands =
-        super::gate_secret_env::changed_component_hydration_commands(cwd, &request.argv)
-            .unwrap_or_else(|| request.argv.join(" "));
+    let hydration_commands = lab_gate_hydration_commands(cwd, request);
     let setup = hydrate_gate_dependencies(
         cwd,
         environment.hydrate_dependencies,

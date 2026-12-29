@@ -1,201 +1,326 @@
-//! A Lab gate on the runner that produced its candidate runs in the agent
-//! stage's workspace, and falls back to a fresh materialization with the
-//! recorded reason when that workspace is gone or does not verify (#20749).
-
-use super::workspace_reuse::{select_candidate_workspace, AgentStageWorkspace};
+//! Exercise attempt setup with real local snapshots and runner-side gate execution.
+use super::workspace_reuse::{select_candidate_workspace, AttemptSetup};
 use super::*;
+use homeboy_agents::agent_task_gate::{placement, AgentTaskGateStatus};
 use homeboy_control_plane_contract::cook_summary::GATE_WORKSPACE_REUSE_EVENT_KIND;
-use homeboy_engine_primitives::phase_timing::{replace_sink, PhaseSpan};
 use std::fs;
-use std::sync::Mutex;
+use std::path::PathBuf;
 
-const RUNNER: &str = "lab-local-gate-workspace-reuse";
+const RUNNER: &str = crate::host_runner::ID;
 const COOK: &str = "lab-gate-workspace-reuse-cook";
 
 struct Fixture {
-    runner_root: tempfile::TempDir,
-    controller: tempfile::TempDir,
-    observations: tempfile::TempDir,
+    repo: tempfile::TempDir,
+    _runner_root: tempfile::TempDir,
+    request: LabGateRequest,
 }
 
 impl Fixture {
-    fn new() -> Self {
-        let fixture = Self {
-            runner_root: tempfile::tempdir().unwrap(),
-            controller: tempfile::tempdir().unwrap(),
-            observations: tempfile::tempdir().unwrap(),
-        };
+    fn new(home: &Path) -> Self {
+        let runner_root = tempfile::tempdir().unwrap();
         crate::create(
-            &format!(
-                r#"{{"id":"{RUNNER}","kind":"local","workspace_root":"{}"}}"#,
-                fixture.runner_root.path().display()
-            ),
+            &serde_json::json!({"id":RUNNER,"kind":"local","workspace_root":runner_root.path()})
+                .to_string(),
             false,
         )
-        .expect("create runner");
-        let repo = fixture.repo();
-        let git = |args: &[&str]| homeboy_test_support::git::run(repo, args);
+        .unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| homeboy_test_support::git::run(repo.path(), args);
         git(&["init", "-q", "-b", "main"]);
         git(&["config", "user.name", "Homeboy Test"]);
         git(&["config", "user.email", "test@homeboy.invalid"]);
-        fs::write(repo.join("content"), "baseline").unwrap();
-        fs::write(repo.join(".gitignore"), "vendor/\n").unwrap();
+        for (name, content) in [
+            ("content", "candidate"),
+            (".gitignore", "/deps/\n/ignored/\n"),
+            ("project.json", "{}"),
+            ("fixture.lock", "lock"),
+            ("homeboy.json", "{\"id\":\"fixture\"}"),
+        ] {
+            fs::write(repo.path().join(name), content).unwrap();
+        }
         git(&["add", "."]);
-        git(&["commit", "-qm", "base"]);
-        fs::write(repo.join("content"), "candidate").unwrap();
-        git(&["commit", "-qam", "candidate"]);
-        fixture
-    }
-
-    fn repo(&self) -> &Path {
-        self.controller.path()
-    }
-
-    /// The workspace the agent stage materialized and produced the candidate in.
-    fn agent_workspace(&self) -> AgentStageWorkspace {
-        let (synced, _) = crate::sync_workspace(
-            RUNNER,
-            crate::RunnerWorkspaceSyncOptions {
-                path: self.repo().display().to_string(),
-                mode: crate::RunnerWorkspaceSyncMode::SnapshotGit,
-                run_isolation_token: Some(COOK.to_string()),
-                ..Default::default()
-            },
-            &crate::WorkspaceControl::default(),
-        )
-        .expect("agent stage workspace");
-        // Hydrated, ignored dependency output is not candidate content.
-        let vendor = Path::new(&synced.remote_path).join("vendor");
-        fs::create_dir_all(&vendor).unwrap();
-        fs::write(vendor.join("autoload.php"), "<?php").unwrap();
-        AgentStageWorkspace {
-            runner_id: RUNNER.to_string(),
-            remote_path: synced.remote_path,
+        git(&["commit", "-qm", "candidate"]);
+        let adapters = home.join(".config/homeboy/extensions/dependency-adapters");
+        fs::create_dir_all(&adapters).unwrap();
+        fs::write(adapters.join("index.json"), r#"{"schema":"homeboy-extension/dependency-adapter-index/v1","manifests":[{"id":"fixture","ecosystem":"fixture","path":"fixture.json"}]}"#).unwrap();
+        let install = home.join("fixture-install");
+        homeboy_test_support::write_executable(&install, "#!/bin/sh\nif test \"$1\" = --version; then echo fixture-1; exit 0; fi\nset -eu\nmkdir -p deps ignored\nprintf installed > deps/marker\nprintf setup > 'ignored/from setup'\ntouch 'ignored/setup\nnewline'\ntouch \"$HOME/.setup-marker\" \"$XDG_CONFIG_HOME/setup-marker\"\n", 0o755).unwrap();
+        fs::write(adapters.join("fixture.json"), serde_json::json!({
+            "schema":"homeboy-extension/dependency-adapter-manifest/v1", "id":"fixture", "version":1, "ecosystem":"fixture",
+            "project_signals":{"root_files":["project.json"]}, "lockfile_priority":["fixture.lock"],
+            "package_managers":[{"id":"fixture", "outputs":[{"path":"deps","kind":"directory"}],
+                "selection":{"priority":1,"files":["fixture.lock"],"search":"upward"},
+                "commands":{"install":{"command":install,"requires_lockfile":true}}}]
+        }).to_string()).unwrap();
+        let request = serde_json::from_value(serde_json::json!({
+            "schema":"homeboy/agent-task-lab-gate-request/v2", "runner_id":RUNNER,
+            "candidate":homeboy_agents::agent_task_promotion::candidate_fingerprint(repo.path().to_str().unwrap()).unwrap(),
+            "index":1,"argv":["sh","-c","true"],"label":"first","visibility":"visible","reveal_policy":"full_evidence",
+            "environment":{"hydrate_dependencies":true,"hydrate_rust_cache":false,"isolate_home":true,"isolate_xdg":true},
+            "package_artifacts":[],"timeout_seconds":30,"no_progress_timeout_seconds":30,
+        })).unwrap();
+        Self {
+            repo,
+            _runner_root: runner_root,
+            request,
         }
     }
 
-    fn request(&self) -> LabGateRequest {
-        let candidate = homeboy_agents::agent_task_promotion::candidate_fingerprint(
-            self.repo().to_str().unwrap(),
-        )
-        .unwrap();
-        let base =
-            homeboy_core::git::run_git_trimmed(self.repo(), &["rev-parse", "HEAD~1"]).unwrap();
-        serde_json::from_value(serde_json::json!({
-            "schema": "homeboy/agent-task-lab-gate-request/v2",
-            "runner_id": RUNNER, "candidate": candidate, "index": 0,
-            "argv": ["php", "-l", "content"],
-            "label": "lint", "visibility": "visible", "reveal_policy": "full_evidence",
-            "environment": {"base_ref": {"branch": "main", "sha": base}, "hydrate_dependencies": false},
-            "package_artifacts": [], "timeout_seconds": 30, "no_progress_timeout_seconds": 30,
-        }))
-        .unwrap()
+    /// Run the receiver in-process; native SSH admission and receipt download
+    /// are covered by the transport's native and settlement tests.
+    fn gate(&self, index: usize, command: &str) -> (PathBuf, PathBuf, LabGateReceipt) {
+        self.gate_with_label(index, &format!("gate-{index}"), command)
     }
 
-    /// Select the gate's workspace inside the Cook's observation scope and
-    /// return whether it was reused, the recorded decision, and the spans.
-    fn select(
+    fn gate_with_label(
         &self,
-        agent: Option<AgentStageWorkspace>,
-    ) -> (bool, serde_json::Value, Vec<PhaseSpan>) {
-        let store = homeboy_core::observation::ObservationStore::open_initialized_at(
-            self.observations.path().join("observations.sqlite"),
+        index: usize,
+        label: &str,
+        command: &str,
+    ) -> (PathBuf, PathBuf, LabGateReceipt) {
+        let mut request = self.request.clone();
+        request.index = index;
+        request.label = label.to_string();
+        request.argv = vec!["sh".into(), "-c".into(), command.into()];
+        let tmp = tempfile::tempdir().unwrap();
+        let run_id = format!("{COOK}-{index}");
+        let mut setup = AttemptSetup::take(&request).unwrap();
+        let mut resources = select_gate_resources(
+            &request,
+            tmp.path(),
+            &run_id,
+            Some(&mut setup),
+            &|_| Ok(crate::WorkspaceControl::default()),
+            |_| Ok(()),
         )
         .unwrap();
-        if store.get_run(COOK).unwrap().is_none() {
-            store
-                .start_run_with_id(
-                    homeboy_core::observation::NewRunRecordBuilder::new("agent_task").build(),
-                    COOK.to_string(),
-                )
-                .unwrap();
-        }
-        let spans = Arc::new(Mutex::new(Vec::new()));
-        let captured = spans.clone();
-        let reused = {
-            let _scope = homeboy_core::observation::phase_context::for_run(&store, COOK);
-            let previous = replace_sink(Some(Arc::new(move |span: &PhaseSpan| {
-                captured.lock().unwrap().push(span.clone());
-            })));
-            let (workspace, decision) = select_candidate_workspace(
-                &self.request(),
-                self.repo(),
-                COOK,
-                &crate::WorkspaceControl::default(),
-                agent,
+        let (mut candidate, reused, skip_hydration) = select_candidate_workspace(
+            &request,
+            self.repo.path(),
+            &run_id,
+            &crate::WorkspaceControl::default(),
+            Some(&mut setup),
+        )
+        .unwrap();
+        let resource_path = PathBuf::from(&resources.workspace.sync.remote_path);
+        let candidate_path = PathBuf::from(&candidate.workspace.sync.remote_path);
+        let plan =
+            (!skip_hydration).then(|| workspace_reuse::plan(self.repo.path(), &request).unwrap());
+        let job_id = uuid::Uuid::new_v4().to_string();
+        let context =
+            homeboy_core::runner_job_execution_context::RunnerJobExecutionContext::direct_daemon(
+                Some(&run_id),
+                RUNNER,
+                &job_id,
+                "homeboy",
+                "reservation",
             )
-            .expect("gate workspace");
-            replace_sink(previous);
-            assert!(decision.is_some());
-            workspace.is_reused()
+            .unwrap();
+        resources.workspace.admitted(&job_id, None);
+        candidate.workspace.admitted(&job_id, None);
+        let receipt = {
+            let _hydration = homeboy_core::test_support::EnvVarGuard::set(
+                placement::LAB_GATE_REUSED_WORKSPACE_ENV,
+                if skip_hydration { "1" } else { "0" },
+            );
+            let _capture = setup
+                .should_capture_setup_paths(&request, reused, skip_hydration)
+                .then(|| {
+                    homeboy_core::test_support::EnvVarGuard::set(
+                        placement::LAB_GATE_CAPTURE_SETUP_PATHS_ENV,
+                        "1",
+                    )
+                });
+            placement::execute_with_context(request.clone(), &candidate_path, &context).unwrap()
         };
-        let run = homeboy_control_plane_contract::RunId::new(COOK).unwrap();
-        let recorded = store
-            .durable_control_plane_events(&run, GATE_WORKSPACE_REUSE_EVENT_KIND)
-            .unwrap()
-            .pop()
-            .expect("recorded gate.workspace_reuse")
-            .data;
-        let spans = spans.lock().unwrap().clone();
-        (reused, recorded, spans)
+        resources
+            .workspace
+            .terminal(crate::WorkspaceTerminalOutcome::Success);
+        candidate
+            .workspace
+            .terminal(crate::WorkspaceTerminalOutcome::Success);
+        setup.resources = Some(resources);
+        setup.settle_candidate(&request, candidate, &receipt, plan, skip_hydration);
+        setup.put();
+        (resource_path, candidate_path, receipt)
     }
 }
 
-fn materialized(spans: &[PhaseSpan], phase: &str) -> bool {
-    spans
-        .iter()
-        .any(|span| span.id == format!("gate.lab.materialize.{phase}"))
+fn observe_reuse() -> homeboy_core::observation::ObservationStore {
+    let store = homeboy_core::observation::ObservationStore::open_initialized().unwrap();
+    store
+        .start_run_with_id(
+            homeboy_core::observation::NewRunRecordBuilder::new("agent_task").build(),
+            COOK.to_string(),
+        )
+        .unwrap();
+    store
+}
+
+fn assert_last_reuse(
+    store: &homeboy_core::observation::ObservationStore,
+    expected: serde_json::Value,
+) {
+    let events = store
+        .durable_control_plane_events(
+            &homeboy_control_plane_contract::RunId::new(COOK).unwrap(),
+            GATE_WORKSPACE_REUSE_EVENT_KIND,
+        )
+        .unwrap();
+    assert_eq!(events.last().unwrap().data, expected);
 }
 
 #[test]
-fn same_runner_gate_reuses_the_verified_agent_workspace() {
-    crate::test_support::with_isolated_home(|_| {
-        let fixture = Fixture::new();
-        let agent = fixture.agent_workspace();
-
-        let (reused, recorded, spans) = fixture.select(Some(agent));
-
-        assert!(reused);
-        assert_eq!(
-            recorded,
-            serde_json::json!({"gate": "lint", "outcome": "reused"})
+fn gates_of_one_attempt_share_one_setup() {
+    crate::test_support::with_isolated_home(|home| {
+        let fixture = Fixture::new(home.path());
+        let store = observe_reuse();
+        let _observations = homeboy_core::observation::phase_context::for_run(&store, COOK);
+        let owner = NativeLabGateTransport.setup_scope();
+        let (resources, candidate, first) = fixture.gate(
+            1,
+            "test -f deps/marker && test -f 'ignored/from setup' && \
+             test ! -e \"$HOME/.setup-marker\" && test ! -e \"$XDG_CONFIG_HOME/setup-marker\" && \
+             touch ignored/from-first 'ignored/gate\nnewline' && ln -s \"$HOME\" ignored/link",
         );
-        assert!(!materialized(&spans, "transfer"));
-        assert!(!materialized(&spans, "dependency_hydration"));
-        assert!(materialized(&spans, "workspace_reuse"));
+        assert_eq!(
+            first.report.status,
+            AgentTaskGateStatus::Succeeded,
+            "{first:?}"
+        );
+        assert_eq!(first.setup.len(), 1);
+        assert!(candidate.join("ignored/from-first").exists());
+        let (second_resources, second_candidate, second) = fixture.gate(
+            2,
+            "test -f deps/marker && test -f 'ignored/from setup' && test -f 'ignored/setup\nnewline' && \
+             test ! -e ignored/from-first && test ! -e 'ignored/gate\nnewline' && test ! -L ignored/link",
+        );
+        assert_eq!(
+            second.report.status,
+            AgentTaskGateStatus::Succeeded,
+            "{second:?}"
+        );
+        assert!(second.setup.is_empty(), "the second gate hydrated again");
+        assert_eq!(resources, second_resources, "transferred resources again");
+        assert_eq!(
+            candidate, second_candidate,
+            "materialized the candidate again"
+        );
+        assert_last_reuse(
+            &store,
+            serde_json::json!({"gate":"gate-2","outcome":"reused"}),
+        );
+        drop(owner);
+        assert!(!resources.exists() && !candidate.exists());
     });
 }
 
 #[test]
-fn missing_or_unverified_agent_workspace_falls_back_with_its_reason() {
-    crate::test_support::with_isolated_home(|_| {
-        let fixture = Fixture::new();
+fn missing_ignored_setup_path_requires_fresh_hydration() {
+    crate::test_support::with_isolated_home(|home| {
+        let fixture = Fixture::new(home.path());
+        let store = observe_reuse();
+        let _observations = homeboy_core::observation::phase_context::for_run(&store, COOK);
+        let _owner = NativeLabGateTransport.setup_scope();
+        let (resources, candidate, first) = fixture.gate(1, "rm 'ignored/from setup'");
+        assert_eq!(
+            first.report.status,
+            AgentTaskGateStatus::Succeeded,
+            "{first:?}"
+        );
+        // Fresh hydration can restore declared outputs from the runner cache.
+        let (next_resources, next_candidate, next) = fixture.gate(2, "test -f deps/marker");
+        assert_eq!(
+            next.report.status,
+            AgentTaskGateStatus::Succeeded,
+            "{next:?}"
+        );
+        assert_eq!(next.setup.len(), 1);
+        assert_eq!(resources, next_resources);
+        assert_ne!(candidate, next_candidate);
+        assert!(!candidate.exists());
+        assert_last_reuse(
+            &store,
+            serde_json::json!({"gate":"gate-2","outcome":"rejected","reason":"setup_paths_missing"}),
+        );
+    });
+}
 
-        let (reused, recorded, spans) = fixture.select(None);
-        assert!(!reused);
-        assert_eq!(recorded["reason"], "no_agent_workspace");
-        assert!(materialized(&spans, "transfer"));
+#[test]
+fn incompatible_lint_base_does_not_replace_shared_candidate() {
+    crate::test_support::with_isolated_home(|home| {
+        let fixture = Fixture::new(home.path());
+        let store = observe_reuse();
+        let _observations = homeboy_core::observation::phase_context::for_run(&store, COOK);
+        let owner = NativeLabGateTransport.setup_scope();
+        let (resources, candidate, first) = fixture.gate(1, "true");
+        assert_eq!(
+            first.report.status,
+            AgentTaskGateStatus::Succeeded,
+            "{first:?}"
+        );
+        let label = "HOMEBOY_LINT_BASE=HEAD homeboy review lint";
+        let (lint_resources, lint_candidate, lint) =
+            fixture.gate_with_label(2, label, "test -f deps/marker");
+        assert_eq!(
+            lint.report.status,
+            AgentTaskGateStatus::Succeeded,
+            "{lint:?}"
+        );
+        assert_eq!(lint.setup.len(), 1);
+        assert_eq!(resources, lint_resources);
+        assert_ne!(candidate, lint_candidate);
+        assert!(!lint_candidate.exists());
+        assert!(candidate.exists());
+        assert_last_reuse(
+            &store,
+            serde_json::json!({"gate":label,"outcome":"rejected","reason":"different_sync_options"}),
+        );
+        let (last_resources, last_candidate, last) =
+            fixture.gate(3, "test -f 'ignored/from setup'");
+        assert_eq!(
+            last.report.status,
+            AgentTaskGateStatus::Succeeded,
+            "{last:?}"
+        );
+        assert!(last.setup.is_empty());
+        assert_eq!(resources, last_resources);
+        assert_eq!(candidate, last_candidate);
+        assert_last_reuse(
+            &store,
+            serde_json::json!({"gate":"gate-3","outcome":"reused"}),
+        );
+        drop(owner);
+        assert!(!resources.exists() && !candidate.exists());
+    });
+}
 
-        let gone = fixture.agent_workspace();
-        fs::remove_dir_all(&gone.remote_path).unwrap();
-        let (reused, recorded, _) = fixture.select(Some(gone));
-        assert!(!reused);
-        assert_eq!(recorded["outcome"], "rejected");
-        assert_eq!(recorded["reason"], "workspace_missing");
-
-        let dirty = fixture.agent_workspace();
-        fs::write(Path::new(&dirty.remote_path).join("content"), "edited").unwrap();
-        let (reused, recorded, spans) = fixture.select(Some(dirty));
-        assert!(!reused);
-        assert_eq!(recorded["reason"], "dirty");
-        assert!(materialized(&spans, "transfer"));
-
-        let elsewhere = AgentStageWorkspace {
-            runner_id: "another-runner".to_string(),
-            ..fixture.agent_workspace()
-        };
-        let (reused, recorded, _) = fixture.select(Some(elsewhere));
-        assert!(!reused);
-        assert_eq!(recorded["reason"], "different_runner");
+#[test]
+fn tracked_mutation_gets_a_fresh_candidate_and_error_releases_setup() {
+    crate::test_support::with_isolated_home(|home| {
+        let fixture = Fixture::new(home.path());
+        let mut paths = None;
+        let result = (|| -> Result<()> {
+            let _owner = NativeLabGateTransport.setup_scope();
+            let (resources, dirty, first) = fixture.gate(1, "printf changed > content");
+            assert_eq!(first.report.status, AgentTaskGateStatus::Failed);
+            let (next_resources, clean, second) =
+                fixture.gate(2, "test \"$(cat content)\" = candidate");
+            assert_eq!(
+                second.report.status,
+                AgentTaskGateStatus::Succeeded,
+                "{second:?}"
+            );
+            assert_ne!(dirty, clean);
+            assert!(!dirty.exists());
+            assert_eq!(resources, next_resources);
+            paths = Some((resources, clean));
+            Err(Error::internal_unexpected(
+                "fixture aborts the gate list".to_string(),
+            ))
+        })();
+        assert!(result.is_err());
+        let (resources, candidate) = paths.unwrap();
+        assert!(!resources.exists() && !candidate.exists());
     });
 }
