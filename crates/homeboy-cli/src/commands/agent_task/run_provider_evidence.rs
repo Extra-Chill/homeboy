@@ -1,6 +1,9 @@
 //! Provider-evidence admission, storage, and prompt adapters.
 
 use super::run::*;
+use homeboy::agents::agent_task_gate::data_inputs::{
+    lock_evidence, lock_evidence_staging, stamp_evidence, PROVIDER_EVIDENCE_STORE,
+};
 use homeboy::core::defaults::{caller_data_limit_bytes, CALLER_DATA_LIMIT_SETTING};
 
 pub(crate) fn validate_provider_evidence_inputs(
@@ -520,8 +523,6 @@ pub(super) fn provider_evidence_controller_provenance_from_admitted(
         .collect()
 }
 
-pub(super) const PROVIDER_EVIDENCE_STORE: &str = "provider-evidence";
-
 pub(super) fn provider_evidence_store() -> homeboy::core::Result<PathBuf> {
     homeboy::core::paths::homeboy_data_store(PROVIDER_EVIDENCE_STORE)
 }
@@ -678,6 +679,8 @@ pub(super) fn project_admitted_provider_evidence_inputs_at(
         let staging = store
             .join("staging")
             .join(format!("evidence-{}", uuid::Uuid::new_v4()));
+        let _staging_lease = lock_evidence_staging(&staging)
+            .map_err(|error| evidence_storage_error(&staging, error))?;
         let (bytes, digest) = match secure_provider_evidence_copy(source, &staging) {
             Ok(copied) => copied,
             Err(error) => {
@@ -718,6 +721,10 @@ pub(super) fn project_admitted_provider_evidence_inputs_at(
     Ok(projected)
 }
 
+pub(super) fn evidence_storage_error(path: &Path, error: std::io::Error) -> homeboy::core::Error {
+    homeboy::core::Error::internal_io(error.to_string(), Some(path.display().to_string()))
+}
+
 pub(super) fn publish_provider_evidence_blob(
     staging: &Path,
     destination: &Path,
@@ -726,32 +733,16 @@ pub(super) fn publish_provider_evidence_blob(
 ) -> homeboy::core::Result<()> {
     let publish = (|| {
         let parent = destination.parent().expect("evidence blob parent");
-        for parent in [parent.parent().expect("evidence file store"), parent] {
-            match std::fs::create_dir(parent) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let metadata = std::fs::symlink_metadata(parent).map_err(|error| {
-                        homeboy::core::Error::internal_io(
-                            error.to_string(),
-                            Some(parent.display().to_string()),
-                        )
-                    })?;
-                    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-                        return Err(homeboy::core::Error::validation_invalid_argument(
-                            "provider-evidence",
-                            "content-addressed provider evidence storage cannot traverse symlinks",
-                            Some(parent.display().to_string()),
-                            None,
-                        ));
-                    }
-                }
-                Err(error) => {
-                    return Err(homeboy::core::Error::internal_io(
-                        error.to_string(),
-                        Some(parent.display().to_string()),
-                    ));
-                }
-            }
+        let _lease =
+            lock_evidence(parent).map_err(|error| evidence_storage_error(parent, error))?;
+        match std::fs::create_dir(parent) {
+            Ok(()) => {}
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AlreadyExists
+                    && std::fs::symlink_metadata(parent)
+                        .map_err(|error| evidence_storage_error(parent, error))?
+                        .is_dir() => {}
+            Err(error) => return Err(evidence_storage_error(parent, error)),
         }
         match std::fs::hard_link(staging, destination) {
             Ok(()) => {}
@@ -762,12 +753,12 @@ pub(super) fn publish_provider_evidence_blob(
                         Some(destination.display().to_string()),
                     )
                 })?;
-                let actual_digest =
-                    homeboy_engine_primitives::content_hash::sha256_file(destination)?;
                 if !metadata.is_file()
-                    || metadata.file_type().is_symlink()
                     || metadata.len() != size_bytes
-                    || format!("sha256:{actual_digest}") != digest
+                    || format!(
+                        "sha256:{}",
+                        homeboy_engine_primitives::content_hash::sha256_file(destination)?
+                    ) != digest
                 {
                     return Err(homeboy::core::Error::validation_invalid_argument(
                         "provider-evidence",
@@ -784,7 +775,7 @@ pub(super) fn publish_provider_evidence_blob(
                 ));
             }
         }
-        Ok(())
+        stamp_evidence(parent).map_err(|error| evidence_storage_error(parent, error))
     })();
     let cleanup = std::fs::remove_file(staging).map_err(|error| {
         homeboy::core::Error::internal_io(error.to_string(), Some(staging.display().to_string()))

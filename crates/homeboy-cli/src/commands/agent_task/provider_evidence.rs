@@ -1,6 +1,10 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+use super::run_provider_evidence::evidence_storage_error;
+use homeboy::agents::agent_task_gate::data_inputs::{
+    lock_evidence, lock_evidence_staging, stamp_evidence,
+};
 use homeboy::core::defaults::{caller_data_limit_bytes, CALLER_DATA_LIMIT_SETTING};
 use homeboy_engine_primitives::content_hash::{
     directory_evidence_entry_record, directory_evidence_tree_digest,
@@ -236,8 +240,12 @@ pub(crate) fn copy_directory_evidence(
     plan: &DirectoryEvidencePlan,
     destination: &Path,
 ) -> homeboy::core::Result<()> {
+    let _lease =
+        lock_evidence(destination).map_err(|error| evidence_storage_error(destination, error))?;
+    let stamp =
+        || stamp_evidence(destination).map_err(|error| evidence_storage_error(destination, error));
     if destination_matches(destination, plan)? {
-        return Ok(());
+        return stamp();
     }
     let staging = destination
         .parent()
@@ -245,13 +253,16 @@ pub(crate) fn copy_directory_evidence(
         .unwrap_or(destination)
         .join("staging")
         .join(format!("evidence-{}", uuid::Uuid::new_v4()));
+    let _staging_lease =
+        lock_evidence_staging(&staging).map_err(|error| evidence_storage_error(&staging, error))?;
     let copy = (|| {
         create_evidence_directory(&staging)?;
         for file in &plan.entries {
             write_evidence_file(root, &staging, file)?;
         }
         publish_evidence_tree(&staging, destination, plan)?;
-        freeze_projected_directories(destination)
+        freeze_projected_directories(destination)?;
+        stamp()
     })();
     if copy.is_err() {
         let _ = std::fs::remove_dir_all(&staging);

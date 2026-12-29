@@ -69,6 +69,7 @@ pub enum CleanupCategoryArg {
     /// Idle orphaned Cook baseline worktrees on the artifact volume.
     CookBaselines,
     TerminalRuns,
+    /// Stored gate inputs, provider fixtures, and provider evidence.
     GateInputs,
     PersistedRunArtifacts,
     OrphanedArtifactBytes,
