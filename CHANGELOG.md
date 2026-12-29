@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.574.12] - 2026-12-29
+
+### Changed
+- share one tree remover
+
+### Fixed
+- leave clean moved-target replays to PR checks by default
+
 ## [0.574.11] - 2026-12-28
 
 ### Fixed
