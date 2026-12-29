@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.574.13] - 2026-12-29
+
+### Fixed
+- defer base test runs until candidate comparison needs them
+
 ## [0.574.12] - 2026-12-29
 
 ### Changed
