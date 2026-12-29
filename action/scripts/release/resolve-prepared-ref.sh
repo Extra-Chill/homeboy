@@ -49,7 +49,15 @@ if [ -z "${branch_sha}" ]; then
   exit 1
 fi
 
-if [ "${source_sha}" != "${branch_sha}" ]; then
+# The branch may move past the prepared source while it is being tested. With
+# RELEASE_EXACT the release ships that source alone, so being on the branch is
+# enough. The checkout already fetched the branch after the source was on it.
+if [ "${source_sha}" != "${branch_sha}" ] && [ "${RELEASE_EXACT:-false}" = "true" ]; then
+  if ! git merge-base --is-ancestor "${source_sha}" "refs/remotes/origin/${release_branch}"; then
+    echo "::error::prepared-ref '${prepared_ref}' resolved to ${source_sha}, which is not on origin/${release_branch}."
+    exit 1
+  fi
+elif [ "${source_sha}" != "${branch_sha}" ]; then
   message="prepared-ref '${prepared_ref}' resolved to ${source_sha}, but origin/${release_branch} is ${branch_sha}; superseded by ${branch_sha}; next run will release."
   echo "::notice::${message}"
   echo "stale=true" >> "${GITHUB_OUTPUT}"
@@ -58,7 +66,7 @@ if [ "${source_sha}" != "${branch_sha}" ]; then
   exit 0
 fi
 
-echo "Resolved prepared-ref '${prepared_ref}' to ${source_sha} (current origin/${release_branch})."
+echo "Resolved prepared-ref '${prepared_ref}' to ${source_sha} (origin/${release_branch} is ${branch_sha})."
 {
   echo "source-sha=${source_sha}"
   echo "source-ref=${prepared_ref}"

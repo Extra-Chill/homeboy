@@ -43,6 +43,23 @@ else
   exit 1
 fi
 
+# An exact release accepts a source the branch moved past, but only one that is
+# on the branch.
+resolve_exact() {
+  (cd "${TMP_DIR}/work" && RELEASE_EXACT=true GITHUB_OUTPUT="${TMP_DIR}/exact-output" \
+    PREPARED_REF="$1" RELEASE_BRANCH="main" bash "${ROOT_DIR}/scripts/release/resolve-prepared-ref.sh")
+}
+resolve_exact "${first_sha}" >/dev/null
+grep -Fqx "source-sha=${first_sha}" "${TMP_DIR}/exact-output"
+grep -Fqx 'stale=false' "${TMP_DIR}/exact-output"
+printf 'PASS: exact release keeps a prepared source the branch moved past\n'
+unmerged_sha="$(git -C "${TMP_DIR}/work" commit-tree -m unmerged "${first_sha}^{tree}")"
+if resolve_exact "${unmerged_sha}" >/dev/null; then
+  printf 'FAIL: exact release must refuse a source that is not on the branch\n'
+  exit 1
+fi
+printf 'PASS: exact release refuses a source that is not on the branch\n'
+
 # Authenticated resolution over smart HTTP. GitHub's Git endpoint accepts
 # Basic credentials with an `x-access-token` username and rejects Bearer, so
 # the fixture server enforces exactly that contract. A header that GitHub would

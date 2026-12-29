@@ -364,7 +364,7 @@ caller is maintained in
 [`fixtures/reusable-release-minimal-consumer.yml`](fixtures/reusable-release-minimal-consumer.yml).
 
 Available inputs: `dry-run`, `args`, `extension`, `extension-ref`, `component`,
-`prepared-ref`,
+`prepared-ref`, `release-exact`,
 `php-version`, `node-version`, `release-skip-publish`,
 `release-skip-github-release`, `release-branch`, `execution-timeout-seconds`,
 `publisher-known-hosts`, `dispatch-repo`, `dispatch-event`.
@@ -468,6 +468,12 @@ after an earlier component release commit; the
 workflow resolves that branch again and exposes `source-sha` plus
 `released-source-sha` for downstream callers. Empty `component` and
 `prepared-ref` preserve root-consumer behavior.
+
+Set `release-exact: true` when the branch moves faster than a release run. The
+run then releases `prepared-ref` itself even if the branch has moved past it:
+the tag holds only the prepared source, the branch receives the release through
+a merge commit, and newer commits wait for the next run. This needs a Homeboy
+with `homeboy release --exact`.
 
 Inside a reusable workflow `uses: ./` would resolve to the caller's checkout,
 so the workflow pins `Extra-Chill/homeboy-action` via an `action-ref` input
@@ -698,6 +704,7 @@ Test reconciliation consumes Homeboy's `homeboy/test-outcomes/v1` and `homeboy/t
 | `release-dry-run` | No | `false` | Preview the release without making changes |
 | `release-branch` | No | `main` | Branch that releases are allowed from |
 | `release-head` | No | `false` | Finish a release at the current HEAD/tag with `--head` |
+| `release-exact` | No | `false` | Release exactly the checked-out commit with `--exact`, even when `release-branch` has moved past it |
 | `release-from-artifacts` | No | | Publish existing artifacts with `--from-artifacts <path>` |
 | `npm-token` | No | | Optional npm registry token fallback for `release.publish`; omitted for npm trusted publishing/OIDC |
 | `release-skip-publish` | No | `false` | Skip package and publish steps |
