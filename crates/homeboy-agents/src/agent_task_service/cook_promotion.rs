@@ -2754,6 +2754,7 @@ pub(crate) fn cook_finalization_options_with_stores(
         overrides,
         review_form,
         None,
+        false,
     )
 }
 
@@ -2800,6 +2801,7 @@ fn cook_finalization_options_with_receipt(
     overrides: Vec<AgentTaskReviewOverride>,
     review_form: Option<&AgentTaskSuppliedReviewForm>,
     receipt: Option<&RecoveryPublicationReceipt>,
+    allow_incomplete_review: bool,
 ) -> Result<AgentTaskPrFinalizationOptions> {
     let path = promotion
         .provenance
@@ -2846,6 +2848,7 @@ fn cook_finalization_options_with_receipt(
         successful_run_id,
         review_form,
         receipt,
+        allow_incomplete_review,
     )?;
     review_dossier.overrides = overrides;
     let record = lifecycle_store.read_record(successful_run_id).ok();
@@ -2857,6 +2860,15 @@ fn cook_finalization_options_with_receipt(
         Path::new(&path),
         partial_source,
     );
+    if allow_incomplete_review
+        && review_dossier.completion
+            == Some(crate::agent_task_review_dossier::AiReviewCompletion::Incomplete)
+    {
+        // An incomplete draft must not close its task, even when explicitly requested.
+        for relationship in &mut review_dossier.source_relationships {
+            relationship.explicit_close = false;
+        }
+    }
     let targeted_checks_run = review_dossier
         .verified_commands
         .iter()
@@ -3187,6 +3199,13 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
         CookPublication::Reverify(inputs) => Some(*inputs),
         _ => None,
     };
+    let allow_incomplete_review = matches!(
+        &scope_input,
+        CookPublication::Automatic(options, promotion)
+            if options.finalization.publish_incomplete_draft
+                && !options.finalization.no_finalize
+                && promotion.applied_with_passing_verdict()
+    );
     let mut finalize = |run_id: &str,
                         options: &CookRequest,
                         promotion: &AgentTaskPromotionReport,
@@ -3206,6 +3225,7 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
             overrides,
             supplied_form,
             receipt,
+            allow_incomplete_review,
         )?;
         finalization.reverification = reverification.cloned();
         // An explicit regate runs the gates; an explicit recovery skip replaces
@@ -4001,6 +4021,7 @@ fn cook_review_dossier_with_stores_and_review_form(
     successful_run_id: &str,
     review_form: Option<&AgentTaskSuppliedReviewForm>,
     receipt: Option<&RecoveryPublicationReceipt>,
+    allow_incomplete_review: bool,
 ) -> Result<(AgentTaskReviewDossier, Option<String>)> {
     // A form-only run owns reviewer metadata but carries forward the durable
     // gate proof while its authenticated source owns candidate scope.
@@ -4060,6 +4081,7 @@ fn cook_review_dossier_with_stores_and_review_form(
             successful_run_id,
             title_policy,
             receipt,
+            allow_incomplete_review,
         )?,
     };
     let verified_commands = if gap.is_some() {
@@ -4244,6 +4266,13 @@ fn cook_review_dossier_with_stores_and_review_form(
         None
     };
     let mut summary = publication_form.summary;
+    if allow_incomplete_review {
+        if let Some(reason) = terminal_form.incomplete_reason() {
+            summary.push_str(&format!(
+                " The agent reported the task incomplete: {reason}"
+            ));
+        }
+    }
     let mut what_changed = publication_form.what_changed;
     if let Some(gap) = gap.filter(|_| review_form.is_none()) {
         let missing_summary = summary.trim().is_empty();
@@ -4930,7 +4959,9 @@ pub fn candidate_publication_title(
     let title_policy = agent_task_lifecycle::load_plan_in_store(store, run_id)
         .map(|plan| crate::agent_task_review_dossier::PrTitlePolicy::from_plan(&plan))
         .unwrap_or(crate::agent_task_review_dossier::PrTitlePolicy::ConventionalCommit);
-    if let Ok(form) = review_form_for_finalization_in_store(store, run_id, title_policy, None) {
+    if let Ok(form) =
+        review_form_for_finalization_in_store(store, run_id, title_policy, None, false)
+    {
         return Ok(form.pr_title);
     }
     let recipe = super::load_recipe_for_attempt(run_id, None)?;
@@ -5013,6 +5044,7 @@ fn review_form_for_finalization_in_store(
     run_id: &str,
     title_policy: crate::agent_task_review_dossier::PrTitlePolicy,
     receipt: Option<&RecoveryPublicationReceipt>,
+    allow_incomplete_review: bool,
 ) -> Result<crate::agent_task_review_dossier::AiFilledReviewForm> {
     let outcome = selected_outcome_for_attempt_in_store(lifecycle_store, run_id)?;
     crate::agent_task_review_dossier::AiFilledReviewForm::from_outcome_outputs(&outcome.outputs)
@@ -5043,7 +5075,9 @@ fn review_form_for_finalization_in_store(
                     ));
                 }
             }
-            if RecoveryPublicationReceipt::partial(receipt, Some(&record)).is_none() {
+            if !allow_incomplete_review
+                && RecoveryPublicationReceipt::partial(receipt, Some(&record)).is_none()
+            {
                 form.ensure_publishable()?;
             }
             Ok(form)

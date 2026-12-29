@@ -2037,18 +2037,24 @@ the waived gates as passed or start Homeboy's `cook --verify-ci` watcher; use
 the PR's required checks to verify it before marking the draft ready. Free-text
 evidence cannot waive a code failure or timeout.
 
-For a green candidate whose agent explicitly declares `completion: incomplete`, use `homeboy agent-task recover <attempt> --publish-partial`. This preserves the recorded form, quotes its remaining scope in a draft PR, and comments the PR and that scope on the source GitHub issue. Status and batch summaries report `succeeded_partial`. The source issue tracks what is left, so the PR references it and never closes it, even when the task contains a closing directive. `--preflight` validates without publishing or commenting. Both publication
+By default, a green candidate whose agent explicitly declares `completion: incomplete` is kept for recovery. Use `homeboy agent-task recover <attempt> --publish-partial` to publish it manually. This preserves the recorded form, quotes its remaining scope in a draft PR, and comments the PR and that scope on the source GitHub issue. Status and batch summaries report `succeeded_partial`. The source issue tracks what is left, so the PR references it and never closes it, even when the task contains a closing directive. `--preflight` validates without publishing or commenting. Both publication
 routes record their receipts only after the candidate and PR dossier pass
 validation and the body has rendered.
 
 When a remediation builds on an earlier Cook candidate, publication follows the recorded candidate lineage. The first contributing attempt with a valid review form supplies the default PR title and commit subject; the Summary, What changed, and Delivery sections include later remediation contributions. A later explicit delivery verdict replaces an earlier verdict for the same item. Completion and verification still come from the final attempt, and explicit operator titles and commit messages still take precedence.
 
-Once deterministic gates pass, a missing or failed review form never blocks publication: Cook opens a draft PR with deterministic task, diff-stat and gate evidence plus the review failure reason. `--publish-incomplete-draft` remains opt-in preservation for candidates that failed their gates.
+Once deterministic gates pass, a missing or failed review form never blocks publication: Cook opens a draft PR with deterministic task, diff-stat and gate evidence plus the review failure reason.
 
 Cook completion, status and terminal notifications identify the commit observed on the remote after push and the pinned target used for verification: `published <sha> · verified against <branch>@<sha>`. If the target moved before publication, the line also reports the observed target tip and whether Cook re-verified, or the recorded base drift. The `published_revision` JSON object retains the full SHAs; a candidate ref alone is not evidence of publication.
 
-`agent-task cook --publish-incomplete-draft` opts into preserving a non-empty
-candidate when the attempt budget is exhausted. Cook selects the most recent
+`agent-task cook --publish-incomplete-draft` publishes a non-empty, gate-green
+candidate as a draft when the agent reports the task incomplete. The draft
+quotes the agent's reason and references the task issue without closing it.
+Cook still exits nonzero and records the publication instead of a recovery
+blocker.
+
+The flag also preserves a non-empty candidate when the attempt budget is
+exhausted. In that case, Cook selects the most recent
 non-empty candidate that ran and failed a deterministic gate, ignoring later
 timeouts, provider failures, or empty diffs. Without such a candidate, nothing
 is published. Cook pushes the candidate branch and requests a **draft** PR

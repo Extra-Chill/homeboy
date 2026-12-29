@@ -19362,8 +19362,15 @@ fn gate_budget_exceeded_stop_reason_names_the_limit_and_the_regate_step() {
 }
 
 #[test]
-fn exhausted_gate_failure_publishes_incomplete_draft_but_still_fails() {
-    for (timeout_after_failure, existing_pr) in [(false, false), (true, false), (false, true)] {
+fn incomplete_draft_publication_preserves_candidates_but_still_fails() {
+    // The last two cases use green gates with an explicitly incomplete form.
+    for (timeout_after_failure, existing_pr, green_opt_in) in [
+        (false, false, None),
+        (true, false, None),
+        (false, true, None),
+        (false, false, Some(true)),
+        (false, false, Some(false)),
+    ] {
         homeboy_core::test_support::with_isolated_home(|home| {
             use homeboy_core::test_support::EnvVarGuard;
             let remote = tempfile::tempdir().unwrap();
@@ -19477,19 +19484,31 @@ echo https://github.com/example/fixture/pull/1
             let cook_id = "incomplete-draft";
             let run_id = "incomplete-draft-attempt-1";
             let (mut options, mut failed) = seed_moving_base_attempt(cook_id, run_id);
-            options.finalization.publish_incomplete_draft = true;
-            options.gates.verify =
-                vec!["echo 'last gate output: two cells failed'; exit 1".to_string()];
+            let publish = green_opt_in.unwrap_or(true);
+            if green_opt_in.is_some() {
+                // Even an explicit closing directive must not close an unfinished task.
+                options.identity.initial_plan.tasks[0].instructions = "Closes #42".into();
+            }
+            options.finalization.publish_incomplete_draft = publish;
+            options.gates.verify = vec![if green_opt_in.is_some() {
+                "test -f candidate.txt".to_string()
+            } else {
+                "echo 'last gate output: two cells failed'; exit 1".to_string()
+            }];
             options.gates.private_verify.clear();
             options.finalization.head = Some("candidate".to_string());
+            // Publication rebuilds the candidate commit under this message, so
+            // the same message reproduces the candidate SHA.
+            options.finalization.commit_message = "candidate".to_string();
             options.workspace.to_worktree = path.display().to_string();
             options.workspace.source_worktree_path = Some(path.to_path_buf());
             options.workspace.source_refs =
                 vec!["https://github.com/example/fixture/issues/42".to_string()];
             let recipes = super::super::cook_recipe::CookRecipeStore::from_environment().unwrap();
             let mut recipe = recipes.load_recipe(cook_id).unwrap();
-            recipe.finalization["publish_incomplete_draft"] = serde_json::json!(true);
+            recipe.finalization["publish_incomplete_draft"] = serde_json::json!(publish);
             recipe.finalization["head"] = serde_json::json!("candidate");
+            recipe.finalization["commit_message"] = serde_json::json!("candidate");
             recipe.source_refs = options.workspace.source_refs.clone();
             recipe.finalization["to_worktree"] = serde_json::json!(options.workspace.to_worktree);
             recipe.finalization["source_worktree_path"] = serde_json::json!(path);
@@ -19526,24 +19545,44 @@ echo https://github.com/example/fixture/pull/1
                 crate::agent_task_gate::AgentTaskGateStatus::Failed;
             failed.deterministic_gates[0].exit_code = 1;
             failed.deterministic_gates[0].stdout = "last gate output: two cells failed".to_string();
+            let candidate = failed.candidate.as_ref().unwrap();
+            let candidate_sha = candidate.candidate_sha.clone();
+            if green_opt_in.is_some() {
+                failed.status = AgentTaskPromotionStatus::Applied;
+                let gate = &mut failed.deterministic_gates[0];
+                gate.command = vec!["sh".into(), "-c".into(), options.gates.verify[0].clone()];
+                gate.status = crate::agent_task_gate::AgentTaskGateStatus::Succeeded;
+                gate.exit_code = 0;
+                gate.stdout.clear();
+                let checkout = serde_json::json!({
+                    "schema": "homeboy/agent-task-gate-candidate-checkout/v2",
+                    "commit": candidate_sha,
+                    "tree": candidate.tree_sha,
+                });
+                gate.candidate_checkout = Some(serde_json::from_value(checkout.clone()).unwrap());
+                failed.provenance["candidate_checkout"] = checkout;
+                failed.normalize_gate_outcome();
+            }
             let gate_id = failed.deterministic_gates[0].id.clone();
             agent_task_lifecycle::record_promotion(run_id, serde_json::to_value(&failed).unwrap())
                 .unwrap();
-            let mut ready_options = options.clone();
-            ready_options.finalization.publish_incomplete_draft = false;
-            assert!(
-                publish_cook_candidate(
-                    run_id,
-                    CookPublication::Automatic(&ready_options, &failed),
-                    &mut crate::agent_task_finalization::RealAgentTaskPrFinalizationBackend,
-                    CookStores {
-                        recipe: &recipes,
-                        lifecycle: &lifecycle
-                    }
-                )
-                .is_err(),
-                "gate-failed candidates must not publish without explicit opt-in"
-            );
+            if green_opt_in.is_none() {
+                let mut ready_options = options.clone();
+                ready_options.finalization.publish_incomplete_draft = false;
+                assert!(
+                    publish_cook_candidate(
+                        run_id,
+                        CookPublication::Automatic(&ready_options, &failed),
+                        &mut crate::agent_task_finalization::RealAgentTaskPrFinalizationBackend,
+                        CookStores {
+                            recipe: &recipes,
+                            lifecycle: &lifecycle
+                        }
+                    )
+                    .is_err(),
+                    "gate-failed candidates must not publish without explicit opt-in"
+                );
+            }
             if timeout_after_failure {
                 let next_run = "incomplete-draft-attempt-2";
                 let mut recipe = recipes.load_recipe(cook_id).unwrap();
@@ -19576,6 +19615,17 @@ echo https://github.com/example/fixture/pull/1
             )
             .unwrap();
             assert_ne!(report.exit_code, 0, "{report:#?}");
+            if !publish {
+                assert_eq!(report.value.status, CookStatus::CandidateRecoverable);
+                let delivery = delivery_of(run_id);
+                assert!(delivery.publication.is_none());
+                let blocker = delivery.blocker.unwrap();
+                assert_eq!(blocker.code.as_str(), "review_form.incomplete");
+                assert!(blocker.next_action.unwrap().contains("--publish-partial"));
+                let requested = std::fs::read_to_string(&log).unwrap_or_default();
+                assert!(!requested.contains("pr create"), "{requested}");
+                return;
+            }
             if !timeout_after_failure {
                 assert_eq!(
                     report.value.status.as_str(),
@@ -19585,7 +19635,7 @@ echo https://github.com/example/fixture/pull/1
             }
             assert_eq!(
                 git(remote.path(), &["rev-parse", "refs/heads/candidate"]),
-                git(path, &["rev-parse", "HEAD"])
+                candidate_sha
             );
             let requested = std::fs::read_to_string(log).unwrap();
             assert!(requested.contains("pr list"), "{requested}");
@@ -19603,6 +19653,20 @@ echo https://github.com/example/fixture/pull/1
                     !requested.contains("issues/1/comments --method POST"),
                     "{requested}"
                 );
+            }
+            if green_opt_in.is_some() {
+                assert_eq!(requested.matches("pr create ").count(), 1, "{requested}");
+                for expected in [
+                    "The agent reported the task incomplete: Two cells still need work",
+                    "Refs #42",
+                ] {
+                    assert!(requested.contains(expected), "{requested}");
+                }
+                assert!(!requested.contains("Closes #42"), "{requested}");
+                let delivery = delivery_of(run_id);
+                assert!(delivery.publication.unwrap().draft);
+                assert!(delivery.blocker.is_none());
+                return;
             }
             for expected in [
                 &gate_id,

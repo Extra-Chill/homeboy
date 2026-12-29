@@ -61,7 +61,7 @@ pub struct CookOptionValues {
     #[arg(long = "max-attempts", default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..), value_name = "N")]
     pub max_attempts: u32,
 
-    /// Publish a non-empty candidate as a draft PR when every attempt fails a deterministic gate.
+    /// Publish a non-empty candidate as a draft PR if the agent reports it incomplete after passing the gates, or if the attempt budget runs out with a gate-failed candidate.
     #[arg(long)]
     pub publish_incomplete_draft: bool,
     /// Keep the output of every gate, --verify and --repro included, out of

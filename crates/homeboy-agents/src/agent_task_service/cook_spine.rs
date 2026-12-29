@@ -3350,6 +3350,26 @@ fn decide_cook_attempt(
                 .and_then(|form| form.incomplete_reason())
                 .unwrap_or("no reason recorded")
                 .to_string();
+            if options.finalization.publish_incomplete_draft && !options.finalization.no_finalize {
+                publish_cook_candidate(
+                    &run_id,
+                    CookPublication::Automatic(options, &promotion),
+                    &mut crate::agent_task_finalization::RealAgentTaskPrFinalizationBackend,
+                    stores,
+                )?;
+                return Ok(ControlFlow::Break(stores.report(CookReportInput {
+                    cook_id,
+                    status: CookStatus::RetriesExhausted,
+                    disposition: CookDisposition::Terminal,
+                    attempts,
+                    finalization: None,
+                    stop_reason: Some(format!(
+                        "published the green candidate as a draft; the agent reported the task incomplete: {reason}"
+                    )),
+                    exit_code: 1,
+                    invocation_latest_run_id: Some(&run_id),
+                })));
+            }
             lifecycle_store.record_cook_delivery_blocker(
                 &run_id,
                 super::cook_delivery::CookDeliveryBlocker {
