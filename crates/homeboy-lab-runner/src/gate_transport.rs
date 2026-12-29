@@ -132,6 +132,7 @@ impl LabGateTransport for NativeLabGateTransport {
         if let Some(setup) = setup {
             match &result {
                 Ok(_) => setup.put(),
+                Err(_) if setup.candidate.is_some() => setup.put(),
                 Err(error) => workspace_reuse::AttemptSetup {
                     rejection: Some(if error.details["accepted_job_unsettled"] == true {
                         "previous_job_unsettled"
@@ -902,14 +903,18 @@ fn select_gate_resources(
     require_features: impl FnOnce(&[String]) -> Result<()>,
 ) -> Result<GateResources> {
     let inputs = &request.environment.extension_inputs;
-    let previous = setup.and_then(|setup| setup.resources.take());
-    if let Some(resources) = previous.filter(|resources| {
-        resources.workspace.sync.runner_id == request.runner_id
-            && resources.inputs == *inputs
-            && workspace_reuse::live_workspace(&resources.workspace).is_ok()
-    }) {
-        require_features(&resources.sealed.required_features)?;
-        return Ok(resources);
+    if let Some(setup) = setup {
+        if let Some(resources) = setup.resources.take() {
+            if workspace_reuse::live_workspace(&resources.workspace).is_ok() {
+                if resources.workspace.sync.runner_id == request.runner_id
+                    && resources.inputs == *inputs
+                {
+                    require_features(&resources.sealed.required_features)?;
+                    return Ok(resources);
+                }
+                setup.resources = Some(resources);
+            }
+        }
     }
     let root = tmp_dir.join("declared-gate-resources");
     std::fs::create_dir_all(&root).map_err(|error| Error::internal_io(error.to_string(), None))?;
@@ -1363,6 +1368,16 @@ fn execute_owned(
         &request.argv,
     );
     let mut options = lab_gate_exec_options(command, run_id, secret_env_names);
+    if setup
+        .as_ref()
+        .is_some_and(|setup| setup.should_capture_setup_paths(request, reused, skip_hydration))
+    {
+        options.env.insert(
+            homeboy_agents::agent_task_gate::placement::LAB_GATE_CAPTURE_SETUP_PATHS_ENV
+                .to_string(),
+            "1".to_string(),
+        );
+    }
     if skip_hydration {
         options.env.insert(
             homeboy_agents::agent_task_gate::placement::LAB_GATE_REUSED_WORKSPACE_ENV.to_string(),
@@ -1842,7 +1857,7 @@ fn execute_owned(
             &paths,
         )
         .is_ok();
-        if removed {
+        if removed && setup.resources.is_none() {
             setup.resources = Some(resources);
         }
         setup.settle_candidate(request, candidate, &receipt, plan, skip_hydration);

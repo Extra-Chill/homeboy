@@ -57,6 +57,11 @@ impl AttemptSetup {
         plan: Option<Vec<DependencyInstallPlanStep>>,
         skip_hydration: bool,
     ) {
+        // An incompatible gate ran in a disposable checkout, not the one
+        // parked in the attempt. It cannot replace or invalidate that setup.
+        if self.candidate.is_some() {
+            return;
+        }
         use homeboy_agents::agent_task_gate::{AgentTaskGateStatus, AgentTaskGateTermination};
         let completed = matches!(
             receipt.report.status,
@@ -82,6 +87,17 @@ impl AttemptSetup {
         candidate.exclusive = None;
         self.candidate = Some(candidate);
         self.rejection = None;
+    }
+
+    pub(super) fn should_capture_setup_paths(
+        &self,
+        request: &LabGateRequest,
+        reused: bool,
+        skip_hydration: bool,
+    ) -> bool {
+        self.candidate.is_none()
+            && matches!(request.candidate, AgentTaskPromotionCandidate::Git { .. })
+            && (!reused || (request.environment.hydrate_dependencies && !skip_hydration))
     }
 
     pub(super) fn put(self) {
@@ -162,19 +178,31 @@ pub(super) fn select_candidate_workspace(
             .as_ref()
             .and_then(|s| s.rejection)
             .unwrap_or("no_shared_workspace");
-        let candidate = setup.and_then(|s| s.candidate.take());
-        let verified = if let Some(mut candidate) = candidate {
-            let phase = super::gate_materialize_phase(request);
-            homeboy_engine_primitives::phase_timing::PhaseTimer::current()
-                .time_ok(format!("{phase}.workspace_reuse"), || {
-                    verify_workspace(request, cwd, lint_base, &mut candidate)
-                })
-                .map(|()| candidate)
-                .inspect_err(|reason| previous = reason)
-                .ok()
-        } else {
-            None
-        };
+        let mut verified = None;
+        if let Some(setup) = setup {
+            if let Some(mut candidate) = setup.candidate.take() {
+                let phase = super::gate_materialize_phase(request);
+                match homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+                    .time_ok(format!("{phase}.workspace_reuse"), || {
+                        verify_workspace(request, cwd, lint_base, &mut candidate)
+                    }) {
+                    Ok(()) => verified = Some(candidate),
+                    Err(reason) => {
+                        previous = reason;
+                        if matches!(
+                            reason,
+                            "different_candidate"
+                                | "different_sync_options"
+                                | "different_runner"
+                                | "dependency_plan_changed"
+                        ) {
+                            candidate.exclusive = None;
+                            setup.candidate = Some(candidate);
+                        }
+                    }
+                }
+            }
+        }
         homeboy_core::observation::phase_context::record_gate_workspace_reuse(
             &GateWorkspaceReuse {
                 gate: request.label.clone(),
@@ -256,6 +284,19 @@ fn verify_workspace(
     if !differences.is_empty() {
         return Err("different_candidate");
     }
+    if candidate.base_ref != request.environment.base_ref
+        || candidate.lint_base.as_deref() != lint_base
+    {
+        return Err("different_sync_options");
+    }
+    if let Some(hydration) = &candidate.hydration {
+        if request.environment.hydrate_dependencies
+            && (hydration.environment != hydration_environment(request)
+                || plan(cwd, request).map_err(|_| "dependency_plan_unavailable")? != hydration.plan)
+        {
+            return Err("dependency_plan_changed");
+        }
+    }
     live_workspace(&candidate.workspace)?;
     let path = &sync.remote_path;
     candidate.exclusive = Some(exclusive_use(&sync.runner_id, path)?);
@@ -274,19 +315,8 @@ fn verify_workspace(
     if lines.next().is_some() {
         return Err("dirty");
     }
-    if candidate.base_ref != request.environment.base_ref
-        || candidate.lint_base.as_deref() != lint_base
-    {
-        return Err("different_sync_options");
-    }
-    let mut args = Vec::new();
     if let Some(hydration) = &candidate.hydration {
-        if request.environment.hydrate_dependencies
-            && (hydration.environment != hydration_environment(request)
-                || plan(cwd, request).map_err(|_| "dependency_plan_unavailable")? != hydration.plan)
-        {
-            return Err("dependency_plan_changed");
-        }
+        let mut args = Vec::new();
         // The verified clean HEAD/tree is the same tree the install ran on.
         // Require the declared inputs to actually be tracked by that tree.
         for step in &hydration.plan {
@@ -319,32 +349,33 @@ fn verify_workspace(
             run_on_runner(&sync.runner_id, path, &checks.join(" && "), &[])
                 .map_err(|_| "dependency_outputs_missing")?;
         }
-        args.clear();
-        for step in &hydration.plan {
-            for output in &step.outputs {
-                let output = deps::dependency_install_step_output_path(Path::new(""), step, output)
-                    .map_err(|_| "dependency_plan_unavailable")?;
-                // Git clean takes gitignore patterns, not literal paths.
-                let escaped: String = output
-                    .to_string_lossy()
-                    .chars()
-                    .flat_map(|ch| {
-                        (matches!(ch, '\\' | '*' | '?' | '[' | ']' | ' '))
-                            .then_some('\\')
-                            .into_iter()
-                            .chain([ch])
-                    })
-                    .collect();
-                args.extend(["-e".to_string(), format!("/{escaped}")]);
-            }
-        }
     }
-    // The worktree was already proven free of non-ignored changes. -x with
-    // positive exclusions preserves exactly the declared dependency outputs,
-    // including when they are nested below an ignored directory.
-    run_on_runner(&sync.runner_id, path, "git clean -ffdx \"$@\"", &args)
-        .map_err(|_| "cleanup_failed")?;
-    Ok(())
+    use homeboy_agents::agent_task_gate::placement::{
+        lab_gate_setup_paths_file, LAB_GATE_SETUP_PATHS_SCRIPT,
+    };
+    let result = run_on_runner(
+        &sync.runner_id,
+        path,
+        "exec python3 -I -c \"$@\"",
+        &[
+            LAB_GATE_SETUP_PATHS_SCRIPT.to_string(),
+            "clean".to_string(),
+            if candidate.hydration.is_some() {
+                "hydrated"
+            } else {
+                "empty"
+            }
+            .to_string(),
+            lab_gate_setup_paths_file(path),
+        ],
+    )
+    .map_err(|_| "cleanup_failed")?;
+    match result.trim() {
+        "ready" => Ok(()),
+        "setup_paths_unavailable" => Err("setup_paths_unavailable"),
+        "setup_paths_missing" => Err("setup_paths_missing"),
+        _ => Err("cleanup_failed"),
+    }
 }
 
 const PROBE_SCRIPT: &str = r#"
