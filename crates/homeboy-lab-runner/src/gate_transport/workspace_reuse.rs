@@ -220,7 +220,7 @@ impl SharedCandidate {
             return false;
         }
         self.hydration = Some(Hydration {
-            environment: hydration_environment(request),
+            environment: reuse_hydration_environment(request),
             plan,
         });
         true
@@ -233,6 +233,17 @@ fn hydration_environment(request: &LabGateRequest) -> AgentTaskGateEnvironmentPo
     environment.timeout_source = None;
     environment.cpu_weights.clear();
     environment.lab_priority = None;
+    environment
+}
+
+fn reuse_hydration_environment(request: &LabGateRequest) -> AgentTaskGateEnvironmentPolicy {
+    let mut environment = hydration_environment(request);
+    // These revisions tell the runner what to provision when an extension is
+    // missing, not what prepared this checkout. Keep them in the plan memo key
+    // so a new revision still triggers fresh plan resolution.
+    for source in &mut environment.extension_sources {
+        source.revision = None;
+    }
     environment
 }
 
@@ -355,7 +366,7 @@ fn verify_workspace(
     }
     if let Some(hydration) = &candidate.hydration {
         if request.environment.hydrate_dependencies
-            && (hydration.environment != hydration_environment(request)
+            && (hydration.environment != reuse_hydration_environment(request)
                 || setup
                     .dependency_plan(cwd, request)
                     .map_err(|_| "dependency_plan_unavailable")?
