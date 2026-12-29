@@ -42,7 +42,7 @@ pub(super) fn reuse(
     let source = &candidate.install.cwd;
     if baseline.provider_id != candidate.provider_id
         || baseline.install.argv() != candidate.install.argv()
-        || baseline.after_restore.is_some()
+        || !super::restore_allows_output_copy(baseline.after_restore.as_ref(), &baseline.install)
         || baseline.outputs != candidate.outputs
         || !declared_outputs_ready(source, &baseline.outputs)
     {

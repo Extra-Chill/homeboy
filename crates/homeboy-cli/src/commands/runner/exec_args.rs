@@ -31,7 +31,7 @@ pub(crate) struct RunnerExecArgs {
     #[arg(long = "workspace-ref", conflicts_with_all = ["cwd", "sync_workspace"])]
     pub(super) workspace_ref: Option<String>,
 
-    /// Hydrate detected dependencies from a matching runner cache or sealed controller package before execution. This offline-safe mode never invokes a runner package manager.
+    /// Restore dependencies from a matching runner cache or sealed controller package before execution. A locked install may replay after restore; no install runs on a cache miss.
     #[arg(long)]
     pub(super) hydrate_deps: bool,
 

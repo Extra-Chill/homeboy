@@ -163,6 +163,10 @@
             }
           }
         },
+        "after_restore_install": {
+          "type": "boolean",
+          "description": "Repeat the plan's install command in the destination after restoring outputs, only when a declared lockfile is present. Use instead of after_restore_scripts."
+        },
         "after_restore_scripts": {
           "type": "array",
           "minItems": 1,

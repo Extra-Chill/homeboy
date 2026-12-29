@@ -50,7 +50,7 @@ pub(super) fn prepare_in_roots(
         return Ok(None);
     }
     for step in plan {
-        if step.outputs.is_empty() || step.after_restore.is_some() {
+        if step.outputs.is_empty() || !step.allows_output_copy() {
             return Ok(None);
         }
         for output in &step.outputs {

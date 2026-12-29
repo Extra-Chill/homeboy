@@ -850,7 +850,7 @@ fn hydrate_declared_dependencies_unlocked(
             ));
             continue;
         }
-        if let Some(candidate) =
+        let copied_candidate = if let Some(candidate) =
             reuse_from.filter(|candidate| !plan.cache_key_files.is_empty() && candidate.is_dir())
         {
             let plans = candidate_plans.get_or_insert_with(|| {
@@ -860,44 +860,35 @@ fn hydrate_declared_dependencies_unlocked(
                 outcomes.push(deadline_hydration_outcome(policy, workspace, package_root));
                 break;
             }
-            if plans
+            plans
                 .iter()
                 .any(|candidate| checkout_reuse::reuse(&plan, candidate))
-            {
-                outcomes.push(hydration_outcome(
-                    workspace,
-                    package_root,
-                    crate::redaction::redact_string(&plan.provider_id),
-                    crate::redaction::redact_argv(&plan.install.argv()),
-                    plan.install.cwd.display().to_string(),
-                    "matching_candidate_install".to_string(),
-                    DependencyHydrationTermination::NotStarted,
-                    DependencyHydrationStatus::Reused,
-                    None,
-                    String::new(),
-                    String::new(),
-                ));
-                continue;
-            }
-        }
-        let (auth_environment, auth_evidence) =
-            hydration_download_auth(&plan, &policy.environment, &mut secrets)?;
-        environment.extend(auth_environment);
-        auth_mappings.insert(plan.provider_id.clone(), auth_evidence);
-        let mapping = hydration_download_cache(&plan, &policy.environment, reuse_from.is_some())?;
-        environment.extend(mapping.clone());
+        } else {
+            false
+        };
         let provider_id = crate::redaction::redact_string(&plan.provider_id);
-        cache_mappings.insert(provider_id.clone(), mapping);
+        if !copied_candidate || plan.after_restore.is_some() {
+            let (auth_environment, auth_evidence) =
+                hydration_download_auth(&plan, &policy.environment, &mut secrets)?;
+            environment.extend(auth_environment);
+            auth_mappings.insert(plan.provider_id.clone(), auth_evidence);
+            let mapping =
+                hydration_download_cache(&plan, &policy.environment, reuse_from.is_some())?;
+            environment.extend(mapping.clone());
+            cache_mappings.insert(provider_id.clone(), mapping);
+        }
         let install_command = crate::redaction::redact_argv(&plan.install.argv());
-        (policy.on_progress)(&DependencyHydrationProgress {
-            provider_id: provider_id.clone(),
-            phase: "assessing_reusable_state".to_string(),
-            current: None,
-            last_progress_ms_ago: None,
-        });
+        if !copied_candidate {
+            (policy.on_progress)(&DependencyHydrationProgress {
+                provider_id: provider_id.clone(),
+                phase: "assessing_reusable_state".to_string(),
+                current: None,
+                last_progress_ms_ago: None,
+            });
+        }
 
         let mut stale_reason = "provider_did_not_declare_reusable_state".to_string();
-        if let Some(reusable) = &plan.reusable {
+        if let Some(reusable) = plan.reusable.as_ref().filter(|_| !copied_candidate) {
             let assessment = run_hydration_command(
                 &reusable.command,
                 &provider_id,
@@ -955,7 +946,9 @@ fn hydrate_declared_dependencies_unlocked(
             .map(|(key, value)| (key.clone(), value.clone()))
             .chain(environment.iter().cloned())
             .collect::<Vec<_>>();
-        let output_cache = output_cache::OutputCache::for_plan(&plan, &probe_environment);
+        let output_cache = (!copied_candidate)
+            .then(|| output_cache::OutputCache::for_plan(&plan, &probe_environment))
+            .flatten();
         // Workspaces sharing a lockfile wait here while one installs, then
         // restore its outputs; time spent waiting is attributed separately
         // from installing (#20028).
@@ -970,9 +963,11 @@ fn hydrate_declared_dependencies_unlocked(
             break;
         }
         let locked_cache = output_cache.as_ref().filter(|_| cache_lease.is_some());
-        if locked_cache.is_some_and(|cache| cache.restore(&plan.install.cwd))
-            && declared_outputs_ready(&plan.install.cwd, &plan.outputs)
+        if copied_candidate
+            || locked_cache.is_some_and(|cache| cache.restore(&plan.install.cwd))
+                && declared_outputs_ready(&plan.install.cwd, &plan.outputs)
         {
+            let cache_hit = (!copied_candidate).then_some(HydrationCacheStatus::Hit);
             drop(cache_lease);
             if let Some(cache) = locked_cache {
                 cache.evict();
@@ -1000,7 +995,7 @@ fn hydrate_declared_dependencies_unlocked(
                         workspace,
                         package_root,
                         provider_id,
-                        replay.argv(),
+                        crate::redaction::redact_argv(&replay.argv()),
                         replay.cwd.display().to_string(),
                         "dependency cache restore hook failed".to_owned(),
                         termination,
@@ -1009,7 +1004,7 @@ fn hydrate_declared_dependencies_unlocked(
                         execution.stdout,
                         execution.stderr,
                     );
-                    outcome.output_cache = Some(HydrationCacheStatus::Hit);
+                    outcome.output_cache = cache_hit;
                     outcomes.push(outcome);
                     break;
                 }
@@ -1020,14 +1015,19 @@ fn hydrate_declared_dependencies_unlocked(
                 provider_id,
                 install_command,
                 plan.install.cwd.display().to_string(),
-                "lockfile_output_cache_hit".to_string(),
+                if copied_candidate {
+                    "matching_candidate_install"
+                } else {
+                    "lockfile_output_cache_hit"
+                }
+                .to_string(),
                 DependencyHydrationTermination::NotStarted,
                 DependencyHydrationStatus::Reused,
                 None,
                 String::new(),
                 String::new(),
             ));
-            outcomes.last_mut().unwrap().output_cache = Some(HydrationCacheStatus::Hit);
+            outcomes.last_mut().unwrap().output_cache = cache_hit;
             continue;
         }
 
@@ -1970,6 +1970,23 @@ pub struct DependencyInstallPlanStep {
     /// Workspace-local setup to repeat after restoring dependency trees.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub after_restore: Option<Vec<String>>,
+}
+
+impl DependencyInstallPlanStep {
+    /// Output copies can repeat a locked install, but do not run independent
+    /// lifecycle hooks on paths that have historically skipped those plans.
+    pub fn allows_output_copy(&self) -> bool {
+        match &self.invocation {
+            DependencyInstallInvocation::Argv { argv } => {
+                restore_allows_output_copy(self.after_restore.as_ref(), argv)
+            }
+            DependencyInstallInvocation::ExtensionEntrypoint { .. } => self.after_restore.is_none(),
+        }
+    }
+}
+
+fn restore_allows_output_copy<T: PartialEq>(replay: Option<&T>, install: &T) -> bool {
+    replay.is_none_or(|command| command == install)
 }
 
 /// A provider-declared output required before a prepared source can be reused.
@@ -3182,6 +3199,163 @@ esac
                 std::fs::read_to_string(format!("{}.scripts", installs.display())).unwrap(),
                 "postinstall\nprepare\n",
                 "the restore replays the root lifecycle in install order"
+            );
+        });
+    }
+
+    fn composer_fixture(root: &Path, locked: bool) {
+        let adapter: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../extensions/dependency-adapters/examples/composer.json"
+        ))
+        .unwrap();
+        std::fs::write(
+            root.join("homeboy.json"),
+            serde_json::json!({"id": "fixture", "deps": adapter}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("composer.json"),
+            r#"{"require":{"fixture/dep":"1.0.0"}}"#,
+        )
+        .unwrap();
+        if locked {
+            std::fs::write(root.join("composer.lock"), r#"{"packages":[]}"#).unwrap();
+        }
+    }
+
+    fn install_composer_stub(bin: &Path) -> crate::test_support::EnvVarGuard {
+        homeboy_test_support::write_executable(
+            bin.join("composer"),
+            r#"#!/bin/sh
+set -eu
+if [ "$*" = --version ]; then echo 'Composer version 2.8.0'; exit 0; fi
+test "$*" = install
+if [ -f vendor/autoload.php ]; then
+    test -f composer.lock
+    echo replay >> invocations
+    test ! -f fail-replay || exit 7
+else
+    echo install >> invocations
+    mkdir -p vendor/composer
+    touch vendor/autoload.php
+fi
+pwd -P > vendor/composer/installed.php
+"#,
+            0o755,
+        )
+        .unwrap();
+        homeboy_test_support::write_executable(bin.join("php"), "#!/bin/sh\necho PHP 8.4\n", 0o755)
+            .unwrap();
+        crate::test_support::EnvVarGuard::set(
+            "PATH",
+            std::env::join_paths(
+                std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(
+                    &std::env::var_os("PATH").unwrap_or_default(),
+                )),
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn composer_restore_replays_its_install() {
+        crate::test_support::with_isolated_home(|home| {
+            let _path = install_composer_stub(home.path());
+            for (locked, fail, expected_status, invocations) in [
+                (
+                    true,
+                    false,
+                    DependencyHydrationStatus::Succeeded,
+                    "install\n",
+                ),
+                (true, false, DependencyHydrationStatus::Reused, "replay\n"),
+                (true, true, DependencyHydrationStatus::Failed, "replay\n"),
+                (
+                    false,
+                    false,
+                    DependencyHydrationStatus::Succeeded,
+                    "install\n",
+                ),
+            ] {
+                let workspace = tempfile::tempdir().unwrap();
+                let root = workspace.path();
+                composer_fixture(root, locked);
+                let plan = dependency_install_plan(root).unwrap();
+                assert_eq!(
+                    plan[0].after_restore,
+                    locked.then(|| plan[0].invocation.display_argv())
+                );
+                if fail {
+                    std::fs::write(root.join("fail-replay"), "").unwrap();
+                }
+                let outcome = hydrate_declared_dependencies(
+                    root,
+                    "fixture",
+                    ".",
+                    &DependencyHydrationPolicy::default(),
+                )
+                .unwrap()
+                .remove(0);
+                assert_eq!(outcome.status, expected_status, "{}", outcome.reason);
+                assert_eq!(
+                    std::fs::read_to_string(root.join("invocations")).unwrap(),
+                    invocations
+                );
+                if fail {
+                    assert_eq!(outcome.exit_code, Some(7));
+                } else {
+                    assert_eq!(
+                        std::fs::read_to_string(root.join("vendor/composer/installed.php"))
+                            .unwrap()
+                            .trim(),
+                        root.canonicalize().unwrap().to_str().unwrap()
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn composer_checkout_reuse_refreshes_the_copied_vendor() {
+        crate::test_support::with_isolated_home(|home| {
+            let _path = install_composer_stub(home.path());
+            let candidate = tempfile::tempdir().unwrap();
+            let comparison = tempfile::tempdir().unwrap();
+            for root in [candidate.path(), comparison.path()] {
+                composer_fixture(root, true);
+            }
+            std::fs::create_dir_all(candidate.path().join("vendor/composer")).unwrap();
+            std::fs::write(
+                candidate.path().join("vendor/autoload.php"),
+                "candidate output",
+            )
+            .unwrap();
+            let metadata = "vendor/composer/installed.php";
+            std::fs::write(candidate.path().join(metadata), "candidate metadata").unwrap();
+            let component = resolve_checkout_component(None, comparison.path()).unwrap();
+            let outcome =
+                hydrate_comparison_dependencies(&component, comparison.path(), candidate.path())
+                    .unwrap()
+                    .remove(0);
+            assert_eq!(outcome.status, DependencyHydrationStatus::Reused);
+            assert_eq!(outcome.reason, "matching_candidate_install");
+            assert_eq!(
+                std::fs::read_to_string(comparison.path().join("vendor/autoload.php")).unwrap(),
+                "candidate output"
+            );
+            assert_eq!(
+                std::fs::read_to_string(comparison.path().join("invocations")).unwrap(),
+                "replay\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(comparison.path().join(metadata))
+                    .unwrap()
+                    .trim(),
+                comparison.path().canonicalize().unwrap().to_str().unwrap()
+            );
+            assert_eq!(
+                std::fs::read_to_string(candidate.path().join(metadata)).unwrap(),
+                "candidate metadata"
             );
         });
     }

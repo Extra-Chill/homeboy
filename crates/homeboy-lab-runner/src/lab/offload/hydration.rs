@@ -133,8 +133,8 @@ pub(crate) fn hydrate_lab_workspace_dependencies(
 }
 
 /// Offline-safe dependency setup for `runner exec --sync-workspace`. It uses a
-/// runner-owned cache first, then a sealed controller package; it never starts a
-/// package-manager command that could require runner network egress.
+/// runner-owned cache first, then a sealed controller package. It does not
+/// install on a miss, but a locked install may replay after a restore.
 pub fn hydrate_runner_workspace_dependencies(
     runner_id: &str,
     local_path: &str,
@@ -345,37 +345,53 @@ fn hydrate_workspace(
     let source_root = deps::dependency_install_workspace_root(Path::new(local_path))?;
     let mut run_ids = HydrationRunIds::new(parent_run_id);
     if offline_only {
-        let mut all_cached = true;
-        for step in &plan {
+        let mut remaining = plan.as_slice();
+        while let Some((step, rest)) = remaining.split_first() {
             let cwd = dependency_root(remote_path, step)?;
             let command = runner_hydration_command(&step.invocation)?;
             let Some(argv) = cache_command(&runner, step, &command, true)? else {
-                all_cached = false;
                 break;
             };
             let local_cwd = deps::dependency_install_step_workspace_root(&source_root, step)?;
             let options =
                 hydration_runner_exec_options(runner_id, argv, &local_cwd, &cwd, run_ids.next()?);
-            if exec_hydration(runner_id, options)?.1 != 0 {
-                all_cached = false;
+            let (output, exit_code) = exec_hydration(runner_id, options)?;
+            if exit_code != 0 {
+                if output.stdout.lines().any(|line| line == CACHE_HIT_MARKER) {
+                    return Err(hydration_failure_error(
+                        remote_path,
+                        &LabWorkspaceHydrationStep {
+                            provider_id: step.provider_id.clone(),
+                            command: step.invocation.display_argv(),
+                            package_root: Some(cwd),
+                            cache: Some(HydrationCacheStatus::Hit),
+                            exit_code,
+                            stdout: output.stdout,
+                            stderr: output.stderr,
+                            job_id: output.job_id,
+                            event_count: output.job_events.map_or(0, |events| events.len()),
+                        },
+                    ));
+                }
                 break;
             }
+            remaining = rest;
         }
-        if all_cached {
+        if remaining.is_empty() {
             return Ok(LabWorkspaceHydrationOutput {
                 cache_source: Some("runner_lockfile_cache".to_string()),
                 ..LabWorkspaceHydrationOutput::reused_prepared_cache(remote_path)
             });
         }
         // Resolved inside the offline branch only: online hydration never
-        // touches the controller package cache, so it keeps resolving nothing
-        // it does not use.
+        // touches the controller package cache. Do not overwrite or replay
+        // roots already restored by the runner cache.
         if let Some(package) = super::dependency_package::prepare_in_roots(
             homeboy_core::paths::PathRoots::from_environment()?.data(),
             &source_root,
-            &plan,
+            remaining,
         )? {
-            restore_controller_dependency_package(runner_id, remote_path, &package, &plan)?;
+            restore_controller_dependency_package(runner_id, remote_path, &package, remaining)?;
             return Ok(LabWorkspaceHydrationOutput {
                 schema: HYDRATION_SCHEMA,
                 status: RESTORED_CONTROLLER_CACHE,
@@ -394,7 +410,7 @@ fn hydrate_workspace(
             Some(remote_path.to_string()),
             Some(vec![
                 "Build dependencies on the controller so Homeboy can seal a bounded cache package, or use a runner with a matching prepared cache.".to_string(),
-                "The workload was not started and no runner package-manager command was executed.".to_string(),
+                "The workload was not started; offline setup does not install on a cache miss.".to_string(),
             ]),
         ));
     }
@@ -515,7 +531,7 @@ fn cache_command(
                 .enumerate()
                 .all(|(i, c)| c.is_ascii_alphabetic() || c == b'_' || (i > 0 && c.is_ascii_digit()))
     });
-    if offline && step.after_restore.is_some() {
+    if offline && !step.allows_output_copy() {
         return Ok(None);
     }
     let cacheable = !step.cache_key_files.is_empty() && !step.outputs.is_empty();
@@ -681,9 +697,27 @@ fn restore_controller_dependency_package_with_transfer(
     );
     let archive = format!("{cache_dir}/package.zip");
     transfer_package(&runner, &cache_dir, &archive)?;
-    let output_checks = declared_output_checks(remote_path, plan)?.join(" && ");
+    let mut setup = declared_output_checks(remote_path, plan)?;
+    for step in plan {
+        if let Some(argv) = &step.after_restore {
+            let cwd = dependency_root(remote_path, step)?;
+            // Check the locked inputs in the destination before running an install.
+            setup.extend(step.cache_key_files.iter().map(|file| {
+                format!(
+                    "test -f {}",
+                    posix_quote_arg(&Path::new(&cwd).join(file).display().to_string())
+                )
+            }));
+            setup.push(format!(
+                "(cd {} && {})",
+                posix_quote_arg(&cwd),
+                homeboy_engine_primitives::shell::quote_args(argv),
+            ));
+        }
+    }
+    let setup = setup.join(" && ");
     let verify_and_restore = format!(
-        "test \"$(wc -c < {archive})\" -le {max} && test \"$(shasum -a 256 {archive} | awk '{{print $1}}')\" = {sha} && unzip -oq {archive} -d {workspace} && {output_checks}",
+        "test \"$(wc -c < {archive})\" -le {max} && test \"$(shasum -a 256 {archive} | awk '{{print $1}}')\" = {sha} && unzip -oq {archive} -d {workspace} && {setup}",
         archive = posix_quote_arg(&archive), max = super::dependency_package::MAX_PACKAGE_BYTES,
         sha = posix_quote_arg(&package.sha256), workspace = posix_quote_arg(remote_path),
     );
@@ -700,7 +734,7 @@ fn restore_controller_dependency_package_with_transfer(
     if exit_code != 0 {
         return Err(Error::validation_invalid_argument(
             "workspace_setup",
-            "runner rejected or could not restore the controller dependency package",
+            "runner rejected or could not prepare dependencies from the controller dependency package",
             Some(remote_path.to_string()),
             None,
         ));
@@ -2202,6 +2236,134 @@ mod tests {
                 );
                 assert_eq!(output.stdout, b"hydrated-cli\n");
             }
+        });
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn hydration_replays_locked_install_after_runner_cache_and_dependency_package_restore() {
+        use std::fs;
+
+        crate::test_support::with_isolated_home(|_| {
+            let bin = FakeBinGuard::install(
+                "composer",
+                r#"#!/bin/sh
+set -eu
+if [ "$*" = --version ]; then echo 'Composer version 2.8.0'; exit 0; fi
+test "$*" = install
+test -f composer.lock
+if [ -f vendor/autoload.php ]; then
+    echo replay >> invocations
+    test ! -f fail-replay || exit 7
+else
+    echo install >> invocations
+    mkdir -p vendor
+    touch vendor/autoload.php
+fi
+pwd -P > vendor/metadata
+"#,
+            );
+            homeboy_test_support::write_executable(
+                bin._bin.path().join("php"),
+                "#!/bin/sh\necho PHP 8.4\n",
+                0o755,
+            )
+            .unwrap();
+            let family = tempfile::tempdir().unwrap();
+            let runner_id = "composer-restore";
+            let mut spec: serde_json::Value =
+                serde_json::from_str(&bin.local_runner_spec(runner_id)).unwrap();
+            spec["workspace_root"] = serde_json::json!(family.path());
+            crate::create(&spec.to_string(), false).unwrap();
+            let workspace = || {
+                let work = tempfile::tempdir_in(family.path()).unwrap();
+                let root = work.path().join("nested");
+                fs::create_dir(&root).unwrap();
+                fs::write(
+                    root.join("composer.json"),
+                    r#"{"require":{"fixture/dep":"1.0.0"}}"#,
+                )
+                .unwrap();
+                fs::write(root.join("composer.lock"), r#"{"packages":[]}"#).unwrap();
+                (work, root)
+            };
+            let (source, source_root) = workspace();
+            let adapter: serde_json::Value = serde_json::from_str(include_str!(
+                "../../../../../extensions/dependency-adapters/examples/composer.json"
+            ))
+            .unwrap();
+            // Git makes the install root relative to the staged workspace, not the component.
+            homeboy_core::test_support::run_git_fixture_command(source.path(), &["init"]);
+            fs::write(
+                source_root.join("homeboy.json"),
+                serde_json::json!({"id": "fixture", "deps": adapter}).to_string(),
+            )
+            .unwrap();
+            let hydrate = |remote: &Path| {
+                hydrate_lab_workspace_dependencies(
+                    runner_id,
+                    source_root.to_str().unwrap(),
+                    remote.to_str().unwrap(),
+                )
+            };
+            let assert_replayed = |root: &Path| {
+                assert_eq!(
+                    fs::read_to_string(root.join("invocations")).unwrap(),
+                    "replay\n"
+                );
+                assert_eq!(
+                    fs::read_to_string(root.join("vendor/metadata"))
+                        .unwrap()
+                        .trim(),
+                    root.canonicalize().unwrap().to_str().unwrap()
+                );
+            };
+
+            assert_eq!(
+                hydrate(source.path()).unwrap().steps[0].cache,
+                Some(HydrationCacheStatus::Miss)
+            );
+            let (warm, warm_root) = workspace();
+            assert_eq!(
+                hydrate(warm.path()).unwrap().steps[0].cache,
+                Some(HydrationCacheStatus::Hit)
+            );
+            assert_replayed(&warm_root);
+            let (failed, failed_root) = workspace();
+            fs::write(failed_root.join("fail-replay"), "").unwrap();
+            assert!(hydrate_runner_workspace_dependencies(
+                runner_id,
+                source_root.to_str().unwrap(),
+                failed.path().to_str().unwrap()
+            )
+            .is_err());
+            assert_eq!(
+                fs::read_to_string(failed_root.join("invocations")).unwrap(),
+                "replay\n"
+            );
+
+            let plan = deps::dependency_install_plan(&source_root).unwrap();
+            let package = super::super::dependency_package::prepare_in_roots(
+                family.path(),
+                source.path(),
+                &plan,
+            )
+            .unwrap()
+            .expect("locked Composer outputs can be packaged");
+            let (remote, remote_root) = workspace();
+            restore_controller_dependency_package_with_transfer(
+                runner_id,
+                remote.path().to_str().unwrap(),
+                &package,
+                &plan,
+                |_, cache_dir, archive| {
+                    fs::create_dir_all(cache_dir).unwrap();
+                    fs::copy(&package.path, archive).unwrap();
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_replayed(&remote_root);
         });
     }
 
