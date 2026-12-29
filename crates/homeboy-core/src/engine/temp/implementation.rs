@@ -835,13 +835,7 @@ mod owner_support {
     pub(super) fn write_run_owner(path: &Path, owner: &RuntimeRunOwner) -> Result<()> {
         let owner_path = path.join(RUN_OWNER_FILE);
         let temporary = path.join(format!("{RUN_OWNER_FILE}.tmp-{}", uuid::Uuid::new_v4()));
-        let raw = serde_json::to_vec_pretty(owner).map_err(|error| {
-            Error::internal_json(
-                error.to_string(),
-                Some("serialize runtime run owner".to_string()),
-            )
-        })?;
-        fs::write(&temporary, raw).map_err(|error| {
+        fs::write(&temporary, serialize_run_owner(owner)?).map_err(|error| {
             Error::internal_io(
                 error.to_string(),
                 Some(format!("write runtime run owner {}", temporary.display())),
@@ -855,6 +849,15 @@ mod owner_support {
                     "replace runtime run owner {}",
                     owner_path.display()
                 )),
+            )
+        })
+    }
+
+    pub(super) fn serialize_run_owner(owner: &RuntimeRunOwner) -> Result<Vec<u8>> {
+        serde_json::to_vec_pretty(owner).map_err(|error| {
+            Error::internal_json(
+                error.to_string(),
+                Some("serialize runtime run owner".to_string()),
             )
         })
     }
@@ -929,7 +932,7 @@ mod owner_support {
         if let Some(reason) = owner
             .scratch
             .as_ref()
-            .and_then(scratch::ScratchLease::protection)
+            .and_then(|lease| lease.protection(owner))
         {
             return Some(reason);
         }
@@ -960,13 +963,16 @@ mod owner_support {
     }
 
     pub(super) fn owner_process_identity_matches(owner: &RuntimeRunOwner) -> bool {
-        matches!(
-            crate::process::process_identity_state_with_start_identity(
-                owner.owner_pid,
-                owner.linux_starttime_ticks,
-                owner.process_start_identity.as_ref(),
-            ),
-            crate::process::ProcessIdentityState::Live
+        owner_process_identity_state(owner) == crate::process::ProcessIdentityState::Live
+    }
+
+    pub(super) fn owner_process_identity_state(
+        owner: &RuntimeRunOwner,
+    ) -> crate::process::ProcessIdentityState {
+        crate::process::process_identity_state_with_start_identity(
+            owner.owner_pid,
+            owner.linux_starttime_ticks,
+            owner.process_start_identity.as_ref(),
         )
     }
 

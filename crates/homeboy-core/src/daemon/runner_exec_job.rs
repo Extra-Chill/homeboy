@@ -48,11 +48,12 @@ pub const SCRATCH_PURPOSE: &str = "runner exec";
 /// Transfer the workload lease to custody before starting the child, so a
 /// replacement daemon can release it after adopting the job.
 pub fn attach_scratch(dir: &Path, scratch: WorkloadScratch) -> Result<()> {
+    let scratch = scratch.into_lease()?;
     let path = dir.join(SCRATCH_FILE);
-    fs::write(&path, scratch.path().display().to_string())
-        .map_err(|error| io_error(error, &path))?;
-    scratch.into_lease();
-    Ok(())
+    fs::write(&path, scratch.display().to_string()).map_err(|error| {
+        let _ = crate::engine::temp::release_scratch(&scratch.display().to_string());
+        io_error(error, &path)
+    })
 }
 const EXIT_SCHEMA: &str = "homeboy/runner-exec-exit/v1";
 /// Bytes of each stream a live output read returns.
