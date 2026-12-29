@@ -297,8 +297,7 @@ pub struct AgentTaskReviewAiAssistance {
 #[serde(rename_all = "snake_case")]
 pub enum AgentTaskReviewIssueRelationshipKind {
     Closes,
-    /// A same-repository issue the publication works on but did not complete;
-    /// renders `Refs #N` so merging leaves the issue open (#18931).
+    /// A same-repository issue that should stay open when the publication merges.
     Refs,
     RelatesTo,
 }
@@ -306,9 +305,13 @@ pub enum AgentTaskReviewIssueRelationshipKind {
 pub struct AgentTaskReviewIssueRelationship {
     pub kind: AgentTaskReviewIssueRelationshipKind,
     pub reference: String,
-    /// An explicit closing instruction from the admitted task, not inferred from its URL.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub explicit_close: bool,
+    /// The relationship kind was explicitly chosen, not inferred from task proof.
+    #[serde(
+        default,
+        alias = "explicit_close",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub explicit: bool,
 }
 
 /// An agent-checked PR template box and the observation supporting it.
@@ -2523,30 +2526,37 @@ pub fn task_issue_relationship(
     let relationship = AgentTaskReviewIssueRelationship {
         kind,
         reference,
-        explicit_close: false,
+        explicit: false,
     };
     validate_issue_relationship(&relationship).ok()?;
     Some(relationship)
 }
 
-/// Extract closing directives from the requester's prompt or task
-/// instructions. URLs must resolve to issues in the publication repository;
-/// bare `#N` is local. Task issue bodies are not scanned here: their prose
-/// describes context, not this publication (#20433). See
-/// [`marked_task_closures`].
-pub(crate) fn explicit_task_closures<'a>(
+/// Extract relationship directives from the requester's instructions. URLs
+/// must resolve to issues in the publication repository; bare `#N` is local.
+/// Task issue bodies are not scanned here: their prose describes context, not
+/// this publication (#20433). See [`marked_task_closures`].
+pub(crate) fn instructed_task_relationships<'a>(
     instructions: &'a str,
     destination: Option<&'a homeboy_core::git::release_download::GitHubRepo>,
 ) -> impl Iterator<Item = AgentTaskReviewIssueRelationship> + 'a {
-    static CLOSING: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+    use AgentTaskReviewIssueRelationshipKind::{Closes, Refs};
+    static DIRECTIVE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
         Regex::new(
-            r#"(?i)\b(?:closes|fixes|resolves)\s+[`"'(\[]?(#[0-9]+\b|https://[^\s<>()`"'\[\]]+)"#,
+            r#"(?i)\b(closes|fixes|resolves|refs)\s+[`"'(\[]?(#[0-9]+\b|https://[^\s<>()`"'\[\]]+)"#,
         )
-        .expect("valid task closing directive regex")
+        .expect("valid task relationship directive regex")
     });
-    CLOSING
+    DIRECTIVE
         .captures_iter(instructions)
-        .filter_map(move |captures| explicit_closure(&captures[1], destination))
+        .filter_map(move |captures| {
+            let kind = if captures[1].eq_ignore_ascii_case("refs") {
+                Refs
+            } else {
+                Closes
+            };
+            explicit_task_relationship(&captures[2], destination, kind)
+        })
 }
 
 /// Extract closing directives a task issue body declares with the explicit
@@ -2570,29 +2580,39 @@ pub(crate) fn marked_task_closures<'a>(
                 .filter(|target| !target.is_empty())
                 .collect::<Vec<_>>()
         })
-        .filter_map(move |target| explicit_closure(target, destination))
+        .filter_map(move |target| {
+            explicit_task_relationship(
+                target,
+                destination,
+                AgentTaskReviewIssueRelationshipKind::Closes,
+            )
+        })
 }
 
-fn explicit_closure(
+fn explicit_task_relationship(
     target: &str,
     destination: Option<&homeboy_core::git::release_download::GitHubRepo>,
+    kind: AgentTaskReviewIssueRelationshipKind,
 ) -> Option<AgentTaskReviewIssueRelationship> {
     let target = target
         .trim_start_matches(['`', '"', '\'', '(', '['])
         .trim_end_matches(['`', '"', '\'', ')', ']', '.', ',', ';', ':']);
-    if let Some(digits) = target.strip_prefix('#') {
-        return (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then(|| {
-            AgentTaskReviewIssueRelationship {
-                kind: AgentTaskReviewIssueRelationshipKind::Closes,
-                reference: target.to_string(),
-                explicit_close: true,
-            }
-        });
-    }
-    let mut relationship = task_issue_relationship(target, destination)?;
-    (relationship.kind == AgentTaskReviewIssueRelationshipKind::Closes).then(|| {
-        relationship.explicit_close = true;
-        relationship
+    let reference = if let Some(digits) = target.strip_prefix('#') {
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        target.to_string()
+    } else {
+        let relationship = task_issue_relationship(target, destination)?;
+        if relationship.kind != AgentTaskReviewIssueRelationshipKind::Closes {
+            return None;
+        }
+        relationship.reference
+    };
+    Some(AgentTaskReviewIssueRelationship {
+        kind,
+        reference,
+        explicit: true,
     })
 }
 
@@ -2600,25 +2620,64 @@ fn explicit_closure(
 /// reference is not a relationship; closing references from its body survive
 /// unless this publication already decided that reference's relationship, so a
 /// task that is no longer proven is not re-closed by its previous body (#18931).
+/// Return a revised body only when an explicit `Refs` needs to neutralize a
+/// conflicting closing phrase in prose that may survive publication.
 pub fn reconcile_existing_pr_relationships(
     relationships: &mut Vec<AgentTaskReviewIssueRelationship>,
     target_url: &str,
     existing_body: &str,
-) {
+) -> Option<String> {
+    use AgentTaskReviewIssueRelationshipKind::{Closes, Refs};
     let destination = homeboy_core::git::release_download::parse_github_url(target_url);
     if let Some(target) = task_issue_relationship(target_url, destination.as_ref()) {
         relationships.retain(|relationship| {
             relationship.reference != target.reference && relationship.reference != target_url
         });
     }
-    let closing = Regex::new(
-        r"(?i)\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)\s+(#[0-9]+|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]+|https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/[0-9]+)\b",
-    ).expect("valid closing reference regex");
-    for captures in closing.captures_iter(existing_body) {
+    static CLOSING: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(
+            r"(?i)\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)(:)?\s+(#[0-9]+|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]+|https://[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/[0-9]+)\b",
+        ).expect("valid closing reference regex")
+    });
+    let mut revised = String::new();
+    let mut copied_through = 0;
+    for captures in CLOSING.captures_iter(existing_body) {
+        let reference = &captures[2];
+        let local = if reference.starts_with('#') {
+            Some(reference.to_string())
+        } else if reference.contains("://") {
+            task_issue_relationship(reference, destination.as_ref())
+                .filter(|relationship| relationship.kind == Closes)
+                .map(|relationship| relationship.reference)
+        } else {
+            reference.split_once('#').and_then(|(repo, number)| {
+                let dest = destination.as_ref()?;
+                repo.eq_ignore_ascii_case(&format!("{}/{}", dest.owner, dest.repo))
+                    .then(|| format!("#{number}"))
+            })
+        };
+        if relationships.iter().any(|existing| {
+            existing.explicit
+                && existing.kind == Refs
+                && (existing.reference == reference
+                    || Some(existing.reference.as_str()) == local.as_deref())
+        }) {
+            let directive = captures.get(0).expect("whole closing directive");
+            revised.push_str(&existing_body[copied_through..directive.start()]);
+            // Keep the link and surrounding prose, without a GitHub closing keyword.
+            revised.push_str("issue ");
+            revised.push_str(reference);
+            copied_through = directive.end();
+            continue;
+        }
+        // Colon directives did not previously contribute inherited relationships.
+        if captures.get(1).is_some() {
+            continue;
+        }
         let relationship = AgentTaskReviewIssueRelationship {
-            kind: AgentTaskReviewIssueRelationshipKind::Closes,
-            reference: captures[1].to_string(),
-            explicit_close: false,
+            kind: Closes,
+            reference: reference.to_string(),
+            explicit: false,
         };
         if validate_issue_relationship(&relationship).is_ok()
             && !relationships
@@ -2628,6 +2687,10 @@ pub fn reconcile_existing_pr_relationships(
             relationships.push(relationship);
         }
     }
+    (copied_through != 0).then(|| {
+        revised.push_str(&existing_body[copied_through..]);
+        revised
+    })
 }
 
 fn is_reviewer_url(value: &str) -> bool {
@@ -2730,7 +2793,7 @@ mod tests {
         Some(AgentTaskReviewIssueRelationship {
             kind,
             reference: reference.into(),
-            explicit_close: false,
+            explicit: false,
         })
     }
 
@@ -2813,11 +2876,12 @@ mod tests {
             value.source_relationships = task_issue_relationship(source, Some(&dest))
                 .into_iter()
                 .collect();
-            reconcile_existing_pr_relationships(
+            assert!(reconcile_existing_pr_relationships(
                 &mut value.source_relationships,
                 target,
                 existing_body,
-            );
+            )
+            .is_none());
             enrich_dossier(&mut value, &[], &[]);
             value.validate(&default_profile()).unwrap();
             let body = render_review_dossier(&value, &default_profile());
@@ -2851,7 +2915,7 @@ mod tests {
             validate_issue_relationship(&AgentTaskReviewIssueRelationship {
                 kind: AgentTaskReviewIssueRelationshipKind::Closes,
                 reference: "https://linear.app/team/issue/HB-1".into(),
-                explicit_close: false,
+                explicit: false,
             })
             .is_err()
         );
@@ -3021,7 +3085,7 @@ mod tests {
             source_relationships: vec![AgentTaskReviewIssueRelationship {
                 kind: AgentTaskReviewIssueRelationshipKind::Closes,
                 reference: "#8058".into(),
-                explicit_close: false,
+                explicit: false,
             }],
             template_checks: Vec::new(),
             overrides: Vec::new(),
@@ -3764,7 +3828,7 @@ mod tests {
         value.source_relationships = vec![AgentTaskReviewIssueRelationship {
             kind: AgentTaskReviewIssueRelationshipKind::Closes,
             reference: "#16247".into(),
-            explicit_close: false,
+            explicit: false,
         }];
         value.summary = "Cook PR bodies now say `Closes #N` when the task URL is an issue in the destination repository, so GitHub closes it on merge.".into();
         value.what_changed = vec![
@@ -4270,7 +4334,7 @@ mod tests {
             .push(AgentTaskReviewIssueRelationship {
                 kind: AgentTaskReviewIssueRelationshipKind::RelatesTo,
                 reference: "owner/repo#9".into(),
-                explicit_close: false,
+                explicit: false,
             });
         let body = render_review_dossier(&value, &default_profile());
         assert_eq!(body, render_review_dossier(&value, &default_profile()));

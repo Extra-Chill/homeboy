@@ -19079,42 +19079,60 @@ fn agent_task_review_dossier_keeps_explicit_closures_without_completion() {
 
 #[test]
 fn agent_task_cook_closes_only_task_and_instructed_issues_not_issue_body_prose() {
-    use crate::agent_task_review_dossier::AgentTaskReviewIssueRelationshipKind::Closes;
-
-    let relationships = |prompt: Option<&str>, task_body: &str| {
-        finalization_options_for_task(
-            "",
-            Some("https://github.com/Extra-Chill/homeboy.git"),
-            vec!["https://github.com/Extra-Chill/homeboy/issues/5".into()],
-            prompt,
-            Some(task_body),
-        )
-        .review_dossier
-        .source_relationships
-        .into_iter()
-        .map(|relationship| (relationship.kind, relationship.reference))
-        .collect::<Vec<_>>()
+    use crate::agent_task_review_dossier::{
+        render_review_dossier_for_worktree, AiReviewCompletion,
     };
 
-    // Prose in the task issue body describes history; it closes nothing.
-    assert_eq!(
-        relationships(None, "Evidence: PR #10 fixes #7."),
-        [(Closes, "#5".to_string())]
-    );
-    // The requester's instructions still direct closure.
-    assert_eq!(
-        relationships(Some("Fixes #9"), "Evidence: PR #10 fixes #7."),
-        [(Closes, "#9".to_string()), (Closes, "#5".to_string())]
-    );
-    // An umbrella issue lists what it closes on the explicit marker line.
-    assert_eq!(
-        relationships(None, "PR #10 fixes #7.\n\nCook-Closes: #8, #11"),
-        [
-            (Closes, "#8".to_string()),
-            (Closes, "#11".to_string()),
-            (Closes, "#5".to_string())
-        ]
-    );
+    let issue = "https://github.com/Extra-Chill/homeboy/issues/5";
+    let prose = "Evidence: PR #10 fixes #7 and refs #5 and refs #8.";
+    let refs_url = format!("Refs {issue}. Keep this issue open.");
+    let worktree = tempfile::tempdir().unwrap();
+    std::fs::write(
+        worktree.path().join("PULL_REQUEST_TEMPLATE.md"),
+        "## Summary\n",
+    )
+    .unwrap();
+    for (prompt, task_body, expected) in [
+        (None, prose, &["Closes #5"][..]),
+        (Some("Fixes #9"), prose, &["Closes #9", "Closes #5"]),
+        (
+            None,
+            "PR #10 fixes #7.\n\nCook-Closes: #8, #11",
+            &["Closes #8", "Closes #11", "Closes #5"],
+        ),
+        (Some(refs_url.as_str()), prose, &["Refs #5"]),
+        (Some("Refs #5"), "Cook-Closes: #5", &["Refs #5"]),
+        (Some("Refs #5, but also Fixes #5"), prose, &["Closes #5"]),
+        (Some("Resolves #5 and Refs #5"), prose, &["Closes #5"]),
+    ] {
+        let mut options = finalization_options_for_task(
+            "",
+            Some("https://github.com/Extra-Chill/homeboy.git"),
+            vec![issue.into()],
+            prompt,
+            Some(task_body),
+        );
+        assert_eq!(
+            options.review_dossier.completion,
+            Some(AiReviewCompletion::Complete)
+        );
+        assert!(!options.normalized_gate_results.is_empty());
+        assert!(options
+            .normalized_gate_results
+            .iter()
+            .all(|gate| gate.status == homeboy_core::gate::HomeboyGateStatus::Passed));
+        crate::agent_task_finalization::settle_task_proof(&mut options.review_dossier);
+        let body = render_review_dossier_for_worktree(
+            &options.review_dossier,
+            &options.review_profile,
+            worktree.path(),
+        );
+        let lines = body
+            .lines()
+            .filter(|line| line.starts_with("Closes ") || line.starts_with("Refs "))
+            .collect::<Vec<_>>();
+        assert_eq!(lines, expected, "{prompt:?}: {body}");
+    }
 }
 
 /// The source issue of a partial delivery holds its remaining scope, so a
@@ -19143,7 +19161,7 @@ fn partial_delivery_unpins_the_closing_directive_of_its_source_issue_only() {
             partial_source,
         )
         .into_iter()
-        .map(|relationship| (relationship.reference, relationship.explicit_close))
+        .map(|relationship| (relationship.reference, relationship.explicit))
         .collect::<Vec<_>>()
     };
     assert_eq!(pinned(None), [("#5".into(), true), ("#7".into(), true)]);
@@ -19183,7 +19201,7 @@ fn agent_task_cook_closing_directive_survives_quote_and_bracket_delimiters() {
             (
                 relationship.kind,
                 relationship.reference,
-                relationship.explicit_close,
+                relationship.explicit,
             )
         })
         .collect::<Vec<_>>();

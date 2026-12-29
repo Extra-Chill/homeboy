@@ -394,13 +394,13 @@ fn manual_finalization_options(
             .map(|reference| AgentTaskReviewIssueRelationship {
                 kind: AgentTaskReviewIssueRelationshipKind::Closes,
                 reference,
-                explicit_close: true,
+                explicit: true,
             })
             .chain(args.relates_to.iter().cloned().map(|reference| {
                 AgentTaskReviewIssueRelationship {
                     kind: AgentTaskReviewIssueRelationshipKind::RelatesTo,
                     reference,
-                    explicit_close: false,
+                    explicit: false,
                 }
             }))
             .collect(),

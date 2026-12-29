@@ -113,12 +113,12 @@ fn reconcile_existing_pr_body<B: AgentTaskPrFinalizationBackend + ?Sized>(
         &options.path,
         existing.number,
     )?;
-    crate::agent_task_review_dossier::reconcile_existing_pr_relationships(
+    let revised_body = crate::agent_task_review_dossier::reconcile_existing_pr_relationships(
         &mut options.review_dossier.source_relationships,
         &existing.url,
         existing_body.as_deref().unwrap_or_default(),
     );
-    Ok(existing_body)
+    Ok(revised_body.or(existing_body))
 }
 
 const MANAGED_BODY_START: &str = "<!-- homeboy:publication:start -->";
@@ -200,7 +200,7 @@ pub fn cook_proved_task(
 /// Settle the dossier's same-repository issue relationships from
 /// `cook_completed_task`, and return whether the publication must be a draft
 /// (from `cook_proved_task`). Rework that completes its task turns an earlier
-/// `Refs` into `Closes`. Explicit closing instructions and `Relates to`
+/// `Refs` into `Closes`. Explicit relationship instructions and `Relates to`
 /// relationships are untouched. Manual finalization records no repro and keeps
 /// its operator-chosen relationships; only partial delivery makes it a draft
 /// (#18884).
@@ -213,7 +213,7 @@ pub(crate) fn settle_task_proof(
     }
     let completed = cook_completed_task(dossier);
     for relationship in &mut dossier.source_relationships {
-        if !relationship.explicit_close && relationship.kind != Kind::RelatesTo {
+        if !relationship.explicit && relationship.kind != Kind::RelatesTo {
             relationship.kind = if completed { Kind::Closes } else { Kind::Refs };
         }
     }
