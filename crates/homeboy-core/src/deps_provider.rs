@@ -9,7 +9,7 @@ use crate::{paths, Error, Result};
 use homeboy_extension_contract::ExtensionCapability;
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -85,6 +85,10 @@ pub(crate) struct DependencyProviderHydrationPlan {
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct DependencyDownloadCache {
     pub env: String,
+    #[serde(default)]
+    pub additional_env: Vec<String>,
+    #[serde(default)]
+    pub fixed_env: BTreeMap<String, String>,
     berry_env: Option<String>,
 }
 
@@ -811,17 +815,7 @@ impl AdapterDependencyProvider {
         Ok(Some(DependencyProviderHydrationPlan {
             provider_id: manager.id.clone(),
             adapter_id: Some(self.adapter.id.clone()),
-            download_cache: manager.download_cache.clone().map(|mut cache| {
-                // Berry's global archive store ignores YARN_CACHE_FOLDER when
-                // enableGlobalCache is set. Point its global folder at the
-                // runner cache without changing the project's linker settings.
-                if let Some(env) = cache.berry_env.take() {
-                    if yarn_berry(&self.adapter.install_path) {
-                        cache.env = env;
-                    }
-                }
-                cache
-            }),
+            download_cache: self.download_cache(),
             download_auth: manager.download_auth.clone(),
             install,
             install_success_exit_codes,
@@ -830,6 +824,17 @@ impl AdapterDependencyProvider {
             cache_key_files,
             after_restore,
         }))
+    }
+
+    fn download_cache(&self) -> Option<DependencyDownloadCache> {
+        let mut cache = self.adapter.package_manager().download_cache.clone()?;
+        // Berry uses a global archive store rather than the Classic cache folder.
+        if let Some(env) = cache.berry_env.take() {
+            if yarn_berry(&self.adapter.install_path) {
+                cache.env = env;
+            }
+        }
+        Some(cache)
     }
 
     fn run(&self, command: &AdapterCommand, operation: &str) -> Result<DependencyCommandResult> {
@@ -2167,6 +2172,9 @@ impl ExtensionDependencyProvider {
                 (plan.outputs, plan.cache_key_files) = adapter.cache_layout()?;
                 plan.adapter_id = Some(adapter.adapter.id.clone());
                 plan.after_restore = adapter.after_restore(&plan.install);
+                if plan.download_cache.is_none() {
+                    plan.download_cache = adapter.download_cache();
+                }
             }
         }
         Ok(Some(plan))

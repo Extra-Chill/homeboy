@@ -29,25 +29,32 @@ may opt a package manager into a shared download cache:
   "package_managers": [
     {
       "id": "example",
-      "download_cache": { "env": "EXAMPLE_DOWNLOAD_CACHE" }
+      "download_cache": {
+        "env": "EXAMPLE_DOWNLOAD_CACHE",
+        "additional_env": ["EXAMPLE_STORE_DIR"],
+        "fixed_env": { "EXAMPLE_IMPORT_METHOD": "copy" }
+      }
     }
   ]
 }
 ```
 
 The snippet shows only the new fields; existing selection and command declarations
-are still required. `env` must be an environment-variable name. The manager ID
-must be a single directory name containing ASCII letters, digits, dots, hyphens,
-or underscores, and cannot be `.` or `..`.
+are still required. `env` names the directory variable. The optional
+`additional_env` lists other names for the same directory, and `fixed_env` maps
+names to literal settings. All names must be valid environment-variable names.
+The manager ID must be a single directory name containing ASCII letters, digits,
+dots, hyphens, or underscores, and cannot be `.` or `..`.
 
 During dependency hydration with gate HOME or XDG isolation enabled, Homeboy
-sets this variable to `<homeboy data>/controller-state/dependency-download-cache/<id>`.
+sets the directory variables to `<homeboy data>/controller-state/dependency-download-cache/<id>`
+and applies the fixed settings for the selected provider.
 The runner creates private, runner-owned directories, rejects symlink roots and
 directories writable by others, and reuses the same directory across gates.
 Package managers remain responsible for concurrent cache access. HOME remains
 isolated; this mapping does not expose credentials or the operator's home cache.
 
-An explicit `--gate-env` or `--gate-env-from` value for the declared variable wins.
+An explicit `--gate-env` or `--gate-env-from` value wins for each declared variable.
 Gate-setup outcomes record the effective mapping in `download_cache`, including
 on install failure. Without isolation or without a declaration, behavior is
 unchanged. Lab gates also receive the setup's cache mappings unless the gate
@@ -56,11 +63,13 @@ recreated for the gate's own HOME rather than carried over from setup. Neither
 mapping modifies the controller's process environment.
 
 Extension dependency scripts can return `download_cache` in their
-`install-command` response using the same `{ "env": "…" }` declaration. An isolated
-gate passes its runner-owned download-cache root separately from its isolated
-Homeboy data root, so changed-since lint baseline hydration can use that same
-cache if it needs to install. WordPress maps its declared directory to separate
-Composer and npm stores and respects explicit tool cache settings.
+`install-command` response using the same declaration. With `use_adapter_layout`,
+a plan that does not declare its own `download_cache` inherits it from the
+matching adapter. An isolated gate passes its runner-owned download-cache root
+separately from its isolated Homeboy data root, so changed-since lint baseline
+hydration can use the same cache if it needs to install. WordPress maps its
+declared directory to separate Composer and npm stores and respects explicit
+tool cache settings.
 
 An extension can also declare `cache_key_files` (paths relative to the install
 root) and `outputs` in that response. For example, WordPress declares
@@ -100,9 +109,12 @@ manifests participate in the key. The declared root `postinstall` runs again on
 an online restore so build outputs outside the dependency trees are regenerated
 from the current checkout. Plug'n'Play does not use the `node_modules` cache.
 
-The Node.js extension's `install-command` opts into the matching adapter's inputs
-and outputs using `use_adapter_layout`, without replacing its install entrypoint.
-It does not opt in when local workspace overrides may add inputs outside the key.
+The Node.js extension opts into the matching adapter's layout without replacing
+its install entrypoint. It does not opt in when local workspace overrides may add
+inputs outside the key. The pnpm adapter sets both `npm_config_store_dir` and
+`pnpm_config_store_dir` for compatibility across pnpm versions, and sets
+`package_import_method=copy` under both prefixes so installed files are not
+hardlinked into the store. The npm adapter does not set these variables.
 
 The separately maintained `homeboy-extensions` repository needs a follow-up:
 add `"download_cache": { "env": "COMPOSER_CACHE_DIR" }` to the composer

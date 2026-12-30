@@ -20,7 +20,14 @@
   "package_managers": [
     {
       "id": "pnpm",
-      "download_cache": { "env": "npm_config_store_dir" },
+      "download_cache": {
+        "env": "npm_config_store_dir",
+        "additional_env": ["pnpm_config_store_dir"],
+        "fixed_env": {
+          "npm_config_package_import_method": "copy",
+          "pnpm_config_package_import_method": "copy"
+        }
+      },
       "selection": {
         "priority": 1,
         "search": "upward",
