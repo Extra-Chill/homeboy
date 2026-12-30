@@ -357,7 +357,7 @@ fn cook_preview_bypasses_every_placement_route_without_durable_state() {
             let before = std::fs::read_dir(home).expect("read isolated home").count();
 
             assert_eq!(
-                route_after_parse_with_provenance(&cli, &normalized, None, None)
+                route_after_parse_with_provenance(&cli, &normalized, None, None, None)
                     .expect("preview bypasses placement"),
                 None,
                 "{placement:?}"
@@ -1046,6 +1046,7 @@ fn rig_up_dry_run_with_runner_emits_runner_exec_plan() {
             &normalized,
             Some(&output.to_string_lossy()),
             None,
+            None,
         )
         .expect("route rig up plan");
 
@@ -1315,7 +1316,7 @@ fn commands_already_on_their_runner_are_not_routed_again() {
                 .collect::<Vec<_>>();
             let cli = Cli::parse_from(&normalized);
 
-            let outcome = route_after_parse_with_provenance(&cli, &normalized, None, None)
+            let outcome = route_after_parse_with_provenance(&cli, &normalized, None, None, None)
                 .unwrap_or_else(|error| panic!("{case}: {error:?}"));
 
             assert_eq!(outcome, None, "{case}");
@@ -1355,7 +1356,7 @@ fn ambient_resolved_marker_cannot_bypass_explicit_lab_placement() {
             ),
         );
 
-        route_after_parse_with_provenance(&cli, &normalized, None, None)
+        route_after_parse_with_provenance(&cli, &normalized, None, None, None)
             .expect_err("ambient marker must not bypass required Lab placement")
     });
 
@@ -1406,7 +1407,7 @@ fn agent_task_doctor_runner_option_routes_locally() {
 
     assert_eq!(cli.runner.as_deref(), Some("homeboy-lab"));
 
-    let outcome = route_after_parse_with_provenance(&cli, &normalized, None, None)
+    let outcome = route_after_parse_with_provenance(&cli, &normalized, None, None, None)
         .expect("agent-task doctor owns --runner and should not be Lab-routed");
 
     assert_eq!(outcome, None);
@@ -2666,7 +2667,7 @@ fn lab_cook_retry_refuses_terminal_unmaterialized_admission_without_a_workspace(
         .collect::<Vec<_>>();
         let retry_cli = Cli::parse_from(&retry_args);
         assert_eq!(
-            route_after_parse_with_provenance(&retry_cli, &retry_args, None, None)
+            route_after_parse_with_provenance(&retry_cli, &retry_args, None, None, None)
                 .expect("terminal admission retry stays controller-owned"),
             None
         );
@@ -3293,18 +3294,9 @@ fn cook_admission_and_handoff_validate_before_destination_io() {
                 argv.push("--queue-only");
             }
             let cli = Cli::parse_from(&argv);
-            let normalized: Vec<String> = argv.into_iter().map(str::to_string).collect();
-            let preflight = homeboy::core::parsed_command_preflight::ParsedCommandPreflightResult::new(
-                normalized.clone(),
-                resource_policy::parsed_command_preflight_input(&cli, &normalized),
-                None, None,
-                homeboy::core::parsed_command_preflight::DeferredWorkloadDecision::NotApplicable,
-                homeboy::core::parsed_command_preflight::FallbackDirective::None,
-                crate::cli_runtime::placement_directive(&cli, None, false),
-                None,
-            );
-            let admission = admit_unmaterialized_cook(&cli, &normalized, &preflight, None, None)
-                .expect_err("invalid request cannot be queued");
+            let admission = resolve_owned_cook_admission(&cli, None)
+                .err()
+                .expect("invalid request cannot be queued");
             let handoff = run_split_placement_cook_with_runtime(
                 &cli,
                 None,
@@ -4648,7 +4640,7 @@ fn global_lab_placement_on_cook_batch_places_children_and_never_offloads_the_con
             let _scope =
                 homeboy::core::parsed_command_preflight::isolate_captured_result_for_test();
             crate::cli_runtime::capture_admitted_runner_preflight_for_test(&cli, "homeboy-lab");
-            route_after_parse_with_provenance(&cli, &normalized, None, None)
+            route_after_parse_with_provenance(&cli, &normalized, None, None, None)
         })
         .expect("a ready runner admits the batch on this controller");
         assert_eq!(
@@ -4674,7 +4666,7 @@ fn global_lab_placement_on_cook_batch_places_children_and_never_offloads_the_con
                     },
                 ),
             );
-            route_after_parse_with_provenance(&cli, &normalized, None, None)
+            route_after_parse_with_provenance(&cli, &normalized, None, None, None)
         })
         .expect_err("no ready runner refuses before any runner work");
         assert!(

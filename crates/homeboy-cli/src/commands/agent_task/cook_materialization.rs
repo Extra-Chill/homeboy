@@ -13,12 +13,11 @@ use super::AgentTaskCookArgs;
 
 const TRANSFER_BUDGET_SECONDS: u64 = 180;
 
-pub(crate) fn estimate(
+pub(super) fn estimate(
     args: &AgentTaskCookArgs,
+    repository: Option<&super::run::ResolvedCookRepository>,
     runner: &str,
 ) -> Result<CookMaterializationEstimate> {
-    let mut args = args.clone();
-    super::run_repository::resolve_cook_repository(&mut args)?;
     let source = args
         .dispatch
         .workspace
@@ -30,7 +29,12 @@ pub(crate) fn estimate(
                 .flatten()
         })
         .filter(|path| path.is_dir())
-        .or_else(|| super::run_preview::cook_gate_preflight_workspace(&args).ok())
+        .or_else(|| {
+            repository
+                .filter(|_| args.dispatch.cwd.is_none())
+                .map(|repository| std::path::PathBuf::from(&repository.component.local_path))
+        })
+        .or_else(|| super::run_preview::cook_gate_preflight_workspace(args).ok())
         .ok_or_else(|| {
             Error::validation_missing_argument(vec!["local Cook source checkout".into()])
         })?;
@@ -131,7 +135,10 @@ pub(crate) fn apply_live_budget(
         return Ok(());
     }
     if let Some(runner) = preflight.placement.runner.as_ref() {
-        if let Ok(cost) = estimate(args, &runner.runner_id) {
+        let mut args = args.as_ref().clone();
+        if let Ok(cost) = super::run_repository::resolve_cook_repository(&mut args)
+            .and_then(|repository| estimate(&args, repository.as_ref(), &runner.runner_id))
+        {
             if budget_reason(&cost).is_some() {
                 apply_budget(preflight, &cost, local_admission())?;
             }

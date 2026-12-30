@@ -779,7 +779,10 @@ fn local_preview_omits_runner_admission_and_replay_prerequisites() {
         .map(str::to_string),
         &args,
     );
-    let policy = preview_placement_policy_with_admission(&replay.argv);
+    let policy = preview_placement_policy_with_admission(
+        &replay.argv,
+        homeboy::core::parsed_command_preflight::captured_result().as_ref(),
+    );
 
     assert!(policy.get("admission").is_none());
     assert!(!replay
