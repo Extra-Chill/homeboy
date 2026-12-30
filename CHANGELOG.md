@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.575.16] - 2026-12-30
+
+### Changed
+- check origin refs in one process and find repository roots without Git
+
+### Fixed
+- resolve launch destination and transfer cost once
+
 ## [0.575.14] - 2026-12-30
 
 ### Fixed
