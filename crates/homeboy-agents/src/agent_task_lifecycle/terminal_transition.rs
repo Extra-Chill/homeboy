@@ -479,7 +479,7 @@ impl AgentTaskTransition {
                 {
                     if let Some((cancellation, request)) = stored
                         .cancellation()
-                        .and_then(|c| Some((c, c.request.as_ref().filter(|_| c.live.is_some())?)))
+                        .and_then(|c| Some((c, c.request.as_ref()?)))
                     {
                         let cancelled_at = record.updated_at.clone().unwrap_or_else(now_timestamp);
                         set_run_state(&mut record, RunExecutionState::Cancelled);

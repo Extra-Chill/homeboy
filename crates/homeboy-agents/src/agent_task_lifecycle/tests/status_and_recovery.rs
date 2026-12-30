@@ -2140,21 +2140,41 @@ fn cancel_run_signals_live_running_record() {
 fn cancel_run_settles_provider_result_landed_after_signal() {
     use crate::agent_task::AgentTaskOutcomeStatus;
 
-    for (verified_owner, status, expected) in [
+    for (verified_owner, during_grace, owner_exits_before_signal, status, expected) in [
         (
             true,
+            false,
+            false,
             AgentTaskOutcomeStatus::Failed,
             RunExecutionState::Cancelled,
         ),
         (
             true,
+            false,
+            false,
             AgentTaskOutcomeStatus::Succeeded,
             RunExecutionState::Succeeded,
         ),
         (
             false,
+            false,
+            false,
             AgentTaskOutcomeStatus::Failed,
             RunExecutionState::Failed,
+        ),
+        (
+            true,
+            false,
+            true,
+            AgentTaskOutcomeStatus::Failed,
+            RunExecutionState::Failed,
+        ),
+        (
+            true,
+            true,
+            false,
+            AgentTaskOutcomeStatus::Failed,
+            RunExecutionState::Cancelled,
         ),
     ] {
         let context = homeboy_core::test_support::HermeticTestContext::new();
@@ -2163,11 +2183,21 @@ fn cancel_run_settles_provider_result_landed_after_signal() {
         let plan = test_plan();
         submit_plan_in_store(&store, &plan, Some(run_id)).unwrap();
         mark_running_in_store(&store, run_id).unwrap();
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
-        let identity = homeboy_core::process::process_start_identity(child.id())
+        let mut child = if during_grace {
+            std::process::Command::new("sh")
+                .args([
+                    "-c",
+                    "trap 'echo term; read -r release; exit' TERM; sleep 30 & echo ready; wait",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+        } else {
+            std::process::Command::new("sleep").arg("30").spawn()
+        }
+        .unwrap();
+        let owner_pid = child.id();
+        let identity = homeboy_core::process::process_start_identity(owner_pid)
             .unwrap()
             .unwrap();
         store
@@ -2197,19 +2227,53 @@ fn cancel_run_settles_provider_result_landed_after_signal() {
             queue: AgentTaskQueueStatus::default(),
         };
         let result_store = AgentTaskLifecycleStore::new(context.path_roots());
-        super::super::cancellation::install_after_live_cancellation_for_test(move || {
-            assert_eq!(
-                homeboy_engine_primitives::command::process_is_running(child.id()),
-                !verified_owner,
-            );
-            if !verified_owner {
-                child.kill().unwrap();
+        let result_writer = if during_grace {
+            let mut stdout = BufReader::new(child.stdout.take().unwrap());
+            let stdin = child.stdin.take().unwrap();
+            let mut line = String::new();
+            stdout.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "ready");
+            Some(std::thread::spawn(move || {
+                line.clear();
+                stdout.read_line(&mut line).unwrap();
+                assert_eq!(line.trim(), "term");
+                record_run_aggregate_in_store(&result_store, run_id, &plan, &aggregate).unwrap();
+                // The TERM trap waits for us to close stdin. If cancellation
+                // held the store lock, SIGKILL would already have killed it.
+                assert!(homeboy_engine_primitives::command::process_is_running(
+                    owner_pid
+                ));
+                drop(stdin);
+            }))
+        } else {
+            let mut child = Some(child);
+            if owner_exits_before_signal {
+                let mut child = child.take().unwrap();
+                super::super::cancellation::install_before_local_signal_for_test(move || {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                });
             }
-            let _ = child.wait();
-            record_run_aggregate_in_store(&result_store, run_id, &plan, &aggregate).unwrap();
-        });
+            super::super::cancellation::install_after_live_cancellation_for_test(move || {
+                assert_eq!(
+                    homeboy_engine_primitives::command::process_is_running(owner_pid),
+                    !verified_owner,
+                );
+                if let Some(mut child) = child {
+                    if !verified_owner {
+                        child.kill().unwrap();
+                    }
+                    let _ = child.wait();
+                }
+                record_run_aggregate_in_store(&result_store, run_id, &plan, &aggregate).unwrap();
+            });
+            None
+        };
 
         let record = cancel_run_in_store(&store, run_id, Some("operator requested stop")).unwrap();
+        if let Some(result_writer) = result_writer {
+            result_writer.join().unwrap();
+        }
         assert_eq!(record.state(), expected);
         assert_eq!(store.read_record(run_id).unwrap().state(), expected);
         assert_eq!(
