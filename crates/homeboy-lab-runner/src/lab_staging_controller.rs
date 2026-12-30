@@ -929,6 +929,7 @@ pub(crate) fn submit_detached_staging(
         tunnel_mode,
         request,
         ensure_current_controller_daemon,
+        crate::resolve_runner_staging_transport,
     )
 }
 
@@ -938,6 +939,11 @@ fn submit_detached_staging_with_daemon_ensure<Ensure>(
     tunnel_mode: crate::RunnerTunnelMode,
     request: &LabOffloadRequest<'_>,
     ensure_daemon: Ensure,
+    resolve_transport: impl FnOnce(
+        &str,
+    ) -> Result<
+        crate::runner_staging_store::ProductionRunnerStagingTransport,
+    >,
 ) -> Result<DetachedStagingSubmission>
 where
     Ensure: FnOnce() -> Result<homeboy_core::daemon::DaemonStartResult>,
@@ -976,6 +982,7 @@ where
                 tunnel_mode,
                 request,
                 daemon_error,
+                resolve_transport,
             )
             .map(|receipt| DetachedStagingSubmission::Deferred(Box::new(receipt)));
         }
@@ -1087,6 +1094,30 @@ pub(crate) enum DetachedStagingSubmission {
     Deferred(Box<crate::controller_fallback_projection::DeferredControllerReceipt>),
 }
 
+fn bind_cook_runner_mailbox(
+    recipe: &LabStagingRecipe,
+    session: &crate::RunnerSession,
+    broker_token: Option<&str>,
+) -> Result<Option<String>> {
+    if homeboy_agents::agent_task_service::load_recipe_for_attempt(&recipe.run_id, None)?.is_none()
+    {
+        return Ok(None);
+    }
+    homeboy_agents::agent_task_service::bind_runner_input(
+        &recipe.run_id,
+        &recipe.runner_id,
+        |relay| {
+            crate::execution::daemon_api_post_json_for_session_with_broker_token(
+                session,
+                homeboy_core::provider_input::STEER_PATH,
+                &json!(relay),
+                broker_token,
+            )
+        },
+    )
+    .map(Some)
+}
+
 /// Explicit detached fallback after local controller admission has failed. The
 /// resolver performs connectivity/capability observation before the runner's
 /// durable staging mutation; no provider execution is available at this layer.
@@ -1096,6 +1127,11 @@ fn submit_deferred_runner_staging(
     tunnel_mode: crate::RunnerTunnelMode,
     request: &LabOffloadRequest<'_>,
     daemon_error: Error,
+    resolve_transport: impl FnOnce(
+        &str,
+    ) -> Result<
+        crate::runner_staging_store::ProductionRunnerStagingTransport,
+    >,
 ) -> Result<crate::controller_fallback_projection::DeferredControllerReceipt> {
     let plan = request.durable_agent_task_plan.ok_or_else(|| {
         Error::validation_invalid_argument(
@@ -1200,6 +1236,21 @@ fn submit_deferred_runner_staging(
         })?;
     let _dispatch = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
         .into_guard("stage.lab.deferred_dispatch");
+    let fallback_diagnostic = json!({
+        "daemon_error": daemon_error.message,
+        "phase": "pre_provider",
+        "provider_budget_consumed": false,
+    });
+    let mut transport = resolve_transport(runner_id).map_err(|mut error| {
+        error.details["controller_daemon_fallback"] = fallback_diagnostic.clone();
+        error
+    })?;
+    let (session, broker_token) = transport.daemon_route();
+    if let Some(mailbox) = bind_cook_runner_mailbox(&recipe, session, broker_token)? {
+        recipe
+            .job_override_env
+            .insert(homeboy_core::provider_input::MAILBOX_ENV.into(), mailbox);
+    }
     // Seal only after the workspace is resolved: a materialized workspace
     // rewrites the recipe argv to its runner-local paths above.
     // The portable recipe is the sealed staging authority. It deliberately
@@ -1239,22 +1290,21 @@ fn submit_deferred_runner_staging(
             workspace,
         },
     )?;
-    let mut transport =
-        crate::resolve_runner_staging_transport(runner_id).map_err(|mut error| {
-            error.details["controller_daemon_fallback"] = json!({
-                "daemon_error": daemon_error.message,
-                "phase": "pre_provider",
-                "provider_budget_consumed": false,
-            });
-            error
-        })?;
     let deferred_receipt =
         crate::controller_fallback_projection::ControllerFallbackProjectionStore::open_default()?
             .submit_detached(&mut transport, &envelope)?;
+    let mut attachment =
+        serde_json::to_value(&deferred_receipt.runner_receipt).map_err(|error| {
+            Error::internal_json(
+                error.to_string(),
+                Some("serialize deferred staging receipt".into()),
+            )
+        })?;
+    attachment["controller_daemon_fallback"] = fallback_diagnostic;
     homeboy_agents::agent_task_lifecycle::persist_private_run_attachment(
         run_id,
         DEFERRED_RUNNER_STAGING_RECEIPT_ATTACHMENT_KIND,
-        &deferred_receipt.runner_receipt,
+        &attachment,
     )?;
     homeboy_agents::agent_task_lifecycle::record_detached_lab_run(
         homeboy_agents::agent_task_lifecycle::DetachedLabRunRecord {
@@ -3860,27 +3910,8 @@ impl LabStagingStageOperations for ProductionLabStagingOperations {
         lab_metadata["execution_bundle"] = execution_bundle;
         let (secret_handoff, mut env) =
             durable_dispatch_env(request, &lab_metadata, runtime_env, &runtime.payload.output)?;
-        if homeboy_agents::agent_task_service::load_recipe_for_attempt(
-            &request.recipe.run_id,
-            None,
-        )?
-        .is_some()
-        {
-            use homeboy_core::provider_input::{MAILBOX_ENV, STEER_PATH};
-            let mailbox = homeboy_agents::agent_task_service::bind_runner_input(
-                &request.recipe.run_id,
-                &request.recipe.runner_id,
-                |relay| {
-                    crate::execution::daemon_api_post_json_for_session_with_timeout(
-                        session,
-                        STEER_PATH,
-                        &json!(relay),
-                        None,
-                        std::time::Duration::from_secs(10),
-                    )
-                },
-            )?;
-            env.insert(MAILBOX_ENV.into(), mailbox);
+        if let Some(mailbox) = bind_cook_runner_mailbox(&request.recipe, session, None)? {
+            env.insert(homeboy_core::provider_input::MAILBOX_ENV.into(), mailbox);
         }
         // Fail before submission, not mid-continuation, when the daemon would
         // refuse this job's provenance references (#18206).
@@ -5345,6 +5376,7 @@ mod tests {
                     );
                     Err(Error::internal_unexpected("stop after ownership assertion"))
                 },
+                crate::resolve_runner_staging_transport,
             );
             let error = match result {
                 Err(error) => error,
@@ -5374,6 +5406,243 @@ mod tests {
         let error = SourceArtifactTransfer::from_directory("unsafe-link", source.path())
             .expect_err("unsafe link remains terminal");
         assert!(!source_artifact_exceeds_transfer_bounds(&error));
+    }
+
+    fn with_deferred_staging_runner(test: impl FnOnce(&Path, &crate::RunnerSession, &Path)) {
+        use crate::runner_staging_store::ProductionStagingProvider;
+        use homeboy_core::daemon::runner_staging::RunnerStagingProvider;
+        use homeboy_core::provider_input::{self, Input, Relay};
+
+        crate::test_support::with_isolated_home(|home| {
+            register();
+            enable_production_routing();
+            let runner_root = home.path().join("runner-data");
+            std::fs::create_dir(&runner_root).expect("runner data directory");
+            let jobs = homeboy_core::api_jobs::JobStore::open_without_reconciliation(
+                runner_root.join("jobs.json"),
+            )
+            .expect("runner jobs");
+            let listener = TcpListener::bind("127.0.0.1:0").expect("runner listener");
+            listener
+                .set_nonblocking(true)
+                .expect("nonblocking listener");
+            let endpoint = format!("http://{}", listener.local_addr().expect("runner address"));
+            let mut session = convergence_status("fixture")
+                .session
+                .expect("session fixture");
+            session.runner_id = "lab-1".into();
+            session.local_url = Some(endpoint);
+            let runner_id = session.runner_id.clone();
+            let mailbox_root = runner_root.clone();
+            let (shutdown, stopped) = std::sync::mpsc::channel::<()>();
+            let server = std::thread::spawn(move || loop {
+                let mut stream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if !matches!(
+                            stopped.recv_timeout(Duration::from_millis(5)),
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                        ) {
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(error) => panic!("runner accept failed: {error}"),
+                };
+                let request = read_http_request(&mut stream);
+                let (headers, body) = request.split_once("\r\n\r\n").expect("HTTP body");
+                let path = headers.split_whitespace().nth(1).expect("request path");
+                let body = match path {
+                    "/runner/staging/capabilities" => json!({
+                        "capabilities": ProductionStagingProvider.capabilities(&runner_id).expect("capabilities")
+                    }),
+                    // Admit the real staged job, but leave it queued so the test
+                    // can inspect the environment without starting a provider.
+                    "/runner/staging/direct" => ProductionStagingProvider
+                        .stage(serde_json::from_str(body).expect("staging request"), &jobs)
+                        .expect("admit staged job"),
+                    provider_input::STEER_PATH => {
+                        let relay: Relay =
+                            serde_json::from_str(body).expect("provider input request");
+                        provider_input::transaction(
+                            &mailbox_root,
+                            &relay.mailbox.to_string(),
+                            |mailbox| match relay.input {
+                                Input::Seed(messages) => {
+                                    mailbox.seed(messages);
+                                    Ok(Value::Null)
+                                }
+                                Input::Steer(message) => Ok(json!(mailbox.submit(message))),
+                            },
+                        )
+                        .expect("receive runner input")
+                    }
+                    _ => panic!("unexpected runner request: {path}"),
+                };
+                let body = json!({"success": true, "data": {"body": body}}).to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                    .expect("runner response");
+            });
+
+            let source = home.path().join("source");
+            std::fs::create_dir(&source).expect("source directory");
+            std::fs::write(source.join("input.txt"), "source input").expect("source file");
+            test(&source, &session, &runner_root);
+            drop(shutdown);
+            server.join().expect("runner endpoint");
+        });
+    }
+
+    fn submit_refused_daemon_attempt(
+        run_id: &str,
+        plan: &homeboy_agents::agent_task_scheduler::AgentTaskPlan,
+        source: &std::path::Path,
+        session: &crate::RunnerSession,
+        refusal: &str,
+    ) -> crate::controller_fallback_projection::DeferredControllerReceipt {
+        let args = ["agent-task".to_string(), "run-plan".to_string()];
+        let mut request = recipe_request(Some(recipe_command()), &args, HashMap::new());
+        request.source_path = Some(source);
+        request.durable_agent_task_plan = Some(plan);
+        match submit_detached_staging_with_daemon_ensure(
+            run_id,
+            &session.runner_id,
+            session.mode.clone(),
+            &request,
+            || Err(Error::internal_unexpected(refusal)),
+            |_| {
+                crate::runner_staging_store::ProductionRunnerStagingTransport::for_session(
+                    session.clone(),
+                    None,
+                )
+            },
+        )
+        .expect("deferred staging should succeed")
+        {
+            DetachedStagingSubmission::Deferred(receipt) => *receipt,
+            DetachedStagingSubmission::Controller { .. } => panic!("expected deferred staging"),
+        }
+    }
+
+    #[test]
+    fn deferred_staging_delivers_steers_to_the_runner() {
+        use homeboy_agents::{agent_task_lifecycle as lifecycle, agent_task_service as service};
+        use homeboy_core::provider_input;
+
+        with_deferred_staging_runner(|source, session, runner_root| {
+            let cook_id = "deferred-steer-cook";
+            let run_id = "deferred-steer-attempt";
+            let plan = plan_with_task_metadata(json!({}));
+            service::persist_initial_recipe(&service::CookRequest {
+                identity: service::CookIdentity {
+                    cook_id: cook_id.into(), initial_run_id: run_id.into(), initial_plan: plan.clone(),
+                },
+                workspace: service::CookWorkspace {
+                    to_worktree: "fixture@recipe-only".into(), source_worktree_path: None,
+                    task_base_sha: Some("a".repeat(40)), source_refs: Vec::new(),
+                },
+                provider_transport: service::CookProviderTransport {
+                    provider_invocation: None, attempt_dispatcher: None,
+                },
+                gates: Default::default(),
+                retry_policy: service::CookRetryPolicy { max_attempts: 1 },
+                finalization: service::CookFinalization {
+                    no_finalize: true, draft_pr: false, publish_incomplete_draft: false,
+                    publish_mode: Default::default(), base: "main".into(), head: None,
+                    title: "Deferred steer fixture".into(), commit_message: "Deferred steer fixture".into(),
+                    protected_branches: Vec::new(),
+                },
+                harvest_context: homeboy_agents::agent_task_scheduler::HarvestExecutionContext::from_current_process()
+                    .expect("harvest context"),
+            }).expect("Cook recipe");
+            lifecycle::submit_plan(&plan, Some(run_id)).expect("attempt");
+            let store =
+                lifecycle::AgentTaskLifecycleStore::from_environment().expect("lifecycle store");
+            lifecycle::record_cook_attempt_in_store(&store, cook_id, 1, run_id)
+                .expect("Cook attempt");
+
+            let steer = |text: &str| {
+                let record = service::steer_cook(
+                    cook_id,
+                    "operator".into(),
+                    text.into(),
+                    |runner, relay| {
+                        assert_eq!(runner, session.runner_id);
+                        let response =
+                            crate::execution::daemon_api_post_json_for_session_with_broker_token(
+                                session,
+                                provider_input::STEER_PATH,
+                                &json!(relay),
+                                None,
+                            )?;
+                        Ok(
+                            crate::execution::canonical_daemon_body(&response, "provider input")?
+                                .clone(),
+                        )
+                    },
+                )
+                .expect("steer");
+                assert_eq!(record["delivery_mode"], "amended_prompt");
+            };
+            steer("before staging");
+            let receipt =
+                submit_refused_daemon_attempt(run_id, &plan, source, session, "controller is busy");
+            steer("after staging");
+
+            let jobs = homeboy_core::api_jobs::JobStore::open_without_reconciliation(
+                runner_root.join("jobs.json"),
+            )
+            .expect("reopen runner jobs");
+            let job = jobs
+                .staged_direct_execution_envelope(
+                    receipt
+                        .runner_receipt
+                        .handoff
+                        .runner_job_id
+                        .parse()
+                        .expect("job id"),
+                    &session.runner_id,
+                )
+                .expect("read staged execution")
+                .expect("staged job");
+            let env = job.dispatch.expect("job dispatch").env;
+            let token = env
+                .get(provider_input::MAILBOX_ENV)
+                .expect("job mailbox token");
+            let messages = provider_input::transaction(runner_root, token, |mailbox| {
+                Ok(mailbox
+                    .amendments
+                    .iter()
+                    .map(|message| message.text.clone())
+                    .collect::<Vec<_>>())
+            })
+            .expect("runner mailbox");
+            assert_eq!(messages, ["before staging", "after staging"]);
+        });
+    }
+
+    #[test]
+    fn deferred_staging_records_why_the_controller_daemon_was_refused() {
+        with_deferred_staging_runner(|source, session, _| {
+            let run_id = "deferred-daemon-refusal";
+            let plan = plan_with_task_metadata(json!({}));
+            homeboy_agents::agent_task_lifecycle::submit_plan(&plan, Some(run_id))
+                .expect("attempt");
+            let refusal = "controller is still serving jobs from the previous build";
+            let receipt = submit_refused_daemon_attempt(run_id, &plan, source, session, refusal);
+            let attachment = homeboy_agents::agent_task_lifecycle::load_private_run_attachment::<
+                Value,
+            >(run_id, DEFERRED_RUNNER_STAGING_RECEIPT_ATTACHMENT_KIND)
+            .expect("deferred staging receipt attachment");
+            assert_eq!(
+                attachment.payload["handoff"]["runner_job_id"],
+                receipt.runner_receipt.handoff.runner_job_id
+            );
+            assert_eq!(
+                attachment.payload["controller_daemon_fallback"]["daemon_error"],
+                refusal
+            );
+        });
     }
 
     fn envelope() -> LabStagingDispatchEnvelope {
