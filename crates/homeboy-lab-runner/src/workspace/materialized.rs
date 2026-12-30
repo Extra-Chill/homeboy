@@ -18,7 +18,9 @@
 
 use homeboy_core::resource_lifecycle_index::ResourceLifecycleResourceStatus;
 
-use super::sync::{reap_run_workspace, record_workspace_terminal_evidence};
+use super::sync::{
+    reap_workspace_with_evidence, record_workspace_terminal_evidence, warn_terminal_evidence,
+};
 use super::types::{RunnerWorkspaceReconciliation, RunnerWorkspaceTerminalEvidence};
 
 /// Teardown policy for a run-owned materialized workspace.
@@ -190,8 +192,8 @@ impl MaterializedWorkspace {
         )
     }
 
-    fn record_terminal_evidence(&self, retained: bool, status: ResourceLifecycleResourceStatus) {
-        let evidence = RunnerWorkspaceTerminalEvidence {
+    fn terminal_evidence(&self, retained: bool) -> RunnerWorkspaceTerminalEvidence {
+        RunnerWorkspaceTerminalEvidence {
             schema: "homeboy/runner-workspace-terminal-evidence/v1".to_string(),
             policy: self.policy.label().to_string(),
             final_outcome: self.terminal_outcome().label().to_string(),
@@ -208,18 +210,18 @@ impl MaterializedWorkspace {
             reconciliation_ttl: (!self.authoritative_terminal_outcome && !self.relinquished)
                 .then(runner_workspace_ttl),
             reconciliation: self.reconciliation.clone(),
-        };
+        }
+    }
+
+    fn record_terminal_evidence(&self, status: ResourceLifecycleResourceStatus) {
         if let Err(error) = record_workspace_terminal_evidence(
             &self.runner_id,
             &self.remote_path,
-            evidence,
+            self.terminal_evidence(true),
             status,
             self.relinquished,
         ) {
-            eprintln!(
-                "Lab offload: warning: could not persist terminal workspace evidence for `{}` on runner `{}`: {}",
-                self.remote_path, self.runner_id, error.message
-            );
+            warn_terminal_evidence(&self.runner_id, &self.remote_path, &error);
         }
     }
 }
@@ -235,7 +237,7 @@ fn runner_workspace_ttl() -> String {
 impl Drop for MaterializedWorkspace {
     fn drop(&mut self) {
         if !self.should_reap() {
-            self.record_terminal_evidence(true, ResourceLifecycleResourceStatus::Retained);
+            self.record_terminal_evidence(ResourceLifecycleResourceStatus::Retained);
             if !self.relinquished && !std::thread::panicking() {
                 eprintln!(
                     "Lab offload: retained run-scoped workspace `{}` on runner `{}` (policy={}, outcome={}, lifecycle_owner=runner.workspace, reclaim=`homeboy runner workspace prune {} --apply --min-age-hours 0`).",
@@ -248,14 +250,11 @@ impl Drop for MaterializedWorkspace {
             }
             return;
         }
-        // Persist cleanup-pending truth before deletion. The metadata is then
-        // removed atomically with the workspace, so it cannot be mistaken for
-        // retained evidence after a successful reap.
-        self.record_terminal_evidence(false, ResourceLifecycleResourceStatus::CleanupPending);
-        match reap_run_workspace(
+        match reap_workspace_with_evidence(
             &self.runner_id,
             &self.remote_path,
             self.artifact_dir.as_deref(),
+            Some(self.terminal_evidence(false)),
         ) {
             Ok(()) => eprintln!(
                 "Lab offload: reaped run-scoped workspace `{}` on runner `{}` (policy={}, outcome={}, lifecycle_owner=runner.workspace).",
@@ -265,7 +264,7 @@ impl Drop for MaterializedWorkspace {
                 self.terminal_outcome().label()
             ),
             Err(err) => {
-                self.record_terminal_evidence(true, ResourceLifecycleResourceStatus::Failed);
+                self.record_terminal_evidence(ResourceLifecycleResourceStatus::Failed);
                 eprintln!(
                     "Lab offload: warning: could not reap run-scoped workspace `{}` on runner `{}`: {}. Reclaim leftover lab workspaces with `{}`.",
                     self.remote_path, self.runner_id, err.message, self.reclaim_command()
