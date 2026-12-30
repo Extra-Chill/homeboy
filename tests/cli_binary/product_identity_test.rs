@@ -4,7 +4,9 @@ use std::process::Command;
 
 #[test]
 fn shipped_root_binary_reports_root_version_and_source_commit() {
-    let expected = homeboy_product_identity::build_identity();
+    let expected_commit = option_env!("HOMEBOY_PRODUCT_GIT_COMMIT");
+    let expected_dirty = option_env!("HOMEBOY_PRODUCT_GIT_DIRTY")
+        .map(|dirty| dirty.parse::<bool>().expect("compiled dirty marker"));
     let output = Command::new(homeboy_bin())
         .args(["self", "identity"])
         .env("HOMEBOY_NO_UPDATE_CHECK", "1")
@@ -13,15 +15,12 @@ fn shipped_root_binary_reports_root_version_and_source_commit() {
 
     assert_eq!(output.status.code(), Some(0));
     let identity: Value = serde_json::from_slice(&output.stdout).expect("identity JSON");
-    assert_eq!(identity["data"]["version"], expected.version);
     assert_eq!(
-        identity["data"]["git_commit"],
-        serde_json::to_value(expected.git_commit.clone()).expect("serialize build commit")
+        identity["data"]["version"],
+        homeboy_product_identity::product_version()
     );
-    assert_eq!(
-        identity["data"]["git_dirty"],
-        serde_json::to_value(expected.git_dirty).expect("serialize dirty marker")
-    );
+    assert_eq!(identity["data"]["git_commit"].as_str(), expected_commit);
+    assert_eq!(identity["data"]["git_dirty"].as_bool(), expected_dirty);
     let expected_binary = homeboy_bin().to_string_lossy().into_owned();
     assert_eq!(
         identity["data"]["active_binary"].as_str(),
@@ -44,11 +43,7 @@ fn shipped_root_binary_reports_root_version_and_source_commit() {
 
     assert_eq!(output.status.code(), Some(0));
     let version = String::from_utf8(output.stdout).expect("version output is UTF-8");
-    assert!(version.contains(&expected.version));
-    if let Some(commit) = &expected.git_commit {
-        assert!(version.contains(commit));
-    }
-    assert_eq!(version.contains("-dirty"), expected.git_dirty == Some(true));
+    assert_eq!(identity["data"]["display"].as_str(), Some(version.trim()));
 }
 
 fn homeboy_bin() -> PathBuf {

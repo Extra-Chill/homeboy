@@ -64,9 +64,13 @@ fn foreign_worktree_never_becomes_controller_executable_provenance() {
             .read_record("foreign-runtime-provenance")
             .expect("durable lifecycle record for the recorded run");
     let runtime = &record.metadata()["controller_runtime"];
+    let mut version = context.command(TestBinary::HomeboyFixture);
+    version.arg("--version");
+    let version = bounded_output(version);
+    assert!(version.status.success());
     assert_eq!(
         runtime["originating"]["build_identity"],
-        homeboy_core::build_identity::current().display
+        std::str::from_utf8(&version.stdout).unwrap().trim()
     );
     assert!(runtime["originating"]["pinned_executable"].is_null());
     assert!(!context.data_dir().join("controller-runtimes").exists());

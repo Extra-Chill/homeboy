@@ -1,6 +1,11 @@
 use homeboy::cli_runtime::CliRuntime;
 
 fn main() -> std::process::ExitCode {
+    homeboy_product_identity::initialize_build_provenance(
+        option_env!("HOMEBOY_PRODUCT_GIT_COMMIT"),
+        option_env!("HOMEBOY_PRODUCT_GIT_DIRTY"),
+        option_env!("HOMEBOY_PRODUCT_RELEASE_BUILD") == Some("1"),
+    );
     homeboy_core::daemon::record_running_executable();
     let args: Vec<String> = std::env::args().collect();
     #[cfg(target_os = "linux")]
