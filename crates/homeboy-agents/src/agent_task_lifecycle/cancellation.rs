@@ -1082,10 +1082,6 @@ fn cancel_resolved_run_in_store(
         false
     };
 
-    // Classify how live cancellation can be performed for this run BEFORE we
-    // mutate the durable record, so we can record either a real termination or
-    // deterministic operator recovery instructions (acceptance: never force
-    // manual process spelunking; always surface pids + safe commands).
     // A queued pre-provider run can already have a local execution-step owner
     // or an accepted runner job. Cancel that owner before settling the record.
     let cancellation = if controller_cancelled {
@@ -1095,7 +1091,7 @@ fn cancel_resolved_run_in_store(
             && (!record.is_runner_backed()
                 || (record.runner_id().is_some() && record.runner_job_id().is_some())))
     {
-        classify_live_cancellation(&record)?
+        classify_live_cancellation(lifecycle_store, &record, reason, provenance.as_ref())?
     } else {
         LiveCancellationOutcome::NotRunning
     };
@@ -1144,6 +1140,12 @@ fn cancel_resolved_run_in_store(
     let runner_id = record.runner_id().map(str::to_string);
     let runner_job_id = record.runner_job_id().map(str::to_string);
 
+    #[cfg(test)]
+    AFTER_LIVE_CANCELLATION.with(|slot| {
+        if let Some(hook) = slot.take() {
+            hook();
+        }
+    });
     #[cfg(feature = "test-support")]
     homeboy_core::test_support::wait_at_file_gate("HOMEBOY_TEST_CANCEL_COMMIT_GATE")?;
     // The provider can publish its terminal reservation after the initial read
@@ -1206,18 +1208,9 @@ fn cancel_resolved_run_in_store(
             let mut settled = current.cancellation().cloned().unwrap_or_default();
             settled.cancelled_at = Some(cancelled_at.clone());
             settled.reason = Some(reason.unwrap_or("cancel requested").to_string());
-            settled.provenance = canonical_provenance.clone().or_else(|| provenance.clone().map(|mut provenance| {
-                if let Some(object) = provenance.as_object_mut() {
-                    object.entry("timestamp".to_string()).or_insert_with(|| json!(cancelled_at));
-                }
-                provenance
-            })).or_else(|| Some(json!({
-                "actor": "controller",
-                "cause": "operator_requested",
-                "reason": reason.unwrap_or("cancel requested"),
-                "timestamp": cancelled_at,
-                "recovery_action": "inspect retained diagnostics with: homeboy runs logs <run-id>",
-            })));
+            settled.provenance = canonical_provenance.clone().or_else(|| Some(
+                cancellation_provenance(reason.unwrap_or("cancel requested"), &cancelled_at, provenance.as_ref())
+            ));
             settled.live = None;
             settled.live_unsupported = None;
             match &cancellation {
@@ -1278,6 +1271,28 @@ fn cancel_resolved_run_in_store(
     Ok(CancelResolvedOutcome::Cancelled(record))
 }
 
+pub(super) fn cancellation_provenance(
+    reason: &str,
+    cancelled_at: &str,
+    provenance: Option<&Value>,
+) -> Value {
+    if let Some(mut provenance) = provenance.cloned() {
+        if let Some(object) = provenance.as_object_mut() {
+            object
+                .entry("timestamp".to_string())
+                .or_insert_with(|| json!(cancelled_at));
+        }
+        return provenance;
+    }
+    json!({
+        "actor": "controller",
+        "cause": "operator_requested",
+        "reason": reason,
+        "timestamp": cancelled_at,
+        "recovery_action": "inspect retained diagnostics with: homeboy runs logs <run-id>",
+    })
+}
+
 /// Classify a run that a runner, controller job or aggregate import settled
 /// while cancellation was in flight. A result other than cancellation is the
 /// run outcome; the cancellation request is kept beside it as evidence rather
@@ -1299,11 +1314,14 @@ fn settled_during_cancellation(
             if !stored.state().is_terminal() || stored.state() == RunExecutionState::Cancelled {
                 return false;
             }
-            stored.cancellation_mut(write).request = Some(SupersededCancellation {
-                requested_at: now_timestamp(),
-                reason: reason.unwrap_or("cancel requested").to_string(),
-                provenance: provenance.cloned(),
-            });
+            stored
+                .cancellation_mut(write)
+                .request
+                .get_or_insert_with(|| SupersededCancellation {
+                    requested_at: now_timestamp(),
+                    reason: reason.unwrap_or("cancel requested").to_string(),
+                    provenance: provenance.cloned(),
+                });
             true
         },
     )?;
@@ -1483,7 +1501,113 @@ struct UnsupportedLiveCancellation {
     recovery_commands: Vec<String>,
 }
 
-fn classify_live_cancellation(record: &AgentTaskRunRecord) -> Result<LiveCancellationOutcome> {
+#[cfg(test)]
+thread_local! {
+    static BEFORE_LOCAL_SIGNAL: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+    static AFTER_LIVE_CANCELLATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+pub(super) fn install_after_live_cancellation_for_test(hook: impl FnOnce() + 'static) {
+    AFTER_LIVE_CANCELLATION.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+pub(super) fn install_before_local_signal_for_test(hook: impl FnOnce() + 'static) {
+    BEFORE_LOCAL_SIGNAL.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+fn request_local_cancellation(
+    store: &AgentTaskLifecycleStore,
+    run_id: &str,
+    reason: Option<&str>,
+    provenance: Option<&Value>,
+) -> Result<Option<homeboy_core::process::ProcessTreeTermination>> {
+    use super::run_owner::local_cancellable_owner;
+
+    // `advance_when` holds the store lock only for verification and the write.
+    // The owner needs that lock to publish its result during the TERM grace period.
+    if !cfg!(unix) {
+        return Ok(None);
+    }
+    let request = SupersededCancellation {
+        requested_at: now_timestamp(),
+        reason: reason.unwrap_or("cancel requested").to_string(),
+        provenance: provenance.cloned(),
+    };
+    let mut verified_owner = None;
+    let mut previous_request = None;
+    let marked = store.advance_when(
+        run_id,
+        AgentTaskAdvance::RequestCancellation,
+        |stored, write| {
+            if stored.state().is_terminal()
+                || stored.is_runner_backed()
+                || successful_provider_execution_is_pending_import(stored)
+            {
+                return false;
+            }
+            verified_owner = local_cancellable_owner(stored);
+            if verified_owner.is_none() {
+                return false;
+            }
+            previous_request = stored
+                .cancellation_mut(write)
+                .request
+                .replace(request.clone());
+            true
+        },
+    )?;
+    let Some(marked) = marked else {
+        return Ok(None);
+    };
+    #[cfg(test)]
+    BEFORE_LOCAL_SIGNAL.with(|slot| {
+        if let Some(hook) = slot.take() {
+            hook();
+        }
+    });
+    let mut signalled = false;
+    // Persisting the request can take long enough for the owner to exit.
+    let outcome = match local_cancellable_owner(&marked) {
+        Some(owner) if Some(&owner) == verified_owner.as_ref() => {
+            homeboy_core::process::terminate_process_tree_with_delivery(
+                owner.0,
+                homeboy_core::process::PROCESS_TREE_SIGTERM_GRACE,
+                &mut signalled,
+            )
+            .map(|termination| signalled.then_some(termination))
+        }
+        _ => Ok(None),
+    };
+    // Withdraw only our own unsettled request. A result that committed before
+    // this write already settled against the operator's recorded intent.
+    if !signalled {
+        store.advance_when(
+            run_id,
+            AgentTaskAdvance::RequestCancellation,
+            |stored, write| {
+                if stored.state().is_terminal()
+                    || stored.cancellation().and_then(|c| c.request.as_ref()) != Some(&request)
+                {
+                    return false;
+                }
+                stored.cancellation_mut(write).request = previous_request.clone();
+                true
+            },
+        )?;
+    }
+    outcome
+}
+
+fn classify_live_cancellation(
+    store: &AgentTaskLifecycleStore,
+    record: &AgentTaskRunRecord,
+    reason: Option<&str>,
+    provenance: Option<&Value>,
+) -> Result<LiveCancellationOutcome> {
     let owner_pid = record.owner_pid();
 
     // Runner-backed run whose provider process tree lives on a different host:
@@ -1566,11 +1690,9 @@ fn classify_live_cancellation(record: &AgentTaskRunRecord) -> Result<LiveCancell
 
     // Local, live owner process: terminate its tree directly (SIGTERM then
     // SIGKILL escalation handled inside terminate_process_tree).
-    if let Some((pid, _identity)) = super::run_owner::local_cancellable_owner(record) {
-        let termination = homeboy_core::process::terminate_process_tree(
-            pid,
-            homeboy_core::process::PROCESS_TREE_SIGTERM_GRACE,
-        )?;
+    if let Some(termination) =
+        request_local_cancellation(store, &record.run_id, reason, provenance)?
+    {
         return Ok(LiveCancellationOutcome::Terminated(termination));
     }
 

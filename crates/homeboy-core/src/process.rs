@@ -1471,6 +1471,17 @@ const SIGKILL_REAP_GRACE: std::time::Duration = std::time::Duration::from_millis
 /// grace period before escalation to SIGKILL. Most callers pass
 /// [`PROCESS_TREE_SIGTERM_GRACE`].
 pub fn terminate_process_tree(owner_pid: u32, grace: Duration) -> Result<ProcessTreeTermination> {
+    terminate_process_tree_with_delivery(owner_pid, grace, &mut false)
+}
+
+/// Like [`terminate_process_tree`], but report whether any signal was delivered
+/// even if a later signal or reap fails.
+pub fn terminate_process_tree_with_delivery(
+    owner_pid: u32,
+    grace: Duration,
+    signalled: &mut bool,
+) -> Result<ProcessTreeTermination> {
+    *signalled = false;
     if owner_pid > i32::MAX as u32 {
         return Err(Error::validation_invalid_argument(
             "pid",
@@ -1492,14 +1503,14 @@ pub fn terminate_process_tree(owner_pid: u32, grace: Duration) -> Result<Process
 
         // Phase 1: SIGTERM the whole tree, deepest descendants first so parents
         // do not respawn or reparent children mid-teardown.
-        signal_pids(&targets, libc::SIGTERM)?;
+        signal_pids(&targets, libc::SIGTERM, signalled)?;
 
         // Phase 2: wait out a short grace period, then SIGKILL any survivors so a
         // provider that ignores SIGTERM (or is wedged) cannot keep the run alive.
         let mut killed_pids = Vec::new();
         let survivors_after_term = wait_for_exit_with_owner_reap(&targets, owner_pid, grace);
         if !survivors_after_term.is_empty() {
-            signal_pids(&survivors_after_term, libc::SIGKILL)?;
+            signal_pids(&survivors_after_term, libc::SIGKILL, signalled)?;
             killed_pids = survivors_after_term;
         }
 
@@ -1564,20 +1575,20 @@ pub fn process_tree_recovery_commands(owner_pid: u32) -> Vec<String> {
 }
 
 #[cfg(unix)]
-fn signal_pids(pids: &[u32], signal: libc::c_int) -> Result<()> {
+fn signal_pids(pids: &[u32], signal: libc::c_int, delivered: &mut bool) -> Result<()> {
     // Deepest-first: `pids` is sorted ascending and descendants generally have
     // higher pids than their owner, so iterating in reverse approximates a
     // bottom-up teardown.
-    for pid in pids.iter().rev() {
-        unsafe {
-            if libc::kill(*pid as libc::pid_t, signal) != 0 {
-                let err = std::io::Error::last_os_error();
-                if err.raw_os_error() != Some(libc::ESRCH) {
-                    return Err(Error::internal_unexpected(format!(
-                        "failed to signal pid {} with signal {}: {}",
-                        pid, signal, err
-                    )));
-                }
+    for &pid in pids.iter().rev() {
+        if unsafe { libc::kill(pid as libc::pid_t, signal) } == 0 {
+            *delivered = true;
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ESRCH) {
+                return Err(Error::internal_unexpected(format!(
+                    "failed to signal pid {} with signal {}: {}",
+                    pid, signal, err
+                )));
             }
         }
     }
