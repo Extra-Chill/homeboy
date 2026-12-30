@@ -4,6 +4,8 @@ use super::{
     AgentTaskGateStatus, AgentTaskGateVisibility,
 };
 #[cfg(unix)]
+use homeboy_core::test_support::{HermeticTestContext, TestBinary};
+#[cfg(unix)]
 use std::path::PathBuf;
 #[cfg(unix)]
 use std::process::{Command, Stdio};
@@ -12,6 +14,7 @@ use std::time::{Duration, Instant};
 #[cfg(unix)]
 #[test]
 fn bounded_gate_reaps_background_descendants_before_reader_join() {
+    let _home = homeboy_core::test_support::HomeGuard::new();
     let temp = tempfile::tempdir().expect("tempdir");
     let pid_file = temp.path().join("descendant.pid");
     // Publish the pid atomically: `>` creates the file before `echo` writes
@@ -115,8 +118,10 @@ fn gate_process_containment_worker() {
 fn killing_the_gate_controller_reaps_its_background_descendant() {
     let temp = tempfile::tempdir().expect("tempdir");
     let pid_file = temp.path().join("descendant.pid");
-    let test_binary = std::env::current_exe().expect("test binary path");
-    let mut worker = Command::new(&test_binary)
+    // The worker is killed on purpose; the parent must own its scratch roots.
+    let context = HermeticTestContext::new();
+    let mut worker = context
+        .command(TestBinary::CurrentTest)
         .args([
             "--exact",
             "agent_task_gate::containment_tests::gate_process_containment_worker",

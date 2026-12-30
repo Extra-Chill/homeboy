@@ -314,6 +314,7 @@ mod tests {
 
     #[test]
     fn reported_gate_phases_become_spans() {
+        let _home = homeboy_core::test_support::HomeGuard::new();
         use super::super::{
             execution::run_gate_command_with_policy, AgentTaskGateRevealPolicy,
             AgentTaskGateVisibility,

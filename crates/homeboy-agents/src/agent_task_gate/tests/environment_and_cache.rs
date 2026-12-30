@@ -3,6 +3,7 @@ use super::*;
 #[cfg(unix)]
 #[test]
 fn timeout_is_distinct_from_no_progress() {
+    let _home = HomeGuard::new();
     let worktree = tempfile::tempdir().expect("worktree");
     let supervision = GateSupervision {
         timeout: Duration::from_millis(30),
@@ -60,6 +61,7 @@ fn persisted_gate_report_without_capture_fields_decodes() {
 
 #[test]
 fn declared_opaque_sidecar_is_normalized_with_durable_evidence_reference() {
+    let _home = HomeGuard::new();
     let temp = tempfile::tempdir().expect("tempdir");
     let fixture = include_str!(
         "../../../../../tests/fixtures/agent_task_gate_feedback/opaque-producer-diagnostics.json"
@@ -92,6 +94,7 @@ fn declared_opaque_sidecar_is_normalized_with_durable_evidence_reference() {
 
 #[test]
 fn absent_or_malformed_declared_sidecars_preserve_gate_failure() {
+    let _home = HomeGuard::new();
     let temp = tempfile::tempdir().expect("tempdir");
     let mut report = run_gate_command(temp.path(), 1, "exit 1").expect("failed gate");
     let mapping = AgentTaskGateDiagnosticSidecarMapping {
@@ -133,6 +136,7 @@ fn persisted_minimal_gate_policy_decodes_to_defaults() {
 
 #[test]
 fn gate_command_exports_and_releases_its_scratch_root() {
+    let _home = HomeGuard::new();
     let worktree = tempfile::tempdir().expect("worktree");
     #[cfg(unix)]
     let scratch = tempfile::tempdir_in("/tmp").expect("short scratch");
@@ -150,13 +154,15 @@ fn gate_command_exports_and_releases_its_scratch_root() {
     .expect("gate report");
 
     let path = report.stdout.split(':').next().expect("TMPDIR");
-    assert!(!path.is_empty());
+    let runtime_root = homeboy_core::engine::temp::runtime_tmp_root().expect("test runtime root");
+    assert!(Path::new(path).starts_with(runtime_root));
     assert_eq!(report.stdout, format!("{path}:{path}:{path}"));
     assert!(!Path::new(path).exists());
 }
 
 #[test]
 fn gate_command_normalizes_failure_for_agent_feedback() {
+    let _home = HomeGuard::new();
     let temp = tempfile::tempdir().expect("tempdir");
 
     let report = run_gate_command(
@@ -181,6 +187,7 @@ fn gate_command_normalizes_failure_for_agent_feedback() {
 
 #[test]
 fn agent_task_gate_report_normalizes_to_homeboy_gate_result() {
+    let _home = HomeGuard::new();
     let temp = tempfile::tempdir().expect("tempdir");
 
     let report = run_gate_command_with_policy(
@@ -246,6 +253,7 @@ fn skipped_private_gate_preserves_blocker_evidence_without_command_disclosure() 
 
 #[test]
 fn private_redacted_agent_task_gate_result_omits_command_and_output_evidence() {
+    let _home = HomeGuard::new();
     let temp = tempfile::tempdir().expect("tempdir");
 
     let report = run_gate_command_with_policy(
@@ -269,6 +277,7 @@ fn private_redacted_agent_task_gate_result_omits_command_and_output_evidence() {
 
 #[test]
 fn successful_agent_task_gate_report_normalizes_to_passed_gate_result() {
+    let _home = HomeGuard::new();
     let temp = tempfile::tempdir().expect("tempdir");
 
     let report = run_gate_command(temp.path(), 5, "printf 'ok'").expect("gate report");
@@ -288,7 +297,7 @@ fn successful_agent_task_gate_report_normalizes_to_passed_gate_result() {
 
 #[test]
 fn isolated_gate_does_not_observe_ambient_durable_recipes_runs_or_runtime_liveness() {
-    let _guard = env_mutex();
+    let _home = HomeGuard::new();
     let worktree = tempfile::tempdir().expect("worktree");
     let ambient = tempfile::tempdir().expect("ambient state");
     let home = ambient.path().join("home");
@@ -330,10 +339,12 @@ fn isolated_gate_does_not_observe_ambient_durable_recipes_runs_or_runtime_livene
 
 #[test]
 fn declared_playwright_browsers_resolves_nodejs_extension_mapping() {
-    let _guard = env_mutex();
+    let _home = HomeGuard::new();
     let worktree = tempfile::tempdir().unwrap();
     let ambient = tempfile::tempdir().unwrap();
-    let extensions = ambient.path().join(".config/homeboy/extensions/nodejs");
+    let extensions = homeboy_core::paths::homeboy()
+        .expect("isolated config root")
+        .join("extensions/nodejs");
     fs::create_dir_all(&extensions).unwrap();
     fs::write(
         extensions.join("nodejs.json"),
@@ -385,7 +396,7 @@ fn socket_budget_worktree() -> tempfile::TempDir {
 
 #[test]
 fn isolated_gate_discovers_only_selected_extension_copies_with_replayable_provenance() {
-    let _guard = env_mutex();
+    let _home = HomeGuard::new();
     let worktree = socket_budget_worktree();
     let ambient = tempfile::tempdir().expect("ambient home");
     let extensions = ambient.path().join(".config/homeboy/extensions");
@@ -477,7 +488,7 @@ fn isolated_gate_discovers_only_selected_extension_copies_with_replayable_proven
 #[cfg(unix)]
 #[test]
 fn isolated_gate_resolves_a_symlinked_extension_root_with_source_provenance() {
-    let _guard = env_mutex();
+    let _home = HomeGuard::new();
     let worktree = socket_budget_worktree();
     let source_root = tempfile::tempdir().expect("extension source root");
     let source = source_root.path().join("selected-fixture");
@@ -528,7 +539,7 @@ fn isolated_gate_resolves_a_symlinked_extension_root_with_source_provenance() {
 
 #[test]
 fn replay_policy_rejects_extension_content_drift_after_candidate_evidence() {
-    let _guard = env_mutex();
+    let _home = HomeGuard::new();
     let worktree = tempfile::tempdir().expect("worktree");
     let source = tempfile::tempdir().expect("extension source");
     // Stub the runner HOME and browser cache so preservation and replay
@@ -850,6 +861,7 @@ fn isolated_gate_shared_closure_resolves_installed_metadata_and_rejects_unsafe_p
 
 #[test]
 fn replacing_gate_environment_preserves_declared_variables_and_reports_policy() {
+    let _home = HomeGuard::new();
     let temp = tempfile::tempdir().expect("tempdir");
     let policy = AgentTaskGateEnvironmentPolicy {
         timeout_source: None,
@@ -1050,6 +1062,7 @@ fn playwright_cache_mapping_respects_isolation_absence_explicit_values_and_repla
 
 #[test]
 fn declared_package_artifact_maps_resource_preserves_isolation_and_records_provenance() {
+    let _home = HomeGuard::new();
     let workspace = tempfile::tempdir().expect("workspace");
     let artifact = workspace.path().join("fixtures/ready.bin");
     fs::create_dir_all(artifact.parent().expect("artifact parent")).expect("artifact parent");
@@ -1173,7 +1186,7 @@ fn gate_target_probe_transport_failure_is_not_a_declaration_error() {
 #[cfg(unix)]
 #[test]
 fn declared_environment_probe_checks_external_browser_cache_before_suite() {
-    let _guard = env_mutex();
+    let _home = HomeGuard::new();
     let workspace = tempfile::tempdir().expect("workspace");
     let host_home = tempfile::tempdir().expect("host home");
     let browser_cache = host_home.path().join(".cache/browser-fixture");
@@ -1409,14 +1422,13 @@ fn rust_gate_cache_hydration_resolves_rustc_from_toolchain_bin() {
 #[cfg(unix)]
 #[test]
 fn rust_gate_cache_hydrates_once_coordinates_waiters_and_separates_identities() {
-    let _guard = env_mutex();
+    let _home = HomeGuard::new();
     if !rerun_alone_for_process_isolation(
         module_path!(),
         "rust_gate_cache_hydrates_once_coordinates_waiters_and_separates_identities",
     ) {
         return;
     }
-    let root = tempfile::tempdir().expect("controller data");
     let workspace = tempfile::tempdir().expect("workspace");
     let runtime = tempfile::tempdir().expect("runtime");
     let bin = tempfile::tempdir().expect("tool bin");
@@ -1447,17 +1459,16 @@ fn rust_gate_cache_hydrates_once_coordinates_waiters_and_separates_identities() 
     )
     .expect("host cargo proxy fixture");
 
-    let _environment = EnvVarGuard::set(&[
-        (homeboy_core::paths::HOMEBOY_DATA_DIR_ENV, root.path()),
-        ("PATH", bin.path()),
-    ]);
+    let _environment = EnvVarGuard::set(&[("PATH", bin.path())]);
     let policy = AgentTaskGateEnvironmentPolicy {
         isolate_home: true,
         isolate_xdg: true,
         ..AgentTaskGateEnvironmentPolicy::default()
     };
     let cache_identity = rust_cache_identity(workspace.path()).expect("cache identity");
-    let cache_root = root.path().join("controller-state/gate-rust-cache");
+    let cache_root = homeboy_core::paths::homeboy_data()
+        .expect("isolated data root")
+        .join("controller-state/gate-rust-cache");
     let hydration_log = cache_root
         .join(&cache_identity)
         .join("cargo/registry/hydration.log");
@@ -1749,13 +1760,20 @@ fn rust_gate_cache_preserves_safe_symlinks_and_rejects_unsafe_content() {
         fs::read_link(overlay.path().join("absolute-rustup")).expect("absolute rustup link"),
         overlay.path().join("bin/rustup")
     );
-    assert_eq!(
-        Command::new(overlay.path().join("bin/cargo"))
-            .output()
-            .expect("execute copied cargo proxy")
-            .stdout,
-        b"rustup\n"
-    );
+    // Read the copied script through the symlink rather than exec'ing its
+    // inode: a concurrent fork can briefly inherit the cache copy's writer.
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(overlay.path().join("bin/cargo"))
+        .expect("copied cargo proxy metadata")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o111, 0o111);
+    let proxy = Command::new("/bin/sh")
+        .arg(overlay.path().join("bin/cargo"))
+        .output()
+        .expect("run copied cargo proxy through its interpreter");
+    assert!(proxy.status.success());
+    assert_eq!(proxy.stdout, b"rustup\n");
 
     let reused_overlay = tempfile::tempdir().expect("reused overlay");
     hydrate_gate_cargo(source.path(), reused_overlay.path()).expect("reuse cache");
@@ -1818,7 +1836,7 @@ fn rust_gate_cache_bounds_stalled_hydration() {
 #[cfg(unix)]
 #[test]
 fn toolchain_preflight_reports_generic_initialization_failures_without_code_feedback() {
-    let _guard = env_mutex();
+    let _home = HomeGuard::new();
     if !rerun_alone_for_process_isolation(
         module_path!(),
         "toolchain_preflight_reports_generic_initialization_failures_without_code_feedback",
@@ -1895,7 +1913,7 @@ fn homeboy_review_test_gates_derive_a_preflight_only_probe() {
 #[cfg(unix)]
 #[test]
 fn gate_preflight_rejects_an_unresolvable_homeboy_gate_as_a_declaration() {
-    let _guard = env_mutex();
+    let _home = HomeGuard::new();
     if !rerun_alone_for_process_isolation(
         module_path!(),
         "gate_preflight_rejects_an_unresolvable_homeboy_gate_as_a_declaration",
@@ -1960,6 +1978,7 @@ exit 2
 /// announced on stderr, and the base never explains its failure.
 #[test]
 fn bench_gate_report_carries_compare_evidence() {
+    let _home = HomeGuard::new();
     let temp = tempfile::tempdir().expect("tempdir");
     let evidence = homeboy_core::extension::workload::corpus::BenchCompareGateEvidence {
         schema: homeboy_core::extension::workload::corpus::GATE_EVIDENCE_SCHEMA.to_string(),
@@ -1997,6 +2016,7 @@ fn bench_gate_report_carries_compare_evidence() {
 #[cfg(unix)]
 #[test]
 fn gate_checkout_carries_the_cook_base_as_origin_ref() {
+    let _home = HomeGuard::new();
     let worktree = tempfile::tempdir().expect("worktree");
     let git = |args: &[&str]| {
         let output = std::process::Command::new("git")
