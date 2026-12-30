@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.575.28] - 2026-12-30
+
+### Fixed
+- run the base repro alongside the first agent attempt
+
 ## [0.575.27] - 2026-12-30
 
 ### Fixed
