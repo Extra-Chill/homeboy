@@ -1709,7 +1709,8 @@ mod tests {
     fn component_discovery_value_flags_temp_local_path() {
         let temp = tempfile::tempdir().expect("tempdir");
         let checkout = temp.path().join("tmp").join("homeboy-temp");
-        fs::create_dir_all(checkout.join(".git")).expect("git dir");
+        fs::create_dir_all(&checkout).expect("checkout dir");
+        homeboy_test_support::git::run(&checkout, &["init", "-q"]);
         fs::write(checkout.join("homeboy.json"), r#"{"id":"homeboy"}"#).expect("homeboy.json");
         let component = Component::new(
             "homeboy".to_string(),

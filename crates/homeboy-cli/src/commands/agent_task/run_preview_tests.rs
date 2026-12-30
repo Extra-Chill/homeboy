@@ -378,7 +378,8 @@ fn cook_repository_resolution_git_spawn_child() {
                 .lines()
                 .filter(|call| *call == "rev-parse --show-toplevel")
                 .count(),
-            1
+            0,
+            "ordinary checkouts should resolve their root without Git"
         );
         assert_eq!(
             calls

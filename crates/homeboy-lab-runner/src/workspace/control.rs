@@ -241,6 +241,15 @@ impl WorkspaceControl {
         process: &mut Command,
         action: &str,
     ) -> Result<std::process::Output> {
+        self.output_exact_with_stdin(process, Stdio::null(), action)
+    }
+
+    pub(crate) fn output_exact_with_stdin(
+        &self,
+        process: &mut Command,
+        input: impl Into<Stdio>,
+        action: &str,
+    ) -> Result<std::process::Output> {
         self.checkpoint()?;
         let file = crate::staging_temp::file().map_err(|error| {
             let error = Error::internal_io(error.to_string(), Some(action.to_string()));
@@ -250,12 +259,14 @@ impl WorkspaceControl {
                 error
             }
         })?;
-        let mut output = self.output_to_file(
-            process,
-            file.reopen()
-                .map_err(|error| Error::internal_io(error.to_string(), None))?,
-            action,
-        )?;
+        process
+            .stdin(input)
+            .stdout(
+                file.reopen()
+                    .map_err(|error| Error::internal_io(error.to_string(), None))?,
+            )
+            .stderr(Stdio::piped());
+        let mut output = self.wait_output(process, action)?;
         if !output.status.success() {
             let storage = Error::internal_io(
                 String::from_utf8_lossy(&output.stderr).to_string(),
