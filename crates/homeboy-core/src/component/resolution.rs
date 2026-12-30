@@ -279,8 +279,6 @@ fn resolve_registered_primary_path_with_components(
     ))
 }
 
-const MAX_STATIC_GIT_METADATA_BYTES: u64 = 1024 * 1024;
-
 struct StaticGitCheckout {
     root: PathBuf,
     remote: Option<String>,
@@ -288,53 +286,17 @@ struct StaticGitCheckout {
 
 fn static_git_checkout(path: &Path) -> Option<StaticGitCheckout> {
     let start = if path.is_dir() { path } else { path.parent()? };
-    for root in start.ancestors() {
-        let marker = root.join(".git");
-        let Ok(metadata) = std::fs::metadata(&marker) else {
-            continue;
-        };
-        let git_dir = if metadata.is_dir() {
-            marker
-        } else if metadata.is_file() && metadata.len() <= MAX_STATIC_GIT_METADATA_BYTES {
-            let value = std::fs::read_to_string(&marker).ok()?;
-            let git_dir = value.trim().strip_prefix("gitdir:")?.trim();
-            let git_dir = PathBuf::from(git_dir);
-            if git_dir.is_absolute() {
-                git_dir
-            } else {
-                root.join(git_dir)
-            }
-        } else {
-            return None;
-        };
-        if !git_dir.is_dir() || !git_dir.join("HEAD").is_file() {
-            return None;
-        }
-        let common_dir = read_small_git_metadata(&git_dir.join("commondir"))
-            .map(|value| {
-                let common = PathBuf::from(value.trim());
-                if common.is_absolute() {
-                    common
-                } else {
-                    git_dir.join(common)
-                }
-            })
-            .unwrap_or(git_dir);
-        return Some(StaticGitCheckout {
-            root: root.to_path_buf(),
-            remote: read_small_git_metadata(&common_dir.join("config"))
-                .and_then(|config| origin_url_from_git_config(&config)),
-        });
-    }
-    None
-}
-
-fn read_small_git_metadata(path: &Path) -> Option<String> {
-    let metadata = std::fs::symlink_metadata(path).ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_STATIC_GIT_METADATA_BYTES {
+    let checkout = crate::git::checkout_files(start).ok()??;
+    if !checkout.git_dir.join("HEAD").is_file() {
         return None;
     }
-    std::fs::read_to_string(path).ok()
+    let remote = crate::git::read_small_git_metadata(&checkout.common_dir.join("config"))
+        .ok()
+        .and_then(|config| origin_url_from_git_config(&config));
+    Some(StaticGitCheckout {
+        root: checkout.root,
+        remote,
+    })
 }
 
 fn origin_url_from_git_config(config: &str) -> Option<String> {
@@ -1335,7 +1297,15 @@ fn registered_component_for_worktree_path(
     if registrations.is_empty() {
         return Ok(None);
     }
+    let input_common_dir = git_common_dir(&cwd_git_root, None).ok();
     let input_remote = crate::git::remote_origin_url(&cwd_git_root);
+    let repo_name = if expected_id.is_none() {
+        input_remote
+            .as_deref()
+            .map(crate::git::remote_repository_name)
+    } else {
+        None
+    };
     let mut candidates = Vec::new();
     for registered in registrations {
         let registered_path =
@@ -1345,13 +1315,22 @@ fn registered_component_for_worktree_path(
         // inside this working tree. Excluding the contained case avoids matching a
         // monorepo root to one of its sub-directory components, which must remain
         // a monorepo root rather than a single component (#9895).
-        let registered_is_contained = path_is_at_or_inside(&cwd_git_root, &registered_path);
-        let remote_matches = input_remote.is_some()
-            && input_remote == crate::git::remote_origin_url(&registered_path);
-        if !registered_is_contained
-            && (same_git_common_dir(&registered_path, &cwd_git_root)
-                || is_named_component_worktree(&registered.id, &registered_path, &cwd_git_root)
-                || remote_matches)
+        if path_is_at_or_inside(&cwd_git_root, &registered_path) {
+            continue;
+        }
+        if is_named_component_worktree(&registered.id, &registered_path, &cwd_git_root) {
+            candidates.push(registered);
+            continue;
+        }
+        let registered_common_dir = (input_common_dir.is_some() || repo_name.is_some())
+            .then(|| crate::git::checkout_common_dir(&registered_path))
+            .flatten();
+        if (input_common_dir.is_some() && input_common_dir == registered_common_dir)
+            || (input_remote.is_some()
+                && repo_name.as_deref().is_none_or(|name| {
+                    crate::git::origin_may_match(registered_common_dir.as_deref(), name)
+                })
+                && input_remote == crate::git::remote_origin_url(&registered_path))
         {
             candidates.push(registered);
         }
@@ -2923,6 +2902,114 @@ mod tests {
                 assert!(!target.synthetic);
             });
         });
+    }
+
+    #[test]
+    fn path_only_resolution_git_calls_do_not_grow_with_registrations() {
+        use crate::test_support::{with_isolated_signal_test, EnvVarGuard};
+        with_isolated_signal_test(
+            module_path!(),
+            "path_only_resolution_git_calls_do_not_grow_with_registrations",
+            || {
+                crate::test_support::with_isolated_home(|home| {
+                    let global_config = home.path().join("gitconfig");
+                    let _global = EnvVarGuard::set("GIT_CONFIG_GLOBAL", &global_config);
+                    let primary = home.path().join("primary");
+                    let worktree = home.path().join("linked");
+                    fs::create_dir(&primary).unwrap();
+                    git(&primary, &["init", "-q"]);
+                    git(
+                        &primary,
+                        &[
+                            "-c",
+                            "user.name=Test",
+                            "-c",
+                            "user.email=test@example.com",
+                            "commit",
+                            "-qm",
+                            "initial",
+                            "--allow-empty",
+                        ],
+                    );
+                    git(
+                        &primary,
+                        &["remote", "add", "origin", "https://example.test/main.git"],
+                    );
+                    git(
+                        &primary,
+                        &["worktree", "add", "--detach", worktree.to_str().unwrap()],
+                    );
+                    write_standalone_registration(home.path(), "primary", &primary);
+                    let trace = home.path().join("git-trace.jsonl");
+                    let calls = || {
+                        fs::write(&trace, "").unwrap();
+                        let _trace = EnvVarGuard::set("GIT_TRACE2_EVENT", &trace);
+                        let target = resolve_target(TargetSpec::new(None, worktree.to_str()))
+                            .expect("resolve registered worktree by path");
+                        assert_eq!(target.component_id, "primary");
+                        assert_eq!(
+                            target.source_path.canonicalize().unwrap(),
+                            worktree.canonicalize().unwrap()
+                        );
+                        fs::read_to_string(&trace)
+                            .unwrap()
+                            .lines()
+                            .filter(|line| {
+                                serde_json::from_str::<serde_json::Value>(line).unwrap()["event"]
+                                    == "start"
+                            })
+                            .count()
+                    };
+                    let register = |i| {
+                        let id = format!("unrelated-{i}");
+                        let checkout = home.path().join(&id);
+                        fs::create_dir(&checkout).unwrap();
+                        git(&checkout, &["init", "-q"]);
+                        git(
+                            &checkout,
+                            &[
+                                "remote",
+                                "add",
+                                "origin",
+                                &format!("https://example.test/{id}.git"),
+                            ],
+                        );
+                        write_standalone_registration(home.path(), &id, &checkout);
+                    };
+                    let conditional_config =
+                        "[includeIf \"gitdir:~/primary/.git/\"]\n\tpath = included.gitconfig\n";
+                    fs::write(
+                        home.path().join("included.gitconfig"),
+                        "[url \"https://rewritten.test/\"]\n\tinsteadOf = https://example.test/\n",
+                    )
+                    .unwrap();
+                    let measure = || {
+                        [
+                            ("", "https://example.test/main.git"),
+                            (conditional_config, "https://rewritten.test/main.git"),
+                        ]
+                        .map(|(config, origin)| {
+                            fs::write(&global_config, config).unwrap();
+                            assert_eq!(
+                                crate::git::remote_origin_url(&worktree).as_deref(),
+                                Some(origin)
+                            );
+                            calls()
+                        })
+                    };
+                    register(0);
+                    let few = measure();
+                    assert!(
+                        few.into_iter().all(|count| count > 0),
+                        "Git trace captured no commands"
+                    );
+                    for i in 1..32 {
+                        register(i);
+                    }
+                    assert_eq!(measure(), few, "Git calls must not scale with registrations, with or without global includeIf");
+                });
+            },
+        );
     }
 
     #[test]

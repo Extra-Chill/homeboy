@@ -2862,10 +2862,15 @@ fn cook_finalization_options_with_receipt(
     let record = lifecycle_store.read_record(successful_run_id).ok();
     let partial_source = RecoveryPublicationReceipt::partial(receipt, record.as_ref())
         .map(|partial| partial.source.as_str());
+    // Issue links must be relative to the same repository finalization uses.
+    // Reuse the admitted registration rather than re-deriving it from the
+    // worktree, which may match multiple components in a shared repo (#14725).
+    let component_id = super::cook_workspace::admitted_registration_id(options);
     review_dossier.source_relationships = cook_task_issue_relationships(
         &options.workspace.source_refs,
         &options.identity.initial_plan,
-        Path::new(&path),
+        component_id.as_deref(),
+        &path,
         partial_source,
     );
     if allow_incomplete_review
@@ -2899,12 +2904,6 @@ fn cook_finalization_options_with_receipt(
             promotion.deterministic_gates.len()
         )
     };
-    // A shared repository can register more than one component against the
-    // same checkout; Cook resolves and durably records the exact component it
-    // admitted the run against, so finalization must reuse that identity
-    // rather than re-deriving it ambiguously from the bare worktree path
-    // (#14725).
-    let component_id = super::cook_workspace::admitted_registration_id(options);
     let review_profile = resolve_review_profile(component_id.as_deref(), &path)?;
     let title_policy =
         crate::agent_task_review_dossier::PrTitlePolicy::from_plan(&options.identity.initial_plan);
@@ -3041,7 +3040,8 @@ fn cook_published_head(
 pub(super) fn cook_task_issue_relationships(
     source_refs: &[String],
     plan: &crate::agent_task_schedule::AgentTaskPlan,
-    worktree: &Path,
+    component_id: Option<&str>,
+    worktree: &str,
     partial_source: Option<&str>,
 ) -> Vec<crate::agent_task_review_dossier::AgentTaskReviewIssueRelationship> {
     use crate::agent_task_review_dossier::{
@@ -3049,8 +3049,7 @@ pub(super) fn cook_task_issue_relationships(
         AgentTaskReviewIssueRelationship, AgentTaskReviewIssueRelationshipKind as Kind,
     };
 
-    let destination =
-        homeboy_core::git::publication_repository(None, &worktree.display().to_string()).ok();
+    let destination = homeboy_core::git::publication_repository(component_id, worktree).ok();
     let destination = destination.as_ref();
     let mut instructed: Vec<_> = plan
         .tasks
@@ -3259,17 +3258,20 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
         Option<&RecoveryPublicationReceipt>,
         Option<crate::agent_task_finalization::PublicationReverificationSkip>,
     )| {
-        let mut finalization = cook_finalization_options_with_receipt(
-            recipe_store,
-            lifecycle_store,
-            options,
-            run_id,
-            promotion,
-            overrides,
-            supplied_form,
-            receipt,
-            allow_incomplete_review,
-        )?;
+        let mut finalization = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+            .time("publish.finalization.request", || {
+                cook_finalization_options_with_receipt(
+                    recipe_store,
+                    lifecycle_store,
+                    options,
+                    run_id,
+                    promotion,
+                    overrides,
+                    supplied_form,
+                    receipt,
+                    allow_incomplete_review,
+                )
+            })?;
         finalization.reverification = reverification.cloned();
         // An explicit regate runs the gates; an explicit recovery skip replaces
         // the Cook's own policy.

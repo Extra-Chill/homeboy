@@ -1794,6 +1794,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn remote_detection_times_out_with_typed_evidence() {
+        // Keep the sleeping Git executable off other tests' PATH.
+        crate::test_support::with_isolated_signal_test(
+            module_path!(),
+            "remote_detection_times_out_with_typed_evidence",
+            check_remote_detection_timeout,
+        );
+    }
+
+    #[cfg(unix)]
+    fn check_remote_detection_timeout() {
         let _environment = crate::test_support::env_lock();
         let repo = tempfile::tempdir().expect("repo directory");
         let bin = tempfile::tempdir().expect("fake git bin");

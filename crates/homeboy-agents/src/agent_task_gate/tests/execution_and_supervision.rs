@@ -1524,21 +1524,25 @@ os._exit({code})
 
 #[test]
 fn zero_test_gate_retains_extension_artifacts_after_finalization() {
-    let workspace = tempfile::tempdir().unwrap();
-    let command = r#"echo 'homeboy-gate-test-artifact {"reference":"homeboy://run/test/artifact/diagnosis","contents":"{\"cause\":\"PHPUNIT_ZERO_TESTS\",\"message\":\"Managed runtime service failed to start\"}"}';
+    // Keep scratch allocation under this test's home instead of picking up
+    // a concurrent finalization test's temporary runtime root.
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let workspace = tempfile::tempdir().unwrap();
+        let command = r#"echo 'homeboy-gate-test-artifact {"reference":"homeboy://run/test/artifact/diagnosis","contents":"{\"cause\":\"PHPUNIT_ZERO_TESTS\",\"message\":\"Managed runtime service failed to start\"}"}';
         echo 'homeboy-gate-test-artifact {"reference":"homeboy://run/test/artifact/steps","contents":"{\"steps\":[]}"}';
         head -c 600000 /dev/zero | tr '\0' 'x'; echo;
         echo '[test-results] Total: 0, Passed: 0, Failed: 0, Skipped: 0' >&2;
         exit 1"#;
-    let report = run_gate_command(workspace.path(), 1, command).unwrap();
-    assert_eq!(report.status, AgentTaskGateStatus::Failed);
-    assert!(report.capture.stdout.truncated);
-    assert_eq!(report.test_artifacts.len(), 2);
-    assert!(report.stderr.starts_with("cause: PHPUNIT_ZERO_TESTS"));
-    let wire = serde_json::to_vec(&report).unwrap();
-    let retained: AgentTaskGateReport = serde_json::from_slice(&wire).unwrap();
-    assert_eq!(retained.test_artifacts, report.test_artifacts);
-    assert!(retained.test_artifacts[1].contents.contains("steps"));
+        let report = run_gate_command(workspace.path(), 1, command).unwrap();
+        assert_eq!(report.status, AgentTaskGateStatus::Failed);
+        assert!(report.capture.stdout.truncated);
+        assert_eq!(report.test_artifacts.len(), 2);
+        assert!(report.stderr.starts_with("cause: PHPUNIT_ZERO_TESTS"));
+        let wire = serde_json::to_vec(&report).unwrap();
+        let retained: AgentTaskGateReport = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(retained.test_artifacts, report.test_artifacts);
+        assert!(retained.test_artifacts[1].contents.contains("steps"));
+    });
 }
 
 #[test]
