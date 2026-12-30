@@ -13,7 +13,7 @@ use clap::Args;
 use homeboy::agents::agent_task_lifecycle::{CookRunPhase, CookRunState};
 use homeboy::agents::agent_task_service::CookDeliveryRecord;
 use homeboy::core::{Error, Result};
-use homeboy_core::git::GhClient;
+use homeboy_core::git::{is_base_modified_race, GhClient};
 use observations::{base_check_passed, observation_failures};
 use repair::{repair, Repair};
 use serde_json::{json, Value};
@@ -103,8 +103,7 @@ fn gh(args: &[&str]) -> Result<String> {
     let args = args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
     homeboy_core::git::GhClient::for_host("github.com").run(&args)
 }
-/// Whether a later identical attempt can succeed: the failure says nothing
-/// about the PR. The GitHub client classifies its own errors.
+/// Whether a failure should wait for another observation instead of blocking.
 fn is_transient(error: &Error) -> bool {
     error.retryable == Some(true)
 }
@@ -146,10 +145,9 @@ impl Child {
         }
         taken
     }
-    /// Record an action, then write it to GitHub. When GitHub becomes
-    /// unreachable the write may or may not have landed, so the action is
-    /// marked `unconfirmed`: it spends no budget, and the next poll decides
-    /// again from the PR's state.
+    /// Record an action, then write it to GitHub. A retryable failure marks
+    /// the action `unconfirmed`: it spends no budget, and the next poll
+    /// decides again from the PR's state.
     fn perform(
         &mut self,
         action: &str,
@@ -781,7 +779,14 @@ fn step(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usize)
                 if args.admin {
                     flags.push("--admin");
                 }
-                gh(&flags).map(drop)
+                gh(&flags).map(drop).map_err(|error| {
+                    // Reobserve the live base before choosing whether to merge or update.
+                    if is_base_modified_race(&error.message) {
+                        error.with_retryable(true)
+                    } else {
+                        error
+                    }
+                })
             },
         )?;
         // `gh --delete-branch` also deletes the local branch and fails when a

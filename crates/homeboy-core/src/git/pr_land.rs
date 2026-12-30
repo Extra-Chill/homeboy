@@ -5,8 +5,9 @@ use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
 
-use super::gh_client::GhClient;
-use super::gh_client::{delete_branch_ref_api_args, pr_merge_api_args};
+use super::gh_client::{
+    delete_branch_ref_api_args, is_base_modified_race, pr_merge_api_args, GhClient,
+};
 use super::github::{classify_check, parse_pr_view, pr_view_args};
 
 #[derive(Debug, Clone)]
@@ -782,11 +783,6 @@ fn validate_merge_method(method: &str) -> Result<()> {
             None,
         ))
     }
-}
-
-fn is_base_modified_race(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
-    lower.contains("base branch was modified") || lower.contains("base branch modified")
 }
 
 fn render_fleet_status_table(items: &[PrLandItem]) -> String {

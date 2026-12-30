@@ -54,6 +54,13 @@ fn is_transient_github_failure(stderr: &str) -> bool {
     .any(|fault| stderr.contains(fault))
 }
 
+/// GitHub refused a merge because its base changed. Refresh PR state before
+/// attempting another merge; this is not a retry of an identical request.
+pub fn is_base_modified_race(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("base branch was modified") || lower.contains("base branch modified")
+}
+
 #[derive(Clone)]
 pub struct GhClient {
     host: String,
