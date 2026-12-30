@@ -110,6 +110,17 @@ pub fn recover_single_task_aggregate_from_executor_outcome_in_store(
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    static COOK_ATTEMPT_SUBMIT_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_cook_attempt_submit_test_hook(hook: impl FnOnce() + 'static) {
+    COOK_ATTEMPT_SUBMIT_TEST_HOOK.with(|slot| slot.replace(Some(Box::new(hook))));
+}
+
 pub fn submit_plan(
     plan: &AgentTaskPlan,
     requested_run_id: Option<&str>,
@@ -2437,6 +2448,18 @@ where
     // it is brand new or a resubmission of a record this same write path
     // already committed to SQLite.
     let existing = lifecycle_store.read_record_bounded(&run_id).ok();
+    #[cfg(test)]
+    if existing
+        .as_ref()
+        .and_then(AgentTaskRunRecord::cook_progress_phase)
+        == Some("provider_start")
+    {
+        COOK_ATTEMPT_SUBMIT_TEST_HOOK.with(|slot| {
+            if let Some(hook) = slot.take() {
+                hook();
+            }
+        });
+    }
     // A resubmission keeps the detached admission the stored record holds.
     let detached_handoff = match &existing {
         Some(existing) => existing.detached_handoff().cloned(),

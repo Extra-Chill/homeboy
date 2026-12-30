@@ -20177,11 +20177,8 @@ fn review_form_no_change_ends_the_cook_only_for_a_verified_unchanged_checkout() 
     ] {
         homeboy_core::test_support::with_isolated_home(|home| {
             let cook_id = "cook-21207";
-            let (repository, mut options, _) = repro_cook_fixture(cook_id, "exit 1");
-            // Exercise the review-form decision without an overlapping base
-            // check. A candidate gate still drives the retry in the last case.
-            options.gates.repro.clear();
-            options.gates.verify = vec!["grep -q '^base$' tracked.txt".into()];
+            let (repository, mut options, _) =
+                repro_cook_fixture(cook_id, "grep -q '^fixed$' tracked.txt");
             let base =
                 homeboy_core::git::run_git(repository.path(), &["rev-parse", "HEAD"], "test base")
                     .unwrap();
@@ -20680,6 +20677,64 @@ fn agent_starts_while_the_repro_runs_on_base() {
                 .any(|attempt| attempt.promotion.is_some()),
             "{report:#?}"
         );
+    });
+}
+
+#[test]
+fn repro_result_during_attempt_preparation_keeps_the_attempt() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let (repository, mut options, _) = repro_cook_fixture(
+            "cook-repro-during-preparation",
+            "if grep -q '^base$' tracked.txt; then for n in $(seq 1 100); do [ ! -f \"$PREPARING\" ] || exit 1; sleep 0.1; done; exit 0; fi",
+        );
+        let preparing = repository.path().join("preparing");
+        options
+            .gates
+            .gate_environment
+            .variables
+            .insert("PREPARING".into(), preparing.display().to_string());
+        options.gates.hydrate_dependencies = false;
+        options.provider_transport.attempt_dispatcher = None;
+        let run_id = options.identity.initial_run_id.clone();
+        let observations = test_lifecycle_store()
+            .open_observation_initialized()
+            .unwrap();
+        // Finish the base check after submission reads the attempt revision,
+        // but before it commits. A worker write to that revision loses the attempt.
+        let preparing_run_id = run_id.clone();
+        agent_task_lifecycle::set_cook_attempt_submit_test_hook(move || {
+            std::fs::write(preparing, b"preparing").unwrap();
+            let limit = Instant::now() + Duration::from_secs(30);
+            while !observations
+                .phase_spans(&preparing_run_id)
+                .unwrap()
+                .spans
+                .iter()
+                .any(|span| span.id == "stage.repro_base_check")
+            {
+                assert!(
+                    Instant::now() < limit,
+                    "base check did not finish during preparation"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+        let started = repository.path().join("started");
+        let report = run_cook(CookContext::new(
+            options,
+            Arc::new(ReproConcurrentAgent {
+                started: started.clone(),
+                wait_for_cancellation: false,
+            }),
+        ))
+        .unwrap();
+        assert!(started.exists(), "agent did not run: {report:#?}");
+        assert!(test_lifecycle_store()
+            .read_record(&run_id)
+            .unwrap()
+            .cook_baseline()
+            .and_then(|baseline| baseline.repro_base.as_ref())
+            .is_some_and(|evidence| evidence.reproduces()));
     });
 }
 

@@ -1116,68 +1116,14 @@ pub(super) fn run_cook_spine(
             Some(plan) => plan,
             None => lifecycle_store.read_controller_plan(&run_id)?,
         };
-        let recorded = lifecycle_store
-            .record_exists(&run_id)?
-            .then(|| lifecycle_store.read_record_bounded(&run_id))
-            .transpose()?;
-        agent_task_lifecycle::reject_retired_attempt_evidence(
-            lifecycle_store,
-            recorded.as_ref(),
-            Some(&plan),
-            &run_id,
-        )?;
-        // A lost controller watch must adopt the existing daemon result, not
-        // consume another provider attempt or retain the transport failure.
-        agent_task_lifecycle::recover_disconnected_runner_in_store(lifecycle_store, &run_id)?;
-        let recorded_transient_failure = lifecycle_store
-            .read_record(&run_id)
-            .is_ok_and(|record| durable_transient_pre_execution_failure(&record));
-        let needs_execution = !recorded_transient_failure
-            && cook_attempt_needs_execution_with_store(lifecycle_store, &run_id);
-        if needs_execution {
-            // The local detached launcher persists this fence before spawn.
-            // Recheck immediately before this attempt can publish provider work.
-            lifecycle_store.require_detached_cook_handoff_fence_open(&cook_id)?;
-            // `provider_start` is a durable lifecycle transition. Create the
-            // record before reporting it so a new Cook run is observable before
-            // any preflight or provider work can block.
-            if !lifecycle_store.record_exists(&run_id)? {
-                materialize_cook_attempt_with_stores(
-                    stores.recipe,
-                    lifecycle_store,
-                    &cook_id,
-                    &run_id,
-                    &plan,
-                )?;
-            }
-            report_cook_progress(
-                lifecycle_store,
-                durable_observer,
-                &cook_id,
-                &run_id,
-                if attempt == 1 {
-                    "provider_start"
-                } else {
-                    "retry"
-                },
-                attempt,
-                None,
-            )?;
-            // Attempt boundaries only. The first attempt is already covered by
-            // the started event, and the fifteen-second heartbeat is internal
-            // liveness with no decision attached to it.
-            if attempt > 1 {
-                crate::agent_task_notify::cook_retrying(
-                    &cook_id,
-                    &run_id,
-                    notify_component.as_deref(),
-                    attempt,
-                    attempt_limit,
-                );
-            }
-        }
+        let needs_execution =
+            prepare_cook_dispatch(&scope, &run_id, &plan, attempt, notify_component.as_deref())?;
+        let repro_worker = match super::cook_repro::start_base_repro(stores, &options, &run_id)? {
+            ControlFlow::Break(report) => return Ok(*report),
+            ControlFlow::Continue(worker) => worker,
+        };
         let mut failed_dispatch_plan = None;
-        let dispatch = || {
+        let execution = (|| {
             if !needs_execution {
                 return Ok(());
             }
@@ -1653,16 +1599,12 @@ pub(super) fn run_cook_spine(
                     result
                 })
             }
-        };
-        let execution = match super::cook_repro::with_base_repro(
-            stores,
-            &options,
-            &run_id,
-            super::cook_repro::BaseReproWork::Attempt(dispatch),
-        )? {
-            ControlFlow::Break(report) => return Ok(report),
-            ControlFlow::Continue(execution) => execution,
-        };
+        })();
+        if let Some(worker) = repro_worker {
+            if let Some(report) = worker.finish(stores, &options, &run_id)? {
+                return Ok(report);
+            }
+        }
         if needs_execution {
             if let Err(error) = execution {
                 if error.details["pre_execution_phase"] == "local_dispatch_admission" {
@@ -1764,6 +1706,86 @@ pub(super) fn run_cook_spine(
         exit_code: 1,
         invocation_latest_run_id: Some(&run_id),
     }))
+}
+
+/// Check the durable attempt and announce dispatch without holding lifecycle
+/// record temporaries on the stack through provider execution or verification.
+fn prepare_cook_dispatch(
+    scope: &CookAttemptScope<'_, '_>,
+    run_id: &str,
+    plan: &AgentTaskPlan,
+    attempt: u32,
+    notify_component: Option<&str>,
+) -> Result<bool> {
+    let CookAttemptScope {
+        stores,
+        cook_id,
+        durable_observer,
+        attempt_limit,
+        ..
+    } = *scope;
+    let lifecycle_store = stores.lifecycle;
+    let recorded = lifecycle_store
+        .record_exists(run_id)?
+        .then(|| lifecycle_store.read_record_bounded(run_id))
+        .transpose()?;
+    agent_task_lifecycle::reject_retired_attempt_evidence(
+        lifecycle_store,
+        recorded.as_ref(),
+        Some(plan),
+        run_id,
+    )?;
+    // A lost controller watch must adopt the existing daemon result, not
+    // consume another provider attempt or retain the transport failure.
+    agent_task_lifecycle::recover_disconnected_runner_in_store(lifecycle_store, run_id)?;
+    let recorded_transient_failure = lifecycle_store
+        .read_record(run_id)
+        .is_ok_and(|record| durable_transient_pre_execution_failure(&record));
+    let needs_execution = !recorded_transient_failure
+        && cook_attempt_needs_execution_with_store(lifecycle_store, run_id);
+    if needs_execution {
+        // The local detached launcher persists this fence before spawn.
+        // Recheck immediately before this attempt can publish provider work.
+        lifecycle_store.require_detached_cook_handoff_fence_open(cook_id)?;
+        // `provider_start` is a durable lifecycle transition. Create the
+        // record before reporting it so a new Cook run is observable before
+        // any preflight or provider work can block.
+        if !lifecycle_store.record_exists(run_id)? {
+            materialize_cook_attempt_with_stores(
+                stores.recipe,
+                lifecycle_store,
+                cook_id,
+                run_id,
+                plan,
+            )?;
+        }
+        report_cook_progress(
+            lifecycle_store,
+            durable_observer,
+            cook_id,
+            run_id,
+            if attempt == 1 {
+                "provider_start"
+            } else {
+                "retry"
+            },
+            attempt,
+            None,
+        )?;
+        // Attempt boundaries only. The first attempt is already covered by
+        // the started event, and the fifteen-second heartbeat is internal
+        // liveness with no decision attached to it.
+        if attempt > 1 {
+            crate::agent_task_notify::cook_retrying(
+                cook_id,
+                run_id,
+                notify_component,
+                attempt,
+                attempt_limit,
+            );
+        }
+    }
+    Ok(needs_execution)
 }
 
 fn incomplete_draft_skip(value: &Value) -> Option<String> {

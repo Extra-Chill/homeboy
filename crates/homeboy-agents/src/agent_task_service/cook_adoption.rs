@@ -11,7 +11,6 @@
 //! kept touching; grouping it keeps the adoption boundary in one place.
 
 use serde_json::Value;
-use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -394,15 +393,9 @@ pub fn adopt_cook_candidate(
         options.gates.rerun_completed_gates,
         replace_interrupted,
     )?;
-    let repro = super::cook_repro::with_base_repro(
-        stores,
-        &options,
-        &record.run_id,
-        super::cook_repro::BaseReproWork::<fn() -> Result<()>>::Adoption,
-    );
-    match repro {
-        Ok(ControlFlow::Continue(ready)) => ready?,
-        Ok(ControlFlow::Break(report)) => {
+    match super::cook_repro::check_base_repro_for_adoption(stores, &options, &record.run_id) {
+        Ok(None) => {}
+        Ok(Some(report)) => {
             lifecycle_store.finish_candidate_adoption(
                 &record.run_id,
                 report.value.stop_reason.clone(),

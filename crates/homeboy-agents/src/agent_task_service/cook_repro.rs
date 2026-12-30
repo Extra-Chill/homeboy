@@ -78,147 +78,145 @@ pub(super) const REPRO_BASE_CHECK: &str = "repro_base_check";
 
 type CookReport = AgentTaskRunResult<AgentTaskCookReport>;
 
-pub(super) enum BaseReproWork<D> {
-    Attempt(D),
-    Adoption,
+/// A worker owned by the dispatching controller. Joining explicitly lets dispatch
+/// run on the controller's existing stack without a scoped dispatch callback.
+pub(super) struct BaseReproWorker(Option<std::thread::JoinHandle<Result<BaseReproOutcome>>>);
+
+impl Drop for BaseReproWorker {
+    fn drop(&mut self) {
+        if let Some(worker) = self.0.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
-/// Join the base check before settling an attempt or gating an adoption.
-/// Provider evidence alone does not prove the repro ran.
-pub(super) fn with_base_repro(
+impl BaseReproWorker {
+    pub(super) fn finish(
+        mut self,
+        stores: CookStores<'_>,
+        options: &CookRequest,
+        run_id: &str,
+    ) -> Result<Option<CookReport>> {
+        self.0
+            .take()
+            .expect("base repro worker")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?
+            .finish(stores, options, run_id)
+    }
+}
+
+/// Provider evidence alone does not prove the repro ran. A recorded result
+/// short-circuits the worker even when resuming an already executed attempt.
+pub(super) fn start_base_repro(
     stores: CookStores<'_>,
     options: &CookRequest,
     run_id: &str,
-    work: BaseReproWork<impl FnOnce() -> Result<()>>,
-) -> Result<ControlFlow<CookReport, Result<()>>> {
-    let adopting = matches!(&work, BaseReproWork::Adoption);
-    let dispatch = || match work {
-        BaseReproWork::Attempt(dispatch) => dispatch(),
-        BaseReproWork::Adoption => Ok(()),
-    };
-    let stop_attempt = |reason: &str| {
-        if adopting {
-            Ok(())
-        } else {
-            cancel_attempt(stores.lifecycle, run_id, reason)
-        }
-    };
-    let cook_id = &options.identity.cook_id;
+) -> Result<ControlFlow<Box<CookReport>, Option<BaseReproWorker>>> {
     if options.gates.repro.is_empty() {
-        return Ok(ControlFlow::Continue(dispatch()));
+        return Ok(ControlFlow::Continue(None));
     }
-    let recorded = recorded_repro_base_evidence(stores.lifecycle, cook_id);
-    if recorded
-        .as_ref()
-        .is_some_and(CookReproBaseEvidence::reproduces)
+    let check = BaseReproCheck::new(stores.lifecycle, options, run_id, false);
+    if let Some(evidence) =
+        recorded_repro_base_evidence(stores.lifecycle, &options.identity.cook_id)
     {
-        return Ok(ControlFlow::Continue(dispatch()));
-    }
-    let foreground = homeboy_core::foreground_wait::current();
-    let deadline = capture_cook_deadline();
-    let cancelled = {
-        let store = stores.lifecycle.clone();
-        let cook_id = cook_id.clone();
-        let run_id = run_id.to_owned();
-        move || {
-            foreground
-                .as_ref()
-                .is_some_and(|scope| scope.stop_requested().is_some())
-                || if adopting {
-                    store
-                        .candidate_adoption_cancel_requested(&run_id)
-                        .unwrap_or(false)
-                } else {
-                    super::cook_spine::provider_lookup_cancelled(&store, &cook_id, &run_id)
-                }
+        if evidence.reproduces() {
+            return Ok(ControlFlow::Continue(None));
         }
-    };
-    let outcome = |evidence: Result<CookReproBaseEvidence>| -> Result<Option<CookReport>> {
-        let (status, reason) = if cancelled() {
-            (
-                CookStatus::Cancelled,
-                "Cook cancelled during the repro base check".to_owned(),
+        // A previous controller may have stopped after recording a passing
+        // repro but before cancelling the attempt. Do not dispatch it again.
+        let report = check
+            .decide(Ok(evidence))?
+            .finish(stores, options, run_id)?;
+        return Ok(ControlFlow::Break(Box::new(
+            report.expect("non-reproducing result"),
+        )));
+    }
+    let options = Box::new(options.clone());
+    let worker = std::thread::Builder::new()
+        .spawn(homeboy_core::observation::phase_context::inherit(
+            move || check.run(&options),
+        ))
+        .map_err(|error| {
+            Error::internal_io(
+                error.to_string(),
+                Some("start Cook base repro check".to_owned()),
             )
-        } else if let Some(deadline) = expired_cook_deadline() {
-            stop_attempt("Cook deadline expired during the repro base check")?;
-            return Ok(Some(super::cook_admission::cook_deadline_report(
-                stores,
-                cook_id.clone(),
-                Vec::new(),
-                run_id,
-                &deadline,
-                "the repro base check finished",
-            )));
-        } else {
-            match evidence {
-                Ok(evidence) if evidence.reproduces() => return Ok(None),
-                Ok(evidence) => (
-                    CookStatus::ReproPassesOnBase,
-                    repro_passes_on_base_stop_reason(&evidence),
-                ),
-                Err(error) => {
-                    let error = with_pre_execution_phase(error, REPRO_BASE_CHECK);
-                    stop_attempt(&error.message)?;
-                    crate::agent_task_lifecycle::record_cook_controller_failure_in_store(
-                        stores.lifecycle,
-                        run_id,
-                        &super::cook_gate_setup::bounded_error_diagnostic(&error),
-                    )?;
-                    return Ok(Some(pre_execution_failure_report(
-                        stores,
-                        cook_id.clone(),
-                        Vec::new(),
-                        PreExecutionFailureDetails {
-                            retryable:
-                                crate::agent_task_lifecycle::pre_execution_failure_is_retryable(
-                                    &error,
-                                ),
-                            error_code: error.code.as_str().to_string(),
-                            phase: Some(REPRO_BASE_CHECK.to_string()),
-                            classification: serde_json::to_value(
-                                crate::agent_task_lifecycle::pre_execution_failure_classification(
-                                    &error,
-                                ),
-                            )?
-                            .as_str()
-                            .map(str::to_owned),
-                            detail: None,
-                        },
-                        error,
-                        Some(run_id),
-                    )));
-                }
-            }
-        };
-        stop_attempt(&reason)?;
-        let mut report = stores.report(CookReportInput {
-            cook_id: cook_id.clone(),
-            status,
-            disposition: CookDisposition::Terminal,
-            attempts: Vec::new(),
-            finalization: None,
-            stop_reason: Some(reason),
-            exit_code: 1,
-            invocation_latest_run_id: Some(run_id),
-        });
-        if status == CookStatus::ReproPassesOnBase {
-            report.value.terminal_phase = Some(REPRO_BASE_CHECK.to_string());
-            report.value.terminal_failure_classification = Some(REPRO_PASSES_ON_BASE.to_string());
-        }
-        Ok(Some(report))
-    };
-    if let Some(evidence) = recorded {
-        // The previous controller may have stopped after recording a passing
-        // repro but before stopping its attempt. Never dispatch it again.
-        return Ok(ControlFlow::Break(
-            outcome(Ok(evidence))?.expect("non-reproducing result"),
-        ));
+        })?;
+    Ok(ControlFlow::Continue(Some(BaseReproWorker(Some(worker)))))
+}
+
+/// Adoption has no concurrent provider to cancel or join.
+pub(super) fn check_base_repro_for_adoption(
+    stores: CookStores<'_>,
+    options: &CookRequest,
+    run_id: &str,
+) -> Result<Option<CookReport>> {
+    if options.gates.repro.is_empty() {
+        return Ok(None);
     }
-    let check = || {
-        deadline.bind(|| {
-            let stopped = Arc::new({
-                let cancelled = cancelled.clone();
-                move || deadline.deadline().is_some_and(|limit| limit.is_expired()) || cancelled()
+    let check = BaseReproCheck::new(stores.lifecycle, options, run_id, true);
+    match recorded_repro_base_evidence(stores.lifecycle, &options.identity.cook_id) {
+        Some(evidence) if evidence.reproduces() => return Ok(None),
+        Some(evidence) => check.decide(Ok(evidence)),
+        None => check.run(options),
+    }?
+    .finish(stores, options, run_id)
+}
+
+#[derive(Clone)]
+struct BaseReproCheck {
+    store: AgentTaskLifecycleStore,
+    cook_id: String,
+    run_id: String,
+    adopting: bool,
+    foreground: Option<Arc<homeboy_core::foreground_wait::ForegroundWait>>,
+    deadline: crate::agent_task_timeout::PropagatedCookDeadline,
+}
+
+impl BaseReproCheck {
+    fn new(
+        store: &AgentTaskLifecycleStore,
+        options: &CookRequest,
+        run_id: &str,
+        adopting: bool,
+    ) -> Self {
+        Self {
+            store: store.clone(),
+            cook_id: options.identity.cook_id.clone(),
+            run_id: run_id.to_owned(),
+            adopting,
+            foreground: homeboy_core::foreground_wait::current(),
+            deadline: capture_cook_deadline(),
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.foreground
+            .as_ref()
+            .is_some_and(|scope| scope.stop_requested().is_some())
+            || if self.adopting {
+                self.store
+                    .candidate_adoption_cancel_requested(&self.run_id)
+                    .unwrap_or(false)
+            } else {
+                super::cook_spine::provider_lookup_cancelled(
+                    &self.store,
+                    &self.cook_id,
+                    &self.run_id,
+                )
+            }
+    }
+
+    fn run(&self, options: &CookRequest) -> Result<BaseReproOutcome> {
+        self.deadline.bind(|| {
+            let check = self.clone();
+            let stopped = Arc::new(move || {
+                check
+                    .deadline
+                    .deadline()
+                    .is_some_and(|limit| limit.is_expired())
+                    || check.cancelled()
             });
             let run = || {
                 let base_sha =
@@ -230,32 +228,152 @@ pub(super) fn with_base_repro(
                     })?;
                 let evidence = run_repro_on_base(options, &base_sha, stopped.clone())?;
                 if !stopped() {
-                    record_repro_base_evidence(stores.lifecycle, cook_id, run_id, &evidence)?;
+                    record_repro_base_evidence(&self.store, &self.cook_id, &evidence)?;
                 }
                 Ok(evidence)
             };
-            let evidence = match stores.lifecycle.open_observation_initialized() {
-                Ok(store) => store.phase_timer(run_id).time(REPRO_BASE_SPAN, run),
+            // Phase spans go to observations, and the gate uses no-op progress
+            // callbacks. Neither writes to the attempt's lifecycle revision.
+            let evidence = match self.store.open_observation_initialized() {
+                Ok(store) => store.phase_timer(&self.run_id).time(REPRO_BASE_SPAN, run),
                 Err(error) => Err(error),
             };
-            outcome(evidence)
+            self.decide(evidence)
         })
-    };
-    let (report, execution) = if adopting {
-        (check()?, Ok(()))
-    } else {
-        std::thread::scope(|scope| {
-            let worker = scope.spawn(homeboy_core::observation::phase_context::inherit(check));
-            let execution = dispatch();
-            let report = worker
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
-            Ok::<_, Error>((report, execution))
-        })?
-    };
-    match report {
-        Some(report) => Ok(ControlFlow::Break(report)),
-        None => Ok(ControlFlow::Continue(execution)),
+    }
+
+    fn decide(&self, result: Result<CookReproBaseEvidence>) -> Result<BaseReproOutcome> {
+        let (evidence, stop) = if self.cancelled() {
+            (None, Some(BaseReproStop::Cancelled))
+        } else if let Some(deadline) = expired_cook_deadline() {
+            (None, Some(BaseReproStop::Deadline(deadline)))
+        } else {
+            match result {
+                Ok(evidence) => {
+                    let stop = (!evidence.reproduces()).then(|| {
+                        BaseReproStop::PassesOnBase(repro_passes_on_base_stop_reason(&evidence))
+                    });
+                    (Some(evidence), stop)
+                }
+                Err(error) => (
+                    None,
+                    Some(BaseReproStop::Failed(with_pre_execution_phase(
+                        error,
+                        REPRO_BASE_CHECK,
+                    ))),
+                ),
+            }
+        };
+        // Cancellation is the only lifecycle write allowed on the worker.
+        if let Some(stop) = &stop {
+            if !self.adopting {
+                cancel_attempt(&self.store, &self.run_id, stop.reason())?;
+            }
+        }
+        Ok(BaseReproOutcome { evidence, stop })
+    }
+}
+
+struct BaseReproOutcome {
+    evidence: Option<CookReproBaseEvidence>,
+    stop: Option<BaseReproStop>,
+}
+
+enum BaseReproStop {
+    Cancelled,
+    Deadline(crate::agent_task_timeout::CookDeadline),
+    PassesOnBase(String),
+    Failed(Error),
+}
+
+impl BaseReproStop {
+    fn reason(&self) -> &str {
+        match self {
+            Self::Cancelled => "Cook cancelled during the repro base check",
+            Self::Deadline(_) => "Cook deadline expired during the repro base check",
+            Self::PassesOnBase(reason) => reason,
+            Self::Failed(error) => &error.message,
+        }
+    }
+}
+
+impl BaseReproOutcome {
+    fn finish(
+        self,
+        stores: CookStores<'_>,
+        options: &CookRequest,
+        run_id: &str,
+    ) -> Result<Option<CookReport>> {
+        if let Some(evidence) = self.evidence {
+            stores.lifecycle.advance_cook_baseline(run_id, |baseline| {
+                baseline.repro_base = Some(evidence.clone());
+            })?;
+        }
+        let Some(stop) = self.stop else {
+            return Ok(None);
+        };
+        let cook_id = options.identity.cook_id.clone();
+        let status = match &stop {
+            BaseReproStop::Deadline(deadline) => {
+                return Ok(Some(super::cook_admission::cook_deadline_report(
+                    stores,
+                    cook_id,
+                    Vec::new(),
+                    run_id,
+                    deadline,
+                    "the repro base check finished",
+                )))
+            }
+            BaseReproStop::Failed(_) => {
+                let BaseReproStop::Failed(error) = stop else {
+                    unreachable!()
+                };
+                crate::agent_task_lifecycle::record_cook_controller_failure_in_store(
+                    stores.lifecycle,
+                    run_id,
+                    &super::cook_gate_setup::bounded_error_diagnostic(&error),
+                )?;
+                return Ok(Some(pre_execution_failure_report(
+                    stores,
+                    cook_id,
+                    Vec::new(),
+                    PreExecutionFailureDetails {
+                        retryable: crate::agent_task_lifecycle::pre_execution_failure_is_retryable(
+                            &error,
+                        ),
+                        error_code: error.code.as_str().to_string(),
+                        phase: Some(REPRO_BASE_CHECK.to_owned()),
+                        classification: serde_json::to_value(
+                            crate::agent_task_lifecycle::pre_execution_failure_classification(
+                                &error,
+                            ),
+                        )?
+                        .as_str()
+                        .map(str::to_owned),
+                        detail: None,
+                    },
+                    error,
+                    Some(run_id),
+                )));
+            }
+            BaseReproStop::Cancelled => CookStatus::Cancelled,
+            BaseReproStop::PassesOnBase(_) => CookStatus::ReproPassesOnBase,
+        };
+        let mut report = stores.report(CookReportInput {
+            cook_id,
+            status,
+            disposition: CookDisposition::Terminal,
+            attempts: Vec::new(),
+            finalization: None,
+            stop_reason: Some(stop.reason().to_owned()),
+            exit_code: 1,
+            invocation_latest_run_id: Some(run_id),
+        });
+        if status == CookStatus::ReproPassesOnBase {
+            report.value.terminal_phase = Some(REPRO_BASE_CHECK.to_owned());
+            report.value.terminal_failure_classification = Some(REPRO_PASSES_ON_BASE.to_owned());
+        }
+        Ok(Some(report))
     }
 }
 
@@ -396,12 +514,10 @@ fn repro_base_result(command: &str, gate: AgentTaskGateReport) -> Result<CookRep
 /// Durable per-Cook evidence store, so the record survives attempt dispatch.
 const COOK_REPRO_BASE_RECORDS: &str = "cook-repro-base-v1";
 
-/// Record the base repro result on the Cook and, as operator-visible
-/// evidence, on its initial run.
-pub(crate) fn record_repro_base_evidence(
+/// Record the base repro result on the Cook, independently of dispatch.
+fn record_repro_base_evidence(
     lifecycle_store: &AgentTaskLifecycleStore,
     cook_id: &str,
-    run_id: &str,
     evidence: &CookReproBaseEvidence,
 ) -> Result<()> {
     let payload = serde_json::to_value(evidence).map_err(|error| {
@@ -434,11 +550,7 @@ pub(crate) fn record_repro_base_evidence(
             "Cook {cook_id} repro base evidence changed concurrently"
         )));
     }
-    lifecycle_store
-        .advance_cook_baseline(run_id, |baseline| {
-            baseline.repro_base = Some(evidence.clone());
-        })
-        .map(drop)
+    Ok(())
 }
 
 pub(crate) fn recorded_repro_base_evidence(
