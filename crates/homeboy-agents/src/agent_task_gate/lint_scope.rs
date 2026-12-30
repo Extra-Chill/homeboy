@@ -10,7 +10,32 @@ use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::sync::LazyLock;
 
-use super::{AgentTaskGateInputSource, AgentTaskGateVisibility};
+use super::{AgentTaskGateInputSource, AgentTaskGateVisibility, VerifyGateOptions};
+
+/// Deduplication, unlike scheduling, also recognizes lint inside shell scripts.
+pub fn contains_lint(program: &str) -> bool {
+    program.contains("review lint") || program.contains("homeboy lint")
+}
+
+/// Find the generated public lint gate via its recorded provenance. Match the
+/// source to its command by digest, as reviewer labels do.
+pub(crate) fn generated_component_lint(
+    gates: &VerifyGateOptions,
+) -> Option<(&String, &AgentTaskGateInputSource)> {
+    let source = gates.input_sources.iter().find(|source| {
+        source.visibility == AgentTaskGateVisibility::Visible
+            && source.source_kind == "homeboy-injected"
+            && source
+                .label
+                .as_deref()
+                .is_some_and(|label| label.starts_with("changed-component lint ("))
+    })?;
+    let program = gates
+        .verify
+        .iter()
+        .find(|program| source.describes_program(program))?;
+    Some((program, source))
+}
 
 /// The token promotion binds to the harvested candidate's recorded base SHA.
 pub const COOK_BASE_SHA_PLACEHOLDER: &str = "__HOMEBOY_COOK_BASE_SHA__";

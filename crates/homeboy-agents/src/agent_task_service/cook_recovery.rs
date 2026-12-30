@@ -1140,14 +1140,31 @@ impl CookRegateInputs {
         &self,
         mut recorded: crate::agent_task_gate::VerifyGateOptions,
     ) -> crate::agent_task_gate::VerifyGateOptions {
+        use crate::agent_task_gate::lint_scope::{contains_lint, generated_component_lint};
+
         if let Some(replacement) = &self.gates {
             if !replacement.verify.is_empty() {
+                let retained_lint = if replacement
+                    .verify
+                    .iter()
+                    .chain(&replacement.private_verify)
+                    .any(|program| contains_lint(program))
+                {
+                    None
+                } else {
+                    generated_component_lint(&recorded)
+                        .map(|(program, source)| (program.clone(), source.clone()))
+                };
                 recorded.verify = replacement.verify.clone();
                 recorded.repro.clear();
                 recorded.test_execution_plan = None;
                 recorded.input_sources.retain(|source| {
                     source.visibility != homeboy_core::gate::HomeboyGateVisibility::Visible
                 });
+                if let Some((program, source)) = retained_lint {
+                    recorded.verify.insert(0, program);
+                    recorded.input_sources.insert(0, source);
+                }
             }
             if !replacement.private_verify.is_empty() {
                 recorded.private_verify = replacement.private_verify.clone();
@@ -5202,6 +5219,75 @@ mod tests {
             authorization.contains("no-progress limit disabled"),
             "{authorization}"
         );
+    }
+
+    #[test]
+    fn regate_public_replacement_preserves_only_generated_lint() {
+        use crate::agent_task_gate::{
+            AgentTaskGateInputSource, AgentTaskGateRevealPolicy, AgentTaskGateVisibility,
+            VerifyGateOptions,
+        };
+        use sha2::{Digest, Sha256};
+
+        let lint = "homeboy review lint fixture --changed-since __HOMEBOY_COOK_BASE_SHA__";
+        let old_test = "cargo test old";
+        let new_test = "cargo test new";
+        let scripted_lint = "homeboy lint fixture && cargo test new";
+        let label = "changed-component lint (fixture)";
+        let source = |program: &str, kind: &str, label: Option<&str>| AgentTaskGateInputSource {
+            label: label.map(str::to_owned),
+            visibility: AgentTaskGateVisibility::Visible,
+            source_kind: kind.into(),
+            path: None,
+            sha256: format!("sha256:{:x}", Sha256::digest(program.as_bytes())),
+            size_bytes: program.len() as u64,
+            redaction_policy: AgentTaskGateRevealPolicy::FullEvidence,
+        };
+        let generated = source(lint, "homeboy-injected", Some(label));
+        let operator = source(lint, "inline", Some(label));
+
+        for (case, old_lint, replacement, keep_generated) in [
+            ("generated lint", Some(&generated), new_test, true),
+            (
+                "replacement runs lint",
+                Some(&generated),
+                scripted_lint,
+                false,
+            ),
+            ("no generated lint", None, new_test, false),
+            ("operator lint", Some(&operator), new_test, false),
+        ] {
+            let mut recorded = VerifyGateOptions {
+                verify: vec![old_test.into()],
+                input_sources: vec![source(old_test, "inline", None)],
+                ..Default::default()
+            };
+            if let Some(old_lint) = old_lint {
+                recorded.verify.insert(0, lint.into());
+                recorded.input_sources.insert(0, old_lint.clone());
+            }
+            let replacement_source = source(replacement, "inline", None);
+            let executed = CookRegateInputs {
+                gates: Some(VerifyGateOptions {
+                    verify: vec![replacement.into()],
+                    input_sources: vec![replacement_source.clone()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+            .apply(recorded);
+            if keep_generated {
+                assert_eq!(executed.verify, [lint, replacement], "{case}");
+                assert_eq!(
+                    executed.input_sources,
+                    [generated.clone(), replacement_source],
+                    "{case}"
+                );
+            } else {
+                assert_eq!(executed.verify, [replacement], "{case}");
+                assert_eq!(executed.input_sources, [replacement_source], "{case}");
+            }
+        }
     }
 
     /// #20317: a regate runs a plain lint gate in the Cook-base form admission
