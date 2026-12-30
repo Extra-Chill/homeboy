@@ -406,8 +406,11 @@ pub(crate) fn run_cook(
     // so it starts on the base tip that carries them (#20593, #20963).
     let mut timer = PhaseTimer::current();
     timer.time("cook.startup.prerequisites", || {
+        let _suspended =
+            (!args.after.is_empty()).then(crate::runner::StagingIdentityScope::suspend);
         super::prerequisites::await_cook_prerequisites(&args)
     })?;
+    let _identities = crate::runner::StagingIdentityScope::enter();
     let retained_gate_contract = args.gates.has_retained_contract();
     let repository = timer.time("cook.startup.repository_resolution", || {
         snapshot_cook_prompt(&mut args)?;
@@ -957,6 +960,9 @@ pub(super) fn run_preflight_cook_execution(
     };
     // A workflow step keeps its process alive until the Cook is terminal; the
     // engine owns that wait.
+    // The service owns its own gate and admission scopes; startup evidence
+    // must not survive its prerequisite, capacity or provider waits.
+    let _suspended = crate::runner::StagingIdentityScope::suspend();
     let result = agent_task_service::CookService::run(
         request,
         agent_task_service::CookRuntime::production_with_observer(

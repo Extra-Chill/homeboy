@@ -887,7 +887,7 @@ pub(crate) fn configured_runner_homeboy_build_identity(
     )
 }
 
-pub(crate) use remote_daemon::StagingIdentityScope;
+pub use remote_daemon::StagingIdentityScope;
 
 pub(crate) fn configured_runner_homeboy_handshake_evidence(
     runner: &Runner,

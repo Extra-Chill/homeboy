@@ -453,7 +453,6 @@ pub use capabilities::{
 pub(crate) use command_path::normalize_runner_command_env_for_homeboy_path;
 pub use command_path::preflight_remote_argv_path_translation;
 pub(crate) use command_path::set_homeboy_command_selection;
-pub use connection::reserve;
 pub use connection::{
     close_transport, connect, connect_converging_binary, diagnostic_status, disconnect,
     ensure_transport, peer_session_maintenance, persisted_status, persisted_status_until,
@@ -476,6 +475,7 @@ pub use connection::{
     runner_unit_health, RunnerUnitHealth, RunnerUnitIncident, RunnerUnitState,
     RunnerUnitTransition,
 };
+pub use connection::{reserve, StagingIdentityScope};
 pub use runner_probe_gate::observe_runner_capabilities;
 mod upgrade_runners;
 pub use availability_provider::register as register_runner_availability_provider;
@@ -1265,6 +1265,7 @@ fn retry_admission_candidate(
             return result;
         }
         if attempt < 2 {
+            let _identities = StagingIdentityScope::suspend();
             std::thread::sleep(
                 std::time::Duration::from_millis(250 << attempt)
                     .min(deadline.saturating_duration_since(std::time::Instant::now())),

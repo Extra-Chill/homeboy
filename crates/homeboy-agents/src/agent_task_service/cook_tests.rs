@@ -6023,6 +6023,36 @@ fn lab_preacceptance_failure_falls_back_before_ensuring_one_worktree() {
 /// or recovery budget (#19828); a hard refusal still fails on the first probe.
 #[test]
 fn lab_preacceptance_waits_through_transient_capacity_but_not_hard_refusals() {
+    check_lab_preacceptance_wait([
+        ("capacity_reached", usize::MAX, 1),
+        ("stale_daemon", usize::MAX, 1),
+    ]);
+}
+
+#[test]
+fn each_lab_preacceptance_try_enters_its_own_identity_scope() {
+    use crate::agent_task_gate::placement::TEST_RUNNER_IDENTITY_SCOPE;
+
+    struct Scope;
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            assert!(PREACCEPTANCE_SCOPE_ACTIVE.replace(false));
+        }
+    }
+    TEST_RUNNER_IDENTITY_SCOPE.set(Some(|| {
+        assert!(!PREACCEPTANCE_SCOPE_ACTIVE.replace(true));
+        Box::new(Scope)
+    }));
+    check_lab_preacceptance_wait([("capacity_reached", 1, 2)]);
+    TEST_RUNNER_IDENTITY_SCOPE.set(None);
+    assert!(!PREACCEPTANCE_SCOPE_ACTIVE.get());
+}
+
+thread_local! {
+    static PREACCEPTANCE_SCOPE_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn check_lab_preacceptance_wait(cases: impl IntoIterator<Item = (&'static str, usize, usize)>) {
     use homeboy_lab_contract::{
         EffectiveExecutionPlacement, ExecutionPlacementDecision, ExecutionPlacementRequirement,
         Placement, RunnerSelectionSource,
@@ -6046,6 +6076,9 @@ fn lab_preacceptance_waits_through_transient_capacity_but_not_hard_refusals() {
             Some(&self.decision)
         }
         fn prepare_for_cook(&self) -> Result<()> {
+            if self.refusals == 1 {
+                assert!(PREACCEPTANCE_SCOPE_ACTIVE.get());
+            }
             if self.probes.fetch_add(1, Ordering::SeqCst) >= self.refusals {
                 return Ok(());
             }
@@ -6072,12 +6105,20 @@ fn lab_preacceptance_waits_through_transient_capacity_but_not_hard_refusals() {
         }
     }
 
-    for (reason, refusals, expected_probes) in [
-        ("capacity_reached", 1, 2),
-        ("capacity_reached", usize::MAX, 1),
-        ("stale_daemon", usize::MAX, 1),
-    ] {
+    for (reason, refusals, expected_probes) in cases {
         homeboy_core::test_support::with_isolated_home(|_| {
+            let waits = AtomicUsize::new(0);
+            let observer = |event: &CookProgressEvent<'_>| {
+                if event.phase == "lab_preacceptance"
+                    && event
+                        .detail
+                        .is_some_and(|detail| detail.contains("cannot accept jobs"))
+                {
+                    assert!(!PREACCEPTANCE_SCOPE_ACTIVE.get());
+                    waits.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(())
+            };
             let (_repo, source) =
                 homeboy_core::test_support::shared_committed_git_repo_fixture("fixture");
             let cook_id = "lab-preacceptance-wait";
@@ -6140,7 +6181,7 @@ fn lab_preacceptance_waits_through_transient_capacity_but_not_hard_refusals() {
                 &lifecycle,
                 &mut recipe,
                 &mut options,
-                None,
+                Some(&observer),
                 // A budget that ends at the first refusal stands in for a
                 // runner that stays full for the whole admission wait.
                 if refusals == usize::MAX {
@@ -6153,6 +6194,7 @@ fn lab_preacceptance_waits_through_transient_capacity_but_not_hard_refusals() {
             assert_eq!(probes.load(Ordering::SeqCst), expected_probes, "{reason}");
             let record = agent_task_lifecycle::exact_record(&run_id).expect("durable attempt");
             if refusals != usize::MAX {
+                assert_eq!(waits.load(Ordering::SeqCst), 1);
                 assert!(result
                     .expect("transient capacity is waited through")
                     .is_continue());

@@ -1478,6 +1478,10 @@ impl CliRuntime {
                     return std::process::ExitCode::from(2);
                 }
             };
+        // Keep placement and launch validation in one identity observation.
+        let _cook_identities = matches!(&cli.command, Commands::AgentTask(args)
+            if matches!(&args.command, commands::agent_task::AgentTaskCommand::Cook(cook) if !cook.preview))
+        .then(crate::runner::StagingIdentityScope::enter);
         let mut early_detach = new_cook_submission && cli.detach_after_handoff();
         // A new submission that waits runs the resource preflight before its
         // launch validation; a detached one leaves it to the step that runs it.
@@ -5071,6 +5075,148 @@ PATH="$COOK_TEST_REAL_PATH" exec git "$@"
         for wait in [false, true] {
             assert_eq!(new_cook_launch_trace(wait).1, ["estimate"]);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_cook_launch_reads_the_runner_identity_once() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        with_new_cook_launch_fixture(|repo, gh_trace, _| {
+            let root = gh_trace.parent().unwrap();
+            let reads = root.join("identity-reads");
+            let _trace = crate::test_support::EnvVarGuard::set("COOK_TEST_IDENTITY_READS", &reads);
+            let _controller =
+                crate::test_support::EnvVarGuard::set("HOMEBOY_CONTROLLER_ID", "cook-identity");
+            homeboy_test_support::write_executable(
+                &root.join("bin/ssh"),
+                r#"#!/bin/sh
+case "$*" in
+  *'self identity'*)
+    echo probe >> "$COOK_TEST_IDENTITY_READS"
+    echo '{"version":"1.2.3","display":"homeboy 1.2.3+fixture"}' ;;
+  *) exit 1 ;;
+esac
+"#,
+                0o755,
+            )
+            .unwrap();
+            crate::core::server::create(
+                r#"{"id":"identity-lab","host":"192.0.2.1","user":"fixture"}"#,
+                false,
+            )
+            .unwrap();
+            crate::runner::runners::create(
+                &serde_json::json!({
+                    "id": "identity-lab", "kind": "ssh", "server_id": "identity-lab",
+                    "workspace_root": root.join("runner"), "homeboy_path": "/fixture/homeboy",
+                })
+                .to_string(),
+                false,
+            )
+            .unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let session =
+                crate::core::paths::runner_controller_session_file("identity-lab", "cook-identity")
+                    .unwrap();
+            std::fs::create_dir_all(session.parent().unwrap()).unwrap();
+            std::fs::write(
+                session,
+                serde_json::json!({
+                    "runner_id": "identity-lab", "server_id": "identity-lab",
+                    "controller_id": "cook-identity", "local_port": addr.port(),
+                    "local_url": format!("http://{addr}"), "remote_daemon_lease_id": "fixture-lease",
+                    "homeboy_version": "1.2.3", "homeboy_build_identity": "homeboy 1.2.3+fixture",
+                    "connected_at": "2026-01-01T00:00:00Z",
+                })
+                .to_string(),
+            )
+            .unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let (stop, stopped) = std::sync::mpsc::channel::<()>();
+            let daemon = std::thread::spawn(move || {
+                let freshness = serde_json::json!({
+                    "lease_id": "fixture-lease", "fresh": true, "restartable": false, "active_jobs": 0,
+                });
+                loop {
+                    let (mut stream, _) = match listener.accept() {
+                        Ok(connection) => connection,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            if !matches!(
+                                stopped.recv_timeout(Duration::from_millis(5)),
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                            ) {
+                                return;
+                            }
+                            continue;
+                        }
+                        Err(error) => panic!("fixture daemon: {error}"),
+                    };
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(1)))
+                        .unwrap();
+                    let mut request = String::new();
+                    let _ = BufReader::new(&stream).read_line(&mut request);
+                    let path = request.split_whitespace().nth(1);
+                    let body = match path {
+                        Some("/health") => serde_json::json!({"freshness": freshness}),
+                        Some("/version") => serde_json::json!({"version": "1.2.3"}),
+                        Some(homeboy_runner_contract::RUNNER_API_DESCRIBE_PATH) => {
+                            serde_json::json!({"success": true, "data": {"body": {
+                                "schema": homeboy_runner_contract::RUNNER_SERVICE_OBSERVATION_SCHEMA,
+                                "lease_id": "fixture-lease",
+                                "freshness": freshness, "active_runner_job_count": 0,
+                                "active_runner_jobs": [], "stale_runner_jobs": [],
+                            }}})
+                        }
+                        _ => continue,
+                    }
+                    .to_string();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            });
+            let exit = CliRuntime::new().run_from_args_inner(
+                argv(&[
+                    "homeboy",
+                    "--runner",
+                    "identity-lab",
+                    "agent-task",
+                    "cook",
+                    "--repo",
+                    repo.to_str().unwrap(),
+                    "--task-url",
+                    "https://github.com/fixture/repository/issues/21513",
+                    "--run-id",
+                    "fixture-identity-launch",
+                    "--backend",
+                    "fixture",
+                    "--no-finalize",
+                    "--verify",
+                    "true",
+                ]),
+                |runner| {
+                    // Independent readiness observations in the same launch invalidate
+                    // status probes, but share the successful binary identity observation.
+                    live_lab_readiness(runner)?;
+                    live_lab_readiness(runner)
+                },
+            );
+            drop(stop);
+            daemon.join().unwrap();
+            assert_eq!(exit, std::process::ExitCode::SUCCESS);
+            let record =
+                homeboy::agents::agent_task_lifecycle::exact_record("fixture-identity-launch")
+                    .unwrap();
+            assert!(record.unmaterialized_admission().is_some());
+            assert_eq!(std::fs::read_to_string(reads).unwrap(), "probe\n");
+        });
     }
 
     #[cfg(unix)]

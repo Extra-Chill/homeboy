@@ -187,7 +187,10 @@ pub(super) fn prepare_through_admission(
             );
             Ok(())
         },
-        || dispatcher.prepare_for_cook(),
+        || {
+            let _identities = crate::agent_task_gate::placement::runner_identity_scope();
+            dispatcher.prepare_for_cook()
+        },
     );
     if waited {
         let _ = lifecycle.record_admission_wait(run_id, None);
