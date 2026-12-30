@@ -304,7 +304,8 @@ pub struct RecoverArgs {
     /// verification flags, those gates replace the recorded gates
     /// for this regate whether the candidate's original gates failed, deferred
     /// or timed out; supplying them is the operator authorization recorded
-    /// in the candidate's gate evidence.
+    /// in the candidate's gate evidence. Public gate replacements keep
+    /// Homeboy's generated lint gate first unless the replacement includes lint.
     /// `--promotion` with `--reason` records external
     /// candidate-bound proof instead. `--gate-timeout-seconds` and
     /// `--gate-no-progress-timeout-seconds` (`0` disables it) replace the

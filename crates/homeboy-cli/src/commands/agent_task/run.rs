@@ -190,7 +190,7 @@ fn add_component_lint_gate(
     component: &homeboy::core::component::Component,
     siblings: &[homeboy::core::component::Component],
 ) -> homeboy::core::Result<()> {
-    use homeboy::agents::agent_task_gate::lint_scope::COOK_BASE_SHA_PLACEHOLDER;
+    use homeboy::agents::agent_task_gate::lint_scope::{contains_lint, COOK_BASE_SHA_PLACEHOLDER};
     let component_id = &component.id;
     let repository_level = homeboy::core::component::resolution::is_repository_level_checkout(
         Path::new(&component.local_path),
@@ -204,13 +204,12 @@ fn add_component_lint_gate(
     let declares_lint = (!repository_level || siblings.len() > 1)
         && !args.gates.no_component_lint_gate
         && siblings.iter().any(component_declares_lint);
-    // Unlike scheduling, deduplication also recognizes lint inside shell scripts.
     let already_linted = args
         .gates
         .verify
         .iter()
         .chain(&args.gates.private_verify)
-        .any(|program| program.contains("review lint") || program.contains("homeboy lint"));
+        .any(|program| contains_lint(program));
     if !declares_lint || already_linted {
         return Ok(());
     }
