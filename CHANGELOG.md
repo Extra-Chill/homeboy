@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.575.22] - 2026-12-30
+
+### Fixed
+- preserve component attribution on gate-fix attempts
+
 ## [0.575.21] - 2026-12-30
 
 ### Fixed
