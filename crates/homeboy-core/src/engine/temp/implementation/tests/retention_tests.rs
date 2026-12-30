@@ -477,6 +477,115 @@ fn stale_crashed_run_becomes_eligible() {
     });
 }
 
+#[cfg(unix)]
+#[test]
+fn shared_caches_outlive_a_full_failed_run_budget() {
+    use crate::engine::temp::SharedRuntimeCache;
+
+    with_isolated_home(|_| {
+        let root = owned_runtime_tmp_root();
+        env::set_var(runtime_tmpdir_env(), root.path());
+        let failed = failed_run("homeboy-run", 64);
+        let make_cache = |name, days_idle: u64| {
+            let cache = SharedRuntimeCache::acquire(name).expect("acquire cache");
+            let path = cache.path().to_path_buf();
+            fs::write(path.join("payload"), [0; 4096]).expect("cache payload");
+            fs::File::open(path.join(RUN_OWNER_FILE))
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(days_idle * 86_400))
+                .unwrap();
+            path
+        };
+        let recent = make_cache("recent", 40);
+        let older = make_cache("older", 2);
+        let idle = make_cache("idle", 40);
+        drop(SharedRuntimeCache::acquire("recent").expect("refresh old cache"));
+        let mut options = bounded_options(false, None);
+        options.run_max_count = 1;
+        options.run_max_bytes = path_storage_measure(&failed)
+            .unwrap()
+            .unwrap()
+            .logical_bytes;
+        options.managed_older_than_days = Some(30);
+        let mut config = crate::defaults::load_config();
+        config.retention.shared_store_max_bytes = u64::MAX;
+        crate::defaults::save_config(&config).unwrap();
+
+        let decision = |output: &RuntimeTempCleanupOutput, path: &Path, action, reason| {
+            let row = output
+                .rows
+                .iter()
+                .find(|row| row.path == path.to_string_lossy())
+                .unwrap();
+            assert_eq!(row.action, action, "{}: {}", path.display(), row.reason);
+            assert!(
+                row.reason.contains(reason),
+                "{}: {}",
+                path.display(),
+                row.reason
+            );
+        };
+        let dry = cleanup_runtime_tmp_bounded(options).expect("dry run within byte budget");
+        decision(
+            &dry,
+            &recent,
+            "skip",
+            "cache is within idle age and byte retention",
+        );
+        decision(
+            &dry,
+            &older,
+            "skip",
+            "cache is within idle age and byte retention",
+        );
+        decision(&dry, &idle, "remove", "cache exceeded idle age retention");
+
+        config.retention.shared_store_max_bytes = path_storage_measure(&recent)
+            .unwrap()
+            .unwrap()
+            .logical_bytes;
+        crate::defaults::save_config(&config).unwrap();
+        for apply in [false, true] {
+            options.apply = apply;
+            let output = cleanup_runtime_tmp_bounded(options).expect("sweep over byte budget");
+            let removed = if apply { "removed" } else { "remove" };
+            decision(&output, &idle, removed, "cache exceeded idle age retention");
+            decision(&output, &older, removed, "least recently used");
+            decision(
+                &output,
+                &recent,
+                "skip",
+                "cache is within idle age and byte retention",
+            );
+            decision(
+                &output,
+                &failed,
+                "skip",
+                "failed run evidence is within bounded retention",
+            );
+        }
+        assert!(recent.is_dir() && failed.is_dir());
+        assert!(!idle.exists() && !older.exists());
+
+        let lease = SharedRuntimeCache::acquire("recent").expect("hold cache lease");
+        options.older_than_days = 0;
+        options.prefix = Some("cache-");
+        let protected = cleanup_runtime_tmp_bounded(options).expect("explicit cleanup with lease");
+        decision(&protected, &recent, "skip", "cache is in use");
+        assert!(recent.is_dir());
+        drop(lease);
+        let reclaimed =
+            cleanup_runtime_tmp_bounded(options).expect("explicit cleanup without lease");
+        decision(
+            &reclaimed,
+            &recent,
+            "removed",
+            "cache exceeded idle age retention",
+        );
+        assert!(!recent.exists());
+    });
+}
+
 #[test]
 fn failed_runs_converge_under_count_and_byte_bounds() {
     with_isolated_home(|_| {

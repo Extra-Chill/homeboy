@@ -234,6 +234,12 @@ Unmanaged entries continue to use `retention.runtime_tmp_days`. Structured
 output reports these effective floors separately as `runtime_tmp_days` and
 `runtime_tmp_managed_days`.
 
+For shared runtime caches, the managed age floor measures time since the
+last acquisition, not time since creation. They do not count toward failed-run
+retention. If their combined size exceeds `retention.shared_store_max_bytes`,
+cleanup reclaims the least recently used caches first. An active lease always
+protects a cache; an explicit zero-day cleanup can still reclaim idle caches.
+
 ## Leaked Test Homes
 
 Homeboy's test isolation builds each test a private `HOME` from a `TempDir`.

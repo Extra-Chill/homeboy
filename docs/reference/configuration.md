@@ -141,7 +141,7 @@ own arguments.
 - `release_artifact_max_count` — Maximum published versions retained per repository in the durable release artifact store (default: 5). The newest release of every repository is always retained regardless of this value.
 - `release_artifact_max_bytes` — Byte budget for retained release artifacts, per repository (default: 2 GiB). Applies alongside `release_artifact_max_count`; the stricter bound wins. A count alone cannot bound this store because per-release payloads span two orders of magnitude across repositories.
 - `shared_store_days` — Age threshold for shared Cargo target stores.
-- `shared_store_max_bytes` — Byte budget for shared Cargo target stores.
+- `shared_store_max_bytes` — Byte budget applied separately to shared Cargo target stores and to shared runtime caches.
 - `shared_store_lease_seconds` — Lease TTL that keeps an in-use shared Cargo target store alive.
 - `shared_store_reserve_bytes` — Free bytes required on the shared Cargo target filesystem before a build starts (default: 5 GiB). Also the floor of the free-byte reserve that shortens controller scratch recovery; that reserve is relative to the volume size.
 - `shared_store_reserve_inodes` — Minimum free inodes for the shared Cargo target filesystem and Lab admission (default: 100000). Fewer free inodes also shorten controller scratch recovery. Lab also holds new materializations when fewer than 5% of the filesystem's inodes are available.
