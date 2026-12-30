@@ -1596,6 +1596,8 @@ fn cleanup_runtime_tmp_root(
     };
     let mut managed = Vec::new();
     let mut unmanaged = Vec::new();
+    #[cfg(unix)]
+    let mut caches = Vec::new();
     for entry in listing {
         let Some(entry) = read_existing(entry, || format!("read entry in {}", root.display()))?
         else {
@@ -1622,6 +1624,11 @@ fn cleanup_runtime_tmp_root(
         let name = name.to_string_lossy().into_owned();
         let path = entry.path();
         if metadata.is_dir() && path.join(RUN_OWNER_FILE).is_file() {
+            #[cfg(unix)]
+            if let Some(cache) = shared_cache::inspect(&root, &path)? {
+                caches.push(cache);
+                continue;
+            }
             managed.push((name, path));
         } else if scope == RootSweepScope::All {
             unmanaged.push((name, path));
@@ -1646,8 +1653,8 @@ fn cleanup_runtime_tmp_root(
         remover,
         output: &mut output,
     };
-    // Only the failed-run retention lane needs to measure before deciding.
-    // Alternate priority between the other lanes across passes, even when
+    // Reclaim quick candidates before measuring retained trees.
+    // Alternate priority between the quick lanes across passes, even when
     // a single candidate takes the whole slice or the candidate limit is one.
     let mut quick_exhausted = true;
     for index in [first, 1 - first, FAILED_RUNS] {
@@ -1670,14 +1677,7 @@ fn cleanup_runtime_tmp_root(
         });
         let mut reached_end = true;
         for (name, path) in &lists[index][start..] {
-            if sweep.output.remaining_limit(options.limit) == 0
-                || (options.budget_spent()
-                    && if options.apply {
-                        sweep.output.unlinked_count != 0
-                    } else {
-                        sweep.output.planned_count != 0
-                    })
-            {
+            if sweep.page_spent() {
                 reached_end = false;
                 break;
             }
@@ -1693,7 +1693,16 @@ fn cleanup_runtime_tmp_root(
         lane.done = reached_end;
     }
     cursor.unmanaged_first = !cursor.unmanaged_first;
-    output.has_more = cursor.lanes.iter().any(|lane| !lane.done);
+    let runs_pending = cursor.lanes.iter().any(|lane| !lane.done);
+    #[cfg(unix)]
+    let caches_pending = if runs_pending {
+        false
+    } else {
+        shared_cache::sweep(&mut sweep, caches, &mut cursor.cache_after)?
+    };
+    #[cfg(not(unix))]
+    let caches_pending = false;
+    output.has_more = runs_pending || caches_pending;
     if output.has_more {
         output.next_cursor =
             Some(serde_json::to_string(&cursor).expect("serializable sweep cursor"));
@@ -1714,6 +1723,9 @@ const FAILED_RUNS: usize = 2;
 struct SweepCursor {
     unmanaged_first: bool,
     lanes: [SweepLane; 3],
+    #[cfg(unix)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cache_after: Option<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -1764,6 +1776,16 @@ struct RuntimeSweep<'a> {
 }
 
 impl RuntimeSweep<'_> {
+    fn page_spent(&self) -> bool {
+        self.output.remaining_limit(self.options.limit) == 0
+            || (self.options.budget_spent()
+                && if self.options.apply {
+                    self.output.unlinked_count != 0
+                } else {
+                    self.output.planned_count != 0
+                })
+    }
+
     fn visit(
         &mut self,
         lane: usize,
@@ -1811,6 +1833,12 @@ impl RuntimeSweep<'_> {
             row.run_id = inspection.owner.run_id.clone();
             row.age_seconds = Some(inspection.age_seconds);
             let quick = inspection.eligibility(self.output.managed_older_than_days);
+            #[cfg(unix)]
+            if shared_cache::is_cache(&inspection.owner) {
+                // Published after the listing, or replaced since then. The
+                // cache sweep will inventory it on the next pass.
+                return Ok(Visit::Advance);
+            }
             let needs_retention = quick.is_none() && inspection.protection_reason.is_none();
             if needs_retention != (lane == FAILED_RUNS) {
                 return Ok(Visit::Advance);
@@ -1948,16 +1976,6 @@ impl RuntimeSweep<'_> {
                 self.output.skipped_count += 1;
                 return Ok(Visit::Advance);
             }
-            #[cfg(unix)]
-            let cache_lease = owner
-                .filter(|inspection| shared_cache::is_cache(&inspection.owner))
-                .map(|_| shared_cache::try_cleanup_lease(path))
-                .transpose();
-            #[cfg(unix)]
-            let _cache_lease = match cache_lease {
-                Ok(lease) => lease,
-                Err(protection) => return Ok(self.protect(row, protection)),
-            };
             let available_before = filesystem_available_bytes(path);
             let protection = match owner {
                 Some(inspection) => {
@@ -2096,14 +2114,6 @@ fn inspect_managed(
         })
         .unwrap_or(0);
     let lifecycle_protection = inspection_owner_protection(&owner);
-    #[cfg(unix)]
-    let lifecycle_protection = lifecycle_protection.or_else(|| {
-        if shared_cache::is_cache(&owner) {
-            shared_cache::try_cleanup_lease(path).err()
-        } else {
-            None
-        }
-    });
     let pin_state = runtime_temp_pin_state(path);
     let protection_reason = lifecycle_protection.or_else(|| match pin_state {
         RuntimeTempPinState::Active(pid) => {

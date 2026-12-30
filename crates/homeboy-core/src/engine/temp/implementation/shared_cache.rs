@@ -51,6 +51,10 @@ impl SharedRuntimeCache {
             if !is_cache(&owner) {
                 return Err(Error::internal_io("Invalid runtime cache ownership", None));
             }
+            let record = open_use_record(&path).map_err(lease_error)?;
+            record
+                .set_modified(SystemTime::now())
+                .map_err(lease_error)?;
             return Ok(Self {
                 path,
                 _lease: lease,
@@ -71,7 +75,161 @@ pub(super) fn is_cache(owner: &RuntimeRunOwner) -> bool {
     owner.producer.as_deref() == Some(PRODUCER)
 }
 
-pub(super) fn try_cleanup_lease(path: &Path) -> std::result::Result<fs::File, String> {
+pub(super) struct CacheEntry {
+    path: PathBuf,
+    owner: RuntimeRunOwner,
+    last_used: SystemTime,
+}
+
+pub(super) fn inspect(root: &Path, path: &Path) -> Result<Option<CacheEntry>> {
+    let Ok(owner) = read_run_owner(path) else {
+        return Ok(None);
+    };
+    if !is_cache(&owner) || !path_is_within_root(path, root) {
+        return Ok(None);
+    }
+    Ok(read_existing(last_used(path), || {
+        format!("read cache use time {}", path.display())
+    })?
+    .map(|last_used| CacheEntry {
+        path: path.to_owned(),
+        owner,
+        last_used,
+    }))
+}
+
+pub(super) fn sweep(
+    sweep: &mut RuntimeSweep<'_>,
+    mut caches: Vec<CacheEntry>,
+    after: &mut Option<String>,
+) -> Result<bool> {
+    if caches.is_empty() {
+        return Ok(false);
+    }
+    if sweep.page_spent() {
+        return Ok(true);
+    }
+    let limit = crate::defaults::load_config()
+        .retention
+        .shared_store_max_bytes;
+    let age_limit = if sweep.options.older_than_days == 0 {
+        0
+    } else {
+        sweep.output.managed_older_than_days.saturating_mul(86_400)
+    };
+    let now = SystemTime::now();
+    caches.sort_by(|left, right| {
+        left.last_used
+            .cmp(&right.last_used)
+            .then_with(|| left.path.cmp(&right.path))
+    });
+    let start = after
+        .as_ref()
+        .and_then(|after| {
+            caches.iter().position(|cache| {
+                cache
+                    .path
+                    .file_name()
+                    .is_some_and(|name| name == after.as_str())
+            })
+        })
+        .map_or(0, |index| index + 1);
+    let mut remaining = 0u64;
+    let mut rows = Vec::with_capacity(caches.len());
+    for cache in &caches {
+        let mut row = skip_row(&cache.path);
+        sweep.measure(&cache.path, &mut row)?;
+        remaining = remaining.saturating_add(row.size_bytes);
+        rows.push(row);
+    }
+    for (index, (cache, mut row)) in caches.into_iter().zip(rows).enumerate() {
+        let already_reported = index < start;
+        if !already_reported && sweep.page_spent() {
+            return Ok(true);
+        }
+        if sweep
+            .options
+            .prefix
+            .is_some_and(|prefix| !managed_entry_matches_prefix(&cache.path, &row.name, prefix))
+        {
+            continue;
+        }
+        let age_seconds = now
+            .duration_since(cache.last_used)
+            .unwrap_or_default()
+            .as_secs();
+        row.owner_id = Some(cache.owner.owner_id.clone());
+        row.owner_pid = Some(cache.owner.owner_pid);
+        row.owner_state = Some(cache.owner.state.clone());
+        row.producer = cache.owner.producer.clone();
+        row.run_id = cache.owner.run_id.clone();
+        row.age_seconds = Some(age_seconds);
+        let reason = if age_seconds >= age_limit {
+            Some("shared runtime cache exceeded idle age retention")
+        } else if remaining > limit {
+            Some("shared runtime cache exceeded shared byte retention (least recently used)")
+        } else {
+            None
+        };
+        let measured = row.size_bytes;
+        let name = row.name.clone();
+        // Hold the same exclusive lease from revalidation through removal.
+        let lease = cache.cleanup_lease(age_seconds);
+        if already_reported {
+            if reason.is_some() && lease.is_ok() {
+                remaining = remaining.saturating_sub(measured);
+            }
+            continue;
+        }
+        let outcome = match (lease, reason) {
+            (Err(protection), _) => sweep.protect(&mut row, protection),
+            (Ok(_lease), None) => sweep.protect(
+                &mut row,
+                "shared runtime cache is within idle age and byte retention".into(),
+            ),
+            (Ok(_lease), Some(reason)) => {
+                let inspection = ManagedRunInspection {
+                    owner: cache.owner,
+                    age_seconds,
+                    protection_reason: None,
+                    metadata_warning: None,
+                };
+                row.reason = reason.into();
+                sweep.reclaim(&cache.path, &name, Some(&inspection), &mut row)?
+            }
+        };
+        if row.action == "remove" || row.action == "removed" {
+            remaining = remaining.saturating_sub(measured);
+        }
+        sweep.output.totals.inspected_count += 1;
+        sweep.output.rows.push(row);
+        if matches!(outcome, Visit::Pause) {
+            return Ok(true);
+        }
+        // Apply inventories only what remains on disk. Dry run must not
+        // propose the same cache twice or charge already planned removals.
+        if !sweep.options.apply {
+            *after = Some(name);
+        }
+    }
+    Ok(false)
+}
+
+impl CacheEntry {
+    fn cleanup_lease(&self, age_seconds: u64) -> std::result::Result<fs::File, String> {
+        let lease = try_cleanup_lease(&self.path)?;
+        if last_used(&self.path).ok() != Some(self.last_used) {
+            return Err("shared runtime cache was used after inspection".into());
+        }
+        if let Some(protection) = managed_deletion_protection(&self.path, &self.owner, age_seconds)
+        {
+            return Err(protection);
+        }
+        Ok(lease)
+    }
+}
+
+fn try_cleanup_lease(path: &Path) -> std::result::Result<fs::File, String> {
     let try_lock = || -> std::io::Result<_> {
         let file = open_lease(path)?;
         if FileExt::try_lock_exclusive(&file)? && same_directory(&file, path)? {
@@ -84,6 +242,18 @@ pub(super) fn try_cleanup_lease(path: &Path) -> std::result::Result<fs::File, St
         Ok(None) => Err("shared runtime cache is in use or was replaced".into()),
         Err(error) => Err(format!("cannot lease shared runtime cache: {error}")),
     }
+}
+
+fn open_use_record(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path.join(RUN_OWNER_FILE))
+}
+
+fn last_used(path: &Path) -> std::io::Result<SystemTime> {
+    fs::symlink_metadata(path.join(RUN_OWNER_FILE))?.modified()
 }
 
 fn open_lease(path: &Path) -> std::io::Result<fs::File> {
