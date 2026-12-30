@@ -170,6 +170,29 @@ pub fn replace_sink(sink: Option<SpanSink>) -> Option<SpanSink> {
     SINK.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), sink))
 }
 
+/// Capture spans from `PhaseTimer::current()` on this thread into a report
+/// instead of forwarding them to the ambient sink. The caller owns the report.
+pub fn capture_spans<T>(run: impl FnOnce() -> T) -> (T, PhaseTimingReport) {
+    use std::sync::{Arc, Mutex};
+
+    struct RestoreSink(Option<SpanSink>);
+    impl Drop for RestoreSink {
+        fn drop(&mut self) {
+            replace_sink(self.0.take());
+        }
+    }
+
+    let spans = Arc::new(Mutex::new(Vec::new()));
+    let collect = Arc::clone(&spans);
+    let restore = RestoreSink(replace_sink(Some(Arc::new(move |span| {
+        collect.lock().unwrap().push(span.clone());
+    }))));
+    let result = run();
+    drop(restore);
+    let spans = std::mem::take(&mut *spans.lock().unwrap());
+    (result, PhaseTimingReport { spans })
+}
+
 #[derive(Clone)]
 pub struct PhaseTimer {
     spans: Vec<PhaseSpan>,

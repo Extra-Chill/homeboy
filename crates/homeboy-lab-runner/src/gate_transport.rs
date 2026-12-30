@@ -2084,35 +2084,7 @@ fn settle_terminal_gate_job(
         }
     }
     let mut materialization = job.materialization;
-    if let Some(spans) = receipt
-        .materialization
-        .as_ref()
-        .and_then(|value| value.get("phase_spans"))
-    {
-        type Report = homeboy_engine_primitives::phase_timing::PhaseTimingReport;
-        if let Ok(report) = serde_json::from_value::<Report>(spans.clone()) {
-            if let Some((path, owner)) = homeboy_core::observation::phase_context::current() {
-                if let Err(error) =
-                    homeboy_core::observation::ObservationStore::open_initialized_at(path).and_then(
-                        |store| {
-                            store.record_phase_spans(
-                                &owner,
-                                &format!("gate-hydration:{job_id}"),
-                                &report,
-                            )
-                        },
-                    )
-                {
-                    homeboy_core::log_status!(
-                        "observe",
-                        "gate hydration timing persistence failed: {}",
-                        error
-                    );
-                }
-            }
-            materialization["phase_spans"] = spans.clone();
-        }
-    }
+    import_gate_hydration_spans(job_id, &receipt, &mut materialization);
     materialization["runner_extension_sources"] = actual_sources;
     receipt.materialization = Some(materialization);
     let run_id = job.evidence_run_id.ok_or_else(|| {
@@ -2169,6 +2141,54 @@ fn settle_terminal_gate_job(
         },
     )?;
     Ok(receipt)
+}
+
+fn import_gate_hydration_spans(
+    job_id: &str,
+    receipt: &LabGateReceipt,
+    materialization: &mut serde_json::Value,
+) {
+    use homeboy_core::observation::{phase_context, ObservationStore};
+    use homeboy_engine_primitives::phase_timing::{PhaseTimingReport, MAX_PHASE_SPANS_PER_EVENT};
+
+    let Some(spans) = receipt
+        .materialization
+        .as_ref()
+        .and_then(|value| value.get("phase_spans"))
+    else {
+        return;
+    };
+    let Ok(report) = serde_json::from_value::<PhaseTimingReport>(spans.clone()) else {
+        return;
+    };
+    if let Some((path, owner)) = phase_context::current() {
+        let result = ObservationStore::open_initialized_at(path).and_then(|store| {
+            let operation = format!("gate-hydration:{job_id}");
+            for (index, chunk) in report.spans.chunks(MAX_PHASE_SPANS_PER_EVENT).enumerate() {
+                let id = if index == 0 {
+                    operation.clone()
+                } else {
+                    format!("{operation}:{index}")
+                };
+                store.record_phase_spans(
+                    &owner,
+                    &id,
+                    &PhaseTimingReport {
+                        spans: chunk.to_vec(),
+                    },
+                )?;
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            homeboy_core::log_status!(
+                "observe",
+                "gate hydration timing persistence failed: {}",
+                error
+            );
+        }
+    }
+    materialization["phase_spans"] = spans.clone();
 }
 
 /// Retry only transfer observation of an already-finished gate. Projection and
@@ -2260,6 +2280,48 @@ fn receipt_download_recovers_the_real_receipt_after_a_retryable_failure() {
         serde_json::to_value(received).unwrap(),
         serde_json::to_value(receipt).unwrap()
     );
+}
+
+#[cfg(test)]
+#[test]
+fn gate_receipt_import_records_all_hydration_spans_once() {
+    use homeboy_core::observation::{phase_context, NewRunRecordBuilder, ObservationStore};
+    use homeboy_engine_primitives::phase_timing::{PhaseTimer, MAX_PHASE_SPANS_PER_EVENT};
+
+    let root = tempfile::tempdir().unwrap();
+    let store = ObservationStore::open_initialized_at(root.path().join("timing.db")).unwrap();
+    let run = store
+        .start_run(NewRunRecordBuilder::new("test").build())
+        .unwrap();
+    let mut timer = PhaseTimer::new();
+    for index in 0..MAX_PHASE_SPANS_PER_EVENT {
+        timer.record_ok(
+            format!("stage.dependency_hydration.install.{index}"),
+            std::time::Duration::from_millis(1),
+        );
+    }
+    timer.record_ok(
+        "gate.lab.materialize.dependency_hydration",
+        std::time::Duration::from_millis(64),
+    );
+    let report = timer.into_report();
+    let receipt: LabGateReceipt = serde_json::from_value(serde_json::json!({
+        "schema": "homeboy/lab-gate-receipt/v1",
+        "request_sha256": "request",
+        "candidate": {"kind": "non_git", "disposition": "not_a_git_worktree"},
+        "execution_context": {},
+        "report": {"id": "gate-1", "status": "succeeded", "command": ["true"],
+                   "exit_code": 0, "stdout": "", "stderr": ""},
+        "materialization": {"phase_spans": report},
+    }))
+    .unwrap();
+    let _scope = phase_context::for_run(&store, &run.id);
+    for _ in 0..2 {
+        let mut materialization = serde_json::json!({});
+        import_gate_hydration_spans("job-1", &receipt, &mut materialization);
+        assert_eq!(store.recorded_phase_spans(&run.id).unwrap(), report);
+        assert_eq!(Some(materialization), receipt.materialization);
+    }
 }
 
 /// How a gate job settled after the controller asked to stop it.
