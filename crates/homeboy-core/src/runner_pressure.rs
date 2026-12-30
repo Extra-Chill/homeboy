@@ -105,12 +105,13 @@ pub struct RunnerPressure {
     pub io_source: Option<String>,
     pub memory: Option<u32>,
     pub load_fallback: bool,
-    /// Five-minute load per logical CPU, in ten-thousandths (1.0 = 10000).
+    /// CPU demand per logical CPU (five-minute load without cgroup accounting), in ten-thousandths.
     pub observed_load_per_cpu: Option<u32>,
     pub logical_cpus: Option<usize>,
     pub admission_reason: Option<String>,
     pub reservation: Option<serde_json::Value>,
     pub top_consumers: Option<PressureConsumers>,
+    pub top_cpu_jobs: Vec<crate::host_load::CpuJob>,
     /// Applied limits, when paired with this sample in an admission summary.
     pub pressure_thresholds: Option<PressureThresholds>,
 }
@@ -126,7 +127,7 @@ impl Serialize for RunnerPressure {
             "units": {
                 "cpu": "hundredths_of_percent", "io": "hundredths_of_percent",
                 "memory": "hundredths_of_percent",
-                "observed_load_per_cpu": "ten_thousandths (1.0 = 10000), five-minute load per logical CPU"
+                "observed_load_per_cpu": "ten_thousandths (1.0 = 10000), CPU demand per logical CPU (five-minute load without cgroup accounting)"
             }
         });
         if let Some(source) = &self.io_source {
@@ -140,6 +141,9 @@ impl Serialize for RunnerPressure {
         }
         if let Some(consumers) = &self.top_consumers {
             value["top_consumers"] = serde_json::json!(consumers);
+        }
+        if !self.top_cpu_jobs.is_empty() {
+            value["top_cpu_jobs"] = serde_json::json!(self.top_cpu_jobs);
         }
         value.serialize(serializer)
     }
@@ -166,7 +170,10 @@ impl RunnerPressure {
         };
         let mut error = crate::Error::new(
             crate::ErrorCode::RunnerCapacityBusy,
-            format!("Lab {host} busy{load}; retry at {retry_at}"),
+            format!(
+                "Lab {host} busy{load}{}; retry at {retry_at}",
+                crate::host_load::cpu_jobs_suffix(&self.top_cpu_jobs)
+            ),
             serde_json::json!({
                 "runner_id": runner_id,
                 "retry_at": retry_at,
@@ -293,6 +300,7 @@ impl RunnerPressure {
         if !context.is_empty() {
             summary.push_str(&format!(" ({})", context.join(", ")));
         }
+        summary.push_str(&crate::host_load::cpu_jobs_suffix(&self.top_cpu_jobs));
         Some(summary)
     }
 
@@ -375,13 +383,14 @@ fn sample_host(thresholds: &PressureThresholds) -> RunnerPressure {
         memory: psi("memory", "full "),
         ..Default::default()
     };
-    pressure.logical_cpus = std::thread::available_parallelism()
-        .ok()
-        .map(|cpus| cpus.get());
-    pressure.observed_load_per_cpu = homeboy_engine_primitives::host_telemetry::load_average()
-        .map(|load| load.five)
-        .zip(std::thread::available_parallelism().ok())
-        .map(|(load, cpus)| (load / cpus.get() as f64 * 10_000.0) as u32);
+    pressure.logical_cpus = std::thread::available_parallelism().ok().map(usize::from);
+    let (demand, top) = crate::host_load::cpu_observation(|| {
+        homeboy_engine_primitives::host_telemetry::load_average().map(|load| load.five)
+    });
+    pressure.observed_load_per_cpu = demand
+        .zip(pressure.logical_cpus)
+        .map(|(load, cpus)| (load / cpus as f64 * 10_000.0) as u32);
+    pressure.top_cpu_jobs = top;
     if pressure.cpu.is_none() {
         pressure.load_fallback = true;
         pressure.cpu = pressure.observed_load_per_cpu;
@@ -424,6 +433,40 @@ mod tests {
             .unwrap()
             .contains("Lab job cgroup"));
         assert_eq!(io_pressure_sample(None, || Some(2600)).0, Some(2600));
+    }
+
+    #[test]
+    fn cpu_refusal_lists_at_most_three_jobs() {
+        for count in [0, 1, 4] {
+            let pressure = RunnerPressure {
+                cpu: Some(20_000),
+                load_fallback: true,
+                logical_cpus: Some(8),
+                observed_load_per_cpu: Some(20_000),
+                top_cpu_jobs: (0..count)
+                    .map(|i| crate::host_load::CpuJob {
+                        id: format!("job-{i}"),
+                        kind: if i == 0 { "runner.exec" } else { "gate" }.into(),
+                        hundredths_of_core: 400 - i * 100,
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            for text in [
+                pressure.admission_refusal().message,
+                pressure
+                    .refusal_summary(&PressureThresholds::default())
+                    .unwrap(),
+            ] {
+                assert_eq!(text.contains("top CPU jobs"), count > 0);
+                assert_eq!(text.contains("job-0 (runner.exec, 4.00 cores)"), count > 0);
+                assert_eq!(
+                    text.contains("job-1 (gate, 3.00 cores), job-2 (gate, 2.00 cores)"),
+                    count == 4
+                );
+                assert!(!text.contains("job-3"));
+            }
+        }
     }
 
     #[test]

@@ -3399,6 +3399,19 @@ impl JobStore {
                 store: handle_store,
                 job_id,
             };
+            let kind = job
+                .runner_job_projection
+                .as_ref()
+                .map_or(job.operation.as_str(), |projection| {
+                    projection.kind.as_str()
+                });
+            let cpu_limit = request
+                .metadata
+                .as_ref()
+                .and_then(|metadata| {
+                    metadata.pointer("/pending_execution_envelope/metadata/cpu_limit")
+                })
+                .and_then(Value::as_u64);
             let cgroup = loop {
                 if job_handle.is_cancelled() {
                     return;
@@ -3435,26 +3448,30 @@ impl JobStore {
                     }
                 }
                 use crate::job_cgroup::CpuAdmission;
-                let cgroup =
-                    match crate::job_cgroup::try_admit_cpu(&job_id.to_string(), requested_cpus) {
-                        Ok(CpuAdmission::Unavailable) => None,
-                        Ok(CpuAdmission::Granted(group)) => Some(group),
-                        Ok(CpuAdmission::Waiting) => {
-                            if worker_store
-                                .set_direct_pending_admission(job_id, Some("cpu_capacity".into()))
-                                .is_err()
-                            {
-                                return;
-                            }
-                            thread::sleep(std::time::Duration::from_secs(1));
-                            continue;
-                        }
-                        Err(error) => {
-                            let _ = worker_store
-                                .fail(job_id, format!("CPU grant admission failed: {error}"));
+                let cgroup = match crate::job_cgroup::admit_runner_job_cpu(
+                    &job_id.to_string(),
+                    kind,
+                    requested_cpus,
+                    cpu_limit,
+                ) {
+                    Ok(CpuAdmission::Unavailable) => None,
+                    Ok(CpuAdmission::Granted(group)) => Some(group),
+                    Ok(CpuAdmission::Waiting) => {
+                        if worker_store
+                            .set_direct_pending_admission(job_id, Some("cpu_capacity".into()))
+                            .is_err()
+                        {
                             return;
                         }
-                    };
+                        thread::sleep(std::time::Duration::from_secs(1));
+                        continue;
+                    }
+                    Err(error) => {
+                        let _ = worker_store
+                            .fail(job_id, format!("CPU grant admission failed: {error}"));
+                        return;
+                    }
+                };
                 match worker_store.reserve_local_child_with_runner_capacity(
                     job_id,
                     &request
@@ -3607,7 +3624,20 @@ impl JobStore {
         }
         self.set_direct_pending_admission(job_id, pressure.admission_reason.clone())?;
         if !admitted {
-            let data = host.wait_data(pressure.admission_reason.as_deref(), &pressure, &thresholds);
+            let mut data =
+                host.wait_data(pressure.admission_reason.as_deref(), &pressure, &thresholds);
+            if pressure.admission_reason.as_deref() == Some(crate::lab_capacity::GATE_LOAD_REASON) {
+                if let Some(demand) = gate_host.cpu_demand {
+                    let summary = format!(
+                        "CPU demand {demand:.2} on {} CPUs{}",
+                        gate_host.cpus,
+                        crate::host_load::cpu_jobs_suffix(&pressure.top_cpu_jobs)
+                    );
+                    data["message"] =
+                        serde_json::json!(format!("queued: held by {} ({summary})", host.id()));
+                    data["pressure_summary"] = serde_json::json!(summary);
+                }
+            }
             self.append_event(
                 job_id,
                 JobEventKind::Progress,

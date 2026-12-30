@@ -580,15 +580,20 @@ pub struct LocalGatePermit {
 }
 
 /// Live controller conditions for a queued gate before it is admitted.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct LocalGateQueueObservation {
     pub load: Option<f64>,
     pub max_load: f64,
     pub eta_seconds: Option<u64>,
+    pub top_cpu_jobs: Vec<crate::host_load::CpuJob>,
 }
 
 impl LocalGatePermit {
-    fn queue_observation(&self, load: Option<f64>) -> LocalGateQueueObservation {
+    fn queue_observation(
+        &self,
+        load: Option<f64>,
+        top_cpu_jobs: Vec<crate::host_load::CpuJob>,
+    ) -> LocalGateQueueObservation {
         let entries = live_entries(&self.registry.root);
         let queue = QueueView::new(&self.registry, &entries, load);
         let eta_seconds = self.standing(&queue)["eta_seconds"].as_u64();
@@ -596,6 +601,7 @@ impl LocalGatePermit {
             load,
             max_load: self.registry.max_load,
             eta_seconds,
+            top_cpu_jobs,
         }
     }
 
@@ -698,9 +704,9 @@ impl LocalGatePermit {
             if cancelled() {
                 return Ok(ControlFlow::Continue(None));
             }
-            let load = cpu_demand();
+            let (load, top_cpu_jobs) = crate::host_load::cpu_demand_observation();
             if let Some(recheck) = &mut before_admission {
-                let redirect = recheck(self.queue_observation(load));
+                let redirect = recheck(self.queue_observation(load, top_cpu_jobs));
                 // Remote observations may take time; cancellation still wins.
                 if cancelled() {
                     return Ok(ControlFlow::Continue(None));

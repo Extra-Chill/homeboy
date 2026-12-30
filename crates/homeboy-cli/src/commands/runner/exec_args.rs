@@ -124,6 +124,10 @@ pub(crate) struct RunnerExecArgs {
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     pub(super) cpus: Option<u64>,
 
+    /// Cap a daemon-backed exec job to this many cores (default: one eighth of the runner CPUs, at least 2).
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=184_467_440_737_095_u64))]
+    pub(super) cpu_limit: Option<u64>,
+
     /// Treat this exec as a read-only retrieval of evidence the runner
     /// already retains (for example, hydrating a completed run's artifact).
     /// Routes through the runner's current daemon session and never rotates the shared tunnel, so a stale admission daemon does not
@@ -208,6 +212,7 @@ impl From<RunnerExecArgs> for super::exec::RunnerExecInput {
             detach: args.detach,
             allow_concurrent: args.allow_concurrent,
             cpus: args.cpus,
+            cpu_limit: args.cpu_limit,
             extension_env_providers: args.extension_env_providers,
         }
     }

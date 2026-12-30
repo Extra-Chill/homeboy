@@ -806,7 +806,11 @@ pub(super) fn auto_lab_placement(
         .load
         .filter(|load| *load >= observation.max_load)
     {
-        format!("controller CPU demand {load:.1} ≥ {}", observation.max_load)
+        format!(
+            "controller CPU demand {load:.1} ≥ {}{}",
+            observation.max_load,
+            homeboy_core::host_load::cpu_jobs_suffix(&observation.top_cpu_jobs)
+        )
     } else {
         let eta = observation
             .eta_seconds
@@ -2871,6 +2875,7 @@ mod tests {
                         load: Some(load),
                         max_load: 18.0,
                         eta_seconds,
+                        top_cpu_jobs: Vec::new(),
                     },
                 ));
                 let result = super::super::execution::run_gate_argv(

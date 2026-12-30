@@ -677,6 +677,7 @@ fn lab_wait_standing(
         "active_slots": lab.map(|reply| reply["active_slots"].clone()),
         "cpus": lab.map(|reply| reply["cpus"].clone()),
         "cpu_demand": lab.map(|reply| reply["cpu_demand"].clone()),
+        "top_cpu_jobs": lab.map(|reply| reply["top_cpu_jobs"].clone()),
     })
 }
 
@@ -960,6 +961,7 @@ impl ControllerJobDriver for StepJobDriver {
             "active_slots": progress.get("active_slots").cloned().unwrap_or(Value::Null),
             "cpus": progress.get("cpus").cloned().unwrap_or(Value::Null),
             "cpu_demand": progress.get("cpu_demand").cloned().unwrap_or(Value::Null),
+            "top_cpu_jobs": progress.get("top_cpu_jobs").cloned().unwrap_or(Value::Null),
         }))
     }
 
@@ -1189,6 +1191,7 @@ fn launch_step(mut checkpoint: StepJobCheckpoint, job: &ControllerJobHandle) -> 
                     "priority": standing.priority,
                     "owner_slot_cap": standing.owner_slot_cap,
                     "cpu_demand": capacity.cpu_demand,
+                    "top_cpu_jobs": capacity.top_cpu_jobs,
                     "effective_budget": capacity.effective_budget,
                     "eta_seconds": standing.eta_seconds,
                     "eta_kind": "upper_bound_from_declared_budgets",
@@ -1831,6 +1834,7 @@ pub(super) fn await_wait_with(
                             "active_slots": queue["active_slots"],
                             "cpus": queue["cpus"],
                             "cpu_demand": queue["cpu_demand"],
+                            "top_cpu_jobs": queue["top_cpu_jobs"],
                             "priority": step_priority(request),
                             "next_attempt_at": (chrono::Utc::now()
                                 + chrono::Duration::from_std(backoff)

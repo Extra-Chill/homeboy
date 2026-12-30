@@ -413,6 +413,8 @@ fn lab_runner_exec_options(
         detach_after_handoff: context.detach_after_handoff,
         allow_concurrent: false,
         cpus: None,
+        cpu_limit: None,
+        job_kind: None,
         mirror_evidence: context.mirror_evidence,
         print_handoff: context.print_handoff,
         setup_step: None,

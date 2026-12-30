@@ -22,7 +22,7 @@ Foreground `runner exec` sends command stdout and stderr to the matching local s
 Use `runner exec --no-wait <runner> -- <command>` to refuse a queue wait, or `--max-queue-wait 45s` to bound it separately from command execution time. A refusal returns resource exit code 20 with the admission reason and blocker; if already submitted, cancellation is requested and its response is retained in the error. The default remains an unbounded admission wait. Workspace preparation and transport operations retain their own timeouts.
 
 Pressure JSON includes `units`: PSI readings are hundredths of a percent and
-`observed_load_per_cpu` is five-minute load per logical CPU in ten-thousandths
+`observed_load_per_cpu` is CPU demand per logical CPU in ten-thousandths (five-minute load when cgroup accounting is unavailable)
 (10000 = 1.0). When `load_fallback` is true, the `cpu` slot holds load rather
 than CPU PSI. `runner status` reapplies the configured exec limits and reports
 them under `admission_summary.pressure.pressure_thresholds`. Threshold JSON also
@@ -1175,7 +1175,9 @@ at execution time.
 
 ### Long-running detached workloads
 
-On Linux runners with cgroup v2 CPU delegation, daemon-backed jobs without `--cpus` have equal `cpu.weight` (100), no `cpu.max` hard cap, and no CPU reservation. They share CPU under contention and can use idle capacity. Agents and Lab gates started in a job are pinned to a [CPU share](../lab-capacity.md#cpu-demand-and-cpu-shares), which `--cpus` sets. `runner exec --cpus <N>` requests a whole-CPU grant: `cpu.max` caps the job at N CPUs, and the job queues on `cpu_capacity` if its grant would exceed the remaining capacity. Job status reports `cpu_grant.mode` (`weight` or `max`), the CPU count for a grant, and the `cpu.stat` throttling counters. Without CPU delegation, execution keeps the existing limits and CPU control is reported as unenforced.
+On Linux runners with cgroup v2 CPU delegation, daemon-backed `runner exec` jobs run at CPU weight 20 and are capped at one eighth of the runner's logical CPUs (rounded down, at least two). Use `runner exec --cpu-limit <cores>` to set a different cap. For these jobs, `--cpus` supplies the cap if `--cpu-limit` is absent. The cap does not reserve capacity. These low-weight jobs are excluded from admission's cgroup-based CPU demand, but can still appear in refusals that list the three highest observed CPU consumers by job ID, kind, and cores used.
+
+Cooks, gates, workflows and cadences keep their normal weight (100) and existing CPU grants. Agents and Lab gates started in a job are pinned to a [CPU share](../lab-capacity.md#cpu-demand-and-cpu-shares). Job status reports `cpu_grant.mode` (`weight` or `max`), the CPU count for a grant or cap, and the `cpu.stat` throttling counters. If the exec CPU policy cannot be applied, the daemon logs one diagnostic and falls back to its previous behavior.
 
 Daemon `runner exec` is attached by default: SIGINT/SIGTERM requests cancellation, and a client that dies without cleanup has its job cancelled once the client heartbeat lease expires (16 minutes plus the daemon maintenance interval). The lease outlasts the 15-minute daemon transport outage the controller rides out, so a quiet long command whose controller is alive survives a stalled tunnel. When the runner does cancel an attached job, `runner exec` exits non-zero and its stderr names the cancellation reason. Identical live executions (runner, cwd, argv) are refused with the existing job ID; `--allow-concurrent` explicitly permits them. `runner doctor` reports expired attached owners with a cancel command. Older daemons do not enforce these new ownership and duplicate policies.
 

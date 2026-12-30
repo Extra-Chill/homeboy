@@ -14,7 +14,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use super::{event_count, job_tree_service_dir, job_tree_unit, jobs_dir, own_cgroup_dir};
-use super::{quota_cpus, JOBS_DIR};
+use super::{is_low_weight_job, quota_cpus, JOBS_DIR};
+use crate::host_load::CpuJob;
 
 /// Usage is averaged over at most this long, matching the PSI `avg10` window.
 const WINDOW: Duration = Duration::from_secs(10);
@@ -40,6 +41,7 @@ struct JobSample {
     /// CPUs the job was granted or pinned to, when either is recorded.
     grant: Option<u64>,
     pinned: Option<usize>,
+    low_weight: bool,
 }
 
 impl Sample {
@@ -63,6 +65,7 @@ impl Sample {
                     stalled: cpu_stalled(&dir)?,
                     grant: quota_cpus(&dir),
                     pinned: widest_pin(&dir, cpus),
+                    low_weight: is_low_weight_job(&dir),
                 };
                 Some((entry.file_name(), job))
             })
@@ -76,15 +79,25 @@ impl Sample {
     }
 
     /// CPUs asked for since `base`, on a host whose default share is `share`.
-    fn demand_since(&self, base: &Self, share: usize) -> f64 {
+    fn demand_since(&self, base: &Self, share: usize) -> (f64, Vec<(OsString, u64)>) {
         let elapsed = (self.at - base.at).as_micros().max(1) as f64;
         let host = self.host_usec.saturating_sub(base.host_usec);
         let in_jobs = self.jobs_usec.saturating_sub(base.jobs_usec);
         let outside = host.saturating_sub(in_jobs) as f64 / elapsed;
-        self.jobs.iter().fold(outside, |total, (name, job)| {
+        let mut top = Vec::new();
+        let demand = self.jobs.iter().fold(outside, |total, (name, job)| {
             // A job the base does not know started from zero after it.
             let before = base.jobs.get(name).map_or(0, |job| job.used_usec);
             let used = job.used_usec.saturating_sub(before) as f64 / elapsed;
+            let hundredths = (used * 100.0).round() as u64;
+            if hundredths > 0 {
+                top.push((name.clone(), hundredths));
+            }
+            // The parent counter already removes all job usage from outside.
+            // Don't add back the CPU demand of a deliberately deprioritized job.
+            if job.low_weight {
+                return total;
+            }
             // A job that waited part of the time would have used that much more.
             let wanted = used / (1.0 - job.stalled.clamp(0.0, 0.99));
             let share = job.grant.map_or_else(
@@ -92,14 +105,17 @@ impl Sample {
                 |grant| grant as f64,
             );
             total + wanted.min(share)
-        })
+        });
+        top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        top.truncate(3);
+        (demand, top)
     }
 }
 
 #[derive(Default)]
 struct History {
     samples: VecDeque<Sample>,
-    measured: Option<(Instant, f64)>,
+    measured: Option<(Instant, f64, Vec<CpuJob>)>,
 }
 
 static HISTORY: Mutex<History> = Mutex::new(History {
@@ -110,12 +126,16 @@ static HISTORY: Mutex<History> = Mutex::new(History {
 /// CPUs this host's work asks for, or `None` when this process cannot find a
 /// job tree with per-cgroup CPU accounting. The first call in a while blocks
 /// for [`FIRST_WINDOW`].
-pub fn cpu_demand() -> Option<f64> {
+pub(crate) fn cpu_observation() -> Option<(f64, Vec<CpuJob>)> {
     let jobs = job_tree()?;
     let cpus = crate::host_load::host_cpu_count();
     let mut history = HISTORY.lock().unwrap_or_else(|error| error.into_inner());
-    if let Some((_, demand)) = history.measured.filter(|(at, _)| at.elapsed() < REMEASURE) {
-        return Some(demand);
+    if let Some((_, demand, top)) = history
+        .measured
+        .as_ref()
+        .filter(|(at, _, _)| at.elapsed() < REMEASURE)
+    {
+        return Some((*demand, top.clone()));
     }
     history
         .samples
@@ -126,10 +146,38 @@ pub fn cpu_demand() -> Option<f64> {
     }
     let now = Sample::read(&jobs, cpus)?;
     let share = crate::lab_capacity::cpu_share::default_cpu_share(cpus);
-    let demand = now.demand_since(history.samples.front()?, share);
-    history.measured = Some((now.at, demand));
+    let (demand, top) = now.demand_since(history.samples.front()?, share);
+    let top = name_jobs(top);
+    history.measured = Some((now.at, demand, top.clone()));
     history.samples.push_back(now);
-    Some(demand)
+    Some((demand, top))
+}
+
+fn name_jobs(top: Vec<(OsString, u64)>) -> Vec<CpuJob> {
+    if top.is_empty() {
+        return Vec::new();
+    }
+    let jobs = crate::paths::observation_db()
+        .ok()
+        .and_then(|path| crate::api_jobs::JobLedgerReader::open(&path).ok());
+    top.into_iter()
+        .map(|(id, hundredths_of_core)| {
+            let id = id.to_string_lossy().into_owned();
+            let kind = uuid::Uuid::parse_str(&id)
+                .ok()
+                .and_then(|id| jobs.as_ref()?.job(id).ok().flatten())
+                .map(|job| {
+                    job.runner_job_projection
+                        .map_or(job.operation, |projection| projection.kind)
+                })
+                .unwrap_or_else(|| "unknown".into());
+            CpuJob {
+                id,
+                kind,
+                hundredths_of_core,
+            }
+        })
+        .collect()
 }
 
 /// The job tree this process can see: the one it delegated, the one it runs
@@ -207,6 +255,15 @@ mod tests {
         /// Demand after one second in which each job used `(CPUs, stall %)`
         /// and the rest of the host used `outside` CPUs.
         fn demand(jobs: &[(f64, u32)], outside: f64, cpu_max: Option<&str>) -> f64 {
+            Self::observe(jobs, outside, cpu_max, false).0
+        }
+
+        fn observe(
+            jobs: &[(f64, u32)],
+            outside: f64,
+            cpu_max: Option<&str>,
+            low_weight: bool,
+        ) -> (f64, Vec<(OsString, u64)>) {
             let tree = Self(tempfile::tempdir().unwrap());
             let usec = |cpus: f64| (cpus * 1_000_000.0) as u64;
             let sample = |second: f64| {
@@ -217,8 +274,12 @@ mod tests {
                 for (index, (used, stalled)) in jobs.iter().enumerate() {
                     let group = format!("unit/jobs/job-{index}");
                     tree.write(&group, usec(used * second), *stalled);
+                    let dir = tree.0.path().join(group);
                     if let Some(max) = cpu_max {
-                        fs::write(tree.0.path().join(group).join("cpu.max"), max).unwrap();
+                        fs::write(dir.join("cpu.max"), max).unwrap();
+                    }
+                    if index == 0 && low_weight {
+                        fs::write(dir.join("cpu.weight"), "20").unwrap();
                     }
                 }
                 Sample::read(&tree.0.path().join("unit/jobs"), CPUS).unwrap()
@@ -258,6 +319,26 @@ mod tests {
         // An explicit grant is the job's share, wider or narrower.
         let granted = Tree::demand(&[(16.0, 100)], 0.0, Some("1600000 100000"));
         assert!((granted - 16.0).abs() < 0.01, "{granted}");
+    }
+
+    #[test]
+    fn low_weight_jobs_do_not_add_demand_but_still_show_usage() {
+        for (low_weight, expected) in [(false, 6.5), (true, 2.5)] {
+            let (demand, top) = Tree::observe(
+                &[(3.0, 50), (2.0, 0)],
+                0.5,
+                Some("400000 100000"),
+                low_weight,
+            );
+            assert_eq!(demand, expected);
+            assert_eq!(
+                top,
+                [
+                    (OsString::from("job-0"), 300),
+                    (OsString::from("job-1"), 200)
+                ]
+            );
+        }
     }
 
     #[test]

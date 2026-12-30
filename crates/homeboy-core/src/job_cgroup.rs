@@ -50,7 +50,7 @@
 mod counters;
 mod cpu_demand;
 pub use counters::JobCgroupCounters;
-pub use cpu_demand::cpu_demand;
+pub(crate) use cpu_demand::cpu_observation;
 
 use std::fs;
 use std::io;
@@ -65,6 +65,7 @@ use std::time::{Duration, Instant};
 const CONTROLLERS: &str = "+memory +pids";
 const CPU_PERIOD_USEC: u64 = 100_000;
 const JOB_CPU_WEIGHT: &str = "100";
+const EXEC_CPU_WEIGHT: u64 = 20;
 const OPTIONAL_CONTROLLERS: &str = "+io";
 /// Names the delegated sibling unit that holds the job tree.
 pub const JOB_TREE_UNIT_ENV: &str = "HOMEBOY_JOB_CGROUP_UNIT";
@@ -625,6 +626,69 @@ impl Drop for JobCgroup {
     }
 }
 
+/// Direct runner jobs use their durable job kind, not the executable they run.
+pub(crate) fn admit_runner_job_cpu(
+    job_id: &str,
+    kind: &str,
+    requested: Option<u64>,
+    limit: Option<u64>,
+) -> io::Result<CpuAdmission> {
+    if kind != "runner.exec" {
+        return try_admit_cpu(job_id, requested);
+    }
+    let capacity = std::thread::available_parallelism().map_or(1, |count| count.get() as u64);
+    let limit = limit
+        .or(requested)
+        .unwrap_or_else(|| default_exec_cpu_limit(capacity));
+    let result = (|| {
+        let Some(job) = JobCgroup::create_unlimited(job_id)? else {
+            return Ok(None);
+        };
+        // Quota reservations must not see a half-configured exec leaf.
+        let lock = fs::File::open(job.dir.parent().expect("job tree"))?;
+        lock.lock()?;
+        configure_exec_cpu(&job.dir, limit)?;
+        Ok::<_, io::Error>(Some(job))
+    })();
+    match result {
+        Ok(Some(job)) => return Ok(CpuAdmission::Granted(job)),
+        Ok(None) => crate::host_load::warn_runner_exec_cpu_policy("no delegated job cgroup"),
+        Err(error) => crate::host_load::warn_runner_exec_cpu_policy(error),
+    }
+    // The driver still applies its usual containment and resource guards.
+    if requested.is_some() {
+        return try_admit_cpu(job_id, requested);
+    }
+    Ok(CpuAdmission::Unavailable)
+}
+
+fn default_exec_cpu_limit(cpus: u64) -> u64 {
+    (cpus / 8).max(2)
+}
+
+fn configure_exec_cpu(dir: &Path, limit: u64) -> io::Result<()> {
+    let quota = limit
+        .checked_mul(CPU_PERIOD_USEC)
+        .filter(|quota| *quota > 0)
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid runner exec CPU limit")
+        })?;
+    // Do not create substitutes for missing controller files.
+    use std::io::Write;
+    let mut weight = fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join("cpu.weight"))?;
+    let mut max = fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join("cpu.max"))?;
+    max.write_all(format!("{quota} {CPU_PERIOD_USEC}").as_bytes())?;
+    weight.write_all(EXEC_CPU_WEIGHT.to_string().as_bytes())
+}
+
+fn is_low_weight_job(dir: &Path) -> bool {
+    read_u64(&dir.join("cpu.weight")) == Some(EXEC_CPU_WEIGHT) && quota_cpus(dir).is_some()
+}
+
 /// Create an equal-weight cgroup, or atomically reserve a declared CPU grant.
 /// Quota files double as reservations, including pre-spawn claims and jobs
 /// that outlive a daemon. Only quota admission needs the parent lock.
@@ -658,7 +722,10 @@ pub fn try_admit_cpu(job_id: &str, requested: Option<u64>) -> io::Result<CpuAdmi
     for entry in fs::read_dir(jobs)? {
         let entry = entry?;
         if entry.file_type()?.is_dir() {
-            used = used.saturating_add(quota_cpus(&entry.path()).unwrap_or(0));
+            let dir = entry.path();
+            if !is_low_weight_job(&dir) {
+                used = used.saturating_add(quota_cpus(&dir).unwrap_or(0));
+            }
         }
     }
     if used.saturating_add(grant) > capacity {
@@ -770,6 +837,69 @@ pub mod test_support;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runner_job_cpu_policy_in_delegated_scope() {
+        test_support::run_in_delegated_scope(
+            "job_cgroup::tests::delegated_runner_job_cpu_policy",
+            &[],
+        );
+    }
+
+    #[test]
+    #[ignore = "inner half of runner_job_cpu_policy_in_delegated_scope"]
+    fn delegated_runner_job_cpu_policy() {
+        if !test_support::inside_delegated_scope() {
+            return;
+        }
+        let jobs = initialize(0).unwrap();
+        let control = fs::read_to_string(jobs.join("cgroup.subtree_control")).unwrap();
+        if !control.split_whitespace().any(|name| name == "cpu") {
+            eprintln!("skipping CPU policy test: needs CPU delegation");
+            return;
+        }
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get() as u64);
+        for (kind, limit, weight, quota) in [
+            (
+                "runner.exec",
+                None,
+                "20",
+                Some(default_exec_cpu_limit(cpus)),
+            ),
+            ("runner.exec", Some(3), "20", Some(3)),
+            ("agent-task", None, "100", None),
+            ("gate", None, "100", None),
+            ("workflow", None, "100", None),
+            ("cadence", None, "100", None),
+        ] {
+            let CpuAdmission::Granted(job) =
+                admit_runner_job_cpu("cpu-policy", kind, None, limit).unwrap()
+            else {
+                panic!("no CPU cgroup for {kind}");
+            };
+            assert_eq!(
+                fs::read_to_string(job.dir.join("cpu.weight"))
+                    .unwrap()
+                    .trim(),
+                weight,
+                "{kind}"
+            );
+            assert_eq!(quota_cpus(&job.dir), quota, "{kind}");
+        }
+        test_support::assert_job_cgroups_removed(jobs);
+    }
+
+    #[test]
+    fn runner_exec_cpu_defaults_and_missing_controller_file() {
+        for (cpus, limit) in [(1, 2), (8, 2), (24, 3), (32, 4), (63, 7)] {
+            assert_eq!(default_exec_cpu_limit(cpus), limit);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("cpu.weight"), "100").unwrap();
+        assert!(configure_exec_cpu(dir.path(), 2).is_err());
+        assert_eq!(read_u64(&dir.path().join("cpu.weight")), Some(100));
+        assert!(!is_low_weight_job(dir.path()));
+    }
 
     const MOUNTINFO: &str =
         "35 24 0:30 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime shared:9 - cgroup2 cgroup2 rw\n";

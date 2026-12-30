@@ -76,6 +76,8 @@ pub(super) fn exec_via_daemon(
     accepted_daemon_identity: Option<String>,
     allow_concurrent: bool,
     cpus: Option<u64>,
+    cpu_limit: Option<u64>,
+    job_kind: Option<&str>,
 ) -> Result<(RunnerExecOutput, i32)> {
     let stop = match CLIENT_INTERRUPT.get() {
         Some(stop) if !detach_after_handoff => stop.clone(),
@@ -97,7 +99,16 @@ pub(super) fn exec_via_daemon(
     });
     let lifecycle = RunnerJobLifecycleMetadata {
         source: Some("runner-daemon".to_string()),
-        kind: Some("runner.exec".to_string()),
+        kind: Some(
+            job_kind
+                .or_else(|| {
+                    lab_runner_workload
+                        .as_ref()
+                        .map(|workload| workload.kind.command_label.as_str())
+                })
+                .unwrap_or("runner.exec")
+                .to_string(),
+        ),
         durable_run_id: run_id.clone(),
         setup_step: setup_step.map(str::to_string),
         ..Default::default()
@@ -143,6 +154,9 @@ pub(super) fn exec_via_daemon(
                 runner_exec_request_metadata(run_id.as_deref(), "daemon", &runner.id);
             if let Some(telemetry) = &telemetry {
                 metadata[homeboy_lab_contract::LAB_HOST_TELEMETRY_KEY] = json!(telemetry);
+            }
+            if let Some(limit) = cpu_limit {
+                metadata["cpu_limit"] = json!(limit);
             }
             metadata["admission_no_wait"] = json!(super::queue_wait::no_wait());
             metadata["attached_exec"] = json!(run_id_owns_generic_exec && !detach_after_handoff);
