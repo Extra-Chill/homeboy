@@ -152,16 +152,26 @@ fn compact_list_output(
     descriptors: &[runner::RunnerDescriptor],
     sessions: &[runner::RunnerStatusReport],
 ) -> RunnerListOutput {
+    compact_list_output_with_skew(
+        descriptors,
+        sessions,
+        runner::RunnerStatusReport::version_skew,
+    )
+}
+
+fn compact_list_output_with_skew(
+    descriptors: &[runner::RunnerDescriptor],
+    sessions: &[runner::RunnerStatusReport],
+    version_skew: impl Fn(&runner::RunnerStatusReport) -> Option<runner::RunnerVersionSkew>,
+) -> RunnerListOutput {
     let runner_summaries = descriptors
         .iter()
         .take(RUNNER_LIST_LIMIT)
         .map(|descriptor| {
-            runner_inventory_summary(
-                descriptor,
-                sessions
-                    .iter()
-                    .find(|status| status.runner_id == descriptor.runner_id),
-            )
+            let status = sessions
+                .iter()
+                .find(|status| status.runner_id == descriptor.runner_id);
+            runner_inventory_summary(descriptor, status, status.and_then(&version_skew))
         })
         .collect::<Vec<_>>();
     RunnerListOutput {
@@ -181,13 +191,14 @@ fn compact_list_output(
 fn runner_inventory_summary(
     configured: &runner::RunnerDescriptor,
     status: Option<&runner::RunnerStatusReport>,
+    skew: Option<runner::RunnerVersionSkew>,
 ) -> RunnerInventorySummary {
     let identity = bounded_list_text(&configured.runner_id);
     let is_local = configured.kind == RunnerKind::Local
         && !runner::is_host_daemon_runner(&configured.runner_id);
     let (skew, next_action) = match status {
         Some(status) => {
-            let operator = super::status::operator_summary(status, None);
+            let operator = super::status::operator_summary_with_skew(status, None, skew);
             (operator.skew, operator.next_action)
         }
         None if is_local => (
@@ -731,10 +742,10 @@ mod tests {
             configured.kind = RunnerKind::Ssh;
             let descriptor = descriptor(&configured);
             let controller = homeboy_product_identity::product_version();
-            let identity = homeboy_product_identity::build_identity();
+            let controller_build = format!("{controller}+93bc3e103459");
             let other_build = format!("{controller}+0000000");
             let upgrade_to_release = format!("homeboy upgrade --version v{controller}");
-            let mut cases = vec![
+            let cases = [
                 (
                     "999.0.0",
                     None,
@@ -759,22 +770,16 @@ mod tests {
                     "none".to_string(),
                     None,
                 ),
-            ];
-            // Same release, different build: the skew `runner doctor` reports
-            // must not render as `skew=none` here.
-            if identity.git_commit.is_some() {
-                cases.push((
+                // Same release, different build must not render as `skew=none`.
+                (
                     controller,
                     Some(format!("homeboy {other_build}")),
                     "build_differs",
                     "compatible",
-                    format!(
-                        "build_differs ({} != {other_build})",
-                        identity.display.strip_prefix("homeboy ").unwrap()
-                    ),
+                    format!("build_differs ({controller_build} != {other_build})"),
                     Some(upgrade_to_release.as_str()),
-                ));
-            }
+                ),
+            ];
             for (daemon, daemon_build, state, compatibility, label, next) in cases {
                 let mut status = ssh_status("lab", runner::RunnerActiveJobState::Available);
                 status.daemon_freshness = Some(homeboy::core::daemon::DaemonFreshnessReport {
@@ -792,9 +797,10 @@ mod tests {
                     termination_evidence: None,
                     repair_plan: Vec::new(),
                 });
-                let output = bounded_list_output(compact_list_output(
+                let output = bounded_list_output(compact_list_output_with_skew(
                     std::slice::from_ref(&descriptor),
                     &[status],
+                    |status| status.version_skew_against(&controller_build),
                 ));
                 let data = serde_json::to_value(output).expect("serialize inventory");
                 let mut expected_skew = serde_json::json!({
@@ -804,8 +810,7 @@ mod tests {
                     "compatibility": compatibility,
                 });
                 if daemon_build.is_some() {
-                    expected_skew["controller_build"] =
-                        serde_json::json!(identity.display.strip_prefix("homeboy ").unwrap());
+                    expected_skew["controller_build"] = serde_json::json!(controller_build);
                     expected_skew["daemon_build"] = serde_json::json!(other_build);
                 }
                 assert_eq!(data["entities"][0]["skew"], expected_skew);

@@ -735,6 +735,11 @@ impl std::fmt::Display for RunnerVersionSkew {
 impl RunnerStatusReport {
     pub fn version_skew(&self) -> Option<RunnerVersionSkew> {
         let controller = crate::controller_identity::compatibility_controller_identity();
+        self.version_skew_against(&controller.display)
+    }
+
+    /// Compare the observed daemon against an explicit controller build.
+    pub fn version_skew_against(&self, controller: &str) -> Option<RunnerVersionSkew> {
         // Prefer the exact build, so a same-release build skew is visible.
         let daemon = self
             .daemon_freshness
@@ -757,7 +762,7 @@ impl RunnerStatusReport {
                             .unwrap_or(session.homeboy_version.as_str())
                     })
             })?;
-        let skew = RunnerVersionSkew::compare(&controller.display, daemon)?;
+        let skew = RunnerVersionSkew::compare(controller, daemon)?;
         let contract_mismatch = self
             .daemon_freshness
             .as_ref()
