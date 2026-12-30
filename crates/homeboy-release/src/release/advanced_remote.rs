@@ -15,8 +15,10 @@
 //! `--recover` reconciles only the branch.
 
 use homeboy_core::component::Component;
+use homeboy_core::engine::text;
 use homeboy_core::error::Result;
 use homeboy_core::git;
+use std::path::Path;
 
 use crate::release::changelog;
 
@@ -161,8 +163,8 @@ fn merge_release_metadata<'a>(
     tree: &str,
     conflicts: impl Iterator<Item = &'a str>,
 ) -> Result<String> {
+    use super::version::{parse_versions, resolve_target_pattern, resolve_version_file_path};
     use homeboy_core::Error;
-    use std::path::Path;
 
     let repo = Path::new(&scope.git_root);
     let conflict =
@@ -191,22 +193,27 @@ fn merge_release_metadata<'a>(
         return Err(conflict());
     }
     let changelog = changelog::resolve_changelog_path(component)?;
-    let targets = component
-        .version_targets
-        .as_deref()
-        .unwrap_or_default()
+    let targets = component.version_targets.as_deref().unwrap_or_default();
+    let target_files = targets
         .iter()
-        .map(|target| {
-            Path::new(&component.local_path)
-                .join(&target.file)
-                .to_string_lossy()
-                .into_owned()
-        })
+        .map(|target| resolve_version_file_path(&component.local_path, &target.file))
         .collect::<Vec<_>>();
-    let allowed = super::planning_worktree::get_release_allowed_files(&changelog, &targets, repo);
+    let allowed =
+        super::planning_worktree::get_release_allowed_files(&changelog, &target_files, repo);
     let source = format!("{release}^");
-    let prior_parent = format!("refs/tags/{prior}^{{commit}}^");
-    let prior = format!("refs/tags/{prior}^{{commit}}");
+    let primary = targets.first().ok_or_else(conflict)?;
+    let primary_path = Path::new(&target_files[0])
+        .strip_prefix(repo)
+        .ok()
+        .and_then(Path::to_str)
+        .ok_or_else(conflict)?;
+    let primary_content = read_metadata_blob(repo, &source, primary_path)?.ok_or_else(conflict)?;
+    let versions =
+        parse_versions(&primary_content, &resolve_target_pattern(primary)?).ok_or_else(conflict)?;
+    let source_version = text::require_identical(&versions, &primary.file)
+        .ok()
+        .filter(|version| !version.is_empty())
+        .ok_or_else(conflict)?;
     let index = git::private_index(repo)?;
     let env = [(
         "GIT_INDEX_FILE".to_string(),
@@ -218,9 +225,6 @@ fn merge_release_metadata<'a>(
         if !allowed.iter().any(|allowed| allowed == path) {
             return Err(conflict());
         }
-        let object = |rev: &str| {
-            git::run_git_trimmed(repo, &["rev-parse", "--verify", &format!("{rev}:{path}")])
-        };
         let blob = if changelog.strip_prefix(repo).ok() == Some(Path::new(path)) {
             let read = |rev: &str| {
                 git::run_git(
@@ -257,10 +261,23 @@ fn merge_release_metadata<'a>(
                 &["hash-object", "-w", "--", &file.path().to_string_lossy()],
             )?
         } else {
-            if object(&prior)? != object(remote)? || object(&prior_parent)? != object(&source)? {
+            let before = read_metadata_blob(repo, &source, path)?.ok_or_else(conflict)?;
+            let prepared = read_metadata_blob(repo, release, path)?.ok_or_else(conflict)?;
+            let published = read_metadata_blob(repo, remote, path)?.ok_or_else(conflict)?;
+            if !matches_release_version_edits(
+                &before,
+                &prepared,
+                &published,
+                &source_version,
+                &candidate,
+                &prior_version,
+            ) {
                 return Err(conflict());
             }
-            object(release)?
+            git::run_git_trimmed(
+                repo,
+                &["rev-parse", "--verify", &format!("{release}:{path}")],
+            )?
         };
         // Only regular metadata files are resolved here; retain the mode from
         // the remote tree and reject deletions or type changes.
@@ -277,6 +294,50 @@ fn merge_release_metadata<'a>(
         ])?;
     }
     index_git(&["write-tree"])
+}
+
+fn read_metadata_blob(repo: &Path, rev: &str, path: &str) -> Result<Option<String>> {
+    let output = git::run_git_output(
+        repo,
+        &["cat-file", "blob", &format!("{rev}:{path}")],
+        "read release metadata file",
+    )?;
+    Ok(output
+        .status
+        .success()
+        .then(|| String::from_utf8(output.stdout).ok())
+        .flatten())
+}
+
+/// Only lines the candidate bumped may differ on the remote. Keep the line
+/// endings in the comparison so unrelated byte changes also refuse the merge.
+fn matches_release_version_edits(
+    source: &str,
+    candidate: &str,
+    remote: &str,
+    source_version: &str,
+    candidate_version: &str,
+    prior_version: &str,
+) -> bool {
+    let mut candidate_lines = candidate.split_inclusive('\n');
+    let mut remote_lines = remote.split_inclusive('\n');
+    for source_line in source.split_inclusive('\n') {
+        let (Some(candidate_line), Some(remote_line)) =
+            (candidate_lines.next(), remote_lines.next())
+        else {
+            return false;
+        };
+        let matches = if candidate_line == source_line {
+            remote_line == source_line
+        } else {
+            candidate_line == source_line.replace(source_version, candidate_version)
+                && remote_line == source_line.replace(source_version, prior_version)
+        };
+        if !matches {
+            return false;
+        }
+    }
+    candidate_lines.next().is_none() && remote_lines.next().is_none()
 }
 
 /// Rebase onto the advanced remote head and update the changelog, without

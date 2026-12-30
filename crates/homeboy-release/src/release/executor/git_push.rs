@@ -1014,6 +1014,194 @@ mod tests {
         assert!(homeboy_test_support::git::output(remote.path(), &["tag", "--list"]).is_empty());
     }
 
+    #[test]
+    fn exact_push_reconciles_only_version_edits_after_overlapping_releases() {
+        use homeboy_core::component::VersionTarget;
+        use homeboy_test_support::git::{commit_all, commit_file, output, repo, GitFixture};
+
+        for (case, remote_manifest_edit, remote_lock_edit, expected) in [
+            ("version only", None, None, ReleaseStepStatus::Success),
+            (
+                "manifest dependency edit",
+                Some("[dependencies]\nexample = \"2\"\n"),
+                None,
+                ReleaseStepStatus::Failed,
+            ),
+            (
+                "trailing whitespace edit",
+                Some("[dependencies]\nexample = \"1\"\n\n"),
+                None,
+                ReleaseStepStatus::Failed,
+            ),
+            (
+                "lock dependency edit",
+                None,
+                Some("2.0.0"),
+                ReleaseStepStatus::Failed,
+            ),
+        ] {
+            let local = repo();
+            let local = local.path();
+            let remote = tempfile::tempdir().unwrap();
+            let remote = remote.path();
+            git(remote, &["init", "--bare", "-b", "main"]);
+            git(
+                local,
+                &["remote", "add", "origin", remote.to_str().unwrap()],
+            );
+
+            let base_log = "## [0.575.17]\n\n- Base release\n";
+            let dependencies = "[dependencies]\nexample = \"1\"\n";
+            let manifest = |version, dependencies| {
+                format!("[workspace.package]\nversion = \"{version}\"\n\n{dependencies}")
+            };
+            let lockfile = |version, dependency_version| {
+                format!(
+                    "version = 4\n\n[[package]]\nname = \"example\"\nversion = \"{dependency_version}\"\n\n\
+                     [[package]]\nname = \"fixture\"\nversion = \"{version}\"\ndependencies = [\"example\", \"other\"]\n\n\
+                     [[package]]\nname = \"other\"\nversion = \"0.575.18\"\n"
+                )
+            };
+            let prepare = |version, history| {
+                std::fs::write(local.join("Cargo.toml"), manifest(version, dependencies)).unwrap();
+                std::fs::write(local.join("Cargo.lock"), lockfile(version, "1.0.0")).unwrap();
+                std::fs::write(
+                    local.join("CHANGELOG.md"),
+                    format!("# Changelog\n\n## [{version}]\n\n- Release {version}\n\n{history}"),
+                )
+                .unwrap();
+            };
+            std::fs::write(local.join("Cargo.toml"), manifest("0.575.17", dependencies)).unwrap();
+            std::fs::write(
+                local.join("CHANGELOG.md"),
+                format!("# Changelog\n\n{base_log}"),
+            )
+            .unwrap();
+            std::fs::write(local.join("Cargo.lock"), lockfile("0.575.17", "1.0.0")).unwrap();
+            commit_all(local, "release: v0.575.17");
+            git(local, &["push", "origin", "main"]);
+
+            let component = Component {
+                id: "fixture".into(),
+                local_path: local.to_str().unwrap().into(),
+                changelog_target: Some("CHANGELOG.md".into()),
+                version_targets: Some(vec![VersionTarget {
+                    file: "Cargo.toml".into(),
+                    pattern: Some(r#"^version = "([0-9.]+)"$"#.into()),
+                    artifact_path: None,
+                }]),
+                ..Component::default()
+            };
+            let push = |tag| {
+                run_git_push(&component, "fixture", Some("main"), Some(tag), true, || {
+                    panic!("exact push must not rebuild the candidate")
+                })
+                .expect("exact push returns a step result")
+            };
+            let tag_release = |tag| {
+                let message = format!("release: {tag}");
+                commit_all(local, &message);
+                git(local, &["tag", "-a", tag, "-m", &message]);
+            };
+
+            // .19 is prepared from .17, but .18 lands first. The next source
+            // commit lands on .18 while .19 is still waiting to push.
+            git(local, &["checkout", "-b", "late-release"]);
+            prepare("0.575.19", base_log);
+            tag_release("v0.575.19");
+            git(local, &["checkout", "main"]);
+            prepare("0.575.18", base_log);
+            tag_release("v0.575.18");
+            assert_eq!(push("v0.575.18").status, ReleaseStepStatus::Success);
+            commit_file(local, "source.txt", "next change\n", "fix: third change");
+            git(local, &["push", "origin", "main"]);
+
+            git(local, &["checkout", "late-release"]);
+            let late = push("v0.575.19");
+            assert_eq!(late.status, ReleaseStepStatus::Success, "{:?}", late.error);
+            if let Some(edit) = remote_manifest_edit {
+                git(local, &["checkout", "--detach", "origin/main"]);
+                commit_file(
+                    local,
+                    "Cargo.toml",
+                    &manifest("0.575.19", edit),
+                    "fix: remote manifest edit",
+                );
+                git(local, &["push", "origin", "HEAD:main"]);
+            }
+            if let Some(dependency_version) = remote_lock_edit {
+                git(local, &["checkout", "--detach", "origin/main"]);
+                commit_file(
+                    local,
+                    "Cargo.lock",
+                    &lockfile("0.575.19", dependency_version),
+                    "fix: remote lock edit",
+                );
+                git(local, &["push", "origin", "HEAD:main"]);
+            }
+            let remote_before = rev(remote, "main");
+
+            git(local, &["checkout", "main"]);
+            prepare(
+                "0.575.20",
+                &format!("## [0.575.18]\n\n- Release 0.575.18\n\n{base_log}"),
+            );
+            tag_release("v0.575.20");
+            let candidate = rev(local, "HEAD");
+            let conflicts = GitFixture::new(local).execute(&[
+                "merge-tree",
+                "--write-tree",
+                "--name-only",
+                "--no-messages",
+                &remote_before,
+                &candidate,
+            ]);
+            assert_eq!(conflicts.status.code(), Some(1), "{case}");
+            let conflicts = String::from_utf8(conflicts.stdout).unwrap();
+            for path in ["Cargo.toml", "Cargo.lock", "CHANGELOG.md"] {
+                assert!(
+                    conflicts.lines().skip(1).any(|line| line == path),
+                    "{case}: missing conflict in {path}"
+                );
+            }
+            let result = push("v0.575.20");
+            assert_eq!(result.status, expected, "{case}: {:?}", result.error);
+            assert_eq!(rev(local, "HEAD"), candidate, "{case}");
+
+            if expected == ReleaseStepStatus::Success {
+                assert_eq!(rev(remote, "v0.575.20^{commit}"), candidate);
+                assert_eq!(rev(remote, "main^1"), remote_before);
+                assert_eq!(rev(remote, "main^2"), candidate);
+                assert_eq!(
+                    output(remote, &["show", "main:Cargo.toml"]),
+                    manifest("0.575.20", dependencies).trim_end()
+                );
+                assert_eq!(
+                    output(remote, &["show", "main:Cargo.lock"]),
+                    lockfile("0.575.20", "1.0.0").trim_end()
+                );
+                let changelog = output(remote, &["show", "main:CHANGELOG.md"]);
+                assert!(changelog.contains("## [0.575.20]\n\n- Release 0.575.20\n\n## [0.575.19]\n\n- Release 0.575.19"), "{changelog}");
+                assert!(changelog.contains("## [0.575.18]"), "{changelog}");
+            } else {
+                assert_eq!(
+                    result.error.as_deref(),
+                    Some("Exact release conflicts with changes on the remote branch"),
+                    "{case}"
+                );
+                assert_eq!(rev(remote, "main"), remote_before, "{case}");
+                assert!(
+                    !GitFixture::new(remote).succeeds(&[
+                        "show-ref",
+                        "--verify",
+                        "refs/tags/v0.575.20"
+                    ]),
+                    "{case}"
+                );
+            }
+        }
+    }
+
     fn rev(dir: &std::path::Path, refname: &str) -> String {
         let output =
             homeboy_test_support::git::GitFixture::new(dir).execute(&["rev-parse", refname]);
