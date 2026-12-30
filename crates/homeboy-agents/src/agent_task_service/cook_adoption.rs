@@ -393,6 +393,25 @@ pub fn adopt_cook_candidate(
         options.gates.rerun_completed_gates,
         replace_interrupted,
     )?;
+    match super::cook_repro::check_base_repro_for_adoption(stores, &options, &record.run_id) {
+        Ok(None) => {}
+        Ok(Some(report)) => {
+            lifecycle_store.finish_candidate_adoption(
+                &record.run_id,
+                report.value.stop_reason.clone(),
+                false,
+            )?;
+            return Ok(report);
+        }
+        Err(error) => {
+            lifecycle_store.finish_candidate_adoption(
+                &record.run_id,
+                Some(error.message.clone()),
+                false,
+            )?;
+            return Err(error);
+        }
+    }
     let gate_run_id = record.run_id.clone();
     let gate_lifecycle_store = lifecycle_store.clone();
     let promotion =

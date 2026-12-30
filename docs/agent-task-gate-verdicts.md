@@ -34,8 +34,9 @@ Remaining new failures block delivery. Opaque commands, changed-since gates,
 and linked-component gates still require a clean candidate run.
 
 Explicit repro gates are different: `--repro` and `--repro-file` must fail on
-the pinned base and pass on the candidate. A repro that passes on base stops
-Cook before the provider starts.
+the pinned base and pass on the candidate. Cook runs the base check alongside
+its first agent attempt and waits for the result before gating. A repro that
+passes on base stops Cook and cancels the running agent.
 
 ## Local host admission
 

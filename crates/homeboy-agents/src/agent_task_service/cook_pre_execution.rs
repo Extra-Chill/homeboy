@@ -863,8 +863,11 @@ pub(crate) fn pre_execution_failure_report(
             return report;
         }
     }
-    let post_provider = invocation_latest_run_id
-        .is_some_and(|run_id| cook_attempt_reached_agent(stores.lifecycle, run_id));
+    // Base repro still decides whether the Cook can proceed, even when the
+    // overlapping provider attempt has already run.
+    let post_provider = failure.phase.as_deref() != Some(super::cook_repro::REPRO_BASE_CHECK)
+        && invocation_latest_run_id
+            .is_some_and(|run_id| cook_attempt_reached_agent(stores.lifecycle, run_id));
     // A dispatch-boundary error (e.g. a Lab transport reporting only "exit
     // code 1") is a generic wrapper. When the run's own outcome diagnostics
     // already carry the specific cause — the git command, its exit status,

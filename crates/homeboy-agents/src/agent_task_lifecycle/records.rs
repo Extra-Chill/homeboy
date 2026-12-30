@@ -777,7 +777,6 @@ pub(crate) const CONTROLLER_PRE_PROVIDER_PHASES: &[&str] = &[
     "worktree_provider_ensure",
     "gate_toolchain_preflight",
     "dependency_tool_preflight",
-    "repro_base_check",
     "provider_ready",
     "provider_start",
     "retry",
