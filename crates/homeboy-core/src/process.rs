@@ -1467,6 +1467,18 @@ const SIGTERM_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_mil
 #[cfg(unix)]
 const SIGKILL_REAP_GRACE: std::time::Duration = std::time::Duration::from_millis(2000);
 
+#[cfg(all(unix, feature = "test-support"))]
+thread_local! {
+    static AFTER_PROCESS_TREE_SIGTERM: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run a one-shot test hook after sending SIGTERM and before starting the grace timer.
+#[cfg(all(unix, feature = "test-support"))]
+pub fn install_after_process_tree_sigterm_for_test(hook: impl FnOnce() + 'static) {
+    AFTER_PROCESS_TREE_SIGTERM.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
 /// Terminate an owned process tree with a caller-selected, bounded SIGTERM
 /// grace period before escalation to SIGKILL. Most callers pass
 /// [`PROCESS_TREE_SIGTERM_GRACE`].
@@ -1504,6 +1516,10 @@ pub fn terminate_process_tree_with_delivery(
         // Phase 1: SIGTERM the whole tree, deepest descendants first so parents
         // do not respawn or reparent children mid-teardown.
         signal_pids(&targets, libc::SIGTERM, signalled)?;
+        #[cfg(feature = "test-support")]
+        if let Some(hook) = AFTER_PROCESS_TREE_SIGTERM.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
 
         // Phase 2: wait out a short grace period, then SIGKILL any survivors so a
         // provider that ignores SIGTERM (or is wedged) cannot keep the run alive.

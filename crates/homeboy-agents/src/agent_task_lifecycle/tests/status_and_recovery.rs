@@ -2187,7 +2187,7 @@ fn cancel_run_settles_provider_result_landed_after_signal() {
             std::process::Command::new("sh")
                 .args([
                     "-c",
-                    "trap 'echo term; read -r release; exit' TERM; sleep 30 & echo ready; wait",
+                    "trap 'echo term; read -r release; echo released; exit 0' TERM; echo ready; read -r idle",
                 ])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -2227,24 +2227,33 @@ fn cancel_run_settles_provider_result_landed_after_signal() {
             queue: AgentTaskQueueStatus::default(),
         };
         let result_store = AgentTaskLifecycleStore::new(context.path_roots());
-        let result_writer = if during_grace {
+        if during_grace {
             let mut stdout = BufReader::new(child.stdout.take().unwrap());
             let stdin = child.stdin.take().unwrap();
             let mut line = String::new();
             stdout.read_line(&mut line).unwrap();
             assert_eq!(line.trim(), "ready");
-            Some(std::thread::spawn(move || {
+            // The existing cancellation hooks run before signalling or after
+            // teardown. Pause here instead, after real TERM delivery but
+            // before the grace timer can expire.
+            homeboy_core::process::install_after_process_tree_sigterm_for_test(move || {
                 line.clear();
                 stdout.read_line(&mut line).unwrap();
                 assert_eq!(line.trim(), "term");
+                // Probe the OS lock: a same-thread store write by itself could
+                // silently reuse a lock still held by cancellation.
+                assert!(
+                    result_store.store_lock_holder().is_none(),
+                    "cancellation held the store lock during TERM grace"
+                );
                 record_run_aggregate_in_store(&result_store, run_id, &plan, &aggregate).unwrap();
-                // The TERM trap waits for us to close stdin. If cancellation
-                // held the store lock, SIGKILL would already have killed it.
-                assert!(homeboy_engine_primitives::command::process_is_running(
-                    owner_pid
-                ));
+                // The trap cannot exit until we close stdin, so an earlier
+                // exit means cancellation killed the owner too early.
                 drop(stdin);
-            }))
+                line.clear();
+                stdout.read_line(&mut line).unwrap();
+                assert_eq!(line.trim(), "released");
+            });
         } else {
             let mut child = Some(child);
             if owner_exits_before_signal {
@@ -2267,13 +2276,9 @@ fn cancel_run_settles_provider_result_landed_after_signal() {
                 }
                 record_run_aggregate_in_store(&result_store, run_id, &plan, &aggregate).unwrap();
             });
-            None
-        };
+        }
 
         let record = cancel_run_in_store(&store, run_id, Some("operator requested stop")).unwrap();
-        if let Some(result_writer) = result_writer {
-            result_writer.join().unwrap();
-        }
         assert_eq!(record.state(), expected);
         assert_eq!(store.read_record(run_id).unwrap().state(), expected);
         assert_eq!(
