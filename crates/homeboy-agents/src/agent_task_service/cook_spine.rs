@@ -752,7 +752,8 @@ fn admit_cook_spine(
         if let Err(error) = options.gates.preflight_declarations(gate_workspace) {
             let error = with_pre_execution_phase(error, "gate_declaration_preflight");
             record_pre_execution_failure(
-                lifecycle_store,
+                stores,
+                &options.identity.cook_id,
                 &options.identity.initial_plan,
                 &options.identity.initial_run_id,
                 &error,
@@ -831,7 +832,8 @@ fn admit_cook_spine(
     if let Err(error) = preflight {
         let error = with_pre_execution_phase(error, "gate_toolchain_preflight");
         record_pre_execution_failure(
-            lifecycle_store,
+            stores,
+            &options.identity.cook_id,
             &options.identity.initial_plan,
             &options.identity.initial_run_id,
             &error,
@@ -869,7 +871,8 @@ fn admit_cook_spine(
         if let Some(error) = dependency_preflight {
             let error = with_pre_execution_phase(error, "dependency_tool_preflight");
             record_pre_execution_failure(
-                lifecycle_store,
+                stores,
+                &options.identity.cook_id,
                 &options.identity.initial_plan,
                 &options.identity.initial_run_id,
                 &error,
@@ -940,7 +943,8 @@ fn admit_cook_spine(
             Err(error) => {
                 let error = with_pre_execution_phase(error, "repro_base_check");
                 record_pre_execution_failure(
-                    lifecycle_store,
+                    stores,
+                    &options.identity.cook_id,
                     &options.identity.initial_plan,
                     &options.identity.initial_run_id,
                     &error,
@@ -978,7 +982,8 @@ fn admit_cook_spine(
             error.details["classification"] =
                 Value::String(super::cook_repro::REPRO_PASSES_ON_BASE.to_string());
             record_pre_execution_failure(
-                lifecycle_store,
+                stores,
+                &options.identity.cook_id,
                 &options.identity.initial_plan,
                 &options.identity.initial_run_id,
                 &error,
@@ -1246,7 +1251,13 @@ pub(super) fn run_cook_spine(
             // record before reporting it so a new Cook run is observable before
             // any preflight or provider work can block.
             if !lifecycle_store.record_exists(&run_id)? {
-                lifecycle_store.submit_plan_with_current_runtime(&plan, &run_id)?;
+                materialize_cook_attempt_with_stores(
+                    stores.recipe,
+                    lifecycle_store,
+                    &cook_id,
+                    &run_id,
+                    &plan,
+                )?;
             }
             report_cook_progress(
                 lifecycle_store,
@@ -1987,7 +1998,7 @@ fn settle_failed_dispatch(
                 &error,
                 options.provider_transport.attempt_dispatcher.as_deref(),
             );
-            record_pre_execution_failure(lifecycle_store, &plan, &run_id, &error, phase)?;
+            record_pre_execution_failure(stores, &cook_id, &plan, &run_id, &error, phase)?;
             rooted_status(lifecycle_store, &run_id).ok()
         }
     };
@@ -2020,7 +2031,7 @@ fn settle_failed_dispatch(
                 &error,
                 options.provider_transport.attempt_dispatcher.as_deref(),
             );
-            record_pre_execution_failure(lifecycle_store, &plan, &run_id, &error, phase)?;
+            record_pre_execution_failure(stores, &cook_id, &plan, &run_id, &error, phase)?;
         }
         PreProviderRetry::Stop
     } else if !lab_admission_wait_exhausted(&error.details)
