@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.575.12] - 2026-12-30
+
+### Fixed
+- deliver steers to attempts dispatched through deferred staging
+- preserve Cook component and mission on later attempts
+
 ## [0.575.11] - 2026-12-30
 
 ### Fixed
