@@ -76,7 +76,10 @@ pub use commits::{
 };
 pub(crate) use common_dir::checkout_common_dir;
 pub use common_dir::git_common_dir;
-pub use gh_client::{github_cli_env, retry_transient_github_failures, BranchCheckPolicy, GhClient};
+pub use gh_client::{
+    github_cli_env, is_base_modified_race, retry_transient_github_failures, BranchCheckPolicy,
+    GhClient,
+};
 pub use github::push_markdown_body_file_arg;
 pub use github::{
     gh_probe_succeeds, github_token_from_env_or_gh, issue_close, issue_comment, issue_create,

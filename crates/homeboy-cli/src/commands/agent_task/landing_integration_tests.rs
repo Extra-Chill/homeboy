@@ -217,6 +217,18 @@ case "$1 $2" in
   'pr merge')
     n=${3##*/}
     cut merge 4
+    if [ -f base-race ]; then
+      rm base-race
+      if [ -f base-race-behind ]; then echo 0 >> merges; fi
+      echo "base race $n" >> actions
+      echo 'GraphQL: Base branch was modified. Review and try the merge again. (mergePullRequest)' >&2
+      exit 1
+    fi
+    if [ -f merge-refused ]; then
+      echo "merge refused $n" >> actions
+      echo 'GraphQL: Pull request is not mergeable (mergePullRequest)' >&2
+      exit 1
+    fi
     if ! grep -qx "$n" merges; then
       printf 'merge %s\n' "$n" >> actions
       printf '%s\n' "$n" >> merges
@@ -523,7 +535,8 @@ fn ship_updates_a_stale_head_only_once_its_checks_finish_on_its_turn() {
 
 /// Losing GitHub is a wait, whether it lasts for many polls or cuts a write
 /// off before or after it landed: each write takes effect once and stays
-/// within the default budget of one update. A closed PR blocks at once.
+/// within the default budget of one update. A merge refused after a base
+/// change waits for another poll; other refusals and closed PRs block.
 #[cfg(unix)]
 #[test]
 fn ship_waits_out_a_github_outage_and_still_blocks_on_a_closed_pr() {
@@ -531,7 +544,7 @@ fn ship_waits_out_a_github_outage_and_still_blocks_on_a_closed_pr() {
     let cut_off = ["update", "ready", "merge"];
     let closed = Some("PR is closed without merging");
     // Rows are (forge files, forge writes, writes cut off, blocked reason).
-    let rows: [(&[&str], &[&str], &[&str], Option<&str>); 5] = [
+    let rows: [(&[&str], &[&str], &[&str], Option<&str>); 8] = [
         (&["draft", "cut-all"], &writes, &[], None),
         (
             &["draft", "cut-update", "cut-ready", "cut-merge"],
@@ -550,17 +563,53 @@ fn ship_waits_out_a_github_outage_and_still_blocks_on_a_closed_pr() {
             &cut_off,
             None,
         ),
+        (
+            &["base-race"],
+            &["base race 1", "merge 1"],
+            &["merge"],
+            None,
+        ),
+        (
+            &["base-race", "base-race-behind"],
+            &["base race 1", "update 1 base-1", "merge 1"],
+            &["merge"],
+            None,
+        ),
+        (
+            &["merge-refused"],
+            &["merge refused 1"],
+            &[],
+            Some("gh pr failed: GraphQL: Pull request is not mergeable (mergePullRequest)"),
+        ),
         (&["closed"], &[], &[], closed),
         (&["closed", "cut-all"], &[], &[], closed),
     ];
     for (files, expected, cut_off, blocked) in rows {
-        let (result, code, mut actions) = run_ship(&[], files, 1, 1);
+        let base_race = files.contains(&"base-race");
+        let up_to_date = base_race || files.contains(&"merge-refused");
+        let (result, code, mut actions) = run_ship(&[], files, usize::from(!up_to_date), 1);
         let child = &result["children"][0];
         assert_eq!(code, i32::from(blocked.is_some()), "{files:?}: {result}");
+        if base_race {
+            let refused = actions
+                .iter()
+                .position(|action| action == "base race 1")
+                .unwrap();
+            assert_eq!(actions[refused + 1], "wait", "{files:?}: {actions:?}");
+        }
         // How often Ship waited is not the contract; what it wrote is.
         actions.retain(|action| action != "wait");
         assert_eq!(actions, expected, "{files:?}: {child}");
         assert_eq!(child["operator_reason"].as_str(), blocked, "{files:?}");
+        assert_eq!(
+            child["state"],
+            if blocked.is_some() {
+                "blocked"
+            } else {
+                "merged"
+            },
+            "{files:?}: {child}"
+        );
         let events = child["events"].as_array().unwrap();
         let unconfirmed = events
             .iter()
@@ -577,7 +626,7 @@ fn ship_waits_out_a_github_outage_and_still_blocks_on_a_closed_pr() {
         };
         let outage = files.iter().any(|file| file.starts_with("cut-"));
         assert_eq!(events.iter().any(lost), outage, "{files:?}: {child}");
-        if blocked.is_some() {
+        if files.contains(&"closed") {
             // Only the outage delays the block.
             let (last, before) = events.split_last().unwrap();
             assert_eq!(last["action"], "blocked", "{files:?}: {child}");
