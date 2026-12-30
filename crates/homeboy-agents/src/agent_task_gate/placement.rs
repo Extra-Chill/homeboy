@@ -1951,7 +1951,29 @@ pub fn execute_admitted_with_resources(
     let context = homeboy_core::runner_job_execution_context::RunnerJobExecutionContext::from_direct_daemon_child_environment(&request.runner_id)?
         .ok_or_else(|| Error::invalid_argument("gate.admission", "Lab gate requires a live authenticated runner reservation"))?;
     context.verify_integrity()?;
-    execute_with_context_and_resources(request, cwd, &context, resources, LAB_GATE_SETUP_LIMIT)
+    // The admitted snapshot records the logical workspace path. After an
+    // interrupted exchange, getcwd() reports the slot's physical source path.
+    let job_id = uuid::Uuid::parse_str(context.runner_job_id())
+        .map_err(|error| Error::internal_unexpected(error.to_string()))?;
+    let store = homeboy_core::api_jobs::JobStore::open_without_reconciliation(
+        homeboy_core::paths::observation_db()?,
+    )?;
+    let workspace = store
+        .get(job_id)?
+        .source_snapshot
+        .and_then(|snapshot| {
+            snapshot.workspace_snapshot_identity?;
+            snapshot.remote_path.map(PathBuf::from)
+        })
+        .filter(|path| path.canonicalize().ok().as_deref() == Some(cwd));
+    execute_with_context_and_resources(
+        request,
+        workspace.as_deref().unwrap_or(cwd),
+        &context,
+        resources,
+        LAB_GATE_SETUP_LIMIT,
+        workspace.is_some(),
+    )
 }
 
 /// Exercise runner gate execution with an authenticated fixture context.
@@ -1961,7 +1983,7 @@ pub fn execute_with_context(
     cwd: &Path,
     context: &homeboy_core::runner_job_execution_context::RunnerJobExecutionContext,
 ) -> Result<LabGateReceipt> {
-    execute_with_context_and_resources(request, cwd, context, None, LAB_GATE_SETUP_LIMIT)
+    execute_with_context_and_resources(request, cwd, context, None, LAB_GATE_SETUP_LIMIT, false)
 }
 
 /// `PATH` for a Lab gate that does not declare one: the Homeboy runtime's
@@ -2101,6 +2123,7 @@ fn execute_with_context_and_resources(
     context: &homeboy_core::runner_job_execution_context::RunnerJobExecutionContext,
     resources: Option<Vec<AgentTaskGateExtensionInput>>,
     setup_limit: Duration,
+    materialized: bool,
 ) -> Result<LabGateReceipt> {
     context.verify_integrity()?;
     if context.is_local() || context.runner_id() != request.runner_id {
@@ -2293,6 +2316,7 @@ fn execute_with_context_and_resources(
             request.visibility,
             request.reveal_policy,
             GateExecution {
+                materialized_workspace: materialized.then_some(root),
                 runtime_tmpdir: Some(&invocation.context().tmp_dir),
                 timeout: Some(budget.limit),
                 supervision: Some(&supervision),
@@ -2857,6 +2881,7 @@ mod tests {
                     AgentTaskGateVisibility::Visible,
                     AgentTaskGateRevealPolicy::FullEvidence,
                     GateExecution {
+                        materialized_workspace: None,
                         runtime_tmpdir: None,
                         timeout: Some(Duration::from_secs(30)),
                         supervision: None,
@@ -4951,6 +4976,7 @@ mod tests {
                     &runner_context("slow-setup-runner"),
                     None,
                     Duration::from_secs(1),
+                    false,
                 )
             }
         }

@@ -134,6 +134,7 @@ pub const GATE_REPLACED_DETAIL: &str = "gate_replaced";
 /// Process controls that differ between ordinary, durable, and immutable-base
 /// gate runs. Declared plans always supply a timeout at this boundary.
 struct GateExecution<'a> {
+    materialized_workspace: Option<&'a Path>,
     runtime_tmpdir: Option<&'a Path>,
     timeout: Option<Duration>,
     supervision: Option<&'a GateSupervision>,

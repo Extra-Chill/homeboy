@@ -23,7 +23,6 @@ pub(super) struct SelectedGateEnvironment {
     // on an early return before the gate starts.
     pub(super) _pooled_rust_overlay: Option<PooledRustOverlay>,
     pub(super) _cargo_target: Option<homeboy_core::cleanup::ManagedCargoTarget>,
-    pub(super) cargo_source_lease: Option<(File, PathBuf)>,
     pub(super) _scratch: Option<homeboy_core::engine::temp::WorkloadScratch>,
     pub(super) _lookup_root: Option<tempfile::TempDir>,
     pub(super) _input_leases: Vec<File>,
@@ -555,6 +554,7 @@ impl SelectedGateEnvironment {
         cwd: &Path,
         override_enabled: Option<bool>,
         argv: &[String],
+        materialized_workspace: Option<&Path>,
     ) -> Result<()> {
         if format_only_cargo_gate(argv) {
             return Ok(());
@@ -570,16 +570,13 @@ impl SelectedGateEnvironment {
         // it as a caller-owned explicit target would put two concurrent gates
         // in one Cargo directory, which is the contention this lease removes.
         let acquire_started = Instant::now();
-        self.cargo_source_lease = lease_cargo_source(cwd);
         let seed_started_at = chrono::Utc::now();
         let seed_started = Instant::now();
         let target = homeboy_core::cleanup::acquire_gate_cargo_target(
             "agent-task-gate",
             cwd,
             &self.values,
-            self.cargo_source_lease
-                .as_ref()
-                .map(|(_, workspace)| workspace.as_path()),
+            materialized_workspace,
         )
         .map_err(placement::with_local_reserve_recovery)?;
         let seed_ms = seed_started.elapsed().as_millis();
@@ -620,12 +617,7 @@ impl SelectedGateEnvironment {
             .bytes_after
             .zip(evidence.bytes_before)
             .map(|(after, before)| after.saturating_sub(before));
-        if passed {
-            if let Some((_, workspace)) = &self.cargo_source_lease {
-                target.confirm_gate_sources(workspace)?;
-            }
-        }
-        Ok(())
+        target.finish_gate_sources(passed)
     }
 }
 
@@ -658,30 +650,4 @@ fn format_only_cargo_gate(argv: &[String]) -> bool {
         }
         _ => cargo_fmt(&argv.iter().map(String::as_str).collect::<Vec<_>>()),
     }
-}
-
-fn lease_cargo_source(cwd: &Path) -> Option<(File, PathBuf)> {
-    use fs4::fs_std::FileExt;
-    let workspace = homeboy_core::git::repo_root(cwd)?.canonicalize().ok()?;
-    let git_dir = homeboy_core::git::run_git_bytes_with_env(
-        &workspace,
-        &["rev-parse", "--absolute-git-dir"],
-        "resolve gate worktree metadata",
-        &[],
-    )
-    .ok()?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(
-            Path::new(std::str::from_utf8(&git_dir).ok()?.trim_end_matches('\n'))
-                .join("homeboy-gate-source.lock"),
-        )
-        .ok()?;
-    if !lock.try_lock_exclusive().ok()? {
-        return None;
-    }
-    Some((lock, workspace))
 }

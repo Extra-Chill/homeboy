@@ -14,7 +14,6 @@ type SourceStamps = BTreeMap<PathBuf, SourceStamp>;
 
 #[derive(Serialize, Deserialize)]
 struct StampManifest {
-    workspace: PathBuf,
     inputs: SourceStamps,
 }
 
@@ -26,30 +25,12 @@ pub(super) fn prepare(workspace: &Path, slot: &Path) -> Result<bool> {
     let previous: Option<StampManifest> = fs::read(&marker)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-    // Cargo can record absolute paths for inputs outside a package directory.
-    // If the old checkout is still live, Cargo could silently check its copy
-    // instead of ours. Use an isolated target rather than read that slot.
-    // Keep the pending manifest on failure too: partial builds can write
-    // fingerprints before the gate exits or is interrupted.
-    let owner = previous
-        .as_ref()
-        .map(|stamp| stamp.workspace.clone())
-        .or_else(|| {
-            fs::read(slot.join(PENDING_STAMP)).ok().and_then(|bytes| {
-                serde_json::from_slice::<StampManifest>(&bytes)
-                    .ok()
-                    .map(|stamp| stamp.workspace)
-            })
-        });
-    if owner.is_some_and(|old| old != workspace && old.try_exists().unwrap_or(true)) {
-        return Ok(false);
-    }
     let Some(inputs) = source_inputs(workspace)? else {
         return Ok(false);
     };
     let previous = previous.map(|stamp| stamp.inputs).unwrap_or_default();
-    // Invalidate the confirmed timestamps atomically, without dropping the
-    // checkout identity even if we stop before writing the new manifest.
+    // Invalidate confirmed timestamps before a partial build can update
+    // fingerprints. Only a passing gate can confirm them again.
     match fs::rename(&marker, slot.join(PENDING_STAMP)) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -78,11 +59,8 @@ pub(super) fn prepare(workspace: &Path, slot: &Path) -> Result<bool> {
             .map_err(|error| io_error(error, "read gate source timestamp"))?;
         stamps.insert(path, SourceStamp { digest, modified });
     }
-    let bytes = serde_json::to_vec(&StampManifest {
-        workspace: workspace.to_path_buf(),
-        inputs: stamps,
-    })
-    .map_err(|error| Error::internal_json(error.to_string(), None))?;
+    let bytes = serde_json::to_vec(&StampManifest { inputs: stamps })
+        .map_err(|error| Error::internal_json(error.to_string(), None))?;
     let mut pending = tempfile::NamedTempFile::new_in(slot)
         .map_err(|error| io_error(error, "stage pending gate source stamps"))?;
     std::io::Write::write_all(&mut pending, &bytes)

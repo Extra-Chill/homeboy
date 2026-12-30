@@ -307,7 +307,6 @@ pub(super) fn select_gate_environment(
         _rust_overlay: None,
         _pooled_rust_overlay: None,
         _cargo_target: None,
-        cargo_source_lease: None,
         _scratch: scratch,
         _lookup_root: lookup_root,
         _input_leases: input_leases,
