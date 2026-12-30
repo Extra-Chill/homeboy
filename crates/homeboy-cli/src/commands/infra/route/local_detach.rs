@@ -513,6 +513,7 @@ fn intercept_local_detached_cook_once(
         return Ok(Some(0));
     }
     controller_client.start(&job_id)?;
+    let _suspended = crate::runner::StagingIdentityScope::suspend();
     pause_after_controller_start_for_test()?;
     let binding = await_step_binding(&controller_client, &job_id, handoff_timeout(), || {
         step_bound_handoff(&admission.store, &cook_id, &job_id)

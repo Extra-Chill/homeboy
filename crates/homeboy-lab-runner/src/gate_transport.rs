@@ -2389,9 +2389,10 @@ pub fn register() {
     homeboy_agents::agent_task_gate::placement::register_lab_gate_transport(Arc::new(
         NativeLabGateTransport,
     ));
-    homeboy_agents::agent_task_gate::placement::register_runner_identity_scope(|| {
-        Box::new(crate::connection::StagingIdentityScope::enter())
-    });
+    homeboy_agents::agent_task_gate::placement::register_runner_identity_scope(
+        || Box::new(crate::connection::StagingIdentityScope::enter()),
+        || Box::new(crate::connection::StagingIdentityScope::suspend()),
+    );
 }
 
 #[cfg(test)]

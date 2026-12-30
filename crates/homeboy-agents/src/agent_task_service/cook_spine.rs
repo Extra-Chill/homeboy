@@ -12,7 +12,6 @@ struct CookSpineAdmission {
     recipe: super::cook_recipe::AgentTaskCookRecipe,
     verification_pending_continuation: bool,
     notify_component: Option<String>,
-    admission_identities: Option<Box<dyn std::any::Any>>,
     _materialization_capacity: Option<homeboy_core::capacity::CapacityReservation>,
     _runtime_generation: homeboy_core::runtime_promotion::RuntimeGenerationPinGuard,
 }
@@ -736,8 +735,7 @@ fn admit_cook_spine(
         })?;
         eprintln!("Cook gate admission warning: {warning}");
     }
-    // Admission through the first dispatch observes each runner identity once.
-    let admission_identities = crate::agent_task_gate::placement::runner_identity_scope();
+    let gate_identities = crate::agent_task_gate::placement::runner_identity_scope();
     if options.gates.has_npm_run_declaration() {
         let gate_workspace = options
             .workspace
@@ -828,6 +826,7 @@ fn admit_cook_spine(
             },
         )?
     };
+    drop(gate_identities);
     let preflight = defer_gate_preflight_transport_failure(preflight);
     if let Err(error) = preflight {
         let error = with_pre_execution_phase(error, "gate_toolchain_preflight");
@@ -1078,7 +1077,6 @@ fn admit_cook_spine(
         recipe,
         verification_pending_continuation,
         notify_component,
-        admission_identities,
         _materialization_capacity,
         _runtime_generation,
     }))
@@ -1127,7 +1125,6 @@ pub(super) fn run_cook_spine(
         recipe,
         verification_pending_continuation,
         notify_component,
-        mut admission_identities,
         _materialization_capacity,
         _runtime_generation,
     } = match admit_cook_spine(
@@ -1811,8 +1808,6 @@ pub(super) fn run_cook_spine(
                 }
             }
         }
-        // Provider waits, promotion and gate rounds observe identity afresh.
-        drop(admission_identities.take());
         // Settlement runs in its own stack frame, so its temporaries are not
         // held under the next attempt's provider dispatch.
         let cursor = CookAttemptCursor {

@@ -1262,6 +1262,7 @@ fn report_unmaterialized_cook_admission(
     let cook_id = &record.run_id;
     let blocker = homeboy::agents::agent_task_service::ensure_scheduling_daemon();
     if !cli.detach_after_handoff() && blocker.is_none() {
+        let _suspended = crate::runner::StagingIdentityScope::suspend();
         let (output, exit_code) =
             crate::commands::agent_task::status::wait_for_terminal_status(cook_id)?;
         let stdout = serde_json::to_string_pretty(&output).map_err(|error| {
@@ -2766,6 +2767,7 @@ pub(crate) fn execute_admitted_cook_arguments(
         ));
     };
     cook.gates.skip_deps_hydration = cli.skip_deps_hydration;
+    let _identities = crate::runner::StagingIdentityScope::enter();
     let selected_runner = timer.time("cook.startup.runner_selection", || {
         if cli.placement == homeboy::cli_surface::Placement::Local {
             return Ok(None);
