@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.575.20] - 2026-12-30
+
+### Changed
+- keep the setup cache of one component between gates
+
+### Fixed
+- record a cancel during agent work as cancelled, not failed
+
 ## [0.575.19] - 2026-12-30
 
 ### Changed
