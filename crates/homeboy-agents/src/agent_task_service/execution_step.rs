@@ -1628,15 +1628,38 @@ pub fn execute_execution_step_reported(
             regate,
         } => return transport.recovery(&intent.subject_id, step, overrides, regate),
         ExecutionStepMode::Admission { admission_request } => {
-            let record = crate::agent_task_lifecycle::recover_unmaterialized_cook_input_publication_in_store(&store, &intent.subject_id)?;
-            if !intent.authorizes(&record) {
+            let observations = store
+                .open_observation_initialized()
+                .map_err(|error| {
+                    homeboy_core::log_status!(
+                        "observe",
+                        "phase timing persistence failed: {}",
+                        error
+                    );
+                })
+                .ok();
+            // Match the controller step's linked run, even if transport never
+            // reaches the first provider attempt.
+            let _timing = observations.as_ref().map(|observations| {
+                homeboy_core::observation::phase_context::for_run(observations, &intent.run_id)
+            });
+            let admission = homeboy_engine_primitives::phase_timing::PhaseTimer::current().time(
+                "cook.startup.admission_claim",
+                || -> Result<_> {
+                    let record = crate::agent_task_lifecycle::recover_unmaterialized_cook_input_publication_in_store(&store, &intent.subject_id)?;
+                    if !intent.authorizes(&record) {
+                        return Ok(None);
+                    }
+                    let argv = prepare_admission_arguments(admission_request, &intent.subject_id)?;
+                    if !store.claim_execution_admission(&intent)? {
+                        return Ok(None);
+                    }
+                    Ok(Some((record, argv)))
+                },
+            )?;
+            let Some((record, argv)) = admission else {
                 return Ok((Value::Null, 0));
-            }
-            let argv = prepare_admission_arguments(admission_request, &intent.subject_id)?;
-            let claimed = store.claim_execution_admission(&intent)?;
-            if !claimed {
-                return Ok((Value::Null, 0));
-            }
+            };
             // The internal adapter runs the parsed Cook in-process, without
             // the normal CLI notification binding. Use the admitted route so
             // failures and attempts created during replay reach the requester.

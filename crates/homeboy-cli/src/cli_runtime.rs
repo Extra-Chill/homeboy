@@ -720,21 +720,14 @@ pub(crate) fn select_unmaterialized_cook_runner(
         )
     };
     if let Some(runner_id) = runner_ref {
-        if crate::runner::runners::runner_admission_snapshot(
-            runner_id,
-            None,
-            crate::runner::runners::RunnerAdmissionReadiness::Observation,
-        )?
-        .summary
-        .accepting_jobs
-        {
-            return eligible(runner_id.to_string());
-        }
         let snapshot = crate::runner::runners::runner_admission_snapshot(
             runner_id,
             None,
             crate::runner::runners::RunnerAdmissionReadiness::Observation,
         )?;
+        if snapshot.summary.accepting_jobs {
+            return eligible(runner_id.to_string());
+        }
         return Ok(Err(snapshot.summary.next_action.unwrap_or_else(|| {
             format!("runner `{runner_id}` is not accepting jobs")
         })));

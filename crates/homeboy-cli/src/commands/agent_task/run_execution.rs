@@ -2,6 +2,7 @@
 
 use super::run::*;
 use homeboy::agents::agent_task::WorkspaceEvidence;
+use homeboy_engine_primitives::phase_timing::PhaseTimer;
 
 pub(crate) fn record_cook_provision(plan: &mut AgentTaskPlan, provision: Value) {
     plan.metadata["cook_provision"] = provision.clone();
@@ -384,10 +385,15 @@ pub(crate) fn run_cook(
     // `--after` prerequisites hold every executing Cook here, local or Lab,
     // before it validates its source, resolves its base, or asks for capacity,
     // so it starts on the base tip that carries them (#20593, #20963).
-    super::prerequisites::await_cook_prerequisites(&args)?;
+    let mut timer = PhaseTimer::current();
+    timer.time("cook.startup.prerequisites", || {
+        super::prerequisites::await_cook_prerequisites(&args)
+    })?;
     let retained_gate_contract = args.gates.has_retained_contract();
-    snapshot_cook_prompt(&mut args)?;
-    let repository = prepare_cook_request(&mut args, provenance)?;
+    let repository = timer.time("cook.startup.repository_resolution", || {
+        snapshot_cook_prompt(&mut args)?;
+        prepare_cook_request(&mut args, provenance)
+    })?;
     if let Some(warning) =
         caller_skipped_component_default_gates_warning(&caller_skipped_component_default_gates(
             &args,
@@ -397,11 +403,19 @@ pub(crate) fn run_cook(
         eprintln!("{warning}");
     }
     if let agent_task_service::TaskCookAdmissionDecision::AlreadyRunning(existing) =
-        admit_task_cook_slice(&mut args)?
+        timer.time("cook.startup.task_admission", || {
+            let decision = admit_task_cook_slice(&mut args)?;
+            if !matches!(
+                decision,
+                agent_task_service::TaskCookAdmissionDecision::AlreadyRunning(_)
+            ) {
+                confirm_model_override(&mut args)?;
+            }
+            Ok::<_, homeboy::core::Error>(decision)
+        })?
     {
         return Ok((existing, 0));
     }
-    confirm_model_override(&mut args)?;
     if !args.no_progress {
         if let Some(progress) = progress {
             progress(
@@ -413,34 +427,39 @@ pub(crate) fn run_cook(
             )?;
         }
     }
-    let args = resolve_cook_destination_with_component_lint_gate(
-        args,
-        repository.as_ref(),
-        retained_gate_contract,
-    )?;
-    let gate_workspace = args.dispatch.cwd.as_deref().map(Path::new).or_else(|| {
-        args.to_worktree
-            .as_deref()
-            .map(Path::new)
-            .filter(|path| path.is_dir())
-    });
-    let gate_contract_validation = validate_gate_contracts(
-        args.gates
-            .verify
-            .iter()
-            .chain(&args.gates.private_verify)
-            .cloned(),
-        gate_workspace,
-        &crate::cli_runtime::current_augmented_command_contract(),
-    )?;
-    reject_gates_unexecutable_under_resolved_placement(
-        args.gates
-            .verify
-            .iter()
-            .chain(&args.gates.private_verify)
-            .cloned(),
-    )?;
-    preflight_cook_gates(&args)?;
+    let args = timer.time("cook.startup.destination_resolution", || {
+        resolve_cook_destination_with_component_lint_gate(
+            args,
+            repository.as_ref(),
+            retained_gate_contract,
+        )
+    })?;
+    let gate_contract_validation = timer.time("cook.startup.gate_preflight", || {
+        let gate_workspace = args.dispatch.cwd.as_deref().map(Path::new).or_else(|| {
+            args.to_worktree
+                .as_deref()
+                .map(Path::new)
+                .filter(|path| path.is_dir())
+        });
+        let gate_contract_validation = validate_gate_contracts(
+            args.gates
+                .verify
+                .iter()
+                .chain(&args.gates.private_verify)
+                .cloned(),
+            gate_workspace,
+            &crate::cli_runtime::current_augmented_command_contract(),
+        )?;
+        reject_gates_unexecutable_under_resolved_placement(
+            args.gates
+                .verify
+                .iter()
+                .chain(&args.gates.private_verify)
+                .cloned(),
+        )?;
+        preflight_cook_gates(&args)?;
+        Ok::<_, homeboy::core::Error>(gate_contract_validation)
+    })?;
     let no_progress = args.no_progress;
     // Deterministic gates exist to make *publication* safe: a green gate is the
     // proof a cook may commit, push, and open a PR. A `--no-finalize` cook does
@@ -462,18 +481,21 @@ pub(crate) fn run_cook(
             )?;
         }
     }
-    let mut provision = provision_cook_destination(&args, repository.as_ref(), false)?;
-    if let Some(linked) = super::run_linked_components::provision_linked_components(
-        &args,
-        repository
-            .as_ref()
-            .map(|repository| repository.component.id.as_str()),
-        provision.get("path").and_then(Value::as_str).map(Path::new),
-    )? {
-        // Recorded with the primary destination in `cook_provision`.
-        provision["linked_components"] = serde_json::to_value(linked)
-            .map_err(|error| homeboy::core::Error::internal_json(error.to_string(), None))?;
-    }
+    let provision = timer.time("cook.startup.workspace_provisioning", || {
+        let mut provision = provision_cook_destination(&args, repository.as_ref(), false)?;
+        if let Some(linked) = super::run_linked_components::provision_linked_components(
+            &args,
+            repository
+                .as_ref()
+                .map(|repository| repository.component.id.as_str()),
+            provision.get("path").and_then(Value::as_str).map(Path::new),
+        )? {
+            // Recorded with the primary destination in `cook_provision`.
+            provision["linked_components"] = serde_json::to_value(linked)
+                .map_err(|error| homeboy::core::Error::internal_json(error.to_string(), None))?;
+        }
+        Ok::<_, homeboy::core::Error>(provision)
+    })?;
 
     run_preflight_cook_execution(
         args,
@@ -645,21 +667,18 @@ pub(super) fn run_preflight_cook_execution(
         )
         .transpose()
         .map_err(|error| homeboy::core::Error::internal_json(error.to_string(), None))?;
-    let mut dispatch_args = resolved_dispatch_args_for_cook(&args)?;
-    let requested_cook_id = dispatch_args.run_id.clone();
-    if let Some(cook_id) = requested_cook_id.as_deref() {
-        dispatch_args.run_id = Some(
+    let dispatch = PhaseTimer::current().time("cook.startup.dispatch_inputs", || {
+        resolved_dispatch_args_for_cook(&args)
+    })?;
+    let run_id = dispatch.run_id.as_deref().map_or_else(
+        || format!("agent-task-{}", uuid::Uuid::new_v4()),
+        |cook_id| {
             args.attempt_run_id
                 .clone()
-                .unwrap_or_else(|| agent_task_lifecycle::cook_attempt_run_id(cook_id, 1)),
-        );
-    }
-    let run_id = dispatch_args
-        .run_id
-        .clone()
-        .unwrap_or_else(|| format!("agent-task-{}", uuid::Uuid::new_v4()));
-    dispatch_args.run_id = Some(run_id.clone());
-    let cook_id = requested_cook_id.clone().unwrap_or_else(|| run_id.clone());
+                .unwrap_or_else(|| agent_task_lifecycle::cook_attempt_run_id(cook_id, 1))
+        },
+    );
+    let cook_id = dispatch.run_id.clone().unwrap_or_else(|| run_id.clone());
     if !no_progress {
         if let Some(progress) = progress {
             progress(
@@ -671,44 +690,48 @@ pub(super) fn run_preflight_cook_execution(
             )?;
         }
     }
-    let (run_id, mut initial_plan) = if let Some(attempt_plan) = args.attempt_plan.as_deref() {
-        let run_id = dispatch_args.run_id.clone().ok_or_else(|| {
-            homeboy::core::Error::internal_unexpected(
-                "agent-task cook attempt plan requires an attempt run id".to_string(),
-            )
-        })?;
-        (run_id, agent_task_service::read_plan(attempt_plan)?)
-    } else {
-        let mut plan = compile_cook_plan(&args, provision.clone(), None)?;
-        snapshot_cook_task_source(&args, &mut plan);
-        (run_id, plan)
-    };
-    if args.attempt_plan.is_some() {
-        record_cook_provision(&mut initial_plan, provision);
-        record_cook_goal(&mut initial_plan, args.goal.as_deref());
-    }
-    if let Some(linked) = &linked_components {
-        // The provider edits linked components in their own worktrees.
-        let section = linked.provider_prompt_section();
-        for task in &mut initial_plan.tasks {
-            if !task.instructions.contains(section.trim_start()) {
-                task.instructions.push_str(&section);
+    let (run_id, mut initial_plan) =
+        PhaseTimer::current().time("cook.startup.plan_preparation", || {
+            let (run_id, mut initial_plan) =
+                if let Some(attempt_plan) = args.attempt_plan.as_deref() {
+                    (run_id, agent_task_service::read_plan(attempt_plan)?)
+                } else {
+                    let mut plan =
+                        compile_cook_plan_from_dispatch(&args, dispatch, provision.clone(), None)?;
+                    snapshot_cook_task_source(&args, &mut plan);
+                    (run_id, plan)
+                };
+            if args.attempt_plan.is_some() {
+                record_cook_provision(&mut initial_plan, provision);
+                record_cook_goal(&mut initial_plan, args.goal.as_deref());
             }
-        }
-    }
-    initial_plan.metadata["gate_contract_validation"] =
-        serde_json::to_value(gate_contract_validation)
-            .map_err(|error| homeboy::core::Error::internal_json(error.to_string(), None))?;
-    resolve_cook_execution_budget(&args, &mut initial_plan)?;
-    if let Some(preflight) = homeboy::core::parsed_command_preflight::captured_result() {
-        if preflight.placement.selected == homeboy_lab_contract::EffectiveExecutionPlacement::Lab {
-            let placement = serde_json::json!({
-                "selected": "lab",
-                "selected_runner": preflight.selected_runner_id,
-            });
-            preflight_preview_lab_provider_secret_env(&placement, &initial_plan)?;
-        }
-    }
+            if let Some(linked) = &linked_components {
+                // The provider edits linked components in their own worktrees.
+                let section = linked.provider_prompt_section();
+                for task in &mut initial_plan.tasks {
+                    if !task.instructions.contains(section.trim_start()) {
+                        task.instructions.push_str(&section);
+                    }
+                }
+            }
+            initial_plan.metadata["gate_contract_validation"] =
+                serde_json::to_value(gate_contract_validation).map_err(|error| {
+                    homeboy::core::Error::internal_json(error.to_string(), None)
+                })?;
+            resolve_cook_execution_budget(&args, &mut initial_plan)?;
+            if let Some(preflight) = homeboy::core::parsed_command_preflight::captured_result() {
+                if preflight.placement.selected
+                    == homeboy_lab_contract::EffectiveExecutionPlacement::Lab
+                {
+                    let placement = serde_json::json!({
+                        "selected": "lab",
+                        "selected_runner": preflight.selected_runner_id,
+                    });
+                    preflight_preview_lab_provider_secret_env(&placement, &initial_plan)?;
+                }
+            }
+            Ok::<_, homeboy::core::Error>((run_id, initial_plan))
+        })?;
     if !no_progress {
         eprintln!(
             "{}",
@@ -782,14 +805,16 @@ pub(super) fn run_preflight_cook_execution(
         .issue_resolution
         .as_ref()
         .is_some_and(agent_task_service::is_cook_pr_rework);
-    let task_base_sha = args.prepared_base_sha.clone().or_else(|| {
-        // The service pins the PR's merge-base before dispatch. Its HEAD is
-        // the starting commit, not a provisional value for that boundary.
-        if pr_rework {
-            None
-        } else {
-            source_worktree_path.as_deref().and_then(git_head_sha)
-        }
+    let task_base_sha = PhaseTimer::current().time_ok("cook.startup.workspace_baseline", || {
+        args.prepared_base_sha.clone().or_else(|| {
+            // The service pins the PR's merge-base before dispatch. Its HEAD is
+            // the starting commit, not a provisional value for that boundary.
+            if pr_rework {
+                None
+            } else {
+                source_worktree_path.as_deref().and_then(git_head_sha)
+            }
+        })
     });
     if let Some(prepared_base_sha) = &args.prepared_base_sha {
         initial_plan.cook_prepared_base_sha = Some(prepared_base_sha.clone());
@@ -800,8 +825,13 @@ pub(super) fn run_preflight_cook_execution(
     // finalization: a Cook PR has one commit, and GitHub squash-merges a
     // single-commit PR under that commit's subject (#16052).
     let commit_message = args.commit_message.clone().unwrap_or_default();
-    let recipe_store = agent_task_service::CookRecipeStore::from_current_data_root()?;
-    let lifecycle_store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?;
+    let (recipe_store, lifecycle_store) =
+        PhaseTimer::current().time("cook.startup.store_setup", || {
+            Ok::<_, homeboy::core::Error>((
+                agent_task_service::CookRecipeStore::from_current_data_root()?,
+                agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()?,
+            ))
+        })?;
     let durable_observer = |event: &agent_task_service::CookProgressEvent<'_>| {
         if no_progress && event.phase != "durable_identity" {
             return Ok(());
@@ -1170,6 +1200,20 @@ pub(crate) fn compile_cook_plan(
     provision: Value,
     projected_evidence: Option<&[Value]>,
 ) -> homeboy::core::Result<AgentTaskPlan> {
+    compile_cook_plan_from_dispatch(
+        args,
+        resolved_dispatch_args_for_cook(args)?,
+        provision,
+        projected_evidence,
+    )
+}
+
+fn compile_cook_plan_from_dispatch(
+    args: &AgentTaskCookArgs,
+    mut dispatch: DispatchArgs,
+    provision: Value,
+    projected_evidence: Option<&[Value]>,
+) -> homeboy::core::Result<AgentTaskPlan> {
     let pending_lookup = matches!(
         provision.get("action").and_then(Value::as_str),
         Some("lookup_pending" | "planned_create" | "planned_unshallow")
@@ -1187,7 +1231,6 @@ pub(crate) fn compile_cook_plan(
             "Cook destination provisioning did not return a task worktree path".to_string(),
         ));
     }
-    let mut dispatch = resolved_dispatch_args_for_cook(args)?;
     // Provisioning makes an explicit --cwd authoritative, otherwise this is the
     // resolved managed destination. Pass that exact linked worktree downstream.
     dispatch.cwd = None;

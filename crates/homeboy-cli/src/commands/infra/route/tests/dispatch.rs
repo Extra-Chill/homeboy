@@ -4153,6 +4153,204 @@ fn execution_step_corrupt_published_inputs_preserve_staging_and_never_dispatch()
     });
 }
 
+#[test]
+fn cook_startup_spans_cover_the_step_before_cook_execution() {
+    crate::test_support::with_isolated_home(|_| {
+        let (_fixture, source) = crate::test_support::shared_committed_git_repo_fixture("startup");
+        let _capacity =
+            homeboy::core::observation::disk_budget::test_seam::ample_disk_capacity_for_test(
+                &source,
+            );
+        let origin = source.parent().unwrap().join("remote").join("startup.git");
+        std::fs::create_dir(origin.parent().unwrap()).unwrap();
+        let origin_url = format!("file://localhost{}", origin.display());
+        crate::test_support::run_git_command(
+            &source,
+            &["init", "--bare", origin.to_str().unwrap()],
+        );
+        crate::test_support::run_git_command(&source, &["remote", "add", "origin", &origin_url]);
+        crate::test_support::run_git_command(&source, &["push", "origin", "main"]);
+        homeboy::core::component::write_standalone_component_config(
+            &homeboy::core::component::Component {
+                id: "startup".into(),
+                local_path: source.display().to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let cook_id = "startup-timing-success";
+        let result = run_cook_startup_fixture(
+            cook_id,
+            &[
+                "--repo",
+                "startup",
+                "--base",
+                "main",
+                "--head",
+                "task",
+                "--backend",
+                "fixture",
+            ],
+        );
+        let (report, code) = result.expect("execute the admitted Cook");
+        assert_eq!(code, 0, "{report}");
+        let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
+            .unwrap()
+            .open_observation_initialized()
+            .unwrap();
+        let startup = store.phase_spans(cook_id).unwrap().spans;
+        let attempt_id = report["latest_run_id"].as_str().expect("Cook attempt ID");
+        let execution = store
+            .phase_spans(attempt_id)
+            .unwrap()
+            .spans
+            .into_iter()
+            .find(|span| span.id == "cook.execution")
+            .expect("Cook execution span");
+        let execution_start = chrono::DateTime::parse_from_rfc3339(&execution.started_at).unwrap();
+        use homeboy::core::performance_hotspots::{
+            phase_hotspots, resource_profile, PhaseHotspotQuery, ResourceProfileQuery,
+        };
+        let hotspots = phase_hotspots(
+            &store,
+            &PhaseHotspotQuery {
+                last: 20,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let profile = resource_profile(
+            &store,
+            &ResourceProfileQuery {
+                limit: 100,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for phase in ["cook.startup.repository_resolution", "cook.execution"] {
+            assert_eq!(
+                hotspots
+                    .phases
+                    .iter()
+                    .find(|row| row.phase == phase)
+                    .unwrap()
+                    .timing
+                    .samples,
+                1
+            );
+            assert_eq!(
+                profile
+                    .phases
+                    .iter()
+                    .find(|row| row.phase == phase)
+                    .unwrap()
+                    .instances,
+                1
+            );
+        }
+        for phase in [
+            "admission_claim",
+            "runner_selection",
+            "preflight",
+            "repository_resolution",
+            "destination_resolution",
+            "workspace_provisioning",
+            "plan_preparation",
+            "driver_lock",
+            "attempt_lookup",
+        ] {
+            assert!(
+                startup
+                    .iter()
+                    .any(|span| span.id == format!("cook.startup.{phase}")),
+                "missing startup phase {phase}: {startup:?}"
+            );
+        }
+        for span in startup
+            .iter()
+            .filter(|span| span.id.starts_with("cook.startup."))
+        {
+            let start = chrono::DateTime::parse_from_rfc3339(&span.started_at).unwrap();
+            let elapsed_ms = span.duration_ms.unwrap();
+            // Stored timestamps have millisecond precision.
+            assert!(
+                elapsed_ms <= (execution_start - start).num_milliseconds() as f64 + 1.0,
+                "{} overlapped execution",
+                span.id
+            );
+        }
+    });
+}
+
+#[test]
+fn cook_startup_spans_survive_a_step_that_fails_before_cook_execution() {
+    crate::test_support::with_isolated_home(|_| {
+        let cook_id = "startup-timing-failure";
+        let error = run_cook_startup_fixture(cook_id, &[]).unwrap_err();
+        assert!(error.message.contains("Cook needs a branch"), "{error:?}");
+        let store = agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
+            .unwrap()
+            .open_observation_initialized()
+            .unwrap();
+        let startup = store.phase_spans(cook_id).unwrap().spans;
+        assert!(startup
+            .iter()
+            .any(|span| span.id == "cook.startup.preflight"));
+        assert!(startup
+            .iter()
+            .any(|span| span.id == "cook.startup.repository_resolution"
+                && span.status == homeboy_engine_primitives::phase_timing::PhaseStatus::Failed));
+        assert!(!startup.iter().any(|span| span.id == "cook.execution"));
+        assert!(store
+            .run_ids_with_prefix(&format!("{cook_id}-attempt-"), 1)
+            .unwrap()
+            .is_empty());
+    });
+}
+
+fn run_cook_startup_fixture(
+    cook_id: &str,
+    extra: &[&str],
+) -> homeboy::core::Result<(serde_json::Value, i32)> {
+    let _preflight = homeboy::core::parsed_command_preflight::isolate_captured_result_for_test();
+    let args = [
+        "homeboy",
+        "--placement",
+        "local",
+        "agent-task",
+        "cook",
+        "--run-id",
+        cook_id,
+        "--prompt",
+        "Inspect the task workspace.",
+        "--no-finalize",
+        "--no-progress",
+    ]
+    .into_iter()
+    .chain(extra.iter().copied())
+    .map(str::to_string)
+    .collect::<Vec<_>>();
+    let staged = stage_cook_admission_inputs(&args, cook_id, None, None).unwrap();
+    let binding = serde_json::json!({
+        "admission_inputs": staged.intent.as_ref().unwrap(),
+        "input_publication": {"state": "staged", "staging_root": staged.staging_root,
+            "published_root": staged.published_root},
+    });
+    let record = agent_task_lifecycle::prepare_unmaterialized_cook_admission(
+        cook_id, binding, "queued", "ready",
+    )
+    .unwrap();
+    staged.publish().unwrap();
+    crate::agents::agent_task_service::execute_execution_step_reported(
+        record.current_execution_intent_id().unwrap(),
+        Arc::new(
+            crate::agents::agent_task_provider::ExtensionProviderAgentTaskExecutor::discover(),
+        ),
+        |_| Ok(None),
+        &CliExecutionStepTransport,
+    )
+}
+
 fn execute_admission_fixture(cook_id: &str) {
     struct CountedAdmission(std::cell::Cell<usize>);
     impl crate::agents::agent_task_service::ExecutionStepTransport for CountedAdmission {
