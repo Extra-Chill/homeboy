@@ -6,6 +6,7 @@ use super::protocol::{child_output, io, write_json, PlanRequest, PlanResponse, C
 use super::protocol_controller::invoke;
 use super::*;
 use serde::{Deserialize, Serialize};
+use std::io::BufWriter;
 
 use super::super::git::{
     bundle_prerequisites, cached_commits, git_object_cache_path, source_refs_covered_by_head,
@@ -436,38 +437,88 @@ fn known_origin_tips(
     tips: &[String],
     control: &WorkspaceControl,
 ) -> Result<Vec<String>> {
-    let mut known = Vec::new();
-    // Bound argv size even for remotes with many refs.
-    for batch in tips.chunks(512) {
-        let mut args = vec!["rev-list", "--no-walk", "--ignore-missing"];
-        args.extend(
-            batch
-                .iter()
-                .filter(|tip| valid_sha(tip))
-                .map(String::as_str),
-        );
-        if args.len() == 3 {
-            continue;
-        }
-        let output = control.output_exact(
-            homeboy_core::git::git_command(source, &args, &[]).env("GIT_NO_LAZY_FETCH", "1"),
-            "find locally known origin tips",
-        )?;
-        if output.status.success() {
-            known.extend(
-                String::from_utf8_lossy(&output.stdout)
-                    .lines()
-                    .filter(|sha| valid_sha(sha))
-                    .map(str::to_owned),
-            );
-        }
+    let mut tips = tips.iter().filter(|tip| valid_sha(tip)).peekable();
+    if tips.peek().is_none() {
+        return Ok(Vec::new());
     }
-    Ok(known)
+    control.checkpoint()?;
+    // Spool stdin before spawning Git, so it cannot block the writer on unread output.
+    let input = crate::staging_temp::file().map_err(io)?;
+    {
+        let mut writer = BufWriter::new(input.as_file());
+        for tip in tips {
+            control.checkpoint()?;
+            writeln!(writer, "{tip}").map_err(io)?;
+        }
+        writer.flush().map_err(io)?;
+    }
+    let args = ["rev-list", "--no-walk", "--ignore-missing", "--stdin"];
+    let output = control.output_exact_with_stdin(
+        homeboy_core::git::git_command(source, &args, &[]).env("GIT_NO_LAZY_FETCH", "1"),
+        input.reopen().map_err(io)?,
+        "find locally known origin tips",
+    )?;
+    if !output.status.success() {
+        return Ok(Vec::new());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|sha| valid_sha(sha))
+        .map(str::to_owned)
+        .collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn known_origin_tips_uses_one_process_for_many_refs() {
+        crate::test_support::with_isolated_home(|home| {
+            let source = home.path();
+            let control = WorkspaceControl::default();
+            control
+                .run_git(source, &["init", "-q"], "init fixture")
+                .unwrap();
+            let mut input = tempfile::NamedTempFile::new().unwrap();
+            for i in 0..2_200 {
+                write!(input, "commit refs/heads/main\ncommitter Fixture <fixture@example.test> {i} +0000\ndata 0\n\n").unwrap();
+            }
+            let output = control
+                .output_with_stdin(
+                    &mut homeboy_core::git::git_command(source, &["fast-import", "--quiet"], &[]),
+                    input.reopen().unwrap(),
+                    "import fixture commits",
+                )
+                .unwrap();
+            child_output(output, "import fixture commits").unwrap();
+            let mut expected: Vec<_> = control
+                .run_git(source, &["rev-list", "--all"], "list fixture commits")
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            assert_eq!(expected.len(), 2_200);
+            let mut tips = expected.clone();
+            tips.extend(["a".repeat(40), "b".repeat(40), "--all".into()]);
+
+            let trace = source.join("git-trace.jsonl");
+            std::env::set_var("GIT_TRACE2_EVENT", &trace);
+            let control = WorkspaceControl::before(Some(Instant::now() + Duration::from_secs(12)));
+            let mut actual = known_origin_tips(source, &tips, &control).unwrap();
+            actual.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(actual, expected);
+            let launches = fs::read_to_string(trace)
+                .unwrap()
+                .lines()
+                .filter(|line| {
+                    serde_json::from_str::<serde_json::Value>(line).unwrap()["event"] == "start"
+                })
+                .count();
+            assert_eq!(launches, 1);
+        });
+    }
 
     #[test]
     fn cook_source_transport_provenance_default_opt_in_and_fallback() {

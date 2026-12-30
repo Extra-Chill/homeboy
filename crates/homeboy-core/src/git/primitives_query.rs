@@ -162,12 +162,20 @@ pub fn remote_url(git_root: &Path, remote: &str) -> Option<String> {
 
 /// Get the git repository root directory from any path within the repo.
 pub fn toplevel(git_root: &Path) -> Option<String> {
-    output_optional(git_root, &["rev-parse", "--show-toplevel"])
+    repo_root(git_root).map(|root| root.to_string_lossy().into_owned())
 }
 
 /// Get the git repository root directory from any path within the repo.
+/// Discover ordinary checkouts from files; let Git resolve unusual layouts.
 pub fn repo_root(path: &Path) -> Option<PathBuf> {
-    toplevel(path).map(PathBuf::from)
+    // Windows canonicalization yields verbatim paths, not Git's Win32 path spelling.
+    #[cfg(not(windows))]
+    match super::ordinary_checkout_files(path, true) {
+        Ok(Some(checkout)) => return Some(checkout.root),
+        Ok(None) => return None,
+        Err(_) => {}
+    }
+    output_optional(path, &["rev-parse", "--show-toplevel"]).map(PathBuf::from)
 }
 
 pub fn current_branch(git_root: &Path) -> Option<String> {
@@ -259,6 +267,98 @@ mod tests {
             head_sha_within(dir.path(), DEFAULT_GIT_READ_PROBE_TIMEOUT).resolved(),
             head_sha(dir.path()),
             "the bounded probe must agree with the unbounded one when git answers in time"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repo_root_matches_git_without_spawning_it_for_ordinary_checkouts() {
+        use crate::test_support::{with_isolated_home, with_isolated_signal_test, EnvVarGuard};
+        use std::{fs, os::unix::fs::symlink};
+
+        with_isolated_signal_test(
+            module_path!(),
+            "repo_root_matches_git_without_spawning_it_for_ordinary_checkouts",
+            || {
+                with_isolated_home(|home| {
+                    let root = home.path().join("checkout");
+                    let nested = root.join("src/nested");
+                    let link = home.path().join("symlink");
+                    let worktree = home.path().join("worktree");
+                    let bare = home.path().join("bare.git");
+                    let outside = home.path().join("outside");
+                    fs::create_dir_all(&nested).unwrap();
+                    fs::create_dir(&bare).unwrap();
+                    fs::create_dir(&outside).unwrap();
+                    symlink(&root, &link).unwrap();
+                    git(&root, &["init", "-q"]);
+                    git(&bare, &["init", "-q", "--bare"]);
+                    git(
+                        &root,
+                        &[
+                            "-c",
+                            "user.name=Fixture",
+                            "-c",
+                            "user.email=fixture@example.test",
+                            "commit",
+                            "-qm",
+                            "initial",
+                            "--allow-empty",
+                        ],
+                    );
+                    git(
+                        &root,
+                        &[
+                            "worktree",
+                            "add",
+                            "-q",
+                            "--detach",
+                            worktree.to_str().unwrap(),
+                        ],
+                    );
+                    git(
+                        &worktree,
+                        &[
+                            "-c",
+                            "protocol.file.allow=always",
+                            "submodule",
+                            "add",
+                            "-q",
+                            root.to_str().unwrap(),
+                            "module",
+                        ],
+                    );
+
+                    let submodule = worktree.join("module");
+                    let trace = home.path().join("git-trace.jsonl");
+                    for (path, expected, process_free) in [
+                        (root.clone(), Some(root.as_path()), true),
+                        (nested, Some(root.as_path()), true),
+                        (link.clone(), Some(root.as_path()), true),
+                        (link.join("src/nested"), Some(root.as_path()), true),
+                        (worktree.clone(), Some(worktree.as_path()), true),
+                        (submodule.clone(), Some(submodule.as_path()), false),
+                        (bare, None, false),
+                        (outside, None, true),
+                    ] {
+                        let git_root = output_optional(&path, &["rev-parse", "--show-toplevel"])
+                            .map(PathBuf::from);
+                        assert_eq!(
+                            git_root,
+                            expected.map(|p| p.canonicalize().unwrap()),
+                            "{path:?}"
+                        );
+                        fs::write(&trace, "").unwrap();
+                        let _trace = EnvVarGuard::set("GIT_TRACE2_EVENT", &trace);
+                        assert_eq!(repo_root(&path), git_root, "{path:?}");
+                        assert_eq!(
+                            fs::metadata(&trace).unwrap().len() == 0,
+                            process_free,
+                            "{path:?}"
+                        );
+                    }
+                })
+            },
         );
     }
 

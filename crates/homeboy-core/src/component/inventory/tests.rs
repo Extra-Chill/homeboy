@@ -667,7 +667,8 @@ fn reconcile_reports_sibling_repair_on_dry_run_and_applies_it_on_request() {
     fs::create_dir_all(&workspace).unwrap();
     let stale_path = workspace.join("old-homeboy");
     let checkout = workspace.join("homeboy");
-    fs::create_dir_all(checkout.join(".git")).unwrap();
+    fs::create_dir_all(&checkout).unwrap();
+    crate::test_support::run_git_command(&checkout, &["init", "-q"]);
     write_portable_id(&checkout, "homeboy");
     write_standalone_json(&config_components, "homeboy", &stale_path.to_string_lossy());
 
@@ -707,7 +708,8 @@ fn reconcile_flags_relative_local_path_and_repairs_to_absolute() {
     // A stable checkout lives under the workspace root ($HOME/Developer) so the
     // existing candidate discovery can resolve the absolute path.
     let checkout = dir.path().join("Developer").join("homeboy");
-    fs::create_dir_all(checkout.join(".git")).unwrap();
+    fs::create_dir_all(&checkout).unwrap();
+    crate::test_support::run_git_command(&checkout, &["init", "-q"]);
     fs::write(
         checkout.join("homeboy.json"),
         serde_json::to_string_pretty(&serde_json::json!({ "id": "homeboy" })).unwrap(),

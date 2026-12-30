@@ -49,7 +49,7 @@ fn cook_gates(
     let mut args = parse_cook(&[&["homeboy", "agent-task", "cook"], argv].concat());
     super::apply_component_default_verify_gates(&mut args, Some(&component)).unwrap();
     args.base = Some("release".to_string());
-    super::apply_component_lint_gate(&mut args, retained_gate_contract, Some(&component)).unwrap();
+    super::apply_component_gates(&mut args, retained_gate_contract, Some(&component)).unwrap();
     args.gates.verify.clone()
 }
 
@@ -224,11 +224,11 @@ fn lint_gates_run_before_other_gates_by_default() {
         "--private-verify",
         private_lint,
     ]);
-    super::apply_component_lint_gate(&mut retained, true, None).unwrap();
+    super::apply_component_gates(&mut retained, true, None).unwrap();
     assert_eq!(retained.gates.verify, ["cargo test", lint]);
     assert_eq!(retained.gates.private_verify, ["make test", private_lint]);
 
-    super::apply_component_lint_gate(&mut args, false, None).unwrap();
+    super::apply_component_gates(&mut args, false, None).unwrap();
     let scoped = "HOMEBOY_LINT_BASE=__HOMEBOY_COOK_BASE_SHA__ homeboy review lint plain --changed-since __HOMEBOY_COOK_BASE_SHA__";
     assert_eq!(args.gates.verify, [scoped, lint, "cargo test", opaque]);
     assert_eq!(args.gates.private_verify, [private_lint, "make test"]);
@@ -291,7 +291,7 @@ fn declared_order_keeps_the_callers_gate_order() {
             "--private-verify",
             lint,
         ]);
-        super::apply_component_lint_gate(&mut args, false, None).unwrap();
+        super::apply_component_gates(&mut args, false, None).unwrap();
         assert_eq!(args.gates.verify, ["cargo test", lint]);
         assert_eq!(args.gates.private_verify, ["make test", lint]);
         let gates: homeboy::agents::agent_task_gate::VerifyGateOptions = args.gates.clone().into();
@@ -356,7 +356,7 @@ fn plain_explicit_lint_gate_is_scoped_to_the_cook_base() {
         "2=homeboy review lint data-machine",
     ]);
     args.gates.snapshot_file_inputs().unwrap();
-    super::apply_component_lint_gate(&mut args, true, None).unwrap();
+    super::apply_component_gates(&mut args, true, None).unwrap();
     assert_eq!(args.gates.verify, [scoped]);
     assert_eq!(args.gates.private_verify, [scoped]);
     assert_eq!(args.gates.verify_weight, [(2, scoped.to_string())]);
@@ -405,13 +405,13 @@ fn repository_level_cook_skips_component_lint_gate_and_keeps_verify() {
     .expect("component");
     let mut args = parse_cook(&["homeboy", "agent-task", "cook", "--verify", "echo explicit"]);
     args.base = Some("main".to_string());
-    super::apply_component_lint_gate(&mut args, false, Some(&component)).expect("repository gates");
+    super::apply_component_gates(&mut args, false, Some(&component)).expect("repository gates");
     assert_eq!(args.gates.verify, ["echo explicit"]);
 
     // The same registration still gets its inferred lint gate when the
     // checkout has a root component manifest.
     std::fs::write(dir.path().join("homeboy.json"), r#"{"id":"repository"}"#).unwrap();
-    super::apply_component_lint_gate(&mut args, false, Some(&component)).expect("component gates");
+    super::apply_component_gates(&mut args, false, Some(&component)).expect("component gates");
     assert_eq!(args.gates.verify.len(), 2);
     assert!(args.gates.verify[0].contains("review lint repository"));
 }
@@ -438,7 +438,7 @@ fn nested_component_gates_use_candidate_relative_paths() {
     let mut args = parse_cook(&["homeboy", "agent-task", "cook"]);
     super::apply_component_default_verify_gates(&mut args, Some(&component)).unwrap();
     args.base = Some("main".to_string());
-    super::apply_component_lint_gate(&mut args, false, Some(&component)).unwrap();
+    super::apply_component_gates(&mut args, false, Some(&component)).unwrap();
     assert_eq!(
         args.gates.verify,
         [
@@ -461,7 +461,7 @@ fn nested_component_gates_use_candidate_relative_paths() {
     ]);
     super::apply_component_default_verify_gates(&mut explicit, Some(&component)).unwrap();
     explicit.base = Some("main".to_string());
-    super::apply_component_lint_gate(&mut explicit, false, Some(&component)).unwrap();
+    super::apply_component_gates(&mut explicit, false, Some(&component)).unwrap();
     assert_eq!(
         explicit.gates.verify,
         [
@@ -610,7 +610,7 @@ fn component_lint_gate_projects_controller_only_extensions() {
     let gates = |component: &homeboy::core::component::Component| {
         let mut args = parse_cook(&["homeboy", "agent-task", "cook", "--verify", "echo test"]);
         args.base = Some("main".to_string());
-        super::apply_component_lint_gate(&mut args, false, Some(component)).unwrap();
+        super::apply_component_gates(&mut args, false, Some(component)).unwrap();
         args.gates.verify.clone()
     };
     assert_eq!(
@@ -1633,9 +1633,8 @@ fn component_test_gate_leaves_single_component_and_retained_cooks_unchanged() {
     let mut args = parse_cook(&["homeboy", "agent-task", "cook", "--verify", "cargo test"]);
     super::apply_component_test_gate_for_siblings(&mut args, &siblings).unwrap();
     assert_eq!(args.gates.verify, ["cargo test"]);
-    // The registry-backed entry point honours retained contracts and opt-out
-    // before consulting the registry.
-    super::apply_component_test_gate(&mut args, true, Some(&components[0])).unwrap();
+    // Retained contracts skip gate inference before consulting the registry.
+    super::apply_component_gates(&mut args, true, Some(&components[0])).unwrap();
     assert_eq!(args.gates.verify, ["cargo test"]);
 }
 

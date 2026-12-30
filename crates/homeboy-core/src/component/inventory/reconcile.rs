@@ -3,8 +3,9 @@ use crate::error::{Error, Result};
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use super::path_diagnostics::{detect_git_root, is_temp_checkout_path, local_path_diagnostic_for};
+use super::path_diagnostics::{is_temp_checkout_path, local_path_diagnostic_for};
 use super::ComponentReconcileReport;
+use crate::git::repo_root;
 
 pub fn reconcile_standalone_registration(
     id: &str,
@@ -150,7 +151,7 @@ fn discover_candidate_children(id: &str, root: &Path, candidates: &mut BTreeSet<
 
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_dir() || detect_git_root(&path).is_none() || is_temp_checkout_path(&path) {
+        if !path.is_dir() || repo_root(&path).is_none() || is_temp_checkout_path(&path) {
             continue;
         }
         let Some(component) = discover_from_portable(&path) else {

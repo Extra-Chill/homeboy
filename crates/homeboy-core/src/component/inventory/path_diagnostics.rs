@@ -1,6 +1,6 @@
 use crate::component::Component;
 use crate::engine::shell::quote_path;
-use crate::git::output_optional;
+use crate::git::{output_optional, repo_root};
 use crate::transient_workspace_policy::TransientWorkspacePolicy;
 use std::path::{Path, PathBuf};
 
@@ -20,7 +20,7 @@ pub(super) fn local_path_diagnostic_for(
 ) -> ComponentLocalPathDiagnostic {
     let path = Path::new(local_path);
     let exists = path.exists();
-    let git_root_path = detect_git_root(path);
+    let git_root_path = repo_root(path);
     let is_git_checkout = git_root_path.is_some();
     let is_temp_checkout = is_temp_checkout_path(path);
     let status = reconcile_status(path, is_git_checkout, is_temp_checkout);
@@ -111,15 +111,4 @@ fn stable_root_before_temp_marker(path: &Path) -> Option<PathBuf> {
 
 pub(super) fn is_temp_checkout_path(path: &Path) -> bool {
     TransientWorkspacePolicy::current().is_transient_path(path)
-}
-
-pub(super) fn detect_git_root(path: &Path) -> Option<PathBuf> {
-    if path.join(".git").exists() {
-        return Some(path.to_path_buf());
-    }
-
-    if let Ok(Some(checkout)) = crate::git::ordinary_checkout_files(path, true) {
-        return Some(checkout.root);
-    }
-    crate::git::repo_root(path)
 }
