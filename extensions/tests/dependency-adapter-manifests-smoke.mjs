@@ -62,16 +62,16 @@ function validateAgainstSchema(definition, value, label) {
 			assert.ok(Object.hasOwn(value, required), `${label} declares ${required}`);
 		}
 
-		if (definition.additionalProperties === false) {
-			const allowed = new Set(Object.keys(definition.properties || {}));
-			for (const key of Object.keys(value)) {
-				assert.ok(allowed.has(key), `${label} has schema-declared property ${key}`);
+		for (const [key, entry] of Object.entries(value)) {
+			if (definition.propertyNames) {
+				validateAgainstSchema(definition.propertyNames, key, `${label} property name`);
 			}
-		}
-
-		for (const [key, propertySchema] of Object.entries(definition.properties || {})) {
-			if (Object.hasOwn(value, key)) {
-				validateAgainstSchema(propertySchema, value[key], `${label}.${key}`);
+			const propertySchema = Object.hasOwn(definition.properties || {}, key)
+				? definition.properties[key]
+				: definition.additionalProperties;
+			assert.notEqual(propertySchema, false, `${label} has schema-declared property ${key}`);
+			if (propertySchema) {
+				validateAgainstSchema(propertySchema, entry, `${label}.${key}`);
 			}
 		}
 	}
@@ -80,7 +80,14 @@ function validateAgainstSchema(definition, value, label) {
 const downloadCacheSchema = schema.$defs.package_manager.properties.download_cache;
 validateAgainstSchema(downloadCacheSchema, { env: 'COMPOSER_CACHE_DIR' }, 'download_cache');
 validateAgainstSchema(downloadCacheSchema, { env: 'YARN_CACHE_FOLDER', berry_env: 'YARN_GLOBAL_FOLDER' }, 'download_cache');
-for (const invalid of [{ env: 'bad-env' }, { env: '1CACHE' }, { env: '' }, {}, { env: 1 }, { env: 'CACHE', extra: true }, { env: 'CACHE', berry_env: 'bad-env' }]) {
+for (const invalid of [
+	{ env: 'bad-env' }, { env: '1CACHE' }, { env: '' }, {}, { env: 1 },
+	{ env: 'CACHE', extra: true }, { env: 'CACHE', berry_env: 'bad-env' },
+	{ env: 'CACHE', additional_env: ['bad-env'] },
+	{ env: 'CACHE', fixed_env: { 'bad-env': 'copy' } },
+	{ env: 'CACHE', fixed_env: { SETTING: false } },
+	{ env: 'CACHE', fixed_env: { SETTING: 'copy\0' } },
+]) {
 	assert.throws(() => validateAgainstSchema(downloadCacheSchema, invalid, 'download_cache'));
 }
 

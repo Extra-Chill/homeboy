@@ -133,6 +133,15 @@
           "additionalProperties": false,
           "required": ["env"],
           "properties": {
+            "additional_env": {
+              "type": "array",
+              "items": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" }
+            },
+            "fixed_env": {
+              "type": "object",
+              "propertyNames": { "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
+              "additionalProperties": { "type": "string", "pattern": "^[^\\u0000]*$" }
+            },
             "berry_env": {
               "type": "string",
               "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"

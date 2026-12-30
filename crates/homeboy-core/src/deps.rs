@@ -1387,10 +1387,13 @@ fn hydration_download_cache(
     else {
         return Ok(mapping);
     };
-    let valid_env = !cache.env.is_empty()
-        && cache.env.bytes().enumerate().all(|(index, byte)| {
-            byte.is_ascii_alphabetic() || byte == b'_' || (index > 0 && byte.is_ascii_digit())
-        });
+    let directory_names = || std::iter::once(&cache.env).chain(&cache.additional_env);
+    let valid_env = directory_names().chain(cache.fixed_env.keys()).all(|name| {
+        !name.is_empty()
+            && name.bytes().enumerate().all(|(index, byte)| {
+                byte.is_ascii_alphabetic() || byte == b'_' || (index > 0 && byte.is_ascii_digit())
+            })
+    });
     let valid_id = !plan.provider_id.is_empty()
         && plan.provider_id != "."
         && plan.provider_id != ".."
@@ -1398,34 +1401,53 @@ fn hydration_download_cache(
             .provider_id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte));
-    if !valid_env || !valid_id {
+    if !valid_env || !valid_id || cache.fixed_env.values().any(|value| value.contains('\0')) {
         return Err(Error::internal_io(
             "Invalid dependency download-cache declaration".to_string(),
             None,
         ));
     }
-    let override_value = environment.set.get(&cache.env).cloned().or_else(|| {
-        gate_root.as_ref()?;
-        std::env::var(&cache.env).ok()
-    });
-    if let Some(value) = override_value {
-        mapping.insert(cache.env.clone(), value);
-        return Ok(mapping);
-    }
-    let root = match gate_root {
-        Some(root) if root.is_absolute() => root,
-        Some(_) => {
-            return Err(Error::internal_io(
-                "Dependency download cache root must be absolute".to_string(),
-                None,
-            ))
-        }
-        None => dependency_download_cache_root()?,
+    let override_value = |name: &str| {
+        environment.set.get(name).cloned().or_else(|| {
+            gate_root.as_ref()?;
+            std::env::var(name).ok()
+        })
     };
-    ensure_safe_download_cache_root(&root)?;
-    let directory = root.join(&plan.provider_id);
-    ensure_safe_download_cache_root(&directory)?;
-    mapping.insert(cache.env.clone(), directory.display().to_string());
+    mapping.extend(cache.fixed_env.iter().map(|(name, value)| {
+        (
+            name.clone(),
+            override_value(name).unwrap_or_else(|| value.clone()),
+        )
+    }));
+    let mut needs_directory = Vec::new();
+    for name in directory_names() {
+        if let Some(value) = override_value(name) {
+            mapping.insert(name.clone(), value);
+        } else {
+            needs_directory.push(name.clone());
+        }
+    }
+    if !needs_directory.is_empty() {
+        let root = match gate_root {
+            Some(root) if root.is_absolute() => root,
+            Some(_) => {
+                return Err(Error::internal_io(
+                    "Dependency download cache root must be absolute".to_string(),
+                    None,
+                ))
+            }
+            None => dependency_download_cache_root()?,
+        };
+        ensure_safe_download_cache_root(&root)?;
+        let directory = root.join(&plan.provider_id);
+        ensure_safe_download_cache_root(&directory)?;
+        let directory = directory.display().to_string();
+        mapping.extend(
+            needs_directory
+                .into_iter()
+                .map(|name| (name, directory.clone())),
+        );
+    }
     Ok(mapping)
 }
 
@@ -2881,6 +2903,156 @@ esac
                     format!("set-value::{}", root.path().display())
                 );
             }
+        });
+    }
+
+    #[test]
+    fn extension_install_uses_the_adapters_download_cache() {
+        crate::test_support::with_isolated_home(|home| {
+            crate::extension::component_script::register_component_script_runner();
+            write_builtin_dependency_adapters(home.path());
+            let extensions = home.path().join(".config/homeboy/extensions");
+            std::fs::write(
+                extensions.join("dependency-adapters/examples/nodejs.json"),
+                include_str!("../../../extensions/dependency-adapters/examples/nodejs.json"),
+            )
+            .unwrap();
+            let extension = extensions.join("fixture-deps");
+            std::fs::create_dir(&extension).unwrap();
+            std::fs::write(
+                extension.join("fixture-deps.json"),
+                r#"{"name":"Fixture Deps","version":"1.0.0","deps":{"extension_script":"deps.sh"}}"#,
+            )
+            .unwrap();
+            homeboy_test_support::write_executable(
+                extension.join("deps.sh"),
+                r#"#!/bin/sh
+case "$1" in
+    status)
+        manager=pnpm
+        [ ! -f "$HOMEBOY_COMPONENT_PATH/package-lock.json" ] || manager=npm
+        printf '{"package_manager":"%s","packages":[]}' "$manager"
+        ;;
+    install-command)
+        cache=
+        [ ! -f "$HOMEBOY_COMPONENT_PATH/script-cache" ] || cache=',"download_cache":{"env":"SCRIPT_CACHE"}'
+        printf '{"command":["sh","%s","install"],"use_adapter_layout":true%s}' "$0" "$cache"
+        ;;
+    install)
+        mkdir -p node_modules
+        env > node_modules/observed-env
+        ;;
+    *) exit 64 ;;
+esac
+"#,
+                0o755,
+            )
+            .unwrap();
+            let shared = dependency_download_cache_root().unwrap();
+            let pnpm_store = shared.join("pnpm").display().to_string();
+            for (lockfile, script_cache, overrides, expected) in [
+                (
+                    "pnpm-lock.yaml",
+                    false,
+                    BTreeMap::new(),
+                    BTreeMap::from([
+                        ("npm_config_store_dir", pnpm_store.as_str()),
+                        ("pnpm_config_store_dir", pnpm_store.as_str()),
+                        ("npm_config_package_import_method", "copy"),
+                        ("pnpm_config_package_import_method", "copy"),
+                    ]),
+                ),
+                (
+                    "pnpm-lock.yaml",
+                    false,
+                    BTreeMap::from([
+                        ("pnpm_config_store_dir".into(), "/gate/store".into()),
+                        ("npm_config_package_import_method".into(), "clone".into()),
+                    ]),
+                    BTreeMap::from([
+                        ("npm_config_store_dir", pnpm_store.as_str()),
+                        ("pnpm_config_store_dir", "/gate/store"),
+                        ("npm_config_package_import_method", "clone"),
+                        ("pnpm_config_package_import_method", "copy"),
+                    ]),
+                ),
+                (
+                    "pnpm-lock.yaml",
+                    true,
+                    BTreeMap::new(),
+                    BTreeMap::from([("SCRIPT_CACHE", pnpm_store.as_str())]),
+                ),
+                (
+                    "package-lock.json",
+                    false,
+                    BTreeMap::from([("npm_config_cache".into(), "~/.npm".into())]),
+                    BTreeMap::from([("npm_config_cache", "~/.npm")]),
+                ),
+            ] {
+                let project = tempfile::tempdir().unwrap();
+                let path = project.path();
+                std::fs::write(
+                    path.join("homeboy.json"),
+                    r#"{"id":"fixture","extensions":{"fixture-deps":{}}}"#,
+                )
+                .unwrap();
+                std::fs::write(path.join("package.json"), r#"{"name":"fixture"}"#).unwrap();
+                std::fs::write(path.join(lockfile), "{}").unwrap();
+                if lockfile == "pnpm-lock.yaml" {
+                    std::fs::write(path.join("pnpm-workspace.yaml"), "packages: []").unwrap();
+                }
+                if script_cache {
+                    std::fs::write(path.join("script-cache"), "").unwrap();
+                }
+                let policy = DependencyHydrationPolicy {
+                    environment: DependencyHydrationEnvironment {
+                        isolate_download_cache: true,
+                        clear: true,
+                        set: overrides,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let outcomes = hydrate_declared_dependencies(path, "fixture", ".", &policy)
+                    .expect("isolated hydration");
+                let [outcome] = outcomes.as_slice() else {
+                    panic!("expected one extension install, got {outcomes:?}");
+                };
+                assert_eq!(
+                    outcome.status,
+                    DependencyHydrationStatus::Succeeded,
+                    "{outcome:?}"
+                );
+                let observed =
+                    std::fs::read_to_string(path.join("node_modules/observed-env")).unwrap();
+                let observed: BTreeMap<_, _> = observed
+                    .lines()
+                    .filter_map(|line| line.split_once('='))
+                    .collect();
+                for name in [
+                    "npm_config_store_dir",
+                    "pnpm_config_store_dir",
+                    "npm_config_package_import_method",
+                    "pnpm_config_package_import_method",
+                    "SCRIPT_CACHE",
+                    "npm_config_cache",
+                ] {
+                    assert_eq!(
+                        observed.get(name),
+                        expected.get(name),
+                        "install env: {name}"
+                    );
+                }
+                assert_eq!(
+                    outcome
+                        .download_cache
+                        .iter()
+                        .map(|(name, value)| (name.as_str(), value.as_str()))
+                        .collect::<BTreeMap<_, _>>(),
+                    expected,
+                );
+            }
+            assert!(shared.join("pnpm").is_dir());
         });
     }
 

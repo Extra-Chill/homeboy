@@ -56,12 +56,13 @@ The bundled declarations follow the tools' configuration documentation:
   overrides `config.cache-dir`, including project-local cache paths.
 - npm: [`npm_config_cache`](https://docs.npmjs.com/cli/v11/using-npm/config#environment-variables)
   selects the `cache` setting.
-- pnpm: [`npm_config_store_dir`](https://github.com/pnpm/pnpm.io/blob/main/versioned_docs_archived/version-9.x/configuring.md)
-  uses npm-style configuration for the
-  [`store-dir`](https://github.com/pnpm/pnpm.io/blob/main/versioned_docs_archived/version-9.x/npmrc.md#store-dir) setting.
-- Yarn Classic: [`YARN_CACHE_FOLDER`](https://classic.yarnpkg.com/en/docs/cli/cache/); the optional `berry_env` selects [`YARN_GLOBAL_FOLDER`](https://yarnpkg.com/configuration/yarnrc#globalFolder) for Berry's global store.
-  selects the download cache directory. This declaration does not promise support
-  for Yarn Berry's different cache configuration.
+- pnpm: `npm_config_store_dir` and `pnpm_config_store_dir` point to the same
+  shared store across pnpm versions. Both configuration prefixes set
+  `package_import_method=copy` to avoid hardlinks back to that store.
+- Yarn Classic: [`YARN_CACHE_FOLDER`](https://classic.yarnpkg.com/en/docs/cli/cache/)
+  selects the download cache directory. The optional `berry_env` selects
+  [`YARN_GLOBAL_FOLDER`](https://yarnpkg.com/configuration/yarnrc#globalFolder)
+  for Berry's global store.
 
 ## Download authentication
 
