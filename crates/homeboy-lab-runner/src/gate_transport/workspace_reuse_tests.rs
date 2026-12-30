@@ -1,7 +1,9 @@
 //! Exercise attempt setup with real local snapshots and runner-side gate execution.
 use super::workspace_reuse::{select_candidate_workspace, AttemptSetup};
 use super::*;
-use homeboy_agents::agent_task_gate::{placement, AgentTaskGateStatus};
+use homeboy_agents::agent_task_gate::{
+    placement, AgentTaskGateExtensionSource, AgentTaskGateStatus,
+};
 use homeboy_control_plane_contract::cook_summary::GATE_WORKSPACE_REUSE_EVENT_KIND;
 use std::fs;
 use std::path::PathBuf;
@@ -45,13 +47,7 @@ impl Fixture {
         fs::write(adapters.join("index.json"), r#"{"schema":"homeboy-extension/dependency-adapter-index/v1","manifests":[{"id":"fixture","ecosystem":"fixture","path":"fixture.json"}]}"#).unwrap();
         let install = home.join("fixture-install");
         homeboy_test_support::write_executable(&install, "#!/bin/sh\nif test \"$1\" = --version; then echo fixture-1; exit 0; fi\nset -eu\nmkdir -p deps ignored\nprintf installed > deps/marker\nprintf setup > 'ignored/from setup'\ntouch 'ignored/setup\nnewline'\ntouch \"$HOME/.setup-marker\" \"$XDG_CONFIG_HOME/setup-marker\"\n", 0o755).unwrap();
-        fs::write(adapters.join("fixture.json"), serde_json::json!({
-            "schema":"homeboy-extension/dependency-adapter-manifest/v1", "id":"fixture", "version":1, "ecosystem":"fixture",
-            "project_signals":{"root_files":["project.json"]}, "lockfile_priority":["fixture.lock"],
-            "package_managers":[{"id":"fixture", "outputs":[{"path":"deps","kind":"directory"}],
-                "selection":{"priority":1,"files":["fixture.lock"],"search":"upward"},
-                "commands":{"install":{"command":install,"requires_lockfile":true}}}]
-        }).to_string()).unwrap();
+        Self::write_install_command(home, install.to_str().unwrap());
         let request = serde_json::from_value(serde_json::json!({
             "schema":"homeboy/agent-task-lab-gate-request/v2", "runner_id":RUNNER,
             "candidate":homeboy_agents::agent_task_promotion::candidate_fingerprint(repo.path().to_str().unwrap()).unwrap(),
@@ -64,6 +60,16 @@ impl Fixture {
             _runner_root: runner_root,
             request,
         }
+    }
+
+    fn write_install_command(home: &Path, command: &str) {
+        fs::write(home.join(".config/homeboy/extensions/dependency-adapters/fixture.json"), serde_json::json!({
+            "schema":"homeboy-extension/dependency-adapter-manifest/v1", "id":"fixture", "version":1, "ecosystem":"fixture",
+            "project_signals":{"root_files":["project.json"]}, "lockfile_priority":["fixture.lock"],
+            "package_managers":[{"id":"fixture", "outputs":[{"path":"deps","kind":"directory"}],
+                "selection":{"priority":1,"files":["fixture.lock"],"search":"upward"},
+                "commands":{"install":{"command":command,"requires_lockfile":true}}}]
+        }).to_string()).unwrap();
     }
 
     /// Run the receiver in-process; native SSH admission and receipt download
@@ -268,6 +274,69 @@ fn gates_of_one_attempt_resolve_each_dependency_root_once() {
         request.candidate = fingerprint();
         assert_eq!(plan(&request), ["", "second-only", "shared"]);
         assert_eq!(dependency_install_plan_resolutions(&repo.join("shared")), 2);
+    });
+}
+
+#[test]
+fn extension_update_between_gates_keeps_the_shared_setup() {
+    gate_across_extension_update(false);
+}
+
+#[test]
+fn extension_update_that_changes_the_plan_rejects_the_shared_setup() {
+    gate_across_extension_update(true);
+}
+
+fn gate_across_extension_update(changes_plan: bool) {
+    crate::test_support::with_isolated_home(|home| {
+        let mut fixture = Fixture::new(home.path());
+        fixture.request.environment.extension_sources = vec![AgentTaskGateExtensionSource {
+            id: "dependency-adapters".into(),
+            source: "https://example.invalid/dependency-adapters.git".into(),
+            revision: Some("1".repeat(40)),
+        }];
+        let store = observe_reuse();
+        let _observations = homeboy_core::observation::phase_context::for_run(&store, COOK);
+        let _owner = NativeLabGateTransport.setup_scope();
+        let command = "test -f deps/marker";
+        let (_, candidate, first) = fixture.gate(1, command);
+        assert_eq!(
+            first.report.status,
+            AgentTaskGateStatus::Succeeded,
+            "{first:?}"
+        );
+        assert_eq!(first.setup.len(), 1);
+
+        fixture.request.environment.extension_sources[0].revision = Some("2".repeat(40));
+        if changes_plan {
+            // Change the install invocation, not the checkout or root. The
+            // second gate must resolve the same root under the new memo key.
+            Fixture::write_install_command(
+                home.path(),
+                &format!("{} updated", home.path().join("fixture-install").display()),
+            );
+        }
+        let (_, next_candidate, second) = fixture.gate(2, command);
+        assert_eq!(
+            second.report.status,
+            AgentTaskGateStatus::Succeeded,
+            "{second:?}"
+        );
+        if changes_plan {
+            assert_last_reuse(
+                &store,
+                serde_json::json!({"gate":"gate-2","outcome":"rejected","reason":"dependency_plan_changed"}),
+            );
+            assert_ne!(candidate, next_candidate);
+            assert_eq!(second.setup.len(), 1);
+        } else {
+            assert_last_reuse(
+                &store,
+                serde_json::json!({"gate":"gate-2","outcome":"reused"}),
+            );
+            assert_eq!(candidate, next_candidate);
+            assert!(second.setup.is_empty(), "the second gate hydrated again");
+        }
     });
 }
 
