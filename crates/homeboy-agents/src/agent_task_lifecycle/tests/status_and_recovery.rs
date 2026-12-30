@@ -2135,6 +2135,92 @@ fn cancel_run_signals_live_running_record() {
     ));
 }
 
+#[cfg(unix)]
+#[test]
+fn cancel_run_settles_provider_result_landed_after_signal() {
+    use crate::agent_task::AgentTaskOutcomeStatus;
+
+    for (verified_owner, status, expected) in [
+        (
+            true,
+            AgentTaskOutcomeStatus::Failed,
+            RunExecutionState::Cancelled,
+        ),
+        (
+            true,
+            AgentTaskOutcomeStatus::Succeeded,
+            RunExecutionState::Succeeded,
+        ),
+        (
+            false,
+            AgentTaskOutcomeStatus::Failed,
+            RunExecutionState::Failed,
+        ),
+    ] {
+        let context = homeboy_core::test_support::HermeticTestContext::new();
+        let store = AgentTaskLifecycleStore::new(context.path_roots());
+        let run_id = "run-cancel-provider-result";
+        let plan = test_plan();
+        submit_plan_in_store(&store, &plan, Some(run_id)).unwrap();
+        mark_running_in_store(&store, run_id).unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let identity = homeboy_core::process::process_start_identity(child.id())
+            .unwrap()
+            .unwrap();
+        store
+            .rewrite_record_for_test(run_id, |record| {
+                record.set_run_owner_for_test(StoredRunOwner::for_test(
+                    RunOwnerRole::Runner,
+                    child.id(),
+                    verified_owner.then_some(identity),
+                ));
+            })
+            .unwrap();
+        let diagnostic = "provider diagnostic retained verbatim";
+        let aggregate = AgentTaskAggregate {
+            schema: AGENT_TASK_AGGREGATE_SCHEMA.to_string(),
+            plan_id: plan.plan_id.clone(),
+            outcomes: vec![AgentTaskOutcome {
+                task_id: plan.tasks[0].task_id.clone(),
+                status,
+                summary: Some(diagnostic.into()),
+                ..Default::default()
+            }],
+            totals: AgentTaskAggregateTotals::default(),
+            events: Vec::new(),
+            artifact_lineage: Vec::new(),
+            child_runs: Vec::new(),
+            artifact_bindings: Vec::new(),
+            queue: AgentTaskQueueStatus::default(),
+        };
+        let result_store = AgentTaskLifecycleStore::new(context.path_roots());
+        super::super::cancellation::install_after_live_cancellation_for_test(move || {
+            assert_eq!(
+                homeboy_engine_primitives::command::process_is_running(child.id()),
+                !verified_owner,
+            );
+            if !verified_owner {
+                child.kill().unwrap();
+            }
+            let _ = child.wait();
+            record_run_aggregate_in_store(&result_store, run_id, &plan, &aggregate).unwrap();
+        });
+
+        let record = cancel_run_in_store(&store, run_id, Some("operator requested stop")).unwrap();
+        assert_eq!(record.state(), expected);
+        assert_eq!(store.read_record(run_id).unwrap().state(), expected);
+        assert_eq!(
+            store.read_aggregate(run_id).unwrap().outcomes[0]
+                .summary
+                .as_deref(),
+            Some(diagnostic),
+        );
+    }
+}
+
 /// A run that finished with a recoverable candidate is terminal, so
 /// `set_run_state` stamps `finished_at` exactly as for the other terminal
 /// states; a non-terminal state does not. Guards the drift where the setter's

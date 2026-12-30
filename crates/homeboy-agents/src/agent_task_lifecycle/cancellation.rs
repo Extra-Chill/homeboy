@@ -1082,10 +1082,6 @@ fn cancel_resolved_run_in_store(
         false
     };
 
-    // Classify how live cancellation can be performed for this run BEFORE we
-    // mutate the durable record, so we can record either a real termination or
-    // deterministic operator recovery instructions (acceptance: never force
-    // manual process spelunking; always surface pids + safe commands).
     // A queued pre-provider run can already have a local execution-step owner
     // or an accepted runner job. Cancel that owner before settling the record.
     let cancellation = if controller_cancelled {
@@ -1095,7 +1091,16 @@ fn cancel_resolved_run_in_store(
             && (!record.is_runner_backed()
                 || (record.runner_id().is_some() && record.runner_job_id().is_some())))
     {
-        classify_live_cancellation(&record)?
+        if record.is_runner_backed() {
+            classify_live_cancellation(&record, || Ok(()))?
+        } else {
+            request_local_cancellation(
+                lifecycle_store,
+                &record.run_id,
+                reason,
+                provenance.as_ref(),
+            )?
+        }
     } else {
         LiveCancellationOutcome::NotRunning
     };
@@ -1144,6 +1149,12 @@ fn cancel_resolved_run_in_store(
     let runner_id = record.runner_id().map(str::to_string);
     let runner_job_id = record.runner_job_id().map(str::to_string);
 
+    #[cfg(test)]
+    AFTER_LIVE_CANCELLATION.with(|slot| {
+        if let Some(hook) = slot.take() {
+            hook();
+        }
+    });
     #[cfg(feature = "test-support")]
     homeboy_core::test_support::wait_at_file_gate("HOMEBOY_TEST_CANCEL_COMMIT_GATE")?;
     // The provider can publish its terminal reservation after the initial read
@@ -1206,18 +1217,9 @@ fn cancel_resolved_run_in_store(
             let mut settled = current.cancellation().cloned().unwrap_or_default();
             settled.cancelled_at = Some(cancelled_at.clone());
             settled.reason = Some(reason.unwrap_or("cancel requested").to_string());
-            settled.provenance = canonical_provenance.clone().or_else(|| provenance.clone().map(|mut provenance| {
-                if let Some(object) = provenance.as_object_mut() {
-                    object.entry("timestamp".to_string()).or_insert_with(|| json!(cancelled_at));
-                }
-                provenance
-            })).or_else(|| Some(json!({
-                "actor": "controller",
-                "cause": "operator_requested",
-                "reason": reason.unwrap_or("cancel requested"),
-                "timestamp": cancelled_at,
-                "recovery_action": "inspect retained diagnostics with: homeboy runs logs <run-id>",
-            })));
+            settled.provenance = canonical_provenance.clone().or_else(|| Some(
+                cancellation_provenance(reason.unwrap_or("cancel requested"), &cancelled_at, provenance.as_ref())
+            ));
             settled.live = None;
             settled.live_unsupported = None;
             match &cancellation {
@@ -1278,6 +1280,28 @@ fn cancel_resolved_run_in_store(
     Ok(CancelResolvedOutcome::Cancelled(record))
 }
 
+pub(super) fn cancellation_provenance(
+    reason: &str,
+    cancelled_at: &str,
+    provenance: Option<&Value>,
+) -> Value {
+    if let Some(mut provenance) = provenance.cloned() {
+        if let Some(object) = provenance.as_object_mut() {
+            object
+                .entry("timestamp".to_string())
+                .or_insert_with(|| json!(cancelled_at));
+        }
+        return provenance;
+    }
+    json!({
+        "actor": "controller",
+        "cause": "operator_requested",
+        "reason": reason,
+        "timestamp": cancelled_at,
+        "recovery_action": "inspect retained diagnostics with: homeboy runs logs <run-id>",
+    })
+}
+
 /// Classify a run that a runner, controller job or aggregate import settled
 /// while cancellation was in flight. A result other than cancellation is the
 /// run outcome; the cancellation request is kept beside it as evidence rather
@@ -1299,11 +1323,14 @@ fn settled_during_cancellation(
             if !stored.state().is_terminal() || stored.state() == RunExecutionState::Cancelled {
                 return false;
             }
-            stored.cancellation_mut(write).request = Some(SupersededCancellation {
-                requested_at: now_timestamp(),
-                reason: reason.unwrap_or("cancel requested").to_string(),
-                provenance: provenance.cloned(),
-            });
+            stored
+                .cancellation_mut(write)
+                .request
+                .get_or_insert_with(|| SupersededCancellation {
+                    requested_at: now_timestamp(),
+                    reason: reason.unwrap_or("cancel requested").to_string(),
+                    provenance: provenance.cloned(),
+                });
             true
         },
     )?;
@@ -1483,7 +1510,69 @@ struct UnsupportedLiveCancellation {
     recovery_commands: Vec<String>,
 }
 
-fn classify_live_cancellation(record: &AgentTaskRunRecord) -> Result<LiveCancellationOutcome> {
+#[cfg(test)]
+thread_local! {
+    static AFTER_LIVE_CANCELLATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+pub(super) fn install_after_live_cancellation_for_test(hook: impl FnOnce() + 'static) {
+    AFTER_LIVE_CANCELLATION.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+fn request_local_cancellation(
+    store: &AgentTaskLifecycleStore,
+    run_id: &str,
+    reason: Option<&str>,
+    provenance: Option<&Value>,
+) -> Result<LiveCancellationOutcome> {
+    // Do not let a result commit between recording intent and confirming that
+    // a signal reached the verified owner tree. Remote transports never run
+    // under this lock. A request alone is not proof of delivery.
+    store.with_store_lock(|| {
+        let record = store.read_record(run_id)?;
+        if record.state().is_terminal()
+            || record.is_runner_backed()
+            || successful_provider_execution_is_pending_import(&record)
+        {
+            return Ok(LiveCancellationOutcome::NotRunning);
+        }
+        let outcome = classify_live_cancellation(&record, || {
+            store.advance_when(
+                run_id,
+                AgentTaskAdvance::RequestCancellation,
+                |stored, write| {
+                    let cancellation = stored.cancellation_mut(write);
+                    cancellation.request = Some(SupersededCancellation {
+                        requested_at: now_timestamp(),
+                        reason: reason.unwrap_or("cancel requested").to_string(),
+                        provenance: provenance.cloned(),
+                    });
+                    cancellation.live = None;
+                    true
+                },
+            )?;
+            Ok(())
+        })?;
+        if let LiveCancellationOutcome::Terminated(termination) = &outcome {
+            store.advance_when(
+                run_id,
+                AgentTaskAdvance::RequestCancellation,
+                |stored, write| {
+                    stored.cancellation_mut(write).live = Some(termination_evidence(termination));
+                    true
+                },
+            )?;
+        }
+        Ok(outcome)
+    })
+}
+
+fn classify_live_cancellation(
+    record: &AgentTaskRunRecord,
+    before_local_signal: impl FnOnce() -> Result<()>,
+) -> Result<LiveCancellationOutcome> {
     let owner_pid = record.owner_pid();
 
     // Runner-backed run whose provider process tree lives on a different host:
@@ -1566,12 +1655,18 @@ fn classify_live_cancellation(record: &AgentTaskRunRecord) -> Result<LiveCancell
 
     // Local, live owner process: terminate its tree directly (SIGTERM then
     // SIGKILL escalation handled inside terminate_process_tree).
-    if let Some((pid, _identity)) = super::run_owner::local_cancellable_owner(record) {
-        let termination = homeboy_core::process::terminate_process_tree(
-            pid,
-            homeboy_core::process::PROCESS_TREE_SIGTERM_GRACE,
-        )?;
-        return Ok(LiveCancellationOutcome::Terminated(termination));
+    if let Some(owner) = super::run_owner::local_cancellable_owner(record).filter(|_| cfg!(unix)) {
+        before_local_signal()?;
+        // Persisting the request can take long enough for the owner to exit.
+        if super::run_owner::local_cancellable_owner(record).as_ref() == Some(&owner) {
+            let termination = homeboy_core::process::terminate_process_tree(
+                owner.0,
+                homeboy_core::process::PROCESS_TREE_SIGTERM_GRACE,
+            )?;
+            if !termination.signalled_pids.is_empty() {
+                return Ok(LiveCancellationOutcome::Terminated(termination));
+            }
+        }
     }
 
     // No reachable live process (stale running record, or no recorded pid): the

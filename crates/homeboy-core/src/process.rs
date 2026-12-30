@@ -1492,15 +1492,17 @@ pub fn terminate_process_tree(owner_pid: u32, grace: Duration) -> Result<Process
 
         // Phase 1: SIGTERM the whole tree, deepest descendants first so parents
         // do not respawn or reparent children mid-teardown.
-        signal_pids(&targets, libc::SIGTERM)?;
+        let mut signalled_pids = signal_pids(&targets, libc::SIGTERM)?;
 
         // Phase 2: wait out a short grace period, then SIGKILL any survivors so a
         // provider that ignores SIGTERM (or is wedged) cannot keep the run alive.
         let mut killed_pids = Vec::new();
         let survivors_after_term = wait_for_exit_with_owner_reap(&targets, owner_pid, grace);
         if !survivors_after_term.is_empty() {
-            signal_pids(&survivors_after_term, libc::SIGKILL)?;
-            killed_pids = survivors_after_term;
+            killed_pids = signal_pids(&survivors_after_term, libc::SIGKILL)?;
+            signalled_pids.extend(&killed_pids);
+            signalled_pids.sort_unstable();
+            signalled_pids.dedup();
         }
 
         // `kill(2)` only queues SIGKILL, so a just-killed pid can still read as
@@ -1527,7 +1529,7 @@ pub fn terminate_process_tree(owner_pid: u32, grace: Duration) -> Result<Process
         Ok(ProcessTreeTermination {
             owner_pid,
             descendant_pids,
-            signalled_pids: targets,
+            signalled_pids,
             signal,
             killed_pids,
             surviving_pids,
@@ -1564,24 +1566,26 @@ pub fn process_tree_recovery_commands(owner_pid: u32) -> Vec<String> {
 }
 
 #[cfg(unix)]
-fn signal_pids(pids: &[u32], signal: libc::c_int) -> Result<()> {
+fn signal_pids(pids: &[u32], signal: libc::c_int) -> Result<Vec<u32>> {
     // Deepest-first: `pids` is sorted ascending and descendants generally have
     // higher pids than their owner, so iterating in reverse approximates a
     // bottom-up teardown.
-    for pid in pids.iter().rev() {
-        unsafe {
-            if libc::kill(*pid as libc::pid_t, signal) != 0 {
-                let err = std::io::Error::last_os_error();
-                if err.raw_os_error() != Some(libc::ESRCH) {
-                    return Err(Error::internal_unexpected(format!(
-                        "failed to signal pid {} with signal {}: {}",
-                        pid, signal, err
-                    )));
-                }
+    let mut signalled = Vec::new();
+    for &pid in pids.iter().rev() {
+        if unsafe { libc::kill(pid as libc::pid_t, signal) } == 0 {
+            signalled.push(pid);
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ESRCH) {
+                return Err(Error::internal_unexpected(format!(
+                    "failed to signal pid {} with signal {}: {}",
+                    pid, signal, err
+                )));
             }
         }
     }
-    Ok(())
+    signalled.reverse();
+    Ok(signalled)
 }
 
 #[cfg(unix)]

@@ -469,7 +469,46 @@ impl AgentTaskTransition {
                     "project_aggregate",
                     "an aggregate projection",
                 )?;
-                let record = settle_sealed_fields(*prepared, &stored, "project_aggregate")?;
+                let mut record = settle_sealed_fields(*prepared, &stored, "project_aggregate")?;
+                // Use the locked record, not the snapshot used to prepare the
+                // aggregate. Keep the original provider result as evidence.
+                if stored.state() == RunExecutionState::Running
+                    && !stored.is_runner_backed()
+                    && record.state() == RunExecutionState::Failed
+                    && aggregate.status() == RunExecutionState::Failed
+                {
+                    if let Some((cancellation, request)) = stored
+                        .cancellation()
+                        .and_then(|c| Some((c, c.request.as_ref().filter(|_| c.live.is_some())?)))
+                    {
+                        let cancelled_at = record.updated_at.clone().unwrap_or_else(now_timestamp);
+                        set_run_state(&mut record, RunExecutionState::Cancelled);
+                        for task in &mut record.tasks {
+                            if task.state() == ControlPlaneState::Failed {
+                                project_task_state(task, ControlPlaneState::Cancelled);
+                            }
+                        }
+                        record.finish_running_provider_executions(
+                            write,
+                            super::ProviderExecutionState::Cancelled,
+                            &cancelled_at,
+                        );
+                        record.set_cancellation(
+                            write,
+                            Some(super::RunCancellation {
+                                requested_at: Some(request.requested_at.clone()),
+                                reason: Some(request.reason.clone()),
+                                provenance: Some(super::cancellation::cancellation_provenance(
+                                    &request.reason,
+                                    &cancelled_at,
+                                    request.provenance.as_ref(),
+                                )),
+                                cancelled_at: Some(cancelled_at),
+                                ..cancellation.clone()
+                            }),
+                        );
+                    }
+                }
                 Ok((record, Some(*aggregate)))
             }
             Self::CommitRecord { prepared } => {
