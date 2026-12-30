@@ -106,6 +106,9 @@ reliably. With no usable CPU measurement, the total is unrecorded, not zero.
 and other. A workflow instance includes the usage of the Cooks it launched.
 For admitted Cooks, `runs profile` and `runs hotspots` show `cook.startup.*`
 phases on the run linked to the controller step, even if startup fails.
+Lab source-copy steps appear as `stage.lab.source_materialization.*`, including
+failed steps. Profile wall time and hotspot self time do not count a child
+step again in its enclosing Lab source-copy span.
 Workspace provisioning here covers destination preparation before execution;
 deferred worktree creation remains part of the attempt's `cook.execution`.
 For each attempt, the `other` breakdown (`resources.cooks[].attempts[].other_spans`

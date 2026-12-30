@@ -1872,25 +1872,27 @@ mod tests {
             serde_json::json!("a".repeat(40));
         let mut missing_args = args.clone();
         missing_args[4] = serde_json::to_string(&missing).unwrap();
-        let error = crate::lab_workspaces::agent_task_plan_workspace_base_pins(
+        let error = crate::lab_workspaces::agent_task_plan_workspace_inputs(
             &missing_args,
             controller.path(),
         )
         .unwrap_err();
         assert!(format!("{error:?}").contains("agent_task.gate_feedback_candidate_unshippable"));
         let pins =
-            crate::lab_workspaces::agent_task_plan_workspace_base_pins(&args, controller.path())
-                .unwrap();
+            crate::lab_workspaces::agent_task_plan_workspace_inputs(&args, controller.path())
+                .unwrap()
+                .primary_pins;
         let mut feedback = plan.clone();
         feedback.tasks[0].metadata["cook_loop"]["kind"] = serde_json::json!("operator-feedback");
         let mut feedback_args = args.clone();
         feedback_args[4] = serde_json::to_string(&feedback).unwrap();
         assert_eq!(
-            crate::lab_workspaces::agent_task_plan_workspace_base_pins(
+            crate::lab_workspaces::agent_task_plan_workspace_inputs(
                 &feedback_args,
                 controller.path()
             )
-            .unwrap(),
+            .unwrap()
+            .primary_pins,
             pins,
         );
         feedback.tasks[0].inputs["cook_loop"]
@@ -1898,11 +1900,12 @@ mod tests {
             .unwrap()
             .remove("candidate_commit");
         feedback_args[4] = serde_json::to_string(&feedback).unwrap();
-        assert!(crate::lab_workspaces::agent_task_plan_workspace_base_pins(
+        assert!(crate::lab_workspaces::agent_task_plan_workspace_inputs(
             &feedback_args,
             controller.path()
         )
         .unwrap()
+        .primary_pins
         .is_empty());
 
         let synced = crate::sync_workspace(
@@ -1911,7 +1914,7 @@ mod tests {
                 path: controller.path().display().to_string(),
                 mode: crate::RunnerWorkspaceSyncMode::Git,
                 controller_routed_git: true,
-                git_fetch_refs: pins.into_iter().map(|(_, pin)| pin).collect(),
+                git_fetch_refs: pins,
                 run_isolation_token: Some("candidate-retry".into()),
                 ..Default::default()
             },

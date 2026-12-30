@@ -171,107 +171,120 @@ fn sync_workspace_batch_once(
         .as_deref()
         .ok_or_else(|| io("runner has no workspace root"))?;
     validate_absolute_path("workspace_root", workspace_root)?;
-    let local_transport = runner.kind == RunnerKind::Local
-        || super::super::util::ssh_client_for_runner(runner)
-            .is_ok_and(|(_, client)| client.is_local);
-    let transfer = if local_transport {
-        fs::create_dir_all(workspace_root).materialization(
-            "create_dir_all",
-            Path::new(workspace_root),
-            "controller",
-        )?;
-        tempfile::tempdir_in(workspace_root).materialization(
-            "create tempdir",
-            Path::new(workspace_root),
-            "controller",
-        )?
-    } else {
-        // A missing inherited temp parent is its own diagnosis, not a generic
-        // IO error at the first allocation under it.
-        let temp_parent = homeboy_core::engine::temp::process_temp_dir()?;
-        tempfile::tempdir_in(&temp_parent).materialization(
-            "create tempdir",
-            &temp_parent,
-            "controller",
-        )?
-    };
+    let mut timer = PhaseTimer::current();
+    let transfer =
+        timer.time::<_, Error>("stage.lab.source_materialization.transfer_setup", || {
+            let local_transport = runner.kind == RunnerKind::Local
+                || super::super::util::ssh_client_for_runner(runner)
+                    .is_ok_and(|(_, client)| client.is_local);
+            Ok(if local_transport {
+                fs::create_dir_all(workspace_root).materialization(
+                    "create_dir_all",
+                    Path::new(workspace_root),
+                    "controller",
+                )?;
+                tempfile::tempdir_in(workspace_root).materialization(
+                    "create tempdir",
+                    Path::new(workspace_root),
+                    "controller",
+                )?
+            } else {
+                // A missing inherited temp parent is its own diagnosis, not a generic
+                // IO error at the first allocation under it.
+                let temp_parent = homeboy_core::engine::temp::process_temp_dir()?;
+                tempfile::tempdir_in(&temp_parent).materialization(
+                    "create tempdir",
+                    &temp_parent,
+                    "controller",
+                )?
+            })
+        })?;
     let mut requests = requests;
     let original_count = requests.len();
     let mut dependencies = Vec::new();
-    for parent in 0..original_count {
-        let options = &requests[parent].0;
-        if options.exact_snapshot {
-            if options.mode != RunnerWorkspaceSyncMode::Snapshot {
-                return Err(Error::invalid_argument(
-                    "exact_snapshot",
-                    "requires snapshot mode",
-                ));
+    timer.time::<_, Error>(
+        "stage.lab.source_materialization.validation_dependencies",
+        || {
+            for parent in 0..original_count {
+                let options = &requests[parent].0;
+                if options.exact_snapshot {
+                    if options.mode != RunnerWorkspaceSyncMode::Snapshot {
+                        return Err(Error::invalid_argument(
+                            "exact_snapshot",
+                            "requires snapshot mode",
+                        ));
+                    }
+                    // Sealed roots contain the complete declared closure already.
+                    continue;
+                }
+                let local = canonical_workspace_path(&options.path)?;
+                let mut inherited = super::super::types::default_excludes_for(&local);
+                inherited.extend(runner.policy.snapshot_excludes.clone());
+                inherited.extend(requests[parent].1.clone());
+                for dependency in crate::validation_dependencies::validation_dependency_workspaces(
+                    &local,
+                    &inherited,
+                    requests[parent].0.validation_dependency_ids.as_deref(),
+                )? {
+                    let index = requests.len();
+                    requests.push((
+                        RunnerWorkspaceSyncOptions {
+                            path: dependency.prepared_path.display().to_string(),
+                            mode: RunnerWorkspaceSyncMode::Snapshot,
+                            controller_routed_git: false,
+                            changed_since_base: None,
+                            git_fetch_refs: Vec::new(),
+                            snapshot_includes: Vec::new(),
+                            exact_snapshot: false,
+                            allow_dirty_lab_workspace: false,
+                            validation_dependency_ids: Some(Vec::new()),
+                            run_isolation_token: None,
+                        },
+                        dependency.snapshot_excludes.clone(),
+                    ));
+                    dependencies.push((parent, index, dependency));
+                }
             }
-            // Sealed roots contain the complete declared closure already.
-            continue;
-        }
-        let local = canonical_workspace_path(&options.path)?;
-        let mut inherited = super::super::types::default_excludes_for(&local);
-        inherited.extend(runner.policy.snapshot_excludes.clone());
-        inherited.extend(requests[parent].1.clone());
-        for dependency in crate::validation_dependencies::validation_dependency_workspaces(
-            &local,
-            &inherited,
-            requests[parent].0.validation_dependency_ids.as_deref(),
-        )? {
-            let index = requests.len();
-            requests.push((
-                RunnerWorkspaceSyncOptions {
-                    path: dependency.prepared_path.display().to_string(),
-                    mode: RunnerWorkspaceSyncMode::Snapshot,
-                    controller_routed_git: false,
-                    changed_since_base: None,
-                    git_fetch_refs: Vec::new(),
-                    snapshot_includes: Vec::new(),
-                    exact_snapshot: false,
-                    allow_dirty_lab_workspace: false,
-                    validation_dependency_ids: Some(Vec::new()),
-                    run_isolation_token: None,
-                },
-                dependency.snapshot_excludes.clone(),
-            ));
-            dependencies.push((parent, index, dependency));
-        }
-    }
+            Ok(())
+        },
+    )?;
     let mut outputs = Vec::new();
     let mut summaries = Vec::new();
     let mut commit_roots = Vec::new();
     let mut git_sources = Vec::new();
-    let mut admissions = Vec::new();
     let mut sources = std::collections::BTreeMap::new();
     for (index, (options, extra_excludes)) in requests.iter().enumerate() {
-        let local_path = canonical_workspace_path(&options.path)?;
-        let (mut excludes, mut includes) = (Vec::new(), Vec::new());
-        if !options.exact_snapshot {
-            excludes = super::super::types::default_excludes_for(&local_path);
-            for pattern in runner
-                .policy
-                .snapshot_excludes
-                .iter()
-                .chain(
-                    homeboy_core::source_snapshot::policy_for_path(&local_path)
-                        .sync_excludes
-                        .iter(),
-                )
-                .chain(extra_excludes)
-            {
-                if !excludes.contains(pattern) {
-                    excludes.push(pattern.clone());
+        let (local_path, excludes, includes) =
+            timer.time::<_, Error>("stage.lab.source_materialization.snapshot_policy", || {
+                let local_path = canonical_workspace_path(&options.path)?;
+                let (mut excludes, mut includes) = (Vec::new(), Vec::new());
+                if !options.exact_snapshot {
+                    excludes = super::super::types::default_excludes_for(&local_path);
+                    for pattern in runner
+                        .policy
+                        .snapshot_excludes
+                        .iter()
+                        .chain(
+                            homeboy_core::source_snapshot::policy_for_path(&local_path)
+                                .sync_excludes
+                                .iter(),
+                        )
+                        .chain(extra_excludes)
+                    {
+                        if !excludes.contains(pattern) {
+                            excludes.push(pattern.clone());
+                        }
+                    }
+                    includes = runner.policy.snapshot_includes.clone();
+                    for pattern in &options.snapshot_includes {
+                        if !includes.contains(pattern) {
+                            includes.push(pattern.clone());
+                        }
+                    }
+                    excludes = effective_snapshot_excludes(excludes, &includes);
                 }
-            }
-            includes = runner.policy.snapshot_includes.clone();
-            for pattern in &options.snapshot_includes {
-                if !includes.contains(pattern) {
-                    includes.push(pattern.clone());
-                }
-            }
-            excludes = effective_snapshot_excludes(excludes, &includes);
-        }
+                Ok((local_path, excludes, includes))
+            })?;
         let (snapshot, stats, manifest, digest) = if options.exact_snapshot {
             let (stats, manifest, digest) =
                 super::super::snapshot::exact_snapshot_content(&local_path, control)?;
@@ -288,32 +301,40 @@ fn sync_workspace_batch_once(
             ),
             "",
         );
-        for entry in &manifest.entries {
-            if entry.kind == "file" {
-                let digest = entry
-                    .sha256
-                    .clone()
-                    .ok_or_else(|| io("file has no digest"))?;
-                sources
-                    .entry(digest.clone())
-                    .or_insert(super::blobs::Source::new(
-                        local_path.join(&entry.path),
-                        digest,
-                    )?);
-            }
-        }
-        let directory = transfer.path().join(index.to_string());
-        fs::create_dir(&directory).materialization("create_dir", &directory, "controller")?;
-        let head = if options.mode == RunnerWorkspaceSyncMode::SnapshotGit {
-            control
-                .read_git_evidence(&local_path, &["rev-parse", "HEAD"])
-                .ok()
-        } else {
-            None
-        };
-        let remote_url = control
-            .read_git_evidence(&local_path, &["config", "--get", "remote.origin.url"])
-            .unwrap_or_else(|_| "homeboy-controller-bundle".into());
+        let (head, remote_url) =
+            timer.time::<_, Error>("stage.lab.source_materialization.snapshot_summary", || {
+                for entry in &manifest.entries {
+                    if entry.kind == "file" {
+                        let digest = entry
+                            .sha256
+                            .clone()
+                            .ok_or_else(|| io("file has no digest"))?;
+                        sources
+                            .entry(digest.clone())
+                            .or_insert(super::blobs::Source::new(
+                                local_path.join(&entry.path),
+                                digest,
+                            )?);
+                    }
+                }
+                let directory = transfer.path().join(index.to_string());
+                fs::create_dir(&directory).materialization(
+                    "create_dir",
+                    &directory,
+                    "controller",
+                )?;
+                let head = if options.mode == RunnerWorkspaceSyncMode::SnapshotGit {
+                    control
+                        .read_git_evidence(&local_path, &["rev-parse", "HEAD"])
+                        .ok()
+                } else {
+                    None
+                };
+                let remote_url = control
+                    .read_git_evidence(&local_path, &["config", "--get", "remote.origin.url"])
+                    .unwrap_or_else(|_| "homeboy-controller-bundle".into());
+                Ok((head, remote_url))
+            })?;
         let cache = super::super::git::git_object_cache_path(&remote_path, &remote_url);
         let summary = RootSummary {
             remote_path: remote_path.clone(),
@@ -351,24 +372,38 @@ fn sync_workspace_batch_once(
                 final_size: stats,
             });
         }
-        let metadata = workspace_metadata(WorkspaceMetadataRequest {
-            runner_id,
-            local_path: &local_path,
-            remote_path: &remote_path,
-            sync_mode: options.mode,
-            actual_materialization_mode: plan.actual_materialization_mode.as_deref(),
-            fallback_reason: None,
-            source_transfer: None,
-            snapshot_identity: &snapshot,
-            snapshot_excludes: &excludes,
-            content_manifest: Some(manifest.clone()),
-            run_id: options.run_isolation_token.as_deref(),
-            cleanup_policy: ResourceCleanupPolicy::DeleteOnSuccess,
-        });
+        let metadata = timer.time_ok(
+            "stage.lab.source_materialization.checkout_provenance",
+            || {
+                workspace_metadata(WorkspaceMetadataRequest {
+                    runner_id,
+                    local_path: &local_path,
+                    remote_path: &remote_path,
+                    sync_mode: options.mode,
+                    actual_materialization_mode: plan.actual_materialization_mode.as_deref(),
+                    fallback_reason: None,
+                    source_transfer: None,
+                    snapshot_identity: &snapshot,
+                    snapshot_excludes: &excludes,
+                    content_manifest: Some(manifest.clone()),
+                    run_id: options.run_isolation_token.as_deref(),
+                    cleanup_policy: ResourceCleanupPolicy::DeleteOnSuccess,
+                })
+            },
+        );
         let prepared_git = options.mode == RunnerWorkspaceSyncMode::SnapshotGit && head.is_none();
-        let synthetic = None;
-        let current_workspace =
-            current_workspace_summary(&local_path, &remote_path, options.mode, true, synthetic);
+        let current_workspace = RunnerWorkspaceCurrentSummary {
+            local_path: metadata.local_path.clone(),
+            remote_path: metadata.remote_path.clone(),
+            sync_mode: options.mode,
+            materialized: true,
+            source_commit: metadata.source_commit.clone(),
+            source_ref: metadata.source_ref.clone(),
+            source_dirty: metadata.source_dirty,
+            synthetic_checkout_commit: None,
+            synthetic_checkout_ref: None,
+            synthetic_checkout_tree: None,
+        };
         let workspace_lease = workspace_lease(runner_id, &current_workspace);
         outputs.push(RunnerWorkspaceSyncOutput {
             variant: "workspace_sync",
@@ -435,14 +470,12 @@ fn sync_workspace_batch_once(
         roots: summaries,
         cook_probe: None,
     };
-    write_json(&transfer.path().join("plan.json"), &plan)?;
-    control.stage("planning on runner");
-    control.checkpoint()?;
-    let response = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
-        .time::<_, homeboy_core::Error>(
-        "stage.lab.source_materialization.plan",
-        || invoke(runner, transfer.path(), None, control),
-    )?;
+    let response = timer.time("stage.lab.source_materialization.plan", || {
+        write_json(&transfer.path().join("plan.json"), &plan)?;
+        control.stage("planning on runner");
+        control.checkpoint()?;
+        invoke(runner, transfer.path(), None, control)
+    })?;
     let response: PlanResponse = homeboy_core::transport_json::decode(
         "workspace_plan_response",
         &serde_json::to_vec(&response).map_err(io)?,
@@ -517,13 +550,15 @@ fn sync_workspace_batch_once(
     }
     control.stage("reserving sync storage");
     control.checkpoint()?;
-    admissions.push(SnapshotFilesystemAdmission::acquire(
-        roots.data(),
-        transfer.path().to_path_buf(),
-        &[probe],
-        requirement,
-        runner,
-    )?);
+    let admission = timer.time("stage.lab.source_materialization.storage_admission", || {
+        SnapshotFilesystemAdmission::acquire(
+            roots.data(),
+            transfer.path().to_path_buf(),
+            &[probe],
+            requirement,
+            runner,
+        )
+    })?;
     control.checkpoint()?;
     control.stage("preparing Git bundles");
     let mut bundle_bytes = 0u64;
@@ -549,7 +584,7 @@ fn sync_workspace_batch_once(
             .clone();
         let mut fetched = false;
         let mut fallback_reason = None;
-        let mut required = Vec::new();
+        let mut required = None;
         let mut verified = Vec::new();
         if reuse_cached_git
             && response.cached_git_install_supported
@@ -557,15 +592,23 @@ fn sync_workspace_batch_once(
             && !source_materialization::controller_routes_source(runner, &remote_url)
             && super::origin::allowed(&remote_url)
         {
-            required = super::super::git::bundled_ref_commits(local_path, &refs, control)?;
-            let pins = super::cook_cost::source_pins(local_path, &head, &required, control);
-            match super::cook_cost::fetch_cook_source(
-                runner,
-                &root.summary.object_cache,
-                &remote_url,
-                pins,
-                control,
-            ) {
+            let (commits, pins) =
+                timer.time::<_, Error>("stage.lab.source_materialization.source_pins", || {
+                    let commits =
+                        super::super::git::bundled_ref_commits(local_path, &refs, control)?;
+                    let pins = super::cook_cost::source_pins(local_path, &head, &commits, control);
+                    Ok((commits, pins))
+                })?;
+            required = Some(commits);
+            match timer.time("stage.lab.source_materialization.runner_fetch", || {
+                super::cook_cost::fetch_cook_source(
+                    runner,
+                    &root.summary.object_cache,
+                    &remote_url,
+                    pins,
+                    control,
+                )
+            }) {
                 Ok(inventory) => {
                     fetched = inventory.fetched;
                     fallback_reason = inventory.failure.map(|reason| reason.as_str());
@@ -578,20 +621,34 @@ fn sync_workspace_batch_once(
         }
         outputs[index].materialization_plan.fallback_reason = fallback_reason.map(str::to_owned);
         root.metadata.fallback_reason = fallback_reason.map(str::to_owned);
-        let branch = control
-            .read_git_evidence(local_path, &["symbolic-ref", "--short", "HEAD"])
-            .ok();
-        if reuse_cached_git
-            && response.cached_git_install_supported
-            && cached.contains(&head)
-            && ((verified.contains(&head) && required.iter().all(|sha| verified.contains(sha)))
-                || super::super::git::source_refs_covered_by_head(
-                    local_path,
-                    &head,
-                    &refs[1..],
-                    control,
-                ))
-        {
+        let (branch, from_cache) = timer.time::<_, Error>(
+            "stage.lab.source_materialization.git_install_preflight",
+            || {
+                let branch = control
+                    .read_git_evidence(local_path, &["symbolic-ref", "--short", "HEAD"])
+                    .ok();
+                let from_cache = reuse_cached_git
+                    && response.cached_git_install_supported
+                    && cached.contains(&head)
+                    && ((verified.contains(&head)
+                        && required
+                            .as_deref()
+                            .unwrap_or_default()
+                            .iter()
+                            .all(|sha| verified.contains(sha)))
+                        || super::super::git::source_refs_covered_by_head(
+                            local_path,
+                            &head,
+                            &refs[1..],
+                            control,
+                        ));
+                if !from_cache {
+                    super::super::git::validate_controller_git_bundle_source(local_path, control)?;
+                }
+                Ok((branch, from_cache))
+            },
+        )?;
+        if from_cache {
             root.install_git = Some(GitInstall {
                 head,
                 branch,
@@ -599,7 +656,7 @@ fn sync_workspace_batch_once(
                 sha256: String::new(),
                 from_cache: true,
                 prerequisites: Vec::new(),
-                retain: required,
+                retain: required.unwrap_or_default(),
             });
             let mode = if fetched {
                 GitMaterializationMode::RunnerOriginFetch
@@ -614,7 +671,6 @@ fn sync_workspace_batch_once(
             outputs[index].materialization_plan.bundle_bytes = Some(0);
             continue;
         }
-        super::super::git::validate_controller_git_bundle_source(local_path, control)?;
         let mut prerequisites = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
             .time::<_, homeboy_core::Error>(
             "stage.lab.source_materialization.delta_computation",
@@ -645,34 +701,51 @@ fn sync_workspace_batch_once(
             .path()
             .join(index.to_string())
             .join("workspace.bundle");
-        let output = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+        homeboy_engine_primitives::phase_timing::PhaseTimer::current()
             .time::<_, homeboy_core::Error>(
-            if prerequisites.is_empty() {
-                "stage.lab.source_materialization.bundle_build"
-            } else {
-                "stage.lab.source_materialization.delta_bundle_build"
-            },
-            || {
-                super::super::git::create_controller_bundle(
-                    local_path,
-                    &bundle,
-                    &refs,
-                    &prerequisites,
-                    "build batch Git bundle",
-                    control,
-                )
-            },
-        )?;
-        child_output(output, "build batch Git bundle")?;
+                if prerequisites.is_empty() {
+                    "stage.lab.source_materialization.bundle_build"
+                } else {
+                    "stage.lab.source_materialization.delta_bundle_build"
+                },
+                || {
+                    let output = super::super::git::create_controller_bundle(
+                        local_path,
+                        &bundle,
+                        &refs,
+                        &prerequisites,
+                        "build batch Git bundle",
+                        control,
+                    )?;
+                    child_output(output, "build batch Git bundle")
+                },
+            )?;
         let digest = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
             .time::<_, homeboy_core::Error>(
             "stage.lab.source_materialization.bundle_hash",
             || super::super::snapshot::snapshot_file_sha256(&bundle, control),
         )?;
-        let retain = super::super::git::bundled_ref_commits(local_path, &refs, control)?;
-        let bytes = fs::metadata(&bundle)
-            .materialization("metadata", &bundle, "controller")?
-            .len();
+        let (retain, bytes) =
+            timer.time::<_, Error>("stage.lab.source_materialization.bundle_metadata", || {
+                let retain = match required {
+                    // Bundle preparation can fetch objects. Only carry forward
+                    // resolutions of immutable object IDs, not movable refs.
+                    Some(commits)
+                        if refs[1..].iter().all(|reference| {
+                            matches!(reference.len(), 40 | 64)
+                                && reference.bytes().all(|byte| byte.is_ascii_hexdigit())
+                                && commits.iter().any(|commit| commit == reference)
+                        }) =>
+                    {
+                        commits
+                    }
+                    _ => super::super::git::bundled_ref_commits(local_path, &refs, control)?,
+                };
+                let bytes = fs::metadata(&bundle)
+                    .materialization("metadata", &bundle, "controller")?
+                    .len();
+                Ok((retain, bytes))
+            })?;
         bundle_bytes = bundle_bytes.saturating_add(bytes);
         let mode = if fetched && fallback_reason.is_none() {
             GitMaterializationMode::RunnerOriginFetch
@@ -706,13 +779,15 @@ fn sync_workspace_batch_once(
         root.metadata.source_transfer = Some(serde_json::to_value(&provenance).map_err(io)?);
         outputs[index].materialization_plan.controller_git_bundle = Some(provenance);
     }
-    write_json(
-        &transfer.path().join("commit.json"),
-        &CommitRequest {
-            lab_contract_version: response.lab_contract_version,
-            roots: commit_roots,
-        },
-    )?;
+    timer.time("stage.lab.source_materialization.commit_manifest", || {
+        write_json(
+            &transfer.path().join("commit.json"),
+            &CommitRequest {
+                lab_contract_version: response.lab_contract_version,
+                roots: commit_roots,
+            },
+        )
+    })?;
     control.stage(&format!(
         "transferring 0/{:.2} MB",
         missing_bytes as f64 / 1_000_000.0
@@ -743,12 +818,21 @@ fn sync_workspace_batch_once(
             error
         })?;
     if bundle_bytes > 0 {
-        super::super::git::record_bundle_throughput(
-            runner,
-            bundle_bytes.saturating_add(missing_bytes),
-            transfer_started.elapsed(),
+        timer.time_ok(
+            "stage.lab.source_materialization.bundle_throughput_record",
+            || {
+                super::super::git::record_bundle_throughput(
+                    runner,
+                    bundle_bytes.saturating_add(missing_bytes),
+                    transfer_started.elapsed(),
+                )
+            },
         );
     }
+    timer.time_ok("stage.lab.source_materialization.transfer_cleanup", || {
+        drop(admission);
+        drop(transfer);
+    });
     control.checkpoint()?;
     for (index, output) in outputs.iter_mut().enumerate() {
         if let Some(value) = committed
