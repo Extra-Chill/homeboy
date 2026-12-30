@@ -2184,6 +2184,7 @@ pub(crate) fn submit_cook_attempt_in_store<F>(
     mission_placement: Option<&homeboy_lab_contract::ExecutionPlacementDecision>,
     retry_lineage: Option<super::RetryLineage>,
     cook_repository: Option<super::CookRepositoryComponent>,
+    publish_durable_identity: bool,
     admit_runtime: F,
 ) -> Result<AgentTaskRunRecord>
 where
@@ -2200,7 +2201,7 @@ where
         // Publishing it immediately afterward leaves a window where the daemon
         // watchdog sees an ownerless queued Cook and cancels it before
         // controller setup can advance to runner dispatch.
-        Some(super::CookProgress::at_phase("durable_identity")),
+        publish_durable_identity.then(|| super::CookProgress::at_phase("durable_identity")),
         None,
         mission_placement,
         Some(admit_runtime),

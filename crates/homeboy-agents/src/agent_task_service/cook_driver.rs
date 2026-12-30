@@ -999,12 +999,11 @@ fn run_cook_reported(
                     && record.plan_id == failure_options.identity.initial_plan.plan_id
                 {
                     let phase = pre_execution_failure_phase(&error, None);
-                    record_pre_execution_failure(
-                        lifecycle_store,
-                        &failure_options.identity.initial_plan,
+                    lifecycle_store.record_pre_execution_failure(
                         &failure_options.identity.initial_run_id,
-                        &error,
+                        &failure_options.identity.initial_plan,
                         phase,
+                        &error,
                     )?;
                     record =
                         lifecycle_store.read_record(&failure_options.identity.initial_run_id)?;

@@ -785,8 +785,12 @@ pub(super) fn dispatch_bound_cook_follow_up(
         // persisted or handed to a local or detached provider.
         bind_dispatch_workspace_attestations(&mut follow_up_plan)?;
         ensure_cook_attempt_admitted(lifecycle_store, cook_id)?;
-        lifecycle_store.submit_plan_with_current_runtime(&follow_up_plan, &next_run_id)?;
-        lifecycle_store.record_cook_attempt(cook_id, next_attempt, &next_run_id)?;
+        super::cook_pre_execution::materialize_bound_cook_follow_up(
+            lifecycle_store,
+            &recipe,
+            &next_run_id,
+            &follow_up_plan,
+        )?;
         if budget_scope == CookFollowUpBudgetScope::CandidateAdoptionReview {
             lifecycle_store
                 .checkpoint_candidate_adoption_remediation(source_run_id, &next_run_id)?;
@@ -899,9 +903,8 @@ pub(super) fn dispatch_bound_cook_follow_up(
             )?;
         }
     }
-    // The generated ID is random by design. Link the execution only after its
-    // materialized plan is durable, so a resumed controller selects this exact
-    // run without replacing its baseline-bound workspace contract.
+    // Refresh the Cook index from the settled record, including any candidate
+    // produced by synchronous execution. Do not resubmit its baseline-bound plan.
     if !attempt_needs_execution_with_store(lifecycle_store, &next_run_id) {
         lifecycle_store.record_cook_attempt(cook_id, next_attempt, &next_run_id)?;
     }

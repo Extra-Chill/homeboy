@@ -315,7 +315,10 @@ fn materialize_cook_attempt_with_stores_and_runtime(
     admit_runtime: impl FnOnce(&str) -> Result<Value>,
     reconcile_reserved_cancellation: impl FnOnce(&str) -> Result<()>,
 ) -> Result<()> {
-    if !lifecycle_store.record_exists(run_id)? {
+    let record_exists = lifecycle_store.record_exists(run_id)?;
+    let handoff_cook_id = if record_exists {
+        None
+    } else {
         // The detached handoff placeholder only owns first-attempt admission.
         // Once indexed, later attempts derive ownership from the Cook index.
         let handoff_cook_id =
@@ -330,58 +333,21 @@ fn materialize_cook_attempt_with_stores_and_runtime(
         }
         #[cfg(feature = "test-support")]
         homeboy_core::test_support::wait_at_file_gate("HOMEBOY_TEST_COOK_ATTEMPT_COMMIT_GATE")?;
-        let recipe = recipe_store.load_recipe(cook_id)?;
-        let mission_placement = recipe_attempt_dispatch_placement(&recipe);
-        // A transport replacement changes execution, not the semantic attempt
-        // or the run it retries. Use the recipe's existing replacement edge.
-        let replaced = recipe
-            .attempts
-            .iter()
-            .find(|attempt| attempt.run_id == run_id)
-            .and_then(|attempt| {
-                let edge = attempt.lineage.as_ref()?;
-                (edge.kind == super::CookLineageKind::Replacement)
-                    .then(|| {
-                        recipe.attempts.iter().find(|source| {
-                            source.run_id == edge.source_run_id && source.attempt == attempt.attempt
-                        })
-                    })
-                    .flatten()
-            });
-        let retry_lineage = replaced
-            .map(|source| lifecycle_store.read_record(&source.run_id))
-            .transpose()?
-            .and_then(|record| {
-                let mut lineage = record.retry_lineage()?.clone();
-                lineage.retry_of.as_ref()?;
-                lineage.retries.clear();
-                Some(lineage)
-            });
-        let observation = lifecycle_store.open_observation_initialized()?;
-        let submission = observation
-            .phase_timer(run_id)
-            .time::<_, homeboy_core::Error>("admit", || {
-                agent_task_lifecycle::submit_cook_attempt_in_store(
-                    lifecycle_store,
-                    plan,
-                    run_id,
-                    handoff_cook_id,
-                    execution_runner_id,
-                    mission_placement.as_ref(),
-                    retry_lineage,
-                    recipe.admitted_repository_component(),
-                    admit_runtime,
-                )
-            });
-        if let Err(error) = submission {
-            // `submit_plan` persists admission failures before returning them.
-            if lifecycle_store.record_exists(run_id)? {
-                ensure_cook_attempt_index(recipe_store, lifecycle_store, cook_id, run_id)?;
-            }
-            return Err(error);
-        }
-    }
-    ensure_cook_attempt_index(recipe_store, lifecycle_store, cook_id, run_id)?;
+        handoff_cook_id
+    };
+    let recipe = recipe_store.load_recipe(cook_id)?;
+    submit_and_index_recipe_attempt(
+        lifecycle_store,
+        &recipe,
+        run_id,
+        plan,
+        RecipeAttemptSubmission::Materialization {
+            record_exists,
+            handoff_cook_id,
+        },
+        execution_runner_id,
+        admit_runtime,
+    )?;
     // If cancellation won while this first attempt was being submitted, index
     // it before cancelling so the durable child remains reachable by Cook ID.
     reconcile_reserved_cancellation(cook_id)?;
@@ -397,16 +363,44 @@ pub(crate) fn reconcile_reserved_cancellation_in_store(
         .map(|_| ())
 }
 
-/// Complete the second half of initial-attempt materialization after a crash.
-/// The recipe and run record are independent durable writes, so their exact
-/// identities must agree before repairing the alias/index projection.
-fn ensure_cook_attempt_index(
-    recipe_store: &CookRecipeStore,
+enum RecipeAttemptSubmission<'a> {
+    Materialization {
+        record_exists: bool,
+        handoff_cook_id: Option<&'a str>,
+    },
+    BoundFollowUp,
+}
+
+/// A bound follow-up submits the dispatch plan (not the recipe's logical plan)
+/// before dispatch claims or provider work. Placement remains with dispatch.
+pub(super) fn materialize_bound_cook_follow_up(
     lifecycle_store: &AgentTaskLifecycleStore,
-    cook_id: &str,
+    recipe: &super::AgentTaskCookRecipe,
     run_id: &str,
+    plan: &AgentTaskPlan,
 ) -> Result<()> {
-    let recipe = recipe_store.load_recipe(cook_id)?;
+    submit_and_index_recipe_attempt(
+        lifecycle_store,
+        recipe,
+        run_id,
+        plan,
+        RecipeAttemptSubmission::BoundFollowUp,
+        agent_task_lifecycle::execution_runner_id(),
+        |_| Ok(homeboy_core::controller_runtime::current()),
+    )
+}
+
+/// Create the lifecycle record and index it using the recipe's admission,
+/// regardless of which plan is being submitted for execution.
+fn submit_and_index_recipe_attempt(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    recipe: &super::AgentTaskCookRecipe,
+    run_id: &str,
+    plan: &AgentTaskPlan,
+    submission: RecipeAttemptSubmission<'_>,
+    execution_runner_id: Option<String>,
+    admit_runtime: impl FnOnce(&str) -> Result<Value>,
+) -> Result<()> {
     let attempt = recipe
         .attempts
         .iter()
@@ -419,6 +413,95 @@ fn ensure_cook_attempt_index(
                 None,
             )
         })?;
+    let (publish_durable_identity, record_exists, handoff_cook_id) = match submission {
+        RecipeAttemptSubmission::Materialization {
+            record_exists,
+            handoff_cook_id,
+        } => (true, record_exists, handoff_cook_id),
+        RecipeAttemptSubmission::BoundFollowUp => (false, false, None),
+    };
+    let mission_placement = publish_durable_identity
+        .then(|| recipe_attempt_dispatch_placement(recipe))
+        .flatten();
+    let mut submit_result = Ok(());
+    if !record_exists {
+        // A transport replacement changes execution, not the semantic attempt
+        // or the run it retries. Use the recipe's existing replacement edge.
+        let replaced = attempt
+            .lineage
+            .as_ref()
+            .filter(|edge| {
+                publish_durable_identity && edge.kind == super::CookLineageKind::Replacement
+            })
+            .and_then(|edge| {
+                recipe.attempts.iter().find(|source| {
+                    source.run_id == edge.source_run_id && source.attempt == attempt.attempt
+                })
+            });
+        let retry_lineage = replaced
+            .map(|source| lifecycle_store.read_record(&source.run_id))
+            .transpose()?
+            .and_then(|record| {
+                let mut lineage = record.retry_lineage()?.clone();
+                lineage.retry_of.as_ref()?;
+                lineage.retries.clear();
+                Some(lineage)
+            });
+        let submit = || {
+            agent_task_lifecycle::submit_cook_attempt_in_store(
+                lifecycle_store,
+                plan,
+                run_id,
+                handoff_cook_id,
+                execution_runner_id,
+                mission_placement.as_ref(),
+                retry_lineage,
+                recipe.admitted_repository_component(),
+                publish_durable_identity,
+                admit_runtime,
+            )
+            .map(|_| ())
+        };
+        submit_result = if publish_durable_identity {
+            lifecycle_store
+                .open_observation_initialized()?
+                .phase_timer(run_id)
+                .time("admit", submit)
+        } else {
+            submit()
+        };
+        // First-attempt materialization also indexes a durable admission
+        // failure. Follow-up dispatch stops on submission error as before.
+        if submit_result.is_err()
+            && (!publish_durable_identity || !lifecycle_store.record_exists(run_id)?)
+        {
+            return submit_result;
+        }
+    }
+    if publish_durable_identity {
+        validate_materialized_attempt(lifecycle_store, recipe, run_id, attempt.attempt)?;
+        if let Some(mission) = mission_placement {
+            // An already submitted attempt inherits its mission's routed
+            // decision instead of a controller-local default (#19181).
+            lifecycle_store.adopt_execution_placement(
+                run_id,
+                &mission,
+                agent_task_lifecycle::ExecutionPlacementSource::CookMission,
+            )?;
+        }
+    }
+    lifecycle_store.record_cook_attempt(&recipe.cook_id, attempt.attempt, run_id)?;
+    submit_result
+}
+
+/// The recipe and run record are independent durable writes. Check identity
+/// before repairing an existing attempt's alias/index projection.
+fn validate_materialized_attempt(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    recipe: &super::AgentTaskCookRecipe,
+    run_id: &str,
+    attempt: u32,
+) -> Result<()> {
     let record = lifecycle_store.read_record(run_id)?;
     if let Some(cook_id) = record.cook_id() {
         if cook_id != recipe.cook_id {
@@ -431,7 +514,7 @@ fn ensure_cook_attempt_index(
         }
     }
     if let Some(recorded_attempt) = record.cook_attempt() {
-        if recorded_attempt != attempt.attempt {
+        if recorded_attempt != attempt {
             return Err(Error::validation_invalid_argument(
                 "cook_attempt",
                 "durable run record belongs to a different Cook attempt",
@@ -442,23 +525,11 @@ fn ensure_cook_attempt_index(
     }
     let controller_plan = lifecycle_store.read_controller_plan(run_id)?;
     super::cook_recipe::validate_recipe_attempt_record_with_controller_plan(
-        &recipe,
-        &attempt.run_id,
+        recipe,
+        run_id,
         &record,
         &controller_plan,
-    )?;
-    if let Some(mission) = recipe_attempt_dispatch_placement(&recipe) {
-        // An attempt submitted before materialization inherits its mission's
-        // routed decision rather than a controller-local default (#19181).
-        lifecycle_store.adopt_execution_placement(
-            &attempt.run_id,
-            &mission,
-            agent_task_lifecycle::ExecutionPlacementSource::CookMission,
-        )?;
-    }
-    lifecycle_store
-        .record_cook_attempt(&recipe.cook_id, attempt.attempt, &attempt.run_id)
-        .map(|_| ())
+    )
 }
 
 pub(crate) fn recipe_attempt_dispatch_placement(
@@ -927,16 +998,25 @@ pub(super) fn queued_for_transport_retry(
 /// Pre-execution failures happen before a provider can receive work. Persist a
 /// normal terminal run so the Cook alias can expose its complete retry history.
 pub(crate) fn record_pre_execution_failure(
-    lifecycle_store: &AgentTaskLifecycleStore,
+    stores: CookStores<'_>,
+    cook_id: &str,
     plan: &AgentTaskPlan,
     run_id: &str,
     error: &Error,
     phase: &str,
 ) -> Result<()> {
-    if !lifecycle_store.record_exists(run_id)? {
-        lifecycle_store.submit_plan_with_current_runtime(plan, run_id)?;
+    if !stores.lifecycle.record_exists(run_id)? {
+        materialize_cook_attempt_with_stores(
+            stores.recipe,
+            stores.lifecycle,
+            cook_id,
+            run_id,
+            plan,
+        )?;
     }
-    lifecycle_store.record_pre_execution_failure(run_id, plan, phase, error)?;
+    stores
+        .lifecycle
+        .record_pre_execution_failure(run_id, plan, phase, error)?;
     Ok(())
 }
 
@@ -1116,7 +1196,7 @@ mod tests {
             let run_id = "lab-success-failed-continuation";
             let plan = plan(run_id, "provider-success");
             lifecycle
-                .submit_plan_with_current_runtime(&plan, run_id)
+                .submit_plan_for_control_plane(&plan, run_id, None)
                 .unwrap();
             let aggregate = crate::agent_task_scheduler::AgentTaskAggregate {
                 schema: crate::agent_task::AGENT_TASK_AGGREGATE_SCHEMA.to_string(),
@@ -1273,7 +1353,7 @@ mod tests {
             let run_id = "lab-dispatch-committed-harvest-failure";
             let plan = plan("lab-dispatch-committed-harvest-plan", "harvest");
             lifecycle_store
-                .submit_plan_with_current_runtime(&plan, run_id)
+                .submit_plan_for_control_plane(&plan, run_id, None)
                 .expect("submit plan");
 
             let diagnostic = crate::agent_task::AgentTaskDiagnostic {

@@ -214,14 +214,6 @@ impl AgentTaskLifecycleStore {
         )
     }
 
-    pub(crate) fn submit_plan_with_current_runtime(
-        &self,
-        plan: &AgentTaskPlan,
-        run_id: &str,
-    ) -> Result<AgentTaskRunRecord> {
-        self.submit_plan_for_control_plane(plan, run_id, None)
-    }
-
     /// Submit a plan with the control-plane request that binds the run.
     pub(crate) fn submit_plan_for_control_plane(
         &self,

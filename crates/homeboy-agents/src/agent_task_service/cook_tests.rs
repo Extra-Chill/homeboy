@@ -11706,6 +11706,8 @@ fn timed_out_gate_refused_candidate_uses_the_attempts_it_has_left() {
             let dispatches = Arc::new(AtomicUsize::new(0));
             let (options, mut red) = seed_moving_base_attempt_with(&cook_id, &run_id, |options| {
                 options.retry_policy.max_attempts = max_attempts;
+                options.identity.initial_plan.metadata["cook_repository_identity"] =
+                    serde_json::json!({"component_id": "fixture", "component_registered": true});
                 options.identity.initial_plan.options.execution_budget =
                     AgentTaskExecutionBudget::new(max_attempts, max_attempts - 1, 0);
                 options.provider_transport.attempt_dispatcher =
@@ -11789,7 +11791,23 @@ fn timed_out_gate_refused_candidate_uses_the_attempts_it_has_left() {
             let next = recipe.attempts.iter().find(|attempt| attempt.attempt == 2);
             let Some(refusal) = refusal else {
                 assert_eq!(dispatches.load(Ordering::SeqCst), 1, "{report:#?}");
-                let task = &next.expect("attempt 2").plan.tasks[0];
+                let next = next.expect("attempt 2");
+                assert_eq!(
+                    next.lineage.as_ref().map(|edge| edge.kind),
+                    Some(super::super::CookLineageKind::GateFix)
+                );
+                assert!(next.plan.metadata.get("cook_repository_identity").is_none());
+                let observation = store.open_observation_initialized().unwrap();
+                let run = observation.get_run(&next.run_id).unwrap().unwrap();
+                assert_eq!(run.component_id.as_deref(), Some("fixture"));
+                assert_eq!(
+                    observation
+                        .get_run_mission(&next.run_id)
+                        .unwrap()
+                        .as_deref(),
+                    Some(cook_id.as_str())
+                );
+                let task = &next.plan.tasks[0];
                 assert!(
                     serde_json::to_string(task)
                         .unwrap()
