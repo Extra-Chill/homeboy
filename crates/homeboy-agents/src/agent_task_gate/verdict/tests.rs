@@ -18,7 +18,7 @@ fn repository() -> tempfile::TempDir {
 
 #[test]
 fn retry_executes_failed_gate_but_reuses_agent_pass() {
-    let _env = homeboy_core::test_support::env_lock();
+    let _home = homeboy_core::test_support::HomeGuard::new();
     let repo = repository();
     let counters = tempfile::tempdir().unwrap();
     let passed_count = counters.path().join("passed");

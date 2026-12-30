@@ -54,7 +54,7 @@ fn reuse_and_expiry_serialize_on_the_same_digest() {
 
 #[test]
 fn admitted_gate_reads_snapshot_and_replays_after_source_mutation() {
-    let _lock = homeboy_core::test_support::env_lock();
+    let _home = homeboy_core::test_support::HomeGuard::new();
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("source");
     fs::create_dir(&source).unwrap();

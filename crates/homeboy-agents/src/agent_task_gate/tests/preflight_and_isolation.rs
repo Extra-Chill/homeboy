@@ -444,6 +444,7 @@ exit 2
 #[cfg(unix)]
 #[test]
 fn toolchain_preflight_runs_in_owned_scratch() {
+    let _home = HomeGuard::new();
     // Deliberately hermetic: the probe is addressed by absolute path so the
     // test never mutates PATH. Sibling tests spawn `sh` without holding
     // ENV_MUTEX, so clobbering PATH here would break them under the test
@@ -477,6 +478,7 @@ fn toolchain_preflight_runs_in_owned_scratch() {
 #[cfg(unix)]
 #[test]
 fn toolchain_preflight_honors_its_deadline_reaps_descendants_and_records_failure() {
+    let _home = HomeGuard::new();
     let workspace = tempfile::tempdir().expect("workspace");
     let store = homeboy_core::observation::ObservationStore::open_initialized_at(
         workspace.path().join("observe.db"),
@@ -544,6 +546,7 @@ fn toolchain_preflight_honors_its_deadline_reaps_descendants_and_records_failure
 #[cfg(unix)]
 #[test]
 fn toolchain_preflight_shares_one_total_deadline_across_probes() {
+    let _home = HomeGuard::new();
     let workspace = tempfile::tempdir().expect("workspace");
     let bin = tempfile::tempdir().expect("bin");
     let first = bin.path().join("first-tool");
@@ -592,6 +595,7 @@ fn toolchain_preflight_shares_one_total_deadline_across_probes() {
 #[cfg(unix)]
 #[test]
 fn toolchain_preflight_bounds_output_and_reports_capture_metadata() {
+    let _home = HomeGuard::new();
     let workspace = tempfile::tempdir().expect("workspace");
     let bin = tempfile::tempdir().expect("bin");
     let tool = bin.path().join("noisy-tool");
@@ -642,6 +646,7 @@ fn toolchain_preflight_bounds_output_and_reports_capture_metadata() {
 
 #[test]
 fn gate_environment_relocates_isolated_config_root_and_data_roots_into_gate_home() {
+    let _home = HomeGuard::new();
     let runtime_tmpdir = tempfile::tempdir().expect("runtime tmpdir");
     let operator = tempfile::tempdir().expect("operator roots");
     let operator_root = |name: &str| operator.path().join(name).display().to_string();
@@ -763,6 +768,7 @@ fn gate_command_drops_worker_identity_but_keeps_capabilities_and_policy_inputs()
         return;
     }
 
+    let _home = HomeGuard::new();
     assert_eq!(
         std::env::var("HOMEBOY_RUNNER_JOB_ID").unwrap(),
         "worker-identity"
@@ -819,7 +825,7 @@ fn gate_command_drops_worker_identity_but_keeps_capabilities_and_policy_inputs()
 
 #[test]
 fn isolated_gate_download_cache_uses_injected_data_root() {
-    let _guard = homeboy_core::test_support::home_env_guard();
+    let _home = HomeGuard::new();
     let context = homeboy_core::test_support::HermeticTestContext::new();
     let policy = AgentTaskGateEnvironmentPolicy {
         isolate_home: true,
@@ -1024,6 +1030,7 @@ fn gate_setup_keeps_its_xdg_cache_for_one_component() {
 
 #[test]
 fn dependency_setup_environment_matches_the_gate_command_environment() {
+    let _home = HomeGuard::new();
     let runtime_tmpdir = tempfile::tempdir().expect("runtime tmpdir");
     for mode in [
         AgentTaskGateEnvironmentMode::Inherit,
@@ -1096,7 +1103,7 @@ fn npm_missing_script_is_a_non_retryable_gate_declaration_failure() {
 #[cfg(unix)]
 #[test]
 fn isolated_gate_temp_supports_unix_sockets_with_or_without_invocation_scratch() {
-    let _guard = env_mutex();
+    let _home = HomeGuard::new();
     let scratch = tempfile::tempdir_in("/var/tmp").expect("short disk root");
     let _env = EnvVarGuard::set(&[("HOMEBOY_RUNTIME_TMPDIR", scratch.path())]);
     let workspace = tempfile::tempdir().expect("workspace");
@@ -1314,6 +1321,7 @@ fn explicit_extension_inputs_take_precedence_over_linked_extensions() {
 /// and HOME isolation; values never enter the report.
 #[test]
 fn declared_secret_env_is_carried_into_replaced_gate_environment() {
+    let _home = HomeGuard::new();
     let root = tempfile::tempdir().expect("runtime root");
     let policy = AgentTaskGateEnvironmentPolicy {
         mode: AgentTaskGateEnvironmentMode::Replace,

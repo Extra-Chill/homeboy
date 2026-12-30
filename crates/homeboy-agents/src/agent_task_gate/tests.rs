@@ -1,5 +1,6 @@
 // Shared imports and helpers are visible to every child test module.
 use super::*;
+use homeboy_core::test_support::HomeGuard;
 use std::sync::{Arc, Mutex};
 
 #[path = "tests/environment_and_cache.rs"]

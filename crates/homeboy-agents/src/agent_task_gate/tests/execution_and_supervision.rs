@@ -2,6 +2,7 @@ use super::*;
 
 #[test]
 fn declared_test_executor_reports_its_suite_deadline() {
+    let _home = HomeGuard::new();
     let workspace = tempfile::tempdir().expect("workspace");
     let plan =
         homeboy_engine_primitives::test_execution::TestExecutionPlan::declared_homeboy_review_test(
@@ -55,8 +56,7 @@ fn declared_test_executor_reports_its_suite_deadline() {
 /// keeps its environment classification instead of a candidate rerun.
 #[test]
 fn a_failed_gate_is_rerun_once_and_a_recovered_failure_is_recorded_as_flaky() {
-    // Keep another test's HomeGuard from redirecting scratch into a temporary root.
-    let _env = env_mutex();
+    let _home = HomeGuard::new();
     let timeout = GateSupervision {
         timeout: Duration::from_millis(200),
         no_progress_timeout: Duration::from_secs(5),
@@ -302,6 +302,7 @@ fn legacy_shell_invocation_digest_is_the_noninteractive_argv_and_shell_is_requir
 #[cfg(unix)]
 #[test]
 fn explicit_login_shell_argv_is_executed_and_recorded_verbatim() {
+    let _home = HomeGuard::new();
     let workspace = tempfile::tempdir().unwrap();
     for shell in ["sh", "bash"] {
         let argv = vec![
@@ -335,7 +336,7 @@ fn explicit_login_shell_argv_is_executed_and_recorded_verbatim() {
 #[cfg(unix)]
 #[test]
 fn legacy_gate_preserves_declared_path_at_readiness_candidate_and_baseline() {
-    let _env = env_mutex();
+    let _home = HomeGuard::new();
     let workspace = tempfile::tempdir().expect("workspace");
     let runtime = tempfile::tempdir().expect("runtime");
     let bin = workspace.path().join("bin");
@@ -1096,6 +1097,7 @@ fn isolated_gate_setup_shares_declared_download_cache_and_honors_override() {
 #[cfg(unix)]
 #[test]
 fn failed_durable_spawn_registration_reaps_the_isolated_gate_group() {
+    let _home = HomeGuard::new();
     let worktree = tempfile::tempdir().expect("worktree");
     let child_pid = Arc::new(Mutex::new(None));
     let supervision = GateSupervision {
@@ -1137,6 +1139,7 @@ fn failed_durable_spawn_registration_reaps_the_isolated_gate_group() {
 #[cfg(unix)]
 #[test]
 fn supervised_gate_heartbeats_with_a_bounded_live_output_tail() {
+    let _home = HomeGuard::new();
     for visibility in [
         AgentTaskGateVisibility::Visible,
         AgentTaskGateVisibility::Private,
@@ -1190,7 +1193,7 @@ fn supervised_gate_heartbeats_with_a_bounded_live_output_tail() {
 #[cfg(unix)]
 #[test]
 fn gate_failure_evidence_retains_last_phase_and_exit_reason() {
-    let _env = env_mutex();
+    let _home = HomeGuard::new();
     let worktree = tempfile::tempdir().expect("worktree");
     for command in [
             "yes first-phase | head -c 100000; printf '\\n'; printf '%6000s' x; printf '\\n%s\\n' second-phase-marker; exit 3",
@@ -1223,6 +1226,7 @@ fn gate_failure_evidence_retains_last_phase_and_exit_reason() {
 
 #[test]
 fn gate_retains_bounded_tails_with_full_stream_metadata() {
+    let _home = HomeGuard::new();
     let worktree = tempfile::tempdir().expect("worktree");
     let report = run_gate_command_with_supervision(
         worktree.path(),
@@ -1254,6 +1258,7 @@ fn gate_retains_bounded_tails_with_full_stream_metadata() {
 #[cfg(unix)]
 #[test]
 fn progress_markers_keep_an_active_gate_alive_and_are_persisted() {
+    let _home = HomeGuard::new();
     let worktree = tempfile::tempdir().expect("worktree");
     let statuses = Arc::new(Mutex::new(Vec::new()));
     let supervision = GateSupervision {
@@ -1311,7 +1316,7 @@ pub(super) fn chatty_gate_supervision() -> GateSupervision {
 #[cfg(unix)]
 #[test]
 fn gate_liveness_follows_progress_markers_and_output_handoffs() {
-    let _env = env_mutex();
+    let _home = HomeGuard::new();
     const SILENT: Option<&str> = Some("no output for 250 ms");
     const UNMARKED: Option<&str> = Some("no HOMEBOY_PROGRESS marker for 250 ms");
     for (command, stall) in [
@@ -1389,6 +1394,7 @@ fn gate_liveness_follows_progress_markers_and_output_handoffs() {
 /// completed candidate failure naming the command a reviewer can rerun.
 #[test]
 fn semantic_failure_remains_completed_with_reviewer_resolvable_command() {
+    let _home = HomeGuard::new();
     let worktree = tempfile::tempdir().expect("worktree");
     for code in [7, 124, 125] {
         let command = format!("printf failure >&2; exit {code}");
@@ -1420,6 +1426,7 @@ fn semantic_failure_remains_completed_with_reviewer_resolvable_command() {
 #[cfg(target_os = "linux")]
 #[test]
 fn completed_gate_keeps_verdict_when_process_tree_cleanup_is_incomplete() {
+    let _home = HomeGuard::new();
     for (code, expected) in [
         (0, AgentTaskGateStatus::Succeeded),
         (1, AgentTaskGateStatus::Failed),
@@ -1548,6 +1555,7 @@ fn zero_test_gate_retains_extension_artifacts_after_finalization() {
 
 #[test]
 fn diagnosis_artifact_surfaces_only_reviewer_facing_fields() {
+    let _home = HomeGuard::new();
     let workspace = tempfile::tempdir().unwrap();
     for (contents, expected) in [
         (
@@ -1588,7 +1596,7 @@ fn diagnosis_artifact_surfaces_only_reviewer_facing_fields() {
 #[test]
 fn local_gate_records_phase_markers_from_its_whole_stdout() {
     // Keep the runtime root alive across both gate executions.
-    let _home = homeboy_core::test_support::HomeGuard::new();
+    let _home = HomeGuard::new();
     let workspace = tempfile::tempdir().expect("workspace");
     // The first marker precedes more output than the report's bounded stdout
     // tail retains, so only the streamed parse can still see it.

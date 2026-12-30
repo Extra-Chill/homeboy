@@ -156,6 +156,7 @@ fn unresolved_component_lint_base_is_unavailable_without_verdict() {
 /// pre-resolve from the program text; the gate runs and resolves it (#20111).
 #[test]
 fn shell_expanded_component_lint_base_executes_the_gate() {
+    let _home = HomeGuard::new();
     for command in [
         "B=$(git merge-base origin/main HEAD); HOMEBOY_LINT_BASE=$B homeboy review lint x",
         "HOMEBOY_LINT_BASE=`git merge-base origin/main HEAD` homeboy review lint x",
@@ -605,6 +606,7 @@ fn infrastructure_output_is_not_a_candidate_verdict() {
 #[cfg(unix)]
 #[test]
 fn failing_tests_outrank_a_dependency_setup_error() {
+    let _home = HomeGuard::new();
     const HYDRATION: &str =
         "Error: WordPress validation dependency hydration failed during dependency resolution.";
     let setup =
@@ -698,6 +700,7 @@ fn missing_gate_executables_are_environment_failures() {
 
 #[test]
 fn composer_missing_dev_tool_is_environment_failure() {
+    let _home = HomeGuard::new();
     let temp = tempfile::tempdir().unwrap();
     let command = "printf '%s\\n' 'sh: 1: phpcs: not found' 'Script phpcs --standard=phpcs.xml.dist handling the lint:php event returned with error code 127' >&2; exit 1";
     let report = run_gate_command(temp.path(), 1, command).unwrap();
@@ -1367,7 +1370,11 @@ fn cargo_selection_admits_exact_or_module_prefix_and_keeps_broad_gates_explicit(
 #[cfg(unix)]
 #[test]
 fn cargo_gate_rejects_zero_match_and_accepts_one_match_through_supported_declarations() {
-    let _guard = env_mutex();
+    let cargo_home = {
+        let _env = env_mutex();
+        std::env::var("HOME").expect("host HOME")
+    };
+    let _home = HomeGuard::new();
     let temp = tempfile::tempdir().expect("temporary Cargo fixture");
     std::fs::create_dir(temp.path().join("src")).expect("fixture source directory");
     std::fs::write(
@@ -1390,7 +1397,7 @@ fn cargo_gate_rejects_zero_match_and_accepts_one_match_through_supported_declara
     let command = |timeout_options: &str, cargo_invocation: &str| {
         format!(
                 "RUSTFLAGS=\"-D warnings\" HOMEBOY_ORIGINAL_HOME='{}' HOMEBOY_ORIGINAL_PATH='{}' CARGO_TARGET_DIR='{}' PATH='{}' timeout {timeout_options} 30 cargo {cargo_invocation}",
-                std::env::var("HOME").expect("host HOME"),
+                cargo_home,
                 std::env::var("PATH").expect("host PATH"),
                 target.display(),
                 bin.display(),
@@ -2071,6 +2078,7 @@ pub(super) fn declared_supervision(
 #[cfg(unix)]
 #[test]
 fn component_review_test_gate_uses_cook_budget_and_preserves_environment_override() {
+    let _home = HomeGuard::new();
     use homeboy_engine_primitives::test_execution::{REVIEW_TEST_DEADLINE_ENV, SUITE_TIMEOUT_ENV};
 
     let workspace = tempfile::tempdir().expect("workspace");
@@ -2144,6 +2152,7 @@ fn component_review_test_gate_uses_cook_budget_and_preserves_environment_overrid
 #[cfg(unix)]
 #[test]
 fn declared_supervised_stops_retain_their_typed_outcome() {
+    let _home = HomeGuard::new();
     use homeboy_engine_primitives::test_execution::TestExecutionOutcome;
     for (variable, value, cancelled, no_progress, termination, outcome) in [
         (
@@ -2188,6 +2197,7 @@ fn declared_supervised_stops_retain_their_typed_outcome() {
 
 #[test]
 fn parsed_test_counts_outrank_skip_text_heuristics() {
+    let _home = HomeGuard::new();
     use homeboy_engine_primitives::test_execution::TestExecutionOutcome;
     let temp = tempfile::tempdir().unwrap();
     for command in [
