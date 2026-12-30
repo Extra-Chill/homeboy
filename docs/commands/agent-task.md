@@ -866,15 +866,21 @@ rules are unchanged.
 `--gate-input-source` only records provenance for already-snapshotted
 verification programs; it does not supply a snapshot.
 
-Lab gates always use private HOME and XDG directories. Preview and admission
-reject `--isolate-gate-home false` or `--isolate-gate-xdg false` for Lab gates
-before starting a provider attempt.
+Lab gate commands use private HOME and XDG directories by default. Preview and
+admission reject `--isolate-gate-home false` or `--isolate-gate-xdg false` for
+Lab gates before starting a provider attempt.
 
 Homeboy sets `TMPDIR`, `TMP`, and `TEMP` to a private [scratch lease](scratch.md)
 on the runner's runtime data volume and releases it when the gate ends.
 `--isolate-gate-home` and `--isolate-gate-xdg` put the isolated roots inside that
 lease. If gates bind Unix sockets under `TMPDIR`, configure a short on-disk
 `HOMEBOY_RUNTIME_TMPDIR` so the full socket path fits the platform limit.
+
+On Unix, with XDG isolation enabled, dependency setup for an admitted component
+reuses that component's `XDG_CACHE_HOME` on the same host. Runtime-temp retention
+manages the cache and cannot reclaim it while setup holds its lease. The gate
+command still gets a fresh private cache, as does setup without a component ID.
+An explicit `XDG_CACHE_HOME` takes precedence for both setup and the command.
 
 When Rust dependency caching is enabled, each gate gets its own Cargo home.
 Completed registry archives and extracted sources, and immutable Git database

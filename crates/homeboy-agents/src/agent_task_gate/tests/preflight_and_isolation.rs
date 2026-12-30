@@ -937,6 +937,81 @@ fn isolated_gate_caches_share_only_downloads() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn gate_setup_keeps_its_xdg_cache_for_one_component() {
+    let _home = homeboy_core::test_support::HomeGuard::new();
+    let policy = AgentTaskGateEnvironmentPolicy {
+        admitted_component_id: Some("test.component".into()),
+        ..AgentTaskGateEnvironmentPolicy::default()
+    };
+    let setup = |policy: &AgentTaskGateEnvironmentPolicy, script: &str| {
+        let hydration = GateHydrationEnvironment::prepare(policy).expect("setup environment");
+        let environment = hydration.environment();
+        let mut command = Command::new("/bin/sh");
+        if environment.clear {
+            command.env_clear();
+        }
+        for name in environment.remove {
+            command.env_remove(name);
+        }
+        let status = command
+            .envs(environment.set)
+            .args(["-ec", script])
+            .status()
+            .expect("run setup command");
+        assert!(status.success(), "setup command failed: {script}");
+        hydration.finish(true);
+    };
+    setup(&policy, r#"echo cached > "$XDG_CACHE_HOME/marker""#);
+    setup(
+        &policy,
+        r#"test "$(cat "$XDG_CACHE_HOME/marker")" = cached"#,
+    );
+    setup(
+        &AgentTaskGateEnvironmentPolicy {
+            admitted_component_id: Some("test-component".into()),
+            ..policy.clone()
+        },
+        r#"test ! -e "$XDG_CACHE_HOME/marker""#,
+    );
+    let anonymous = AgentTaskGateEnvironmentPolicy {
+        admitted_component_id: None,
+        ..policy.clone()
+    };
+    setup(&anonymous, r#"touch "$XDG_CACHE_HOME/marker""#);
+    setup(&anonymous, r#"test ! -e "$XDG_CACHE_HOME/marker""#);
+
+    let gate = selected_gate_environment(&policy, None).expect("gate environment");
+    let mut command = Command::new("/bin/sh");
+    gate.apply(&mut command);
+    assert!(command
+        .args([
+            "-ec",
+            r#"test -d "$XDG_CACHE_HOME" && test ! -e "$XDG_CACHE_HOME/marker""#
+        ])
+        .status()
+        .expect("run gate command")
+        .success());
+
+    let declared = tempfile::tempdir().expect("declared cache directory");
+    let mut explicit = policy;
+    explicit.variables.insert(
+        "XDG_CACHE_HOME".into(),
+        declared.path().display().to_string(),
+    );
+    setup(&explicit, r#"touch "$XDG_CACHE_HOME/explicit-marker""#);
+    assert!(declared.path().join("explicit-marker").is_file());
+    let gate = selected_gate_environment(&explicit, None).expect("explicit gate environment");
+    let mut command = Command::new("/bin/sh");
+    gate.apply(&mut command);
+    assert!(command
+        .args(["-ec", r#"test -f "$XDG_CACHE_HOME/explicit-marker""#])
+        .status()
+        .expect("run gate command with declared cache")
+        .success());
+}
+
 #[test]
 fn dependency_setup_environment_matches_the_gate_command_environment() {
     let runtime_tmpdir = tempfile::tempdir().expect("runtime tmpdir");

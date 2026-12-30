@@ -1,3 +1,4 @@
+use super::environment_setup::{select_gate_environment, GateEnvironmentUse};
 use super::*;
 
 /// Validate declared tools in the exact environment candidate gates will use.
@@ -266,14 +267,16 @@ pub(super) fn preflight_gate_toolchains_local(
     prepare_runner_cache: bool,
 ) -> Result<()> {
     let (policy, _) = validate_package_artifacts(cwd, policy, package_artifacts)?;
-    let executes_workload = requirements
+    let environment_use = if requirements
         .iter()
-        .any(|requirement| !requirement.resolve_only);
-    let mut selected_environment = super::environment_setup::select_gate_environment(
-        &policy,
-        runtime_tmpdir,
-        executes_workload,
-    )?;
+        .any(|requirement| !requirement.resolve_only)
+    {
+        GateEnvironmentUse::Command
+    } else {
+        GateEnvironmentUse::ResolveOnly
+    };
+    let mut selected_environment =
+        select_gate_environment(&policy, runtime_tmpdir, environment_use)?;
     if prepare_runner_cache && !requirements.is_empty() {
         selected_environment.configure_rust_cache(cwd)?;
     }
