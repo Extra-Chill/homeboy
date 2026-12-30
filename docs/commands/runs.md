@@ -104,6 +104,10 @@ reliably. With no usable CPU measurement, the total is unrecorded, not zero.
 
 `runs show` groups recorded Cook usage into setup, agent, verify, finalize,
 and other. A workflow instance includes the usage of the Cooks it launched.
+For admitted Cooks, `runs profile` and `runs hotspots` show `cook.startup.*`
+phases on the run linked to the controller step, even if startup fails.
+Workspace provisioning here covers destination preparation before execution;
+deferred worktree creation remains part of the attempt's `cook.execution`.
 For each attempt, the `other` breakdown (`resources.cooks[].attempts[].other_spans`
 in JSON) shows the union of the top five unclassified span IDs by wall time
 and the top five by CPU. Repeated IDs are grouped within an attempt. Wall time

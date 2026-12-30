@@ -2735,8 +2735,16 @@ pub(crate) fn execute_admitted_cook_arguments(
     argv: Vec<String>,
     runner: Option<String>,
 ) -> homeboy::core::Result<(serde_json::Value, i32)> {
-    let mut cli = Cli::try_parse_from(&argv).map_err(|error| {
-        Error::validation_invalid_argument("execution_intent.argv", error.to_string(), None, None)
+    let mut timer = homeboy_engine_primitives::phase_timing::PhaseTimer::current();
+    let mut cli = timer.time("cook.startup.parse_arguments", || {
+        Cli::try_parse_from(&argv).map_err(|error| {
+            Error::validation_invalid_argument(
+                "execution_intent.argv",
+                error.to_string(),
+                None,
+                None,
+            )
+        })
     })?;
     let Commands::AgentTask(crate::commands::agent_task::AgentTaskArgs {
         command: crate::commands::agent_task::AgentTaskCommand::Cook(cook),
@@ -2750,7 +2758,10 @@ pub(crate) fn execute_admitted_cook_arguments(
         ));
     };
     cook.gates.skip_deps_hydration = cli.skip_deps_hydration;
-    let selected_runner = if cli.placement != homeboy::cli_surface::Placement::Local {
+    let selected_runner = timer.time("cook.startup.runner_selection", || {
+        if cli.placement == homeboy::cli_surface::Placement::Local {
+            return Ok(None);
+        }
         let runner_ref = cli.runner.as_deref().or(runner.as_deref());
         let required = cook
             .dispatch
@@ -2766,12 +2777,11 @@ pub(crate) fn execute_admitted_cook_arguments(
                 homeboy::runner::lab_runner_wait_target().ok().flatten()
             })
         })?;
-        Some(selection)
-    } else {
-        None
-    };
-    let preflight =
-        crate::cli_runtime::execution_step_cook_preflight(&cli, &argv, selected_runner.as_deref())?;
+        Ok::<_, Error>(Some(selection))
+    })?;
+    let preflight = timer.time("cook.startup.preflight", || {
+        crate::cli_runtime::execution_step_cook_preflight(&cli, &argv, selected_runner.as_deref())
+    })?;
     // The Cook report is returned with its exit code so the execution step can
     // publish the report's declared failure as its own cause (#19411).
     if let Some(reported) =
@@ -3336,25 +3346,29 @@ fn run_split_placement_cook_with_runtime(
     let mut controller = cook.clone();
     controller.dispatch.run_id = Some(cook_id);
     controller.attempt_run_id = Some(attempt_run_id.clone());
-    let dispatcher = if let Some(dispatcher) = dispatcher_override {
-        dispatcher
-    } else {
-        Arc::new(LabCookAttemptDispatcher {
-            runner_id: runner_id.to_string(),
-            placement_decision: finalize_placement(
-                directive,
-                &attempt_run_id,
-                source_path.as_deref(),
-            ),
-            allow_local_fallback: cli.runner.is_none() && cli.placement.allows_local_fallback(),
-            allow_dirty_lab_workspace: cli.allow_dirty_lab_workspace,
-            skip_deps_hydration: cli.skip_deps_hydration,
-            detach_after_handoff: cli.detach_after_handoff(),
-            source_path,
-            job_overrides: lab_job_overrides(cli)?,
-            progress_reporter: progress_reporter.clone(),
-        })
-    };
+    let dispatcher = homeboy_engine_primitives::phase_timing::PhaseTimer::current().time(
+        "cook.startup.transport_setup",
+        || -> homeboy::core::Result<_> {
+            if let Some(dispatcher) = dispatcher_override {
+                return Ok(dispatcher);
+            }
+            Ok(Arc::new(LabCookAttemptDispatcher {
+                runner_id: runner_id.to_string(),
+                placement_decision: finalize_placement(
+                    directive,
+                    &attempt_run_id,
+                    source_path.as_deref(),
+                ),
+                allow_local_fallback: cli.runner.is_none() && cli.placement.allows_local_fallback(),
+                allow_dirty_lab_workspace: cli.allow_dirty_lab_workspace,
+                skip_deps_hydration: cli.skip_deps_hydration,
+                detach_after_handoff: cli.detach_after_handoff(),
+                source_path,
+                job_overrides: lab_job_overrides(cli)?,
+                progress_reporter: progress_reporter.clone(),
+            }))
+        },
+    )?;
     let progress = |phase: &str,
                     cook_id: Option<&str>,
                     run_id: Option<&str>,
@@ -3370,18 +3384,16 @@ fn run_split_placement_cook_with_runtime(
         }
         Ok(())
     };
-    let (value, exit_code) =
-        crate::commands::agent_task::run::run_cook(
-            *controller,
-            crate::commands::agent_task::run::CookEntryContext {
-                executor: executor_override.unwrap_or_else(|| std::sync::Arc::new(
-                    homeboy::agents::agent_task_provider::ExtensionProviderAgentTaskExecutor::discover(),
-                )),
-                attempt_dispatcher: Some(dispatcher),
-                progress: Some(&progress),
-                provenance,
-            },
-        )?;
+    let (value, exit_code) = crate::commands::agent_task::run::run_cook(
+        *controller,
+        crate::commands::agent_task::run::CookEntryContext {
+            executor: executor_override
+                .unwrap_or_else(crate::commands::agent_task::discover_cook_executor),
+            attempt_dispatcher: Some(dispatcher),
+            progress: Some(&progress),
+            provenance,
+        },
+    )?;
     let stdout = serde_json::to_string_pretty(&value).map_err(|error| {
         Error::internal_json(
             error.to_string(),

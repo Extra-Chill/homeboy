@@ -513,15 +513,27 @@ fn run_cook_with_runtime(
     // One controller drives a Cook at a time (#15566). Held for the whole
     // run, released when this returns or the process dies.
     // Losing that race writes nothing: the live controller owns the Cook.
-    let Some(driver) = store.try_acquire_cook_driver(&options.identity.cook_id)? else {
+    let mut startup = homeboy_engine_primitives::phase_timing::PhaseTimer::current();
+    let Some(driver) = startup.time("cook.startup.driver_lock", || {
+        store.try_acquire_cook_driver(&options.identity.cook_id)
+    })?
+    else {
         return Err(store.cook_driver_contention(&options.identity.cook_id)?);
     };
     if workflow_step {
         bind_current_workflow_attempt(stores, &mut options)?;
     }
-    if lifecycle_store.record_exists(&options.identity.initial_run_id)? {
+    let existing = startup.time("cook.startup.attempt_lookup", || -> Result<_> {
+        if !lifecycle_store.record_exists(&options.identity.initial_run_id)? {
+            return Ok(None);
+        }
         let record = lifecycle_store.read_record_bounded(&options.identity.initial_run_id)?;
-        if super::cook_feedback_work::target_repair_queued(lifecycle_store, &record)? {
+        let repair_queued =
+            super::cook_feedback_work::target_repair_queued(lifecycle_store, &record)?;
+        Ok(Some((record, repair_queued)))
+    })?;
+    if let Some((record, repair_queued)) = existing {
+        if repair_queued {
             return Ok(super::cook_delivery::target_repair_pending(
                 stores,
                 &options.identity.cook_id,

@@ -77,6 +77,19 @@ pub(crate) type CookProgressCallback<'a> = dyn Fn(&str, Option<&str>, Option<&st
     + 'a;
 pub(crate) type CookProgress<'a> = Option<&'a CookProgressCallback<'a>>;
 
+pub(crate) fn discover_cook_executor(
+) -> homeboy::agents::agent_task_scheduler::SharedAgentTaskExecutor {
+    homeboy_engine_primitives::phase_timing::PhaseTimer::current().time_ok(
+        "cook.startup.provider_discovery",
+        || {
+            std::sync::Arc::new(
+                homeboy::agents::agent_task_provider::ExtensionProviderAgentTaskExecutor::discover(
+                ),
+            )
+        },
+    )
+}
+
 pub fn run(args: AgentTaskArgs) -> CmdResult<Value> {
     // Announce durable identity exactly once, on the first progress event that
     // carries a run id, and do it outside the TTY gate. Phase chatter stays
@@ -341,23 +354,26 @@ pub(crate) fn run_with_cook_progress_and_provenance(
             run::placement_update(args, crate::cli_surface::Placement::Auto)
         }
         AgentTaskCommand::Cook(mut cook_args) => {
-            cook_args.dispatch.core.client_context =
-                homeboy::agents::agent_task_dispatch_plan::capture_client_context_spec(
-                    cook_args.dispatch.core.client_context.as_deref(),
-                )?;
-            // Consume a redirected prompt before routing can hand Cook to another
-            // process. The captured value, rather than stdin, is then the input
-            // every preview and execution path compiles.
-            run::snapshot_cook_prompt(&mut cook_args)?;
+            homeboy_engine_primitives::phase_timing::PhaseTimer::current().time(
+                "cook.startup.local_inputs",
+                || {
+                    cook_args.dispatch.core.client_context =
+                        homeboy::agents::agent_task_dispatch_plan::capture_client_context_spec(
+                            cook_args.dispatch.core.client_context.as_deref(),
+                        )?;
+                    // Consume a redirected prompt before routing can hand Cook to another
+                    // process. The captured value, rather than stdin, is then the input
+                    // every preview and execution path compiles.
+                    run::snapshot_cook_prompt(&mut cook_args)
+                },
+            )?;
             if cook_args.preview {
                 return run::preview_cook(*cook_args, provenance);
             }
             run::run_cook(
                 *cook_args,
                 run::CookEntryContext {
-                    executor: std::sync::Arc::new(
-                        homeboy::agents::agent_task_provider::ExtensionProviderAgentTaskExecutor::discover(),
-                    ),
+                    executor: discover_cook_executor(),
                     attempt_dispatcher: None,
                     progress,
                     provenance,
