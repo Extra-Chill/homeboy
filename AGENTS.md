@@ -54,11 +54,14 @@ question answered in two places that drifted apart.
   makes the state impossible. Tests for data loss, process ownership,
   publishing, and merging need (2) or (3).
 - Run the tests CI runs for what you touched before publishing, not just
-  `cargo check`: the affected crates' tests (`cargo test -p <crate>`), the
+  `cargo check`: the affected crates' tests (`cargo nextest run -p <crate>`), the
   `tests/` binaries that exercise the command, and an extension's self-checks
   (`extensions/<name>/scripts/...`) when you change that extension. When you
   change an output shape or remove a field, find and update every test that
   reads it.
+- Use `cargo nextest run`, also in Cook gates, not `cargo test`. nextest runs
+  each test in its own process. Under `cargo test` they share one, and a test can
+  lose its files when another test's temporary home is deleted.
 - Run `cargo fmt --all` before pushing.
 - PR descriptions state the problem, the change, and the evidence. Work done
   with AI assistance says so in the PR.
