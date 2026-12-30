@@ -325,6 +325,34 @@ fn prune_preserves_process_owned_workspace_in_preview_and_apply() {
         }
         child.kill().expect("stop held process");
         child.wait().expect("reap held process");
+
+        #[cfg(unix)]
+        {
+            let slot_source = runner_root.path().join("cargo-slot/source");
+            fs::create_dir(slot_source.parent().unwrap()).unwrap();
+            fs::rename(&workspace, &slot_source).unwrap();
+            std::os::unix::fs::symlink(&slot_source, &workspace).unwrap();
+            for apply in [false, true] {
+                let (output, _) = crate::workspace::sync::prune_workspaces(
+                    "lab-local-prune-process-owned",
+                    RunnerWorkspacePruneOptions {
+                        apply,
+                        min_age_hours: 0,
+                        ..RunnerWorkspacePruneOptions::default()
+                    },
+                )
+                .unwrap();
+                assert!(output.candidates.is_empty());
+                assert!(
+                    output.retained_by_reason.iter().any(|reason| {
+                        reason.reason == "symlinked_workspace" && reason.workspace_count == 1
+                    }),
+                    "{output:#?}"
+                );
+                assert_eq!(fs::read_link(&workspace).unwrap(), slot_source);
+                assert!(slot_source.is_dir());
+            }
+        }
     });
 }
 

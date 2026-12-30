@@ -1,6 +1,9 @@
 use super::*;
 
+mod source_checkout;
 mod source_stamps;
+pub(super) use source_checkout::SourceCheckout;
+use source_checkout::{ORIGIN, SOURCE};
 pub(super) use source_stamps::confirm;
 pub(super) use source_stamps::{PENDING_STAMP, SOURCE_STAMP};
 
@@ -9,15 +12,27 @@ pub(super) const POOL_SLOTS: usize = 2;
 /// Reuse a target in place, exclusively, without sharing writable inodes or
 /// copying artifacts. Busy slots are skipped; overflow and non-Git gates get
 /// a cold private target rather than waiting behind another build.
-/// The caller must hold exclusive access to source timestamps when passing a
-/// Git worktree root, and keep it locked until the command and confirmation end.
+/// Pass a workspace root only when Homeboy materialized it for this gate.
 pub fn acquire_gate_cargo_target(
     owner: &str,
     cwd: &Path,
     environment: &BTreeMap<String, String>,
     workspace: Option<&Path>,
 ) -> Result<ManagedCargoTarget> {
-    let Some(workspace) = workspace else {
+    let Some(workspace) = workspace.filter(|path| {
+        cfg!(any(target_os = "linux", target_os = "macos"))
+            && fs::symlink_metadata(path.join(".git")).is_ok_and(|meta| meta.is_dir())
+    }) else {
+        return acquire_isolated_cargo_target(owner, cwd, None);
+    };
+    let Some(workspace) = workspace
+        .parent()
+        .zip(workspace.file_name())
+        .and_then(|(parent, name)| Some(parent.canonicalize().ok()?.join(name)))
+    else {
+        return acquire_isolated_cargo_target(owner, cwd, None);
+    };
+    let Some(source_lock) = lock_gate_source(&workspace).ok().flatten() else {
         return acquire_isolated_cargo_target(owner, cwd, None);
     };
     let declared = environment
@@ -27,10 +42,25 @@ pub fn acquire_gate_cargo_target(
     let compatibility = cargo_target_compatibility(cwd, &declared);
     let root = shared_cargo_target_root()?;
     admit_shared_cargo_target(&root)?;
+    let root = root
+        .canonicalize()
+        .map_err(|error| io_error(error, "resolve gate target root"))?;
     for slot in 0..POOL_SLOTS {
-        let slot_owner = format!("{owner}:gate-pool-v2:{}:{slot}", compatibility.identity());
+        // Old fingerprints can name checkouts outside the slot.
+        let slot_owner = format!("{owner}:gate-pool-v3:{}:{slot}", compatibility.identity());
         if let Some(lease) = try_lease(&root, &slot_owner)? {
-            if !source_stamps::prepare(workspace, lease.target_dir())? {
+            let slot = lease.target_dir();
+            if let Err(error) = SourceCheckout::recover(slot, &workspace) {
+                crate::log_status!("cargo", "Gate pool slot recovery skipped: {error}");
+                continue;
+            }
+            let Some(source) = SourceCheckout::begin(slot, &workspace)
+                .map_err(|error| io_error(error, "prepare gate source exchange"))?
+            else {
+                // The workspace may still be exchanged into a later slot.
+                continue;
+            };
+            if !source_stamps::prepare(source.source(), slot)? {
                 continue;
             }
             // Cargo clean may remove its entire output directory. Keep the
@@ -44,11 +74,37 @@ pub fn acquire_gate_cargo_target(
                 resolution: "pooled",
                 owner: owner.to_owned(),
                 promote_to: None,
+                gate_source: Some(source),
                 _lease: Some(lease),
+                _source_lock: Some(source_lock),
             });
         }
     }
     acquire_isolated_cargo_target(owner, cwd, None)
+}
+
+fn lock_gate_source(workspace: &Path) -> std::io::Result<Option<File>> {
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(workspace.join(".git/homeboy-gate-source.lock"))?;
+    Ok(lock.try_lock_exclusive()?.then_some(lock))
+}
+
+pub(super) fn has_candidate(slot: &Path) -> bool {
+    !sidecar_absent(slot, SOURCE) && is_gate_slot(slot)
+}
+
+pub(in crate::cleanup) fn is_source_entry(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == SOURCE) && path.parent().is_some_and(is_gate_slot)
+}
+
+fn is_gate_slot(slot: &Path) -> bool {
+    // A missing recovery record does not make a known slot safe to delete.
+    !sidecar_absent(slot, ORIGIN)
+        || read_owner(slot).is_some_and(|owner| owner.contains(":gate-pool-v3:"))
 }
 
 fn try_lease(root: &Path, owner: &str) -> Result<Option<SharedCargoTargetLease>> {

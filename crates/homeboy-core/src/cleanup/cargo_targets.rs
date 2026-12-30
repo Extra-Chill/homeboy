@@ -12,7 +12,7 @@ use serde_json::json;
 
 use crate::{Error, Result};
 
-mod gate_pool;
+pub(super) mod gate_pool;
 pub use gate_pool::acquire_gate_cargo_target;
 
 pub const HOMEBOY_CARGO_TARGET_ROOT_ENV: &str = "HOMEBOY_CARGO_TARGET_ROOT";
@@ -126,7 +126,10 @@ pub struct ManagedCargoTarget {
     /// the next worktree provisioned for the same repository identity seeds
     /// warmer.
     promote_to: Option<PathBuf>,
+    // Dropped before the slot lease, including during unwinding.
+    gate_source: Option<gate_pool::SourceCheckout>,
     _lease: Option<SharedCargoTargetLease>,
+    _source_lock: Option<File>,
 }
 
 /// The complete, non-secret compatibility surface used to select a shared
@@ -154,11 +157,28 @@ impl ManagedCargoTarget {
 
     /// Publish reusable timestamps only if the passing gate left its source
     /// inputs intact. Interrupted gates leave no confirmed source stamps.
-    pub fn confirm_gate_sources(&self, workspace: &Path) -> Result<()> {
-        if let Some(lease) = self._lease.as_ref().filter(|_| self.resolution == "pooled") {
-            gate_pool::confirm(workspace, lease.target_dir())?;
+    pub fn finish_gate_sources(&mut self, passed: bool) -> Result<()> {
+        if let Some(source) = &mut self.gate_source {
+            let confirmation = if passed {
+                gate_pool::confirm(
+                    source.source(),
+                    source.source().parent().expect("gate slot"),
+                )
+            } else {
+                Ok(())
+            };
+            source
+                .restore()
+                .map_err(|error| io_error(error, "restore gate source"))?;
+            confirmation?;
         }
         Ok(())
+    }
+
+    pub fn gate_source_dir(&self) -> Option<&Path> {
+        self.gate_source
+            .as_ref()
+            .map(gate_pool::SourceCheckout::source)
     }
 
     pub fn evidence(&self) -> homeboy_engine_primitives::cargo_target::CargoTargetEvidence {
@@ -283,7 +303,9 @@ pub fn acquire_isolated_cargo_target(
         resolution: "isolated",
         owner: owner.to_string(),
         promote_to: None,
+        gate_source: None,
         _lease: Some(lease),
+        _source_lock: None,
     })
 }
 
@@ -428,7 +450,9 @@ fn acquire_managed_cargo_target_for_compatibility_in_until(
         resolution: "isolated",
         owner: owner.to_string(),
         promote_to: Some(base_dir),
+        gate_source: None,
         _lease: Some(lease),
+        _source_lock: None,
     })
 }
 
@@ -826,7 +850,9 @@ fn acquire_explicit_cargo_target_in(
         resolution: "local",
         owner: owner.to_string(),
         promote_to: None,
+        gate_source: None,
         _lease: Some(lease),
+        _source_lock: None,
     })
 }
 
@@ -1512,7 +1538,7 @@ fn remove_store_if_unleased(
         Ok(true) => {}
         Ok(false) | Err(_) => return Ok(RemoveOutcome::Protected),
     }
-    if lease_is_fresh(path, now, lease_ttl)? {
+    if gate_pool::has_candidate(path) || lease_is_fresh(path, now, lease_ttl)? {
         return Ok(RemoveOutcome::Protected);
     }
     if let Some(idle_floor) = idle_floor {
@@ -1863,6 +1889,9 @@ fn observed_path_size(path: &Path) -> Result<u64> {
 }
 
 fn store_is_active(path: &Path, now: SystemTime, lease_ttl: Duration) -> Result<bool> {
+    if gate_pool::has_candidate(path) {
+        return Ok(true);
+    }
     let lock_path = path.join(LOCK_FILE);
     let metadata = match fs::symlink_metadata(&lock_path) {
         Ok(metadata) => metadata,
@@ -2658,8 +2687,8 @@ mod tests {
         let warm_age = Duration::from_secs(100);
         let recent_age = Duration::from_secs(10);
         let warm = [
-            "agent-task-gate:gate-pool-v2:identity:0",
-            "agent-task-gate:gate-pool-v2:identity:1",
+            "agent-task-gate:gate-pool-v3:identity:0",
+            "agent-task-gate:gate-pool-v3:identity:1",
             "agent-task:identity",
         ]
         .map(|owner| store(root.path(), owner, 1, warm_age, now));
@@ -3167,6 +3196,113 @@ mod tests {
         );
         assert_eq!(error.details["progress"]["holder_lease_present"], true);
         assert!(error.details["progress"]["holder_lease_age_ms"].is_number());
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn gate_pool_restores_interrupted_sources_and_excludes_them_from_cleanup() {
+        crate::test_support::with_isolated_home(|home| {
+            let home = home.path();
+            let root = home.canonicalize().unwrap().join("cargo-pool");
+            let _root = crate::test_support::EnvVarGuard::set(HOMEBOY_CARGO_TARGET_ROOT_ENV, &root);
+            let mut config = crate::defaults::HomeboyConfig::default();
+            config.retention.shared_store_reserve_bytes = 0;
+            config.retention.shared_store_reserve_inodes = 0;
+            crate::defaults::save_config(&config).unwrap();
+            let first = home.join("first");
+            let next = home.join("next");
+            for workspace in [&first, &next] {
+                fs::create_dir(workspace).unwrap();
+                homeboy_test_support::git::init(workspace);
+                homeboy_test_support::git::run(
+                    workspace,
+                    &[
+                        "remote",
+                        "add",
+                        "origin",
+                        "https://example.invalid/gate-pool",
+                    ],
+                );
+                homeboy_test_support::git::commit_file(
+                    workspace,
+                    "payload",
+                    &"a".repeat(128 * 1024),
+                    "candidate",
+                );
+            }
+            let acquire = |workspace: &Path| {
+                acquire_gate_cargo_target(
+                    "recovery-fixture",
+                    workspace,
+                    &BTreeMap::new(),
+                    Some(workspace),
+                )
+                .unwrap()
+            };
+            for outcome in ["interrupt", "pruned", "panic"] {
+                let mut target = acquire(&first);
+                assert_eq!(target.resolution(), "pooled");
+                let source = target.gate_source_dir().unwrap().to_owned();
+                let slot = source.parent().unwrap();
+                assert_eq!(first.canonicalize().unwrap(), source);
+                assert!(path_size(slot).unwrap() < 128 * 1024);
+                let cleanup = || {
+                    let mut opts = options(&root, true, SystemTime::now());
+                    opts.older_than = Duration::ZERO;
+                    opts.max_bytes = 0;
+                    cleanup_shared_cargo_targets(opts).unwrap();
+                    assert!(source.join("payload").is_file());
+                };
+                cleanup();
+                if outcome == "panic" {
+                    assert!(std::panic::catch_unwind(move || {
+                        let _target = target;
+                        panic!("fixture gate panicked");
+                    })
+                    .is_err());
+                } else {
+                    // Simulate process death: the OS releases both locks, but
+                    // the guard has no opportunity to undo the exchange.
+                    std::mem::forget(target.gate_source.take());
+                    drop(target);
+                    cleanup();
+                    if outcome == "pruned" {
+                        fs::remove_file(&first).unwrap();
+                    }
+                    let next = acquire(&next);
+                    assert_eq!(next.gate_source_dir(), Some(source.as_path()));
+                    drop(next);
+                    if outcome == "pruned" {
+                        assert!(!first.exists());
+                        homeboy_test_support::git::run(
+                            home,
+                            &["clone", "-q", "--no-hardlinks", "next", "first"],
+                        );
+                        homeboy_test_support::git::run(
+                            &first,
+                            &[
+                                "remote",
+                                "set-url",
+                                "origin",
+                                "https://example.invalid/gate-pool",
+                            ],
+                        );
+                    }
+                }
+                assert!(first.symlink_metadata().unwrap().is_dir());
+                assert!(first.join("payload").is_file());
+                assert!(!source.exists());
+            }
+            let linked = home.join("linked");
+            homeboy_test_support::git::run(
+                &first,
+                &["worktree", "add", "--detach", linked.to_str().unwrap()],
+            );
+            let target = acquire(&linked);
+            assert_eq!(target.resolution(), "isolated");
+            assert!(linked.symlink_metadata().unwrap().is_dir());
+            assert!(linked.join(".git").is_file());
+        });
     }
 
     #[test]

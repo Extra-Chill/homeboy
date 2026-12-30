@@ -286,6 +286,7 @@ pub(super) fn run_gate_argv_with_supervision(
             visibility,
             reveal_policy,
             GateExecution {
+                materialized_workspace: None,
                 runtime_tmpdir,
                 timeout: supervision.map(|supervision| supervision.timeout),
                 supervision,
@@ -896,20 +897,38 @@ pub(super) fn run_gate_argv_local(
     selected_environment.report.host_pressure_start = Some(telemetry::host_pressure());
     let verdict_started = Instant::now();
     let component = resolve_gate_component(gate_environment.admitted_component_id.as_deref(), cwd);
-    selected_environment.configure_cargo_target(
-        component.as_ref(),
-        cwd,
-        gate_environment.shared_cargo_target,
-        &command_vec,
-    )?;
-    selected_environment.configure_rust_cache(cwd)?;
     selected_environment.configure_component_inputs(
         component.as_ref(),
         cwd,
         std::slice::from_ref(&command_vec),
     )?;
+    let materialized = execution.materialized_workspace.and_then(|root| {
+        let relative = cwd.strip_prefix(root).ok()?;
+        // Do not move a checkout if its gate subdirectory is a symlink.
+        let physical_root = root.canonicalize().ok()?;
+        let physical_cwd = cwd.canonicalize().ok()?;
+        (physical_root.join(relative) == physical_cwd).then_some((root, relative))
+    });
+    selected_environment.configure_cargo_target(
+        component.as_ref(),
+        cwd,
+        gate_environment.shared_cargo_target,
+        &command_vec,
+        materialized.map(|(root, _)| root),
+    )?;
+    selected_environment.configure_rust_cache(cwd)?;
     // Do not clear again: the gate's nested deadlines are already applied.
     process.envs(&selected_environment.values);
+    if let Some((_, relative)) = materialized {
+        if let Some(source) = selected_environment
+            ._cargo_target
+            .as_ref()
+            .and_then(|target| target.gate_source_dir())
+        {
+            let command_cwd = source.join(relative);
+            process.current_dir(&command_cwd).env("PWD", &command_cwd);
+        }
+    }
     process.env("HOMEBOY_GATE_ARTIFACT_HANDOFF", "1");
     // Every deterministic gate is contained the same way regardless of
     // whether the caller supervises it: the gate spawns build/test tooling
@@ -1349,6 +1368,7 @@ pub(crate) fn run_gate_command_with_timeout(
         visibility,
         reveal_policy,
         GateExecution {
+            materialized_workspace: None,
             runtime_tmpdir: Some(runtime_tmpdir),
             timeout: Some(timeout),
             supervision: None,

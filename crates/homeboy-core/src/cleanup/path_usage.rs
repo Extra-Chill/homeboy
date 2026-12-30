@@ -80,7 +80,9 @@ pub(super) fn walk_paths(
             pending.push(path);
             break;
         }
-        if options.entry_filter.is_some_and(|filter| !filter(&path)) {
+        if super::cargo_targets::gate_pool::is_source_entry(&path)
+            || options.entry_filter.is_some_and(|filter| !filter(&path))
+        {
             continue;
         }
         result.visited = result.visited.saturating_add(1);
