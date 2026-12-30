@@ -874,6 +874,9 @@ impl JobStore {
                     None,
                 ));
             }
+            stored.job.runner_job_projection = metadata
+                .get("runner_job_projection")
+                .and_then(|value| serde_json::from_value(value.clone()).ok());
             stored.local_runner = Some(local_runner);
             stored.remote_runner = None;
             stored.job.operation = "runner.exec".to_string();

@@ -168,6 +168,7 @@ fn delegated_cpu_modes_through_daemon_exec() {
             }),
             key,
         );
+        payload["submission"]["envelope"]["lifecycle"] = json!({"kind": "gate"});
         if let Some(cpus) = cpus {
             payload["submission"]["envelope"]["dispatch"]["cpus"] = json!(cpus);
         }

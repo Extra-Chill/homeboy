@@ -59,8 +59,8 @@ pub fn lab_parent_job_id() -> Option<String> {
 
 #[cfg(test)]
 std::thread_local! {
-    pub(super) static TEST_QUEUE_OBSERVATION: std::cell::Cell<Option<LocalGateQueueObservation>> =
-        const { std::cell::Cell::new(None) };
+    pub(super) static TEST_QUEUE_OBSERVATION: std::cell::RefCell<Option<LocalGateQueueObservation>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 pub(super) fn acquire(
@@ -79,7 +79,7 @@ pub(super) fn acquire(
     if cfg!(test) {
         #[cfg(test)]
         if let Some(placement) = TEST_QUEUE_OBSERVATION
-            .get()
+            .with(|observation| observation.borrow().clone())
             .and_then(|observation| recheck.and_then(|mut check| check(observation)))
         {
             return Ok(Admission::Redirected(placement));

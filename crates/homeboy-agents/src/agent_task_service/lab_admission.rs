@@ -104,9 +104,13 @@ fn binding_admission_gate(reason: &str, wait: &Value, context: &Value) -> (Strin
                 if homeboy_core::lab_capacity::load_exceeds_cpus(load, cpus as usize) {
                     return (
                         format!(
-                            "CPU demand {:.2} > {:.2} per CPU ({load:.1} on {cpus} CPUs)",
+                            "CPU demand {:.2} > {:.2} per CPU ({load:.1} on {cpus} CPUs){}",
                             load / cpus as f64,
-                            homeboy_core::lab_capacity::LOAD_PER_CPU_LIMIT
+                            homeboy_core::lab_capacity::LOAD_PER_CPU_LIMIT,
+                            homeboy_core::host_load::cpu_jobs_suffix(
+                                &serde_json::from_value::<Vec<_>>(wait["top_cpu_jobs"].clone())
+                                    .unwrap_or_default(),
+                            )
                         ),
                         false,
                     );

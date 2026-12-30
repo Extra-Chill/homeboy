@@ -38,12 +38,65 @@ pub fn host_load_averages() -> Option<[f64; 3]> {
 /// share. Without a job tree that has cgroup v2 CPU accounting this is the
 /// one-minute load average.
 pub fn cpu_demand() -> Option<f64> {
-    let load = || host_load_averages().map(|load| load[0]);
+    cpu_demand_observation().0
+}
+
+pub(crate) fn cpu_demand_observation() -> (Option<f64>, Vec<CpuJob>) {
+    cpu_observation(|| host_load_averages().map(|load| load[0]))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CpuJob {
+    pub id: String,
+    pub kind: String,
+    pub hundredths_of_core: u64,
+}
+
+pub fn cpu_jobs_suffix(jobs: &[CpuJob]) -> String {
+    if jobs.is_empty() {
+        return String::new();
+    }
+    let jobs = jobs
+        .iter()
+        .take(3)
+        .map(|job| {
+            format!(
+                "{} ({}, {:.2} cores)",
+                job.id,
+                job.kind,
+                job.hundredths_of_core as f64 / 100.0
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("; top CPU jobs: {jobs}")
+}
+
+pub(crate) fn cpu_observation(load: impl FnOnce() -> Option<f64>) -> (Option<f64>, Vec<CpuJob>) {
     #[cfg(any(test, feature = "test-support"))]
     if test_load_averages().is_some() {
-        return load();
+        return (load(), Vec::new());
     }
-    crate::job_cgroup::cpu_demand().or_else(load)
+    with_load_fallback(crate::job_cgroup::cpu_observation(), load)
+}
+
+fn with_load_fallback(
+    sample: Option<(f64, Vec<CpuJob>)>,
+    load: impl FnOnce() -> Option<f64>,
+) -> (Option<f64>, Vec<CpuJob>) {
+    match sample {
+        Some((demand, jobs)) => (Some(demand), jobs),
+        None => (load(), Vec::new()),
+    }
+}
+
+pub(crate) fn warn_runner_exec_cpu_policy(reason: impl std::fmt::Display) {
+    static WARN: std::sync::Once = std::sync::Once::new();
+    WARN.call_once(|| {
+        eprintln!(
+            "runner exec CPU policy unavailable; keeping existing admission behavior: {reason}"
+        )
+    });
 }
 
 /// Logical CPUs of this host. A process pinned to a [`CpuShare`] still sees the
@@ -85,6 +138,13 @@ pub fn classify_load_severity(averages: Option<[f64; 3]>, cpu_count: usize) -> &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lab_capacity_cpu_fallback_keeps_the_existing_load_reading() {
+        for load in [Some(0.0), Some(20.5), None] {
+            assert_eq!(with_load_fallback(None, || load), (load, Vec::new()));
+        }
+    }
 
     #[test]
     fn classifies_load_by_cpu_normalized_pressure() {

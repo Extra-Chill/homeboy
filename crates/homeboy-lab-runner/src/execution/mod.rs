@@ -211,6 +211,8 @@ pub struct RunnerExecOptions {
     pub detach_after_handoff: bool,
     pub allow_concurrent: bool,
     pub cpus: Option<u64>,
+    pub cpu_limit: Option<u64>,
+    pub job_kind: Option<&'static str>,
     pub mirror_evidence: bool,
     pub print_handoff: bool,
     /// Stable ID for an internal staging step, not the operator's workload.
@@ -292,6 +294,8 @@ impl Default for RunnerExecOptions {
             detach_after_handoff: false,
             allow_concurrent: false,
             cpus: None,
+            cpu_limit: None,
+            job_kind: None,
             mirror_evidence: true,
             print_handoff: true,
             setup_step: None,
@@ -1196,6 +1200,8 @@ fn exec_with_status_snapshot_attempt(
                     .and_then(|session| session.homeboy_build_identity.clone()),
                 options.allow_concurrent,
                 options.cpus,
+                options.cpu_limit,
+                options.job_kind,
             )
         }
         (Some(RunnerTransport::Local), _) => exec_local(plan),

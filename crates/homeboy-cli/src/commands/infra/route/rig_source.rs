@@ -116,6 +116,8 @@ pub(super) fn run_rig_source_management_on_runner(
             detach_after_handoff: false,
             allow_concurrent: false,
             cpus: None,
+            cpu_limit: None,
+            job_kind: None,
             mirror_evidence: true,
             print_handoff: true,
             setup_step: None,

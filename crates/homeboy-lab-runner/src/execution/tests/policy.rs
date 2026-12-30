@@ -27,6 +27,8 @@ fn test_runner_policy_denies_raw_ssh_exec_by_default() {
     let options = RunnerExecOptions {
         allow_concurrent: false,
         cpus: None,
+        cpu_limit: None,
+        job_kind: None,
         execution_context:
             homeboy_core::runner_job_execution_context::RunnerJobExecutionContext::local("homeboy"),
         cwd: Some("/srv/homeboy/project".to_string()),
@@ -79,6 +81,8 @@ fn test_runner_policy_enforces_projects_commands_workspace_and_artifacts() {
     let allowed = RunnerExecOptions {
         allow_concurrent: false,
         cpus: None,
+        cpu_limit: None,
+        job_kind: None,
         execution_context:
             homeboy_core::runner_job_execution_context::RunnerJobExecutionContext::local("homeboy"),
         cwd: Some("/srv/homeboy/extrachill/homeboy".to_string()),

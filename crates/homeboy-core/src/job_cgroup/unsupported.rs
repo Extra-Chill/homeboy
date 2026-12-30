@@ -24,7 +24,7 @@ pub fn jobs_dir() -> Option<&'static Path> {
     None
 }
 
-pub fn cpu_demand() -> Option<f64> {
+pub(crate) fn cpu_observation() -> Option<(f64, Vec<crate::host_load::CpuJob>)> {
     None
 }
 
@@ -43,6 +43,18 @@ pub enum CpuAdmission {
 
 pub fn try_admit_cpu(_job_id: &str, _requested: Option<u64>) -> io::Result<CpuAdmission> {
     Ok(CpuAdmission::Unavailable)
+}
+
+pub(crate) fn admit_runner_job_cpu(
+    job_id: &str,
+    kind: &str,
+    requested: Option<u64>,
+    _limit: Option<u64>,
+) -> io::Result<CpuAdmission> {
+    if kind == "runner.exec" {
+        crate::host_load::warn_runner_exec_cpu_policy("requires Linux cgroup v2");
+    }
+    try_admit_cpu(job_id, requested)
 }
 
 pub fn live_cpu_grant(

@@ -18,6 +18,8 @@ pub struct LabCapacity {
     pub cpus: usize,
     /// [`crate::host_load::cpu_demand`], the reading gate admission judges.
     pub cpu_demand: Option<f64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub top_cpu_jobs: Vec<crate::host_load::CpuJob>,
     pub concurrency_limit: Option<usize>,
     pub effective_budget: usize,
     /// Local gates on this host (Cooks run with `--placement local`) holding
@@ -30,12 +32,13 @@ pub fn observe(limit: Option<usize>) -> LabCapacity {
     let cpus = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(1);
-    let cpu_demand = crate::host_load::cpu_demand();
+    let (cpu_demand, top_cpu_jobs) = crate::host_load::cpu_demand_observation();
     let local_gate_holders = crate::local_gate_admission::counted_holders();
     let runners = runner_job_holders();
     LabCapacity {
         cpus,
         cpu_demand,
+        top_cpu_jobs,
         concurrency_limit: limit,
         effective_budget: admission_budget(cpus, limit),
         local_gate_holders,
@@ -912,6 +915,7 @@ pub fn heartbeat_remote_waiter(beat: &RemoteWaiterHeartbeat) -> serde_json::Valu
         "owner_slot_cap": cap,
         "cpus": observation.cpus,
         "cpu_demand": observation.cpu_demand,
+        "top_cpu_jobs": observation.top_cpu_jobs,
         "holders": holders_json(&holders, homeboy_engine_primitives::clock::now_ms()),
         "ttl_seconds": REMOTE_WAITER_TTL.as_secs(),
         "eta_kind": "upper_bound_from_declared_budgets",
@@ -1234,6 +1238,7 @@ mod tests {
                 LabCapacity {
                     cpus: 2,
                     cpu_demand: Some(0.0),
+                    top_cpu_jobs: Vec::new(),
                     concurrency_limit: limit,
                     effective_budget: 2,
                     local_gate_holders: 0,
@@ -1847,6 +1852,7 @@ mod tests {
             let observation = |limit| LabCapacity {
                 cpus: 32,
                 cpu_demand: Some(80.0),
+                top_cpu_jobs: Vec::new(),
                 concurrency_limit: limit,
                 effective_budget: admission_budget(32, limit),
                 local_gate_holders: 0,

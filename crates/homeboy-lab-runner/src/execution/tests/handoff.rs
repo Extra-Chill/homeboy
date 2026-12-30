@@ -657,6 +657,8 @@ fn daemon_exec_refuses_duplicate_detached_sleep() {
                 None,
                 false,
                 None,
+                None,
+                None,
             )
         };
         let (first, _) = submit().expect("detached sleep accepted");
@@ -725,6 +727,8 @@ fn daemon_exec_reuses_one_run_and_closes_it_at_the_daemon_finish_time() {
                 None,
                 None,
                 false,
+                None,
+                None,
                 None,
             )
             .expect("daemon exec");
@@ -805,6 +809,8 @@ fn nested_hydration_exec_survives_an_earlier_process_interrupt() {
                 None,
                 false,
                 None,
+                None,
+                None,
             )
         };
         hydrate("interrupt-lab-hydration-0").expect("first hydration");
@@ -864,6 +870,8 @@ fn zero_wait_direct_daemon_preserves_accepted_running_handoff() {
             None,
             None,
             false,
+            None,
+            None,
             None,
         )
         .expect("zero-wait direct daemon handoff");
@@ -929,6 +937,8 @@ fn zero_wait_direct_daemon_cancels_unset_agent_task_workload() {
             None,
             None,
             false,
+            None,
+            None,
             None,
         )
         .expect("zero-wait direct daemon cancellation result");
@@ -1279,6 +1289,8 @@ fn routed_slow_child_streams_promotion_progress_and_replays_it_after_completion(
             None,
             false,
             None,
+            None,
+            None,
         )
         .expect("detached direct-daemon handoff");
 
@@ -1529,6 +1541,8 @@ fn foreground_portable_run_binds_the_daemon_job_before_terminal_projection(run_i
             None,
             None,
             false,
+            None,
+            None,
             None,
         )
         .expect("foreground portable handoff");
@@ -1910,6 +1924,8 @@ fn daemon_exec_failure_without_error_field_is_actionable() {
             None,
             None,
             false,
+            None,
+            None,
             None,
         )
         .expect_err("daemon exec failure");
@@ -2482,6 +2498,8 @@ fn daemon_exec_empty_envelope_over_http_is_actionable_not_null() {
             None,
             None,
             false,
+            None,
+            None,
             None,
         )
         .expect_err("daemon exec failure");

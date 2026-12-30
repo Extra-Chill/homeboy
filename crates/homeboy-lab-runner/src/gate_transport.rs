@@ -615,6 +615,7 @@ fn lab_gate_exec_options(
     crate::RunnerExecOptions {
         command,
         run_id: Some(run_id.to_string()),
+        job_kind: Some("gate"),
         print_handoff: false,
         detach_after_handoff: true,
         secret_env_names,
