@@ -4178,6 +4178,7 @@ pub(crate) fn prune_scan_command(
             "scanned=$((scanned + 1)); last=$dir; ",
             "mtime=$(stat -c %Y \"$dir\" 2>/dev/null || stat -f %m \"$dir\" 2>/dev/null || echo 0); age=$((now-mtime)); ",
             "if [ \"$age\" -lt \"$min_age\" ]; then printf \"retained\\tyounger_than_min_age\\t%s\\n\" \"$dir\"; continue; fi; ",
+            "if [ -L \"$dir\" ] && [ -f \"$dir$state_suffix/$meta_name\" ]; then printf \"retained\\tsymlinked_workspace\\t%s\\n\" \"$dir\"; continue; fi; ",
             "if [ -L \"$dir\" ] || [ ! -d \"$dir\" ]; then printf \"unknown\\tnot_a_directory\\t%s\\n\" \"$dir\"; continue; fi; ",
             "meta=\"$dir$state_suffix/$meta_name\"; ",
             "if [ -f \"$meta\" ]; then ",
@@ -4282,6 +4283,14 @@ fn remove_prune_candidate(
 ) -> Result<Option<RunnerWorkspaceLivenessEvidence>> {
     match runner.kind {
         RunnerKind::Local => {
+            // A gate may have exchanged the checkout since the scan. Leave
+            // its original name in place for the gate (or its next holder).
+            if Path::new(&candidate.remote_path).is_symlink() {
+                return Ok(Some(liveness(
+                    "live",
+                    vec!["symlinked_workspace".to_string()],
+                )));
+            }
             if candidate.reason == ARTIFACT_DIR_CHECKOUT_MISSING_REASON
                 && artifact_dir_checkout(&candidate.remote_path)
                     .is_none_or(|checkout| Path::new(checkout).exists())

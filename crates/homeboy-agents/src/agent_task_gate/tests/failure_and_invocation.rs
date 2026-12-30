@@ -1611,6 +1611,7 @@ fn gate_inherits_its_environment_from_current_component_metadata() {
 }
 
 #[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn cook_cargo_gates_skip_fmt_and_reuse_check_without_seeding() {
     use homeboy_core::test_support::{env_lock, with_isolated_home, EnvVarGuard};
 
@@ -1675,18 +1676,11 @@ fn cook_cargo_gates_skip_fmt_and_reuse_check_without_seeding() {
             let mut policy = AgentTaskGateEnvironmentPolicy::default();
             policy.shared_cargo_target = Some(true);
             for index in 1..=5 {
-                // Repeat on the same worktree, then replace the checkout for
-                // each candidate change as the Lab gate transport does.
+                // Repeat once, then use distinct candidates without cleaning
+                // up the previous workspaces.
                 let cwd = temp
                     .path()
                     .join(format!("gate-{}", if index == 2 { 1 } else { index }));
-                if index > 2 {
-                    fs::remove_dir_all(
-                        temp.path()
-                            .join(format!("gate-{}", if index == 3 { 1 } else { index - 1 })),
-                    )
-                    .unwrap();
-                }
                 if index != 2 {
                     write_cargo_gate_workspace(&cwd);
                     commit_cargo_gate_workspace(&cwd);
@@ -1706,15 +1700,29 @@ fn cook_cargo_gates_skip_fmt_and_reuse_check_without_seeding() {
                     .set_modified(modified)
                     .unwrap();
                 if index == 1 {
-                    let fmt = run_gate_command_with_policy_and_runtime_tmpdir_and_environment(
+                    let fmt = super::super::execution::run_gate_argv_local(
                         &cwd,
                         10,
-                        "set -e\ncargo fmt --all -- --check",
+                        vec![
+                            "sh".into(),
+                            "-c".into(),
+                            "set -e\ncargo fmt --all -- --check".into(),
+                        ],
+                        "cargo fmt --all -- --check",
                         AgentTaskGateVisibility::Visible,
                         AgentTaskGateRevealPolicy::FullEvidence,
-                        None,
+                        super::super::GateExecution {
+                            materialized_workspace: Some(&cwd),
+                            runtime_tmpdir: None,
+                            timeout: None,
+                            supervision: None,
+                            baseline_timeout_diagnostic: false,
+                            cpus: None,
+                            queued: Duration::ZERO,
+                        },
                         &policy,
                         &[],
+                        None,
                     )
                     .unwrap();
                     assert_eq!(fmt.exit_code, 0, "{}", fmt.stderr);
@@ -1725,17 +1733,35 @@ fn cook_cargo_gates_skip_fmt_and_reuse_check_without_seeding() {
                         .span("cargo_target.seed")
                         .is_none());
                 }
-                let report = run_gate_command_with_policy_and_runtime_tmpdir_and_environment(
-                    &cwd,
+                let gate_cwd = cwd.join("consumer");
+                let candidate_source = fs::read(cwd.join("leaf/src/lib.rs")).unwrap();
+                let report = super::super::execution::run_gate_argv(
+                    &gate_cwd,
                     index,
-                    "cargo check --workspace --all-targets --locked --verbose",
+                    vec!["sh".into(), "-c".into(), "pwd -P; cargo check --workspace --all-targets --locked --verbose && cargo run --quiet --locked".into()],
+                    &format!("cargo-fixture-{index}"),
                     AgentTaskGateVisibility::Visible,
                     AgentTaskGateRevealPolicy::FullEvidence,
-                    None,
+                    super::super::GateExecution {
+                        materialized_workspace: Some(&cwd),
+                        runtime_tmpdir: None,
+                        timeout: None,
+                        supervision: None,
+                        baseline_timeout_diagnostic: false,
+                        cpus: None,
+                        queued: Duration::ZERO,
+                    },
                     &policy,
                     &[],
+                    None,
                 )
                 .unwrap();
+                super::super::telemetry::record(&report, None);
+                assert!(cwd.symlink_metadata().unwrap().is_dir());
+                assert_eq!(
+                    fs::read(cwd.join("leaf/src/lib.rs")).unwrap(),
+                    candidate_source
+                );
                 assert_eq!(
                     report.exit_code,
                     if index == 5 { 101 } else { 0 },
@@ -1754,6 +1780,17 @@ fn cook_cargo_gates_skip_fmt_and_reuse_check_without_seeding() {
                 assert!(warm.contains(&format!("Fresh {package} ")), "{warm}");
             }
             assert!(!warm.contains("Running `"), "{warm}");
+            let gate_cwd = reports[0].stdout.lines().next().unwrap();
+            assert!(gate_cwd.ends_with("/source/consumer"), "{gate_cwd}");
+            for (report, expected) in
+                reports
+                    .iter()
+                    .zip([Some("1"), Some("1"), Some("2"), Some("1"), None])
+            {
+                let mut lines = report.stdout.lines();
+                assert_eq!(lines.next(), Some(gate_cwd));
+                assert_eq!(lines.next(), expected);
+            }
             for report in &reports[2..4] {
                 let log = &report.stderr;
                 for package in ["leaf", "consumer"] {
@@ -1847,6 +1884,11 @@ fn write_cargo_gate_workspace(cwd: &Path) {
         .unwrap();
         fs::write(package.join("src/lib.rs"), source).unwrap();
     }
+    fs::write(
+        cwd.join("consumer/src/main.rs"),
+        "fn main() {\n    println!(\"{}\", consumer::leaf());\n}\n",
+    )
+    .unwrap();
     let lock = Command::new("cargo")
         .args(["generate-lockfile", "--offline"])
         .current_dir(cwd)

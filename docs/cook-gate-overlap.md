@@ -23,17 +23,20 @@ prologue) skips managed target setup. Mixed and unrecognized commands keep
 managed target handling.
 
 Compiling gates lease reusable targets by repository and Cargo compatibility.
-Each slot has one writer, and a worktree lock prevents two gates from
-normalizing the same source timestamps concurrently. The slot remembers the
+Each slot has one writer. An eligible Homeboy-materialized checkout is
+atomically exchanged into the slot's fixed `source` directory beside `target`.
+The gate runs there, while its original checkout path remains usable through a
+symlink. The exchange is reversed before either lease is released, or recovered
+by the next slot holder if the gate process was interrupted. The slot remembers the
 content and mtime of each tracked or non-ignored source file from its last
 confirmed gate. Identical files recover their saved mtimes; edits and reverts
 get a new mtime even if the checkout arrived with older timestamps. Failed,
 interrupted, and source-mutating gates do not confirm their timestamps.
 
-Gates use a cold private target if no slot is safe to reuse, for example when
-its previous checkout still exists and Cargo could read an absolute input path
-from that checkout. Cargo still invalidates units when a watched absolute path
-from a removed checkout no longer resolves, or when build provenance changes.
+Gates use a cold private target at the original working directory if no slot
+is safe to reuse, including for linked worktrees, caller-owned checkouts, and
+filesystems that cannot exchange the paths. Cleanup excludes the candidate from
+cache size and never evicts a slot that still holds a candidate.
 Acquisition-time eviction keeps a budget of idle reusable stores sized for the
 pool slots plus one warm base cache. Idle single-use targets, including
 run-private provider targets, are removed on the next eviction pass without

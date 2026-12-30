@@ -1494,6 +1494,7 @@ os._exit({code})
             AgentTaskGateVisibility::Visible,
             AgentTaskGateRevealPolicy::FullEvidence,
             GateExecution {
+                materialized_workspace: None,
                 runtime_tmpdir: None,
                 timeout: None,
                 supervision: None,
