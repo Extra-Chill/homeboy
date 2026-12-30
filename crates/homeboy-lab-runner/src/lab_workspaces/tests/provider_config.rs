@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::Command;
 
 use super::super::{
-    accepted_extra_lab_workspaces, agent_task_plan_extra_workspaces, declared_path_input_values,
+    accepted_extra_lab_workspaces, agent_task_plan_workspace_inputs, declared_path_input_values,
     extension_source_extra_workspaces, path_setting_values, path_values_extra_workspaces,
     preflight_provider_config_source_cli_dependencies, provider_config_candidate_paths,
     provider_config_extra_workspaces, resolve_path_setting_workspace_refs_in_args,
@@ -363,7 +363,9 @@ fn agent_task_run_plan_file_path_syncs_containing_checkout() {
         format!("@{}", plan.display()),
     ];
 
-    let workspaces = agent_task_plan_extra_workspaces(&args, &source).expect("workspaces");
+    let workspaces = agent_task_plan_workspace_inputs(&args, &source)
+        .expect("workspaces")
+        .extras;
 
     assert_eq!(workspaces.len(), 2);
     assert_eq!(workspaces[0].role, "agent_task_plan");
@@ -441,8 +443,9 @@ fn agent_task_plan_config_linked_worktree_remains_git_backed_for_provider_start(
             "--plan".to_string(),
             format!("@{}", plan.display()),
         ];
-        let extra_workspaces =
-            agent_task_plan_extra_workspaces(&args, &primary).expect("planned extra workspaces");
+        let extra_workspaces = agent_task_plan_workspace_inputs(&args, &primary)
+            .expect("planned extra workspaces")
+            .extras;
         assert_eq!(extra_workspaces.len(), 1);
         assert_eq!(extra_workspaces[0].role, "agent_task_plan_config");
         assert_eq!(
@@ -549,7 +552,9 @@ fn agent_task_plan_stages_declared_inputs_without_historical_checkout_paths() {
         plan.to_string(),
     ];
 
-    let extras = agent_task_plan_extra_workspaces(&args, &selected).expect("declared inputs");
+    let extras = agent_task_plan_workspace_inputs(&args, &selected)
+        .expect("declared inputs")
+        .extras;
 
     assert_eq!(
         extras.len(),
@@ -594,7 +599,9 @@ fn agent_task_run_plan_component_contract_paths_get_component_contract_evidence_
         format!("--plan=@{}", plan.display()),
     ];
 
-    let workspaces = agent_task_plan_extra_workspaces(&args, &source).expect("workspaces");
+    let workspaces = agent_task_plan_workspace_inputs(&args, &source)
+        .expect("workspaces")
+        .extras;
 
     assert_eq!(workspaces.len(), 1);
     assert_eq!(workspaces[0].role, "component_contract");
@@ -639,7 +646,9 @@ fn agent_task_run_plan_workspace_gets_its_own_materialized_provenance() {
         format!("--plan=@{}", plan.display()),
     ];
 
-    let workspaces = agent_task_plan_extra_workspaces(&args, &source).expect("workspaces");
+    let workspaces = agent_task_plan_workspace_inputs(&args, &source)
+        .expect("workspaces")
+        .extras;
 
     assert_eq!(workspaces.len(), 1);
     assert_eq!(workspaces[0].role, "agent_task_plan_workspace");
@@ -672,7 +681,9 @@ fn agent_task_run_plan_file_inside_primary_workspace_needs_no_extra_sync() {
         format!("--plan=@{}", plan.display()),
     ];
 
-    let workspaces = agent_task_plan_extra_workspaces(&args, &source).expect("workspaces");
+    let workspaces = agent_task_plan_workspace_inputs(&args, &source)
+        .expect("workspaces")
+        .extras;
 
     assert!(workspaces.is_empty());
 }
@@ -717,7 +728,9 @@ fn agent_task_run_plan_relative_file_reads_from_primary_workspace() {
         "@.ci/site-generation-loop.agent-task-plan.json".to_string(),
     ];
 
-    let workspaces = agent_task_plan_extra_workspaces(&args, &source).expect("workspaces");
+    let workspaces = agent_task_plan_workspace_inputs(&args, &source)
+        .expect("workspaces")
+        .extras;
 
     assert_eq!(workspaces.len(), 1);
     assert_eq!(workspaces[0].role, "agent_task_plan_config");
@@ -1206,7 +1219,9 @@ fn agent_task_run_plan_symlinked_provider_command_syncs_the_link_target_director
         format!("@{}", plan.display()),
     ];
 
-    let workspaces = agent_task_plan_extra_workspaces(&args, &source).expect("workspaces");
+    let workspaces = agent_task_plan_workspace_inputs(&args, &source)
+        .expect("workspaces")
+        .extras;
 
     assert_eq!(workspaces.len(), 1);
     assert_eq!(workspaces[0].role, "agent_task_plan_config");
@@ -1264,7 +1279,9 @@ fn agent_task_run_plan_syncs_symlinked_dependency_target_inside_primary_workspac
         format!("@{}", plan.display()),
     ];
 
-    let workspaces = agent_task_plan_extra_workspaces(&args, &source).expect("workspaces");
+    let workspaces = agent_task_plan_workspace_inputs(&args, &source)
+        .expect("workspaces")
+        .extras;
 
     assert_eq!(workspaces.len(), 1);
     assert_eq!(workspaces[0].role, "agent_task_plan_config");

@@ -3350,9 +3350,13 @@ impl LabStagingStageOperations for ProductionLabStagingOperations {
                 "Lab staging refused to re-materialize a recorded workspace",
             ));
         }
-        if Self::durable_workspace(request).is_ok() {
-            return Err(Error::validation_invalid_argument("durable_workspace_stage", "Lab staging already has a durable workspace attachment but no completed checkpoint", None, None));
-        }
+        let mut timer = homeboy_engine_primitives::phase_timing::PhaseTimer::current();
+        timer.time("stage.lab.source_materialization.attachment_check", || {
+            if Self::durable_workspace(request).is_ok() {
+                return Err(Error::validation_invalid_argument("durable_workspace_stage", "Lab staging already has a durable workspace attachment but no completed checkpoint", None, None));
+            }
+            Ok(())
+        })?;
         let source_path = request.recipe.source_path.as_deref().ok_or_else(|| {
             Error::validation_invalid_argument(
                 "source_path",
@@ -3426,83 +3430,93 @@ impl LabStagingStageOperations for ProductionLabStagingOperations {
                 Some(&request.recipe.run_id),
                 &control,
             )?;
-        let workspace_mapping =
-            serde_json::to_value(&stage.workspace_mapping).map_err(|error| {
-                Error::internal_json(
-                    error.to_string(),
-                    Some("serialize durable Lab workspace mapping".to_string()),
-                )
-            })?;
-        let mut lab_metadata = crate::lab_offload_metadata_with_workspace_mapping(
-            &stage.plan,
-            "durable_controller",
-            Some(&request.recipe.runner_id),
-            Some(request.recipe.tunnel_mode.metadata_value()),
-            "offloaded",
-            Some(&stage.remote_cwd),
-            None,
-            Some(&workspace_mapping),
-        );
-        crate::lab::offload::attach_lab_workspace_metadata(
-            &mut lab_metadata,
-            crate::lab::offload::LabWorkspaceMetadataInputs {
-                source_snapshot: &stage.source_snapshot,
-                workspace_snapshots: &stage.workspace_snapshots,
-                legacy_path_materialization_plan: &stage.path_materialization_plan,
-                primary_synced_workspace: &stage.synced,
-                extra_synced_workspaces: &stage.synced_extra_workspaces,
+        timer.time(
+            "stage.lab.source_materialization.durable_attachment",
+            || {
+                let workspace_mapping =
+                    serde_json::to_value(&stage.workspace_mapping).map_err(|error| {
+                        Error::internal_json(
+                            error.to_string(),
+                            Some("serialize durable Lab workspace mapping".to_string()),
+                        )
+                    })?;
+                let mut lab_metadata = crate::lab_offload_metadata_with_workspace_mapping(
+                    &stage.plan,
+                    "durable_controller",
+                    Some(&request.recipe.runner_id),
+                    Some(request.recipe.tunnel_mode.metadata_value()),
+                    "offloaded",
+                    Some(&stage.remote_cwd),
+                    None,
+                    Some(&workspace_mapping),
+                );
+                crate::lab::offload::attach_lab_workspace_metadata(
+                    &mut lab_metadata,
+                    crate::lab::offload::LabWorkspaceMetadataInputs {
+                        source_snapshot: &stage.source_snapshot,
+                        workspace_snapshots: &stage.workspace_snapshots,
+                        legacy_path_materialization_plan: &stage.path_materialization_plan,
+                        primary_synced_workspace: &stage.synced,
+                        extra_synced_workspaces: &stage.synced_extra_workspaces,
+                    },
+                )?;
+                lab_metadata["workspace_cleanliness"] = json!({
+                    "allow_dirty_lab_workspace": request.recipe.allow_dirty_lab_workspace,
+                });
+                crate::lab::offload::attach_verified_cook_baseline(
+                    &mut lab_metadata,
+                    request.recipe.verified_cook_baseline.as_ref(),
+                );
+                let mut projection =
+                    crate::lab::offload::workspace_stage::durable_workspace_stage_projection(
+                        &stage,
+                    );
+                projection["lab_dispatch_metadata"] = lab_metadata;
+                projection["homeboy_handoff_identity"] =
+                    serde_json::to_value(&homeboy_handoff_identity)
+                        .unwrap_or(serde_json::Value::Null);
+                let source_snapshot_id = projection
+                    .pointer("/source_snapshot/workspace_snapshot_identity")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or_else(|| {
+                        Error::internal_unexpected(
+                            "materialized Lab workspace did not report a source snapshot identity",
+                        )
+                    })?
+                    .to_string();
+                let remote_cwd = projection
+                    .get("remote_cwd")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or_else(|| {
+                        Error::internal_unexpected(
+                            "materialized Lab workspace did not report a remote cwd",
+                        )
+                    })?
+                    .to_string();
+                let durable = DurableLabWorkspaceStage {
+                    schema: "homeboy/durable-lab-workspace-stage/v1".to_string(),
+                    run_id: request.recipe.run_id.clone(),
+                    runner_id: request.recipe.runner_id.clone(),
+                    recipe_digest: canonical_digest(&request.recipe)?,
+                    plan_digest: canonical_digest(&request.durable_agent_task_plan)?,
+                    source_snapshot_id: source_snapshot_id.clone(),
+                    workspace_id: remote_cwd.clone(),
+                    remote_cwd,
+                    homeboy_handoff_identity,
+                    stage: projection,
+                };
+                durable.validate(request, checkpoint)?;
+                // This must succeed before the driver records a completed checkpoint.
+                homeboy_agents::agent_task_lifecycle::persist_private_run_attachment(
+                    &request.recipe.run_id,
+                    DURABLE_LAB_WORKSPACE_STAGE_ATTACHMENT_KIND,
+                    &durable,
+                )?;
+                Ok((source_snapshot_id, durable.workspace_id))
             },
-        )?;
-        lab_metadata["workspace_cleanliness"] = json!({
-            "allow_dirty_lab_workspace": request.recipe.allow_dirty_lab_workspace,
-        });
-        crate::lab::offload::attach_verified_cook_baseline(
-            &mut lab_metadata,
-            request.recipe.verified_cook_baseline.as_ref(),
-        );
-        let mut projection =
-            crate::lab::offload::workspace_stage::durable_workspace_stage_projection(&stage);
-        projection["lab_dispatch_metadata"] = lab_metadata;
-        projection["homeboy_handoff_identity"] =
-            serde_json::to_value(&homeboy_handoff_identity).unwrap_or(serde_json::Value::Null);
-        let source_snapshot_id = projection
-            .pointer("/source_snapshot/workspace_snapshot_identity")
-            .and_then(Value::as_str)
-            .filter(|value| !value.trim().is_empty())
-            .ok_or_else(|| {
-                Error::internal_unexpected(
-                    "materialized Lab workspace did not report a source snapshot identity",
-                )
-            })?
-            .to_string();
-        let remote_cwd = projection
-            .get("remote_cwd")
-            .and_then(Value::as_str)
-            .filter(|value| !value.trim().is_empty())
-            .ok_or_else(|| {
-                Error::internal_unexpected("materialized Lab workspace did not report a remote cwd")
-            })?
-            .to_string();
-        let durable = DurableLabWorkspaceStage {
-            schema: "homeboy/durable-lab-workspace-stage/v1".to_string(),
-            run_id: request.recipe.run_id.clone(),
-            runner_id: request.recipe.runner_id.clone(),
-            recipe_digest: canonical_digest(&request.recipe)?,
-            plan_digest: canonical_digest(&request.durable_agent_task_plan)?,
-            source_snapshot_id: source_snapshot_id.clone(),
-            workspace_id: remote_cwd.clone(),
-            remote_cwd,
-            homeboy_handoff_identity,
-            stage: projection,
-        };
-        durable.validate(request, checkpoint)?;
-        // This must succeed before the driver records a completed checkpoint.
-        homeboy_agents::agent_task_lifecycle::persist_private_run_attachment(
-            &request.recipe.run_id,
-            DURABLE_LAB_WORKSPACE_STAGE_ATTACHMENT_KIND,
-            &durable,
-        )?;
-        Ok((source_snapshot_id, durable.workspace_id))
+        )
     }
 
     fn materialize_runtime(
@@ -8616,6 +8630,227 @@ mod tests {
             serde_json::to_value(&inconsistent).expect("serialize"),
         )
         .is_err());
+    }
+
+    fn record_workspace_stage_copy(
+        run_id: &str,
+        change_after_sealing: bool,
+    ) -> (
+        Result<(String, String)>,
+        homeboy_engine_primitives::phase_timing::PhaseTimingReport,
+    ) {
+        use homeboy_core::test_support::run_git_fixture_command as git;
+        let mut recorded = None;
+        homeboy_core::test_support::with_isolated_home(|home| {
+            let source = home.path().join("source");
+            std::fs::create_dir(&source).unwrap();
+            std::fs::write(source.join("input.txt"), "source").unwrap();
+            git(&source, &["init", "-q"]);
+            git(&source, &["add", "."]);
+            git(
+                &source,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "-qm",
+                    "source",
+                ],
+            );
+            let runner_root = home.path().join("runner-workspaces");
+            std::fs::create_dir(&runner_root).unwrap();
+            crate::create(
+                &json!({"id":"lab-1", "kind":"local", "workspace_root":runner_root}).to_string(),
+                false,
+            )
+            .unwrap();
+            let identity =
+                crate::generic_lab_replay_artifact_identity_for_runner("lab-1", &source).unwrap();
+            let args = ["homeboy", "review", "lint"].map(str::to_string);
+            let command = homeboy_core::lab_routing::lab_offload_command_from_contract(
+                homeboy_core::lab_contract::LabCommandContract::portable(
+                    "review lint",
+                    None,
+                    false,
+                    &[],
+                ),
+                Vec::new(),
+            );
+            submit_recipe_run(run_id);
+            let request = LabOffloadRequest {
+                source_path: Some(&source),
+                expected_source_snapshot_identity: change_after_sealing
+                    .then_some(identity.as_str()),
+                require_controller_git_bundle: false,
+                job_overrides: Default::default(),
+                ..recipe_request(Some(command), &args, HashMap::new())
+            };
+            persist_lab_staging_recipe(run_id, "lab-1", &request).unwrap();
+            let request =
+                LabStagingExecutionRequest::from(load_lab_staging_recipe(run_id).unwrap());
+            if change_after_sealing {
+                std::fs::write(source.join("input.txt"), "different source").unwrap();
+            }
+            let store = homeboy_core::observation::ObservationStore::open_initialized().unwrap();
+            let lifecycle =
+                homeboy_agents::agent_task_lifecycle::AgentTaskLifecycleStore::from_environment()
+                    .unwrap();
+            let _timing = homeboy_core::observation::phase_context::enter(Some((
+                lifecycle.observation_db_path(),
+                run_id.to_string(),
+            )));
+            let mut checkpoint = LabStagingCheckpoint::initial(&envelope());
+            checkpoint.run_id = run_id.to_string();
+            checkpoint.phase = LabStagingPhase::AcceptedMaterializeWorkspace;
+            checkpoint.start_phase_timing();
+            let result = ProductionLabStagingOperations.materialize_workspace(
+                &request,
+                &checkpoint,
+                None,
+                &LabStagingCancellationToken::default(),
+            );
+            checkpoint.finish_phase_timing(if result.is_ok() {
+                "succeeded"
+            } else {
+                "failed"
+            });
+            if let Ok((_, workspace)) = &result {
+                assert_eq!(
+                    std::fs::read_to_string(Path::new(workspace).join("input.txt")).unwrap(),
+                    "source"
+                );
+            }
+            recorded = Some((result, store.phase_spans(run_id).unwrap()));
+        });
+        recorded.unwrap()
+    }
+
+    fn assert_workspace_stage_spans(
+        report: &homeboy_engine_primitives::phase_timing::PhaseTimingReport,
+        parts: &[&str],
+        failed_part: Option<&str>,
+    ) {
+        use homeboy_engine_primitives::phase_timing::PhaseStatus;
+        let stage = report
+            .spans
+            .iter()
+            .find(|span| span.id == "stage.lab.workspace")
+            .unwrap();
+        let start = |timestamp: &str| {
+            chrono::DateTime::parse_from_rfc3339(timestamp)
+                .unwrap()
+                .timestamp_millis() as f64
+        };
+        assert_eq!(
+            stage.status,
+            if failed_part.is_some() {
+                PhaseStatus::Failed
+            } else {
+                PhaseStatus::Ok
+            }
+        );
+        for part in parts {
+            let id = format!("stage.lab.source_materialization.{part}");
+            let span = report
+                .spans
+                .iter()
+                .find(|span| span.id == id)
+                .unwrap_or_else(|| panic!("missing {id}: {:?}", report.spans));
+            assert_eq!(
+                span.status,
+                if failed_part == Some(*part) {
+                    PhaseStatus::Failed
+                } else {
+                    PhaseStatus::Ok
+                },
+                "{id}"
+            );
+            let offset = start(&span.started_at) - start(&stage.started_at);
+            assert!(
+                offset >= 0.0
+                    && offset + span.duration_ms.unwrap() <= stage.duration_ms.unwrap() + 1.0,
+                "{id} escaped stage.lab.workspace"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_stage_spans_cover_the_source_copy() {
+        if crate::test_support::isolated_process() {
+            return;
+        }
+        let (result, report) = record_workspace_stage_copy("workspace-spans-success", false);
+        result.unwrap();
+        assert_workspace_stage_spans(
+            &report,
+            &[
+                "attachment_check",
+                "changed_since_preflight",
+                "provider_preflight",
+                "gate_inputs",
+                "secret_preflight",
+                "path_planning",
+                "cook_workspace_attestation",
+                "replay_seal",
+                "evidence_inputs",
+                "workspace_batch",
+                "transfer_setup",
+                "validation_dependencies",
+                "snapshot_policy",
+                "content_manifest_hash",
+                "snapshot_summary",
+                "checkout_provenance",
+                "plan",
+                "storage_admission",
+                "git_install_preflight",
+                "bundle_object_closure",
+                "bundle_build",
+                "bundle_hash",
+                "bundle_metadata",
+                "commit_manifest",
+                "commit",
+                "transfer_cleanup",
+                "source_snapshot",
+                "at_files",
+                "evidence_transfer",
+                "runtime_overlays",
+                "rig_components",
+                "broker_targets",
+                "argument_remapping",
+                "runner_command_plan",
+                "durable_attachment",
+            ],
+            None,
+        );
+    }
+
+    #[test]
+    fn workspace_stage_spans_survive_a_failed_source_copy() {
+        if crate::test_support::isolated_process() {
+            return;
+        }
+        let (result, report) = record_workspace_stage_copy("workspace-spans-failure", true);
+        let error = result.unwrap_err();
+        assert!(
+            error.message.contains("immutable replay identity"),
+            "{error:?}"
+        );
+        assert_workspace_stage_spans(
+            &report,
+            &[
+                "attachment_check",
+                "path_planning",
+                "cook_workspace_attestation",
+                "replay_seal",
+            ],
+            Some("replay_seal"),
+        );
+        assert!(!report
+            .spans
+            .iter()
+            .any(|span| span.id == "stage.lab.source_materialization.durable_attachment"));
     }
 
     #[test]

@@ -161,8 +161,11 @@ pub(crate) fn sync_workspace_with_prepared_source(
     reuse_prepared_source: bool,
 ) -> Result<(RunnerWorkspaceSyncOutput, i32)> {
     control.checkpoint()?;
-    let runner = load(runner_id)?;
-    let local_path = canonical_workspace_path(&options.path)?;
+    let mut timer = homeboy_engine_primitives::phase_timing::PhaseTimer::current();
+    let (runner, local_path) = timer
+        .time::<_, Error>("stage.lab.source_materialization.sync_inputs", || {
+            Ok((load(runner_id)?, canonical_workspace_path(&options.path)?))
+        })?;
     let workspace_root = runner.workspace_root.as_deref().ok_or_else(|| {
         Error::validation_invalid_argument(
             "workspace_root",
@@ -181,7 +184,9 @@ pub(crate) fn sync_workspace_with_prepared_source(
         ));
     }
     if options.mode == RunnerWorkspaceSyncMode::Git {
-        require_runner_workspace_disk_headroom(&runner, workspace_root)?;
+        timer.time("stage.lab.source_materialization.disk_headroom", || {
+            require_runner_workspace_disk_headroom(&runner, workspace_root)
+        })?;
     }
 
     match options.mode {
@@ -196,29 +201,35 @@ pub(crate) fn sync_workspace_with_prepared_source(
             Ok((output, 0))
         }
         RunnerWorkspaceSyncMode::Git => {
-            let mut excludes = super::types::default_excludes_for(&local_path);
-            for pattern in
-                runner.policy.snapshot_excludes.iter().cloned().chain(
-                    homeboy_core::source_snapshot::policy_for_path(&local_path).sync_excludes,
-                )
-            {
-                if !excludes.contains(&pattern) {
-                    excludes.push(pattern);
-                }
-            }
-            let mut includes = runner.policy.snapshot_includes.clone();
-            for pattern in &options.snapshot_includes {
-                if !includes.contains(pattern) {
-                    includes.push(pattern.clone());
-                }
-            }
-            let excludes = effective_snapshot_excludes(excludes, &includes);
-            let git = match git_snapshot_controlled(
-                &local_path,
-                options.changed_since_base.as_deref(),
-                options.git_fetch_refs.clone(),
-                options.controller_routed_git,
-                control,
+            let (excludes, includes) =
+                timer.time_ok("stage.lab.source_materialization.snapshot_policy", || {
+                    let mut excludes = super::types::default_excludes_for(&local_path);
+                    for pattern in runner.policy.snapshot_excludes.iter().cloned().chain(
+                        homeboy_core::source_snapshot::policy_for_path(&local_path).sync_excludes,
+                    ) {
+                        if !excludes.contains(&pattern) {
+                            excludes.push(pattern);
+                        }
+                    }
+                    let mut includes = runner.policy.snapshot_includes.clone();
+                    for pattern in &options.snapshot_includes {
+                        if !includes.contains(pattern) {
+                            includes.push(pattern.clone());
+                        }
+                    }
+                    (effective_snapshot_excludes(excludes, &includes), includes)
+                });
+            let git = match timer.time(
+                "stage.lab.source_materialization.git_source_preflight",
+                || {
+                    git_snapshot_controlled(
+                        &local_path,
+                        options.changed_since_base.as_deref(),
+                        options.git_fetch_refs.clone(),
+                        options.controller_routed_git,
+                        control,
+                    )
+                },
             ) {
                 Ok(git) => git,
                 Err(error) if controller_object_closure_unavailable(&error) => {
@@ -241,10 +252,15 @@ pub(crate) fn sync_workspace_with_prepared_source(
                 &git.head,
                 options.run_isolation_token.as_deref(),
             );
-            reject_existing_job_workspace(
-                &runner,
-                &remote_path,
-                options.run_isolation_token.as_deref(),
+            timer.time(
+                "stage.lab.source_materialization.checkout_admission",
+                || {
+                    reject_existing_job_workspace(
+                        &runner,
+                        &remote_path,
+                        options.run_isolation_token.as_deref(),
+                    )
+                },
             )?;
             let workspace_cleanliness = if options.allow_dirty_lab_workspace {
                 "dirty_remote_overwrite_allowed"
@@ -272,11 +288,16 @@ pub(crate) fn sync_workspace_with_prepared_source(
             let prepared_cache =
                 prepared_source_cache_path(workspace_root, &git.remote_url, &git.head);
             let reused_prepared_source = reuse_prepared_source
-                && materialize_prepared_source_view_controlled(
-                    &runner,
-                    &prepared_cache,
-                    &remote_path,
-                    control,
+                && timer.time(
+                    "stage.lab.source_materialization.prepared_source_view",
+                    || {
+                        materialize_prepared_source_view_controlled(
+                            &runner,
+                            &prepared_cache,
+                            &remote_path,
+                            control,
+                        )
+                    },
                 )?;
             let materialized = if reused_prepared_source {
                 materialization_plan.actual_materialization_mode =
@@ -319,22 +340,27 @@ pub(crate) fn sync_workspace_with_prepared_source(
                     return Err(workspace_sync_effect_error(error, &runner.id, &remote_path))
                 }
             }
-            let metadata = workspace_metadata(WorkspaceMetadataRequest {
-                runner_id: &runner.id,
-                local_path: &local_path,
-                remote_path: &remote_path,
-                sync_mode: RunnerWorkspaceSyncMode::Git,
-                actual_materialization_mode: materialization_plan
-                    .actual_materialization_mode
-                    .as_deref(),
-                fallback_reason: materialization_plan.fallback_reason.as_deref(),
-                source_transfer: materialization_plan.controller_git_bundle.as_ref(),
-                snapshot_identity: &git.head,
-                snapshot_excludes: &excludes,
-                content_manifest: None,
-                run_id: options.run_isolation_token.as_deref(),
-                cleanup_policy: ResourceCleanupPolicy::DeleteOnSuccess,
-            });
+            let metadata = timer.time_ok(
+                "stage.lab.source_materialization.workspace_metadata",
+                || {
+                    workspace_metadata(WorkspaceMetadataRequest {
+                        runner_id: &runner.id,
+                        local_path: &local_path,
+                        remote_path: &remote_path,
+                        sync_mode: RunnerWorkspaceSyncMode::Git,
+                        actual_materialization_mode: materialization_plan
+                            .actual_materialization_mode
+                            .as_deref(),
+                        fallback_reason: materialization_plan.fallback_reason.as_deref(),
+                        source_transfer: materialization_plan.controller_git_bundle.as_ref(),
+                        snapshot_identity: &git.head,
+                        snapshot_excludes: &excludes,
+                        content_manifest: None,
+                        run_id: options.run_isolation_token.as_deref(),
+                        cleanup_policy: ResourceCleanupPolicy::DeleteOnSuccess,
+                    })
+                },
+            );
             let resource_lifecycle = metadata.resource_lifecycle.clone().unwrap_or_else(|| {
                 workspace_resource_lifecycle(
                     &runner.id,
@@ -373,12 +399,17 @@ pub(crate) fn sync_workspace_with_prepared_source(
                     ));
                 }
             };
-            let current_workspace = current_workspace_summary(
-                &local_path,
-                &remote_path,
-                RunnerWorkspaceSyncMode::Git,
-                true,
-                None,
+            let current_workspace = timer.time_ok(
+                "stage.lab.source_materialization.checkout_provenance",
+                || {
+                    current_workspace_summary(
+                        &local_path,
+                        &remote_path,
+                        RunnerWorkspaceSyncMode::Git,
+                        true,
+                        None,
+                    )
+                },
             );
             let workspace_lease = workspace_lease(&runner.id, &current_workspace);
             Ok((
@@ -2076,11 +2107,7 @@ struct PruneCandidateScan {
 /// Reap a single run-scoped materialized workspace (and its sibling Homeboy
 /// artifact directory) created during an offloaded run.
 ///
-/// This is the success-path teardown invoked by the run-owned
-/// [`MaterializedWorkspace`](super::materialized::MaterializedWorkspace) RAII
-/// handle. Historically the only teardown for `_lab_workspaces/<snapshot>`
-/// checkouts was the operator-driven [`prune_workspaces`] CLI, so every
-/// offloaded run left scraps on the lab (#6678).
+/// Used by `runs resources` to apply cleanup without changing terminal evidence.
 ///
 /// Safety mirrors [`prune_workspaces`]: the target must live under
 /// `<workspace_root>/_lab_workspaces`, and removal is delegated to
@@ -2094,6 +2121,15 @@ pub fn reap_run_workspace(
     runner_id: &str,
     remote_path: &str,
     artifact_dir: Option<&str>,
+) -> Result<()> {
+    reap_workspace_with_evidence(runner_id, remote_path, artifact_dir, None)
+}
+
+pub(crate) fn reap_workspace_with_evidence(
+    runner_id: &str,
+    remote_path: &str,
+    artifact_dir: Option<&str>,
+    evidence: Option<RunnerWorkspaceTerminalEvidence>,
 ) -> Result<()> {
     let runner = load(runner_id)?;
     let workspace_root = runner.workspace_root.as_deref().ok_or_else(|| {
@@ -2109,7 +2145,36 @@ pub fn reap_run_workspace(
     validate_workspace_removal_path(Path::new(&lab_workspaces_root), Path::new(remote_path))?;
     // Capture the immutable receipt key before removal; the receipt is released
     // only after the workspace deletion has durably completed.
-    let run_id = workspace_metadata_run_id(&runner, remote_path)?;
+    let metadata: serde_json::Value = read_workspace_metadata(&runner, remote_path)?;
+    let run_id = metadata
+        .get("run_id")
+        .and_then(|value| value.as_str())
+        .map(str::to_string);
+    let publication = evidence.and_then(|evidence| {
+        let prepare = || -> Result<String> {
+            let mut metadata: RunnerWorkspaceMetadata =
+                serde_json::from_value(metadata).map_err(|error| {
+                    Error::internal_json(
+                        error.to_string(),
+                        Some(runner_workspace_metadata_path(remote_path)),
+                    )
+                })?;
+            set_workspace_terminal_evidence(
+                &mut metadata,
+                evidence,
+                ResourceLifecycleResourceStatus::CleanupPending,
+                false,
+            );
+            serialize_workspace_metadata(&metadata)
+        };
+        match prepare() {
+            Ok(json) => Some(json),
+            Err(error) => {
+                warn_terminal_evidence(runner_id, remote_path, &error);
+                None
+            }
+        }
+    });
     if let Some(run_id) = run_id.as_deref() {
         homeboy_agents::agent_task_lifecycle::begin_workspace_terminal_authority_release(
             run_id,
@@ -2119,15 +2184,13 @@ pub fn reap_run_workspace(
     }
     // The remote side may have completed deletion before transport failed.
     // Retain pending authority so either outcome remains safe and resumable.
-    remove_workspace(&runner, &lab_workspaces_root, remote_path)?;
-    // The sibling Homeboy artifact directory (`<checkout>-homeboy-artifacts`)
-    // also lives under `_lab_workspaces`, so it passes the same containment
-    // guard. It only exists when the run requested `--output`, so a
-    // missing-directory removal error here is expected and non-fatal: the
-    // run-scoped checkout is already reaped above.
-    if let Some(artifact_dir) = artifact_dir {
-        let _ = remove_workspace(&runner, &lab_workspaces_root, artifact_dir);
-    }
+    remove_workspace(
+        &runner,
+        &lab_workspaces_root,
+        remote_path,
+        artifact_dir,
+        publication.as_deref(),
+    )?;
     if let Some(run_id) = run_id {
         homeboy_agents::agent_task_lifecycle::remove_workspace_terminal_authority(
             &run_id,
@@ -2138,10 +2201,10 @@ pub fn reap_run_workspace(
     Ok(())
 }
 
-fn workspace_metadata_run_id(
+fn read_workspace_metadata<T: serde::de::DeserializeOwned>(
     runner: &super::super::Runner,
     remote_path: &str,
-) -> Result<Option<String>> {
+) -> Result<T> {
     let metadata_path = runner_workspace_metadata_path(remote_path);
     let content = match runner.kind {
         RunnerKind::Local => fs::read_to_string(&metadata_path)
@@ -2158,11 +2221,8 @@ fn workspace_metadata_run_id(
             output.stdout
         }
     };
-    Ok(serde_json::from_str::<serde_json::Value>(&content)
-        .map_err(|error| Error::internal_json(error.to_string(), Some(metadata_path.clone())))?
-        .get("run_id")
-        .and_then(|value| value.as_str())
-        .map(str::to_string))
+    serde_json::from_str(&content)
+        .map_err(|error| Error::internal_json(error.to_string(), Some(metadata_path)))
 }
 
 struct WorkspaceMetadataRequest<'a> {
@@ -2298,27 +2358,7 @@ pub(crate) fn update_workspace_resource_lifecycle(
 ) -> Result<()> {
     resource_lifecycle.validate(0)?;
     let runner = load(runner_id)?;
-    let metadata_path = runner_workspace_metadata_path(remote_path);
-    let content = match runner.kind {
-        RunnerKind::Local => fs::read_to_string(&metadata_path).map_err(|error| {
-            Error::internal_io(error.to_string(), Some(format!("read {metadata_path}")))
-        })?,
-        RunnerKind::Ssh => {
-            let (_, client) = ssh_client_for_runner(&runner)?;
-            let output = client.execute_with_timeout(
-                &format!("cat {}", posix_quote_arg(&metadata_path)),
-                WORKSPACE_METADATA_TIMEOUT,
-            );
-            if !output.success {
-                return Err(workspace_metadata_ssh_error(&output));
-            }
-            output.stdout
-        }
-    };
-    let mut metadata: RunnerWorkspaceMetadata =
-        serde_json::from_str(&content).map_err(|error| {
-            Error::internal_json(error.to_string(), Some(format!("parse {metadata_path}")))
-        })?;
+    let mut metadata: RunnerWorkspaceMetadata = read_workspace_metadata(&runner, remote_path)?;
     metadata.resource_lifecycle = Some(resource_lifecycle);
     write_workspace_metadata(&runner, metadata)
 }
@@ -2336,27 +2376,24 @@ pub(crate) fn record_workspace_terminal_evidence(
     relinquished: bool,
 ) -> Result<()> {
     let runner = load(runner_id)?;
-    let metadata_path = runner_workspace_metadata_path(remote_path);
-    let content = match runner.kind {
-        RunnerKind::Local => fs::read_to_string(&metadata_path).map_err(|error| {
-            Error::internal_io(error.to_string(), Some(format!("read {metadata_path}")))
-        })?,
-        RunnerKind::Ssh => {
-            let (_, client) = ssh_client_for_runner(&runner)?;
-            let output = client.execute_with_timeout(
-                &format!("cat {}", posix_quote_arg(&metadata_path)),
-                WORKSPACE_METADATA_TIMEOUT,
-            );
-            if !output.success {
-                return Err(workspace_metadata_ssh_error(&output));
-            }
-            output.stdout
-        }
-    };
-    let mut metadata: RunnerWorkspaceMetadata =
-        serde_json::from_str(&content).map_err(|error| {
-            Error::internal_json(error.to_string(), Some(format!("parse {metadata_path}")))
-        })?;
+    let mut metadata = read_workspace_metadata(&runner, remote_path)?;
+    set_workspace_terminal_evidence(&mut metadata, evidence, lifecycle_status, relinquished);
+    write_workspace_metadata(&runner, metadata)
+}
+
+pub(super) fn warn_terminal_evidence(runner_id: &str, remote_path: &str, error: &Error) {
+    eprintln!(
+        "Lab offload: warning: could not persist terminal workspace evidence for `{remote_path}` on runner `{runner_id}`: {}",
+        error.message
+    );
+}
+
+fn set_workspace_terminal_evidence(
+    metadata: &mut RunnerWorkspaceMetadata,
+    evidence: RunnerWorkspaceTerminalEvidence,
+    lifecycle_status: ResourceLifecycleResourceStatus,
+    relinquished: bool,
+) {
     if let Some(lifecycle) = metadata.resource_lifecycle.as_mut() {
         lifecycle.status = lifecycle_status;
         // A detached daemon handoff still has a known live job owner. Prevent
@@ -2377,7 +2414,6 @@ pub(crate) fn record_workspace_terminal_evidence(
         metadata.job_id = Some(reconciliation.job_id.clone());
     }
     metadata.terminal_evidence = Some(evidence);
-    write_workspace_metadata(&runner, metadata)
 }
 
 pub(crate) fn workspace_repo_from_path(path: &str) -> String {
@@ -2413,13 +2449,18 @@ fn write_metadata_and_sync_validation_dependencies(
             write_workspace_metadata(runner, metadata)
         })?;
     control.checkpoint()?;
-    sync_validation_dependency_workspaces(
-        runner,
-        local_path,
-        remote_path,
-        excludes,
-        selected_dependency_ids,
-        control,
+    homeboy_engine_primitives::phase_timing::PhaseTimer::current().time(
+        "stage.lab.source_materialization.validation_dependencies",
+        || {
+            sync_validation_dependency_workspaces(
+                runner,
+                local_path,
+                remote_path,
+                excludes,
+                selected_dependency_ids,
+                control,
+            )
+        },
     )
 }
 
@@ -2444,7 +2485,7 @@ fn rollback_materialized_workspace(
     remote_path: &str,
 ) {
     let lab_workspaces_root = format!("{}/_lab_workspaces", workspace_root.trim_end_matches('/'));
-    let _ = remove_workspace(runner, &lab_workspaces_root, remote_path);
+    let _ = remove_workspace(runner, &lab_workspaces_root, remote_path, None, None);
 }
 
 fn rollback_materialized_workspace_before(
@@ -2493,10 +2534,14 @@ fn write_workspace_metadata(
     runner: &super::super::Runner,
     metadata: RunnerWorkspaceMetadata,
 ) -> Result<()> {
-    let json = serde_json::to_string_pretty(&metadata)
-        .map_err(|err| Error::internal_json(err.to_string(), None))?;
+    let json = serialize_workspace_metadata(&metadata)?;
     let metadata_path = runner_workspace_metadata_path(&metadata.remote_path);
     write_runner_state_file(runner, &metadata_path, &json)
+}
+
+fn serialize_workspace_metadata(metadata: &RunnerWorkspaceMetadata) -> Result<String> {
+    serde_json::to_string_pretty(metadata)
+        .map_err(|err| Error::internal_json(err.to_string(), None))
 }
 
 /// Atomically publish `contents` at `metadata_path` on the runner. Callers pass
@@ -2507,10 +2552,9 @@ pub(crate) fn write_runner_state_file(
     metadata_path: &str,
     json: &str,
 ) -> Result<()> {
-    let metadata_path = metadata_path.to_string();
     match runner.kind {
         RunnerKind::Local => {
-            let path = Path::new(&metadata_path);
+            let path = Path::new(metadata_path);
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent).map_err(|err| {
                     Error::internal_io(
@@ -2542,43 +2586,8 @@ pub(crate) fn write_runner_state_file(
             Ok(())
         }
         RunnerKind::Ssh => {
-            let parent = parent_remote_path(&metadata_path);
-            let staged_metadata_path = temp::unique_name(&metadata_path, ".tmp");
-            let metadata_file = crate::staging_temp::file().map_err(|err| {
-                Error::internal_io(
-                    err.to_string(),
-                    Some("create workspace metadata staging file".to_string()),
-                )
-            })?;
-            fs::write(metadata_file.path(), json).map_err(|err| {
-                Error::internal_io(
-                    err.to_string(),
-                    Some("write workspace metadata staging file".to_string()),
-                )
-            })?;
-            let prepare_command = format!("mkdir -p {parent}", parent = posix_quote_arg(&parent),);
-            let publish_command = format!(
-                "mv -f {staged_path} {path}",
-                staged_path = posix_quote_arg(&staged_metadata_path),
-                path = posix_quote_arg(&metadata_path),
-            );
-
-            // Metadata is staged outside the live path, so the complete
-            // prepare-upload-publish transaction is safe to retry after a
-            // transport reset. A fresh client avoids reusing a broken channel.
-            let output = retry_idempotent_ssh_operation(|| {
-                let (_server, client) = ssh_client_for_runner(runner)?;
-                let prepare =
-                    client.execute_with_timeout(&prepare_command, WORKSPACE_METADATA_TIMEOUT);
-                if !prepare.success {
-                    return Ok(prepare);
-                }
-                crate::RunnerFileTransfer::for_runner(runner)?.upload_file(
-                    &metadata_file.path().display().to_string(),
-                    &staged_metadata_path,
-                )?;
-                Ok(client.execute_with_timeout(&publish_command, WORKSPACE_METADATA_TIMEOUT))
-            })?;
+            let command = ssh_state_publication_command(metadata_path, json.len());
+            let output = execute_ssh_state_publication(runner, &command, json)?;
             if output.success {
                 Ok(())
             } else {
@@ -2586,6 +2595,34 @@ pub(crate) fn write_runner_state_file(
             }
         }
     }
+}
+
+fn ssh_state_publication_command(path: &str, len: usize) -> String {
+    // A transport reset can look like EOF to cat. Check the byte count before
+    // making the new file visible or running any subsequent deletion.
+    format!(
+        "(umask 077; mkdir -p -- {parent} && cat > {staged} && \
+         [ \"$(wc -c < {staged})\" -eq {len} ] && mv -f -- {staged} {path})",
+        parent = posix_quote_arg(&parent_remote_path(path)),
+        staged = posix_quote_arg(&temp::unique_name(path, ".tmp")),
+        path = posix_quote_arg(path),
+    )
+}
+
+fn execute_ssh_state_publication(
+    runner: &super::super::Runner,
+    command: &str,
+    json: &str,
+) -> Result<CommandOutput> {
+    // Replay the same bytes into the same staging path with a fresh client.
+    retry_idempotent_ssh_operation(|| {
+        let (_, client) = ssh_client_for_runner(runner)?;
+        Ok(client.execute_with_input_and_timeout(
+            command,
+            json.as_bytes(),
+            WORKSPACE_METADATA_TIMEOUT,
+        ))
+    })
 }
 
 fn parent_or_current_dir(path: &Path) -> &Path {
@@ -4268,7 +4305,7 @@ fn remove_prune_candidate(
                     )));
                 }
             }
-            remove_workspace(runner, root, &candidate.remote_path)?;
+            remove_workspace(runner, root, &candidate.remote_path, None, None)?;
             Ok(None)
         }
         RunnerKind::Ssh => remove_ssh_prune_candidate(runner, root, candidate),
@@ -4450,22 +4487,94 @@ const SSH_PRUNE_PROCESS_PROBE: &str = concat!(
 const SSH_PRUNE_DELETE: &str =
     "rm -rf -- \"$p\" \"$p\"-homeboy-state && printf removed || printf unknown:delete_failed";
 
-fn remove_workspace(runner: &super::super::Runner, root: &str, remote_path: &str) -> Result<()> {
+// The checkout deletion is authoritative; the artifact sibling remains
+// best-effort. Run both in the same session, with the same containment guard.
+fn remove_workspace(
+    runner: &super::super::Runner,
+    root: &str,
+    remote_path: &str,
+    artifact_dir: Option<&str>,
+    publication: Option<&str>,
+) -> Result<()> {
     let root_path = Path::new(root);
     let path = Path::new(remote_path);
     validate_workspace_removal_path(root_path, path)?;
+    let artifact_dir = artifact_dir
+        .filter(|dir| validate_workspace_removal_path(root_path, Path::new(dir)).is_ok());
+    let metadata_path = runner_workspace_metadata_path(remote_path);
     match runner.kind {
-        RunnerKind::Local => remove_local_workspace_with_lifecycle(root_path, path),
+        RunnerKind::Local => {
+            if let Some(json) = publication {
+                if let Err(error) = write_runner_state_file(runner, &metadata_path, json) {
+                    warn_terminal_evidence(&runner.id, remote_path, &error);
+                }
+            }
+            remove_local_workspace_with_lifecycle(root_path, path)?;
+            if let Some(dir) = artifact_dir {
+                let _ = remove_local_workspace_with_lifecycle(root_path, Path::new(dir));
+            }
+            Ok(())
+        }
         RunnerKind::Ssh => {
-            let (_server, mut client) = ssh_client_for_runner(runner)?;
-            client.env.extend(runner.env.clone());
-            let command = format!(
-                "root={root}; path={path}; case \"$path\" in \"$root\"/*) [ \"$path\" != \"$root\" ] && rm -rf -- \"$path\" \"$path\"{state_suffix} ;; *) echo refused >&2; exit 2 ;; esac",
+            let mut command = format!(
+                "root={root}; workspace_path_contained() {{ \
+                 case \"$1\" in \"$root\"/*) ;; *) return 2 ;; esac; \
+                 case \"$1/\" in */../*|*/./*) return 2 ;; esac; \
+                 case \"$1\" in */) return 2 ;; esac; \
+                 physical_root=$(cd -P -- \"$root\" && pwd -P) || return 2; \
+                 physical_parent=$(cd -P -- \"${{1%/*}}\" && pwd -P) || return 2; \
+                 case \"$physical_parent\" in \"$physical_root\"|\"$physical_root\"/*) ;; *) return 2 ;; esac; }}; \
+                 remove_workspace() {{ workspace_path_contained \"$1\" && \
+                 rm -rf -- \"$1\" \"$1\"{state_suffix}; }}; \
+                 workspace_path_contained {path} || {{ echo refused >&2; exit 2; }}; ",
                 root = posix_quote_arg(root),
-                path = posix_quote_arg(remote_path),
                 state_suffix = posix_quote_arg(RUNNER_WORKSPACE_STATE_DIR_SUFFIX),
+                path = posix_quote_arg(remote_path),
             );
-            let output = client.execute_with_timeout(&command, WORKSPACE_PRUNE_TIMEOUT);
+            // Report a failed publication before proceeding with best-effort
+            // cleanup, just as the controller did with the split operations.
+            if let Some(json) = publication {
+                command.push_str(&format!(
+                    "{} || {{ echo workspace_cleanup_pending_publish_failed; cat >/dev/null; }}; ",
+                    ssh_state_publication_command(&metadata_path, json.len()),
+                ));
+            }
+            command.push_str(&format!(
+                "remove_workspace {}",
+                posix_quote_arg(remote_path)
+            ));
+            if let Some(dir) = artifact_dir {
+                command.push_str(&format!(
+                    " && (remove_workspace {} || true)",
+                    posix_quote_arg(dir)
+                ));
+            }
+            let (_, client) = ssh_client_for_runner(runner)?;
+            let output = if let Some(json) = publication {
+                // Do not replay deletion after losing the transport. The
+                // existing pending authority covers an uncertain result.
+                client.execute_with_input_and_timeout(
+                    &command,
+                    json.as_bytes(),
+                    WORKSPACE_METADATA_TIMEOUT,
+                )
+            } else {
+                client.execute_with_timeout(&command, WORKSPACE_PRUNE_TIMEOUT)
+            };
+            if output
+                .stdout
+                .lines()
+                .any(|line| line == "workspace_cleanup_pending_publish_failed")
+            {
+                warn_terminal_evidence(
+                    &runner.id,
+                    remote_path,
+                    &Error::internal_unexpected(format!(
+                        "cleanup-pending publication failed on the runner: {}",
+                        output.stderr.trim()
+                    )),
+                );
+            }
             if output.success {
                 Ok(())
             } else {
@@ -4479,7 +4588,12 @@ fn remove_workspace(runner: &super::super::Runner, root: &str, remote_path: &str
 }
 
 fn validate_workspace_removal_path(root_path: &Path, path: &Path) -> Result<()> {
-    if !path.starts_with(root_path) || path == root_path || path.as_os_str().is_empty() {
+    if !path.starts_with(root_path)
+        || path == root_path
+        || path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
         return Err(Error::validation_invalid_argument(
             "remote_path",
             "refusing to remove runner workspace outside _lab_workspaces root",

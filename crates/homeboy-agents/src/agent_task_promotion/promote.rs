@@ -3984,13 +3984,15 @@ mod lab_gate_binding_tests {
             placement::register_lab_gate_transport(Arc::new(IdentityProbingTransport {
                 previous: placement::active_transport(),
             }));
-            placement::register_runner_identity_scope(|| {
-                Box::new(ObservedScope(OBSERVED.with(|slot| {
-                    let mut slot = slot.borrow_mut();
-                    let owner = slot.is_none();
-                    slot.get_or_insert_with(Default::default);
-                    owner
-                })))
+            placement::TEST_RUNNER_IDENTITY_SCOPE.with(|scope| {
+                scope.set(Some(|| {
+                    Box::new(ObservedScope(OBSERVED.with(|slot| {
+                        let mut slot = slot.borrow_mut();
+                        let owner = slot.is_none();
+                        slot.get_or_insert_with(Default::default);
+                        owner
+                    })))
+                }))
             });
             let candidate =
                 crate::agent_task_promotion::candidate_fingerprint(&repo.display().to_string())

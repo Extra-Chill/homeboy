@@ -1,7 +1,9 @@
 use std::fs;
 use std::path::Path;
 
-use crate::workspace::sync::{reap_run_workspace, sync_workspace, workspace_metadata_file};
+use crate::workspace::sync::{
+    reap_run_workspace, sync_workspace, workspace_metadata_file, write_runner_state_file,
+};
 use crate::workspace::types::{RunnerWorkspaceSyncMode, RunnerWorkspaceSyncOptions};
 use crate::{MaterializedWorkspace, WorkspaceCleanupPolicy, WorkspaceTerminalOutcome};
 
@@ -47,6 +49,114 @@ fn sync_local_workspace(runner_id: &str, runner_root: &Path) -> String {
     )
     .expect("sync workspace");
     synced.remote_path
+}
+
+// Run the actual remote shell command (including its stdin) without a host.
+// The caller must use with_isolated_home before modifying PATH.
+fn fake_ssh_runner(home: &Path, id: &str, root: &Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    homeboy_core::server::create(
+        &serde_json::json!({"id": id, "host": "lab.example.test", "user": "test"}).to_string(),
+        false,
+    )
+    .expect("create fake SSH server");
+    crate::create(
+        &serde_json::json!({"id": id, "kind": "ssh", "server_id": id, "workspace_root": root})
+            .to_string(),
+        false,
+    )
+    .expect("create SSH runner");
+    let bin = home.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let ssh = bin.join("ssh");
+    fs::write(
+        &ssh,
+        "#!/bin/sh\nset -eu\nprintf 'ssh\\n' >> \"$REAP_SSH_TRACE\"\nfor command do :; done\nexec sh -c \"$command\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(ssh, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    std::env::set_var(
+        "PATH",
+        std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap(),
+    );
+    let trace = home.join("connections");
+    std::env::set_var("REAP_SSH_TRACE", &trace);
+    trace
+}
+
+#[test]
+fn reaping_an_ssh_workspace_takes_two_connections() {
+    crate::test_support::with_isolated_home(|home| {
+        let root = home.path().join("runner's workspace root");
+        let checkout = sync_local_workspace("seed-reap-metadata", &root);
+        let metadata_path = workspace_metadata_file(&checkout);
+        let state = metadata_path.parent().unwrap();
+        let artifact_dir = format!("{checkout}-homeboy-artifacts");
+        fs::create_dir(&artifact_dir).unwrap();
+        let trace = fake_ssh_runner(home.path(), "ssh-reap", &root);
+
+        // Capture the live metadata when rm first touches the checkout, not
+        // when the SSH command starts (the combined command publishes first).
+        // The runner's shell preamble puts ~/.local/bin ahead of /bin.
+        let rm = home.path().join(".local/bin/rm");
+        fs::create_dir_all(rm.parent().unwrap()).unwrap();
+        fs::write(
+            &rm,
+            r#"#!/bin/sh
+set -eu
+for path do
+    if [ "$path" = "$REAP_CHECKOUT" ]; then
+        cp "$REAP_METADATA" "$REAP_BEFORE_DELETE"
+    fi
+done
+exec /bin/rm "$@"
+"#,
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(rm, fs::Permissions::from_mode(0o700)).unwrap();
+        let before_delete = home.path().join("metadata-before-delete");
+        std::env::set_var("REAP_CHECKOUT", &checkout);
+        std::env::set_var("REAP_METADATA", &metadata_path);
+        std::env::set_var("REAP_BEFORE_DELETE", &before_delete);
+
+        let mut handle = MaterializedWorkspace::new(
+            "ssh-reap".to_string(),
+            checkout.clone(),
+            Some(artifact_dir.clone()),
+            WorkspaceCleanupPolicy::DeleteAlways,
+        );
+        handle.set_terminal_outcome(WorkspaceTerminalOutcome::Success);
+        drop(handle);
+
+        assert_eq!(fs::read_to_string(trace).unwrap().lines().count(), 2);
+        assert!(!Path::new(&checkout).exists());
+        assert!(!state.exists());
+        assert!(!Path::new(&artifact_dir).exists());
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&fs::read(before_delete).unwrap()).unwrap();
+        assert_eq!(metadata["resource_lifecycle"]["status"], "cleanup_pending");
+        assert_eq!(metadata["terminal_evidence"]["final_outcome"], "success");
+    });
+}
+
+#[test]
+fn runner_state_file_is_published_in_one_connection() {
+    crate::test_support::with_isolated_home(|home| {
+        let root = home.path().join("runner's workspace root");
+        let trace = fake_ssh_runner(home.path(), "ssh-write-state", &root);
+        let runner = crate::load("ssh-write-state").unwrap();
+        let path = workspace_metadata_file(root.join("_lab_workspaces/repo"));
+        let json = "{\n  \"message\": \"café $HOME 'quoted'\"\n}\n";
+
+        write_runner_state_file(&runner, path.to_str().unwrap(), json).expect("publish state");
+
+        assert_eq!(fs::read_to_string(trace).unwrap().lines().count(), 1);
+        assert_eq!(fs::read_to_string(&path).unwrap(), json);
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+    });
 }
 
 #[test]

@@ -47,20 +47,25 @@ thread_local! {
     static STAGING_IDENTITIES: std::cell::RefCell<Option<StagingIdentities>> = const { std::cell::RefCell::new(None) };
 }
 
-pub(crate) struct StagingIdentityScope(Option<bool>);
+/// Shares successful runner identity reads for one synchronous operation.
+#[must_use]
+pub struct StagingIdentityScope(Option<bool>, std::marker::PhantomData<std::rc::Rc<()>>);
 
 impl StagingIdentityScope {
-    pub(crate) fn enter() -> Self {
-        Self(STAGING_IDENTITIES.with(|slot| {
+    pub fn enter() -> Self {
+        let owner = STAGING_IDENTITIES.with(|slot| {
             let mut slot = slot.borrow_mut();
             let owner = slot.is_none();
             slot.get_or_insert_with(Default::default);
             owner.then_some(true)
-        }))
+        });
+        Self(owner, std::marker::PhantomData)
     }
 
-    pub(crate) fn suspend() -> Self {
-        Self(STAGING_IDENTITIES.with(|slot| slot.borrow_mut().take().map(|_| false)))
+    /// Discard observed identities and resume with an empty scope on drop.
+    pub fn suspend() -> Self {
+        let resume = STAGING_IDENTITIES.with(|slot| slot.borrow_mut().take().map(|_| false));
+        Self(resume, std::marker::PhantomData)
     }
 }
 
