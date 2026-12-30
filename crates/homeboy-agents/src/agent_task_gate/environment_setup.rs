@@ -4,9 +4,9 @@ use super::*;
 use homeboy_core::engine::temp::SharedRuntimeCache;
 use homeboy_core::engine::temp::WorkloadScratch;
 
-/// The gate environment for destination dependency setup. Setup runs under
-/// the same resolved environment as the gates that follow it (#16024), with its
-/// own invocation temp dir so `Replace` mode still has a valid TMPDIR.
+/// The gate environment for destination dependency setup. Setup uses the gate's
+/// environment policy, with its own invocation temp dir and, when eligible, a
+/// leased per-component XDG cache unavailable to the gate command.
 pub(crate) struct GateHydrationEnvironment {
     pub(super) selected: SelectedGateEnvironment,
     pub(super) _invocation: homeboy_core::engine::invocation::InvocationGuard,
@@ -20,7 +20,11 @@ impl GateHydrationEnvironment {
             &run_dir,
             &homeboy_core::engine::invocation::InvocationRequirements::default(),
         )?;
-        let selected = selected_gate_environment(policy, Some(&invocation.context().tmp_dir))?;
+        let selected = select_gate_environment(
+            policy,
+            Some(&invocation.context().tmp_dir),
+            GateEnvironmentUse::DependencySetup,
+        )?;
         Ok(Self {
             selected,
             _invocation: invocation,
@@ -101,14 +105,21 @@ pub(super) fn selected_gate_environment(
     policy: &AgentTaskGateEnvironmentPolicy,
     runtime_tmpdir: Option<&Path>,
 ) -> Result<SelectedGateEnvironment> {
-    select_gate_environment(policy, runtime_tmpdir, true)
+    select_gate_environment(policy, runtime_tmpdir, GateEnvironmentUse::Command)
+}
+
+pub(super) enum GateEnvironmentUse {
+    Command,
+    DependencySetup,
+    ResolveOnly,
 }
 
 pub(super) fn select_gate_environment(
     policy: &AgentTaskGateEnvironmentPolicy,
     runtime_tmpdir: Option<&Path>,
-    executes_workload: bool,
+    environment_use: GateEnvironmentUse,
 ) -> Result<SelectedGateEnvironment> {
+    let executes_workload = !matches!(environment_use, GateEnvironmentUse::ResolveOnly);
     let mut report = AgentTaskGateEnvironment {
         component_cwd: policy.component_cwd.clone(),
         mode: policy.mode,
@@ -205,9 +216,33 @@ pub(super) fn select_gate_environment(
     } else if !policy.extension_inputs.is_empty() {
         return Err(extension_inputs_require_isolated_home());
     }
+    #[cfg(unix)]
+    let share_caches = executes_workload && !matches!(verdict::injected_data_root(), Some(None));
+    #[cfg(unix)]
+    let mut download_caches = Vec::new();
     if policy.isolate_xdg {
-        for name in XDG_ENV_VARS {
+        for &name in XDG_ENV_VARS {
             let path = root.join("gate-xdg").join(name.to_ascii_lowercase());
+            if name == "XDG_CACHE_HOME"
+                && (values.contains_key(name)
+                    || policy.data_inputs.iter().any(|input| input.env == name))
+            {
+                continue;
+            }
+            #[cfg(unix)]
+            let path = if let Some(component_id) = policy.component_id().filter(|_| {
+                name == "XDG_CACHE_HOME"
+                    && share_caches
+                    && matches!(environment_use, GateEnvironmentUse::DependencySetup)
+            }) {
+                let cache = acquire_setup_xdg_cache(component_id)?;
+                // Keep scripts' files separate from the store's ownership metadata.
+                let path = cache.path().join("xdg");
+                download_caches.push(cache);
+                path
+            } else {
+                path
+            };
             fs::create_dir_all(&path).map_err(|error| {
                 Error::internal_io(
                     error.to_string(),
@@ -251,12 +286,11 @@ pub(super) fn select_gate_environment(
         input_leases.push(lease);
     }
     #[cfg(unix)]
-    let download_caches = match isolated_home.as_deref() {
-        Some(home) if executes_workload && !matches!(verdict::injected_data_root(), Some(None)) => {
-            configure_download_caches(home, &mut values, &mut report)?
+    if let Some(home) = isolated_home.as_deref() {
+        if share_caches {
+            configure_download_caches(home, &mut values, &mut report, &mut download_caches)?;
         }
-        _ => Vec::new(),
-    };
+    }
     Ok(SelectedGateEnvironment {
         #[cfg(unix)]
         _download_caches: download_caches,
@@ -286,12 +320,20 @@ pub(super) const PRIVATE_NPM_CACHE: &str = "~/.npm";
 pub(super) const PRIVATE_COMPOSER_CACHE: &str = "~/.composer-cache";
 
 #[cfg(unix)]
+fn acquire_setup_xdg_cache(component_id: &str) -> Result<SharedRuntimeCache> {
+    // Hash the full ID: slugging can merge distinct IDs, and encoding the raw
+    // bytes can exceed the filesystem's filename limit.
+    let key = homeboy_engine_primitives::content_hash::sha256_hex(component_id.as_bytes());
+    SharedRuntimeCache::acquire(&format!("gate-setup-xdg-{key}"))
+}
+
+#[cfg(unix)]
 fn configure_download_caches(
     home: &Path,
     values: &mut BTreeMap<String, String>,
     report: &mut AgentTaskGateEnvironment,
-) -> Result<Vec<SharedRuntimeCache>> {
-    let mut leases = Vec::new();
+    leases: &mut Vec<SharedRuntimeCache>,
+) -> Result<()> {
     // Use the resolved values so explicit mappings win regardless of source.
     for (name, setting, store, link) in [
         // Keep npm's executable installs and logs outside the shared store.
@@ -329,7 +371,7 @@ fn configure_download_caches(
         set_isolated_environment_variable(report, values, name, setting.into());
         leases.push(cache);
     }
-    Ok(leases)
+    Ok(())
 }
 
 #[cfg(unix)]
