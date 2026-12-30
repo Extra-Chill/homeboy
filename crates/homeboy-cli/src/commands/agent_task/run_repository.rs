@@ -972,12 +972,7 @@ pub(crate) fn existing_cook_caller_workspace(
     let Some(path) = cook_workspace_path(destination)? else {
         return Ok(None);
     };
-    let mut resolved = args.clone();
-    resolve_cook_repository(&mut resolved)?;
-    if registered_primary_cook_cwd(&resolved).is_some() {
-        return Ok(None);
-    }
-    Ok(resolved.dispatch.repo.primary().map(|repository| {
+    Ok(args.dispatch.repo.primary().map(|repository| {
         homeboy::agents::agent_task_lifecycle::CallerWorkspace {
             repository: repository.to_owned(),
             working_directory: path,

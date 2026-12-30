@@ -1119,7 +1119,6 @@ pub(super) use super::run_preview::finalize_cook_preview_replay;
 pub(super) use super::run_preview::preflight_cook_gates;
 pub(super) use super::run_preview::preflight_preview_lab_provider_secret_env;
 pub(super) use super::run_preview::preflight_resolved_cook_gates;
-pub(crate) use super::run_preview::preview_cook;
 #[cfg(test)]
 pub(super) use super::run_preview::preview_gate_contract_disclosure;
 #[cfg(test)]
@@ -1133,6 +1132,9 @@ pub(super) use super::run_preview::render_cook_admission;
 pub(crate) use super::run_preview::rewrite_cook_identity_replay_argv;
 #[cfg(test)]
 pub(super) use super::run_preview::PreviewReplayArgv;
+pub(crate) use super::run_preview::{
+    compile_cook_preview, preview_cook, CookLaunch, CookLaunchSubmission, ResolvedCookLaunch,
+};
 #[cfg(test)]
 pub(super) use super::run_provider_evidence::absolute_host_paths_in_provider_prompt;
 pub(crate) use super::run_provider_evidence::admit_provider_evidence_inputs;

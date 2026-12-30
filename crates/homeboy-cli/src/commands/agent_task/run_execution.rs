@@ -47,6 +47,16 @@ pub(crate) fn prepare_cook_request(
     args: &mut AgentTaskCookArgs,
     provenance: Option<&crate::cli_surface::CommandArgumentProvenance>,
 ) -> homeboy::core::Result<Option<ResolvedCookRepository>> {
+    let preflight = homeboy::core::parsed_command_preflight::captured_result();
+    prepare_cook_request_for_placement(args, provenance, preflight.as_ref(), true)
+}
+
+pub(super) fn prepare_cook_request_for_placement(
+    args: &mut AgentTaskCookArgs,
+    provenance: Option<&crate::cli_surface::CommandArgumentProvenance>,
+    preflight: Option<&homeboy::core::parsed_command_preflight::ParsedCommandPreflightResult>,
+    check_branch_claim: bool,
+) -> homeboy::core::Result<Option<ResolvedCookRepository>> {
     // Every Cook path prepares here, including a queued admission's replay of
     // its raw argv, so the `--task-url` prompt is derived here too.
     default_cook_prompt_from_task_url(args);
@@ -58,7 +68,7 @@ pub(crate) fn prepare_cook_request(
     // does. Preview shares the checks except that it can disclose a missing
     // publication gate without refusing to resolve the plan. Component default
     // gates are added afterwards and never satisfy that requirement.
-    let repository = validate_cook_admission(args, provenance)?;
+    let repository = validate_cook_inputs(args, provenance, check_branch_claim)?;
     let component = repository.as_ref().map(|repo| &repo.component);
     super::run_linked_components::validate_cook_workspace_placeholders(
         args,
@@ -70,10 +80,9 @@ pub(crate) fn prepare_cook_request(
     args.repro.apply_to(&mut gates);
     // Preview and queued admission both prepare against the captured placement,
     // before provisioning a destination or starting a provider attempt.
-    let cook_uses_lab =
-        homeboy::core::parsed_command_preflight::captured_result().is_some_and(|result| {
-            result.placement.selected == homeboy_lab_contract::EffectiveExecutionPlacement::Lab
-        });
+    let cook_uses_lab = preflight.is_some_and(|result| {
+        result.placement.selected == homeboy_lab_contract::EffectiveExecutionPlacement::Lab
+    });
     gates.validate_gate_environment_placement(cook_uses_lab)?;
     gates.select_extension_inputs()?;
     args.gates.gate_extension_inputs = gates.gate_environment.extension_inputs;
@@ -130,6 +139,14 @@ pub(crate) fn validate_cook_admission(
     args: &mut AgentTaskCookArgs,
     provenance: Option<&crate::cli_surface::CommandArgumentProvenance>,
 ) -> homeboy::core::Result<Option<ResolvedCookRepository>> {
+    validate_cook_inputs(args, provenance, true)
+}
+
+fn validate_cook_inputs(
+    args: &mut AgentTaskCookArgs,
+    provenance: Option<&crate::cli_surface::CommandArgumentProvenance>,
+    check_branch_claim: bool,
+) -> homeboy::core::Result<Option<ResolvedCookRepository>> {
     let repository = resolve_cook_repository(args);
     let component = repository
         .as_ref()
@@ -144,7 +161,9 @@ pub(crate) fn validate_cook_admission(
     super::run_destination::validate_cook_destination_inputs(args)?;
     let repository = repository?;
     validate_existing_cook_destination(args)?;
-    preflight_pull_request_branch_claim(args, repository.as_ref())?;
+    if check_branch_claim {
+        preflight_pull_request_branch_claim(args, repository.as_ref())?;
+    }
     super::run_base_admission::validate_explicit_cook_base(args, repository.as_ref())?;
     Ok(repository)
 }
@@ -568,29 +587,45 @@ pub(crate) fn admit_task_cook_slice(
     args: &mut AgentTaskCookArgs,
 ) -> homeboy::core::Result<agent_task_service::TaskCookAdmissionDecision> {
     let admit = agent_task_service::TaskCookAdmissionDecision::Admit(None);
-    if args.workflow_instance.is_some() {
-        return Ok(admit);
-    }
-    let Some(task_url) = args.dispatch.task_url.clone() else {
+    let Some(task_url) = cook_task_admission_url(args) else {
         return Ok(admit);
     };
     let prompt_ref = cook_prompt_ref(args);
-    let slice_base = super::run::derived_cook_branch(&task_url).ok();
+    let slice_base = super::run::derived_cook_branch(task_url).ok();
     let gates = [args.gates.verify.clone(), args.gates.private_verify.clone()].concat();
     let decision = agent_task_service::admit_task_cook(agent_task_service::TaskCookAdmission {
-        task_url: &task_url,
+        task_url,
         head: args.head.as_deref(),
         prompt_ref: prompt_ref.as_deref(),
         base: args.base.as_deref(),
         gates: &gates,
         slice_base: slice_base.as_deref(),
         allow_concurrent_task: args.allow_concurrent_task,
-        own_cook_id: args.dispatch.run_id.as_deref().or(args.cook_id.as_deref()),
+        own_cook_id: task_admission_cook_id(args),
     })?;
     if let agent_task_service::TaskCookAdmissionDecision::Admit(Some(head)) = &decision {
         args.head = Some(head.clone());
     }
     Ok(decision)
+}
+
+fn cook_task_admission_url(args: &AgentTaskCookArgs) -> Option<&str> {
+    args.dispatch
+        .task_url
+        .as_deref()
+        .filter(|url| args.workflow_instance.is_none() && !url.trim().is_empty())
+}
+
+fn task_admission_cook_id(args: &AgentTaskCookArgs) -> Option<&str> {
+    args.dispatch.run_id.as_deref().or(args.cook_id.as_deref())
+}
+
+/// The reservation identity after a successful precheck that did not follow another Cook.
+pub(super) fn cook_task_reservation_identity(args: &AgentTaskCookArgs) -> Option<(&str, &str)> {
+    Some((
+        cook_task_admission_url(args)?,
+        task_admission_cook_id(args)?,
+    ))
 }
 
 /// The identity of the prompt a Cook dispatches, or `None` when it cannot be

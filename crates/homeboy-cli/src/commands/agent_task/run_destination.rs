@@ -10,8 +10,9 @@ pub(crate) fn preflight_cook_source_history(
     args: &AgentTaskCookArgs,
     repository: Option<&ResolvedCookRepository>,
     preview: bool,
+    preflight: Option<&homeboy::core::parsed_command_preflight::ParsedCommandPreflightResult>,
 ) -> homeboy::core::Result<bool> {
-    if homeboy::core::parsed_command_preflight::captured_result().is_some_and(|result| {
+    if preflight.is_some_and(|result| {
         result.placement.selected == homeboy_lab_contract::EffectiveExecutionPlacement::Local
     }) {
         return Ok(false);
@@ -50,7 +51,17 @@ pub(crate) fn provision_cook_destination(
     repository: Option<&ResolvedCookRepository>,
     preview: bool,
 ) -> homeboy::core::Result<Value> {
-    let planned_unshallow = preflight_cook_source_history(args, repository, preview)?;
+    let preflight = homeboy::core::parsed_command_preflight::captured_result();
+    provision_cook_destination_for_placement(args, repository, preview, preflight.as_ref())
+}
+
+pub(super) fn provision_cook_destination_for_placement(
+    args: &AgentTaskCookArgs,
+    repository: Option<&ResolvedCookRepository>,
+    preview: bool,
+    preflight: Option<&homeboy::core::parsed_command_preflight::ParsedCommandPreflightResult>,
+) -> homeboy::core::Result<Value> {
+    let planned_unshallow = preflight_cook_source_history(args, repository, preview, preflight)?;
     let handle = args.to_worktree.as_deref().ok_or_else(|| {
         homeboy::core::Error::validation_missing_argument(vec![
             "--to-worktree is required before provisioning a Cook destination".to_string(),

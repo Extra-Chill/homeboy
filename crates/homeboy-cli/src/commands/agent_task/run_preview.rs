@@ -1,14 +1,50 @@
 //! Read-only Cook preview and replay projections.
 
 use homeboy::agents::agent_task_gate::AgentTaskGateVisibility;
+use homeboy::core::parsed_command_preflight::{
+    captured_result, ParsedCommandPreflightResult, ResourceAdmissionDecision,
+};
 use sha2::{Digest, Sha256};
 
 use super::run::*;
 
 pub(crate) fn preview_cook(
-    mut args: AgentTaskCookArgs,
+    args: AgentTaskCookArgs,
     provenance: Option<&crate::cli_surface::CommandArgumentProvenance>,
 ) -> CmdResult<Value> {
+    match compile_cook_preview(args, provenance, captured_result(), None)? {
+        CookLaunch::Ready { report, .. } => Ok((report, 0)),
+        CookLaunch::Blocked(report) => Ok((report, 1)),
+        CookLaunch::Existing(_) => unreachable!("preview does not submit a Cook"),
+    }
+}
+
+pub(crate) struct ResolvedCookLaunch {
+    pub(crate) args: AgentTaskCookArgs,
+    pub(crate) repository: Option<ResolvedCookRepository>,
+}
+
+pub(crate) enum CookLaunch {
+    Ready {
+        resolved: Box<ResolvedCookLaunch>,
+        report: Value,
+    },
+    Blocked(Value),
+    Existing(Value),
+}
+
+pub(crate) struct CookLaunchSubmission<'a> {
+    pub(crate) args: &'a mut AgentTaskCookArgs,
+    pub(crate) argv: &'a mut Vec<String>,
+    pub(crate) local_admission: Option<ResourceAdmissionDecision>,
+}
+
+pub(crate) fn compile_cook_preview(
+    mut args: AgentTaskCookArgs,
+    provenance: Option<&crate::cli_surface::CommandArgumentProvenance>,
+    mut preflight: Option<ParsedCommandPreflightResult>,
+    submission: Option<CookLaunchSubmission<'_>>,
+) -> homeboy::core::Result<CookLaunch> {
     let mut progress = Vec::new();
     record_preview_phase(&mut progress, "prompt_input");
     default_cook_prompt_from_task_url(&mut args);
@@ -39,15 +75,72 @@ pub(crate) fn preview_cook(
     // Component defaults added during preparation cannot authorize publication.
     let missing_gate_warning = super::run_execution::cook_needs_publication_gate(&args)
         .then(|| missing_cook_verify_gate_error().message);
-    let repository = prepare_cook_request(&mut args, provenance)?;
-    let skipped_default_gates = caller_skipped_component_default_gates(
-        &args,
-        repository.as_ref().map(|repo| &repo.component),
-    );
+    let launching = submission.is_some();
+    // Launch provisioning checks the already-resolved branch claim below.
+    // Don't resolve PR refs separately just to validate that same claim.
+    let repository = super::run_execution::prepare_cook_request_for_placement(
+        &mut args,
+        provenance,
+        preflight.as_ref(),
+        !launching,
+    )?;
     let preview_request = agent_task_dispatch_service::resolve_dispatch_request(
         resolved_dispatch_args_for_cook(&args)?.into(),
     )?;
     agent_task_dispatch_service::require_model_override_acknowledgement(&preview_request)?;
+    let mut reservation = None;
+    let local_admission = if let Some(submission) = submission {
+        if let Some(existing) = precheck_cook_submission(submission.args, submission.argv)? {
+            return Ok(CookLaunch::Existing(existing));
+        }
+        // Only a caller-declared or durably admitted slice head is explicit.
+        args.head.clone_from(&submission.args.head);
+        if let Some(preflight) = &mut preflight {
+            preflight.normalized_args.clone_from(submission.argv);
+        }
+        reservation = super::run_execution::cook_task_reservation_identity(submission.args);
+        submission.local_admission
+    } else {
+        None
+    };
+    let result = finish_cook_preview(
+        args,
+        repository,
+        preflight,
+        progress,
+        (retained_gate_contract, missing_gate_warning),
+        launching,
+        local_admission,
+    );
+    if matches!(result, Err(_) | Ok(CookLaunch::Blocked(_))) {
+        if let Some((task_url, cook_id)) = reservation {
+            if let Err(error) =
+                agent_task_service::withdraw_task_cook_reservation(task_url, cook_id)
+            {
+                eprintln!(
+                    "homeboy: could not withdraw Cook reservation: {}",
+                    error.message
+                );
+            }
+        }
+    }
+    result
+}
+
+fn finish_cook_preview(
+    args: AgentTaskCookArgs,
+    repository: Option<ResolvedCookRepository>,
+    mut preflight: Option<ParsedCommandPreflightResult>,
+    mut progress: Vec<Value>,
+    gate_policy: (bool, Option<String>),
+    launching: bool,
+    local_admission: Option<ResourceAdmissionDecision>,
+) -> homeboy::core::Result<CookLaunch> {
+    let (retained_gate_contract, missing_gate_warning) = gate_policy;
+    let skipped_default_gates = caller_skipped_component_default_gates(
+        &args,
+        repository.as_ref().map(|repo| &repo.component),
+    );
     record_preview_phase(&mut progress, "destination_resolution");
     let (mut args, mut provision) =
         with_preview_heartbeat(&mut progress, "destination_resolution", || {
@@ -56,7 +149,12 @@ pub(crate) fn preview_cook(
                 repository.as_ref(),
                 retained_gate_contract,
             )?;
-            let provision = provision_cook_destination(&args, repository.as_ref(), true)?;
+            let provision = super::run_destination::provision_cook_destination_for_placement(
+                &args,
+                repository.as_ref(),
+                true,
+                preflight.as_ref(),
+            )?;
             Ok::<_, homeboy::core::Error>((args, provision))
         })?;
     let mut gates = cook_requested_gates(&args);
@@ -112,8 +210,16 @@ pub(crate) fn preview_cook(
         provision["recovery_argv"] = serde_json::json!(replay.argv.clone());
     }
     record_preview_phase(&mut progress, "placement_projection");
-    let mut placement = preview_placement_policy_with_admission(&replay.argv);
-    let cost_failure = project_materialization_cost(&args, &mut placement);
+    let mut placement = preview_placement_policy_with_admission(&replay.argv, preflight.as_ref());
+    let cost_failure = preflight.as_mut().and_then(|preflight| {
+        project_materialization_cost(
+            &args,
+            repository.as_ref(),
+            &mut placement,
+            preflight,
+            local_admission,
+        )
+    });
     if let Some(failure) = cost_failure {
         let mut resolved = cook_preview_resolved_request(
             &args,
@@ -122,10 +228,21 @@ pub(crate) fn preview_cook(
             missing_gate_warning.as_deref(),
         );
         resolved["workspace"] = provision;
-        return Ok((
-            cook_preview_result(resolved, progress, replay, None, Some(failure)),
-            1,
-        ));
+        return Ok(CookLaunch::Blocked(cook_preview_result(
+            resolved,
+            progress,
+            replay,
+            None,
+            Some(failure),
+        )));
+    }
+    if launching {
+        if let Some(preflight) = preflight {
+            if let Some(context) = preflight.resource_policy.clone() {
+                crate::commands::utils::resource_policy::capture_context(context);
+            }
+            homeboy::core::parsed_command_preflight::capture_result(preflight);
+        }
     }
     apply_preview_gate_runner(&mut gates, &placement);
     let defer_lab_gates = placement["selected"] == "lab" || gates.uses_lab_preflight()?;
@@ -281,21 +398,24 @@ pub(crate) fn preview_cook(
     resolved["notification_resolution"] = serde_json::to_value(notification_resolution)
         .map_err(|error| homeboy::core::Error::internal_json(error.to_string(), None))?;
     attach_preview_staging_component(&mut resolved, staging_component.as_ref());
-    Ok((
-        cook_preview_result(resolved, progress, replay, None, None),
-        0,
-    ))
+    Ok(CookLaunch::Ready {
+        resolved: Box::new(ResolvedCookLaunch { args, repository }),
+        report: cook_preview_result(resolved, progress, replay, None, None),
+    })
 }
 
-fn project_materialization_cost(args: &AgentTaskCookArgs, placement: &mut Value) -> Option<Value> {
+fn project_materialization_cost(
+    args: &AgentTaskCookArgs,
+    repository: Option<&ResolvedCookRepository>,
+    placement: &mut Value,
+    preflight: &mut ParsedCommandPreflightResult,
+    local_admission: Option<ResourceAdmissionDecision>,
+) -> Option<Value> {
     use super::cook_materialization::{
         apply_budget, budget_reason, estimate, observe_local_admission,
     };
-    use homeboy::core::parsed_command_preflight::captured_result;
-
-    let mut preflight = captured_result()?;
     let runner = preflight.placement.runner.as_ref()?;
-    let cost = match estimate(args, &runner.runner_id) {
+    let cost = match estimate(args, repository, &runner.runner_id) {
         Ok(cost) => cost,
         Err(_) => {
             placement["materialization_estimate"] = serde_json::json!({"status": "unavailable"});
@@ -306,7 +426,11 @@ fn project_materialization_cost(args: &AgentTaskCookArgs, placement: &mut Value)
     if placement["requested"] != "auto" || budget_reason(&cost).is_none() {
         return None;
     }
-    match apply_budget(&mut preflight, &cost, observe_local_admission()) {
+    match apply_budget(
+        preflight,
+        &cost,
+        local_admission.unwrap_or_else(observe_local_admission),
+    ) {
         Ok(()) => {
             placement["selected"] = serde_json::json!("local");
             placement
@@ -315,7 +439,7 @@ fn project_materialization_cost(args: &AgentTaskCookArgs, placement: &mut Value)
                 .remove("selected_runner");
             placement["fallback_reason"] = serde_json::json!(preflight.placement.fallback.reason);
             placement["admission"] = render_cook_admission(
-                crate::commands::infra::route::cook_admission_decision(&preflight),
+                crate::commands::infra::route::cook_admission_decision(preflight),
             );
             None
         }
@@ -1413,14 +1537,19 @@ pub(super) fn redact_replay_unit(unit: Vec<String>) -> (Vec<String>, Option<Stri
     (replay, Some(format!("{flag} was redacted; replace its parseable placeholder with the original value before replaying")))
 }
 
-pub(super) fn preview_placement_policy_with_admission(replay_args: &[String]) -> Value {
-    let mut policy = preview_placement_policy(replay_args);
-    apply_resolved_placement(&mut policy);
+pub(super) fn preview_placement_policy_with_admission(
+    replay_args: &[String],
+    preflight: Option<&ParsedCommandPreflightResult>,
+) -> Value {
+    let mut policy = preview_placement_policy(replay_args, preflight);
+    if let Some(result) = preflight {
+        apply_resolved_placement(&mut policy, result);
+    }
     if policy["requested"] == "local" {
         return policy;
     }
-    let decision = homeboy::core::parsed_command_preflight::captured_result()
-        .map(|result| crate::commands::infra::route::cook_admission_decision(&result))
+    let decision = preflight
+        .map(crate::commands::infra::route::cook_admission_decision)
         .unwrap_or_else(crate::commands::infra::route::CookAdmissionDecision::unchecked);
     policy["admission"] = render_cook_admission(decision);
     policy
@@ -1480,11 +1609,8 @@ pub(super) fn render_cook_admission(
 /// here costs no additional live I/O. Preview otherwise reported only the
 /// *requested* placement, which silently diverged from what actually ran
 /// whenever `auto`/`lab-or-local` degraded to local execution (#14729).
-pub(super) fn apply_resolved_placement(policy: &mut Value) {
-    let Some(result) = homeboy::core::parsed_command_preflight::captured_result() else {
-        return;
-    };
-    let directive = result.placement;
+fn apply_resolved_placement(policy: &mut Value, result: &ParsedCommandPreflightResult) {
+    let directive = &result.placement;
     // An explicit Lab Cook never runs on the controller: with no ready runner
     // it queues for one, so its gates and credentials stay runner-owned.
     let selected = if directive.requested == homeboy_lab_contract::Placement::Lab {
@@ -1504,19 +1630,18 @@ pub(super) fn apply_resolved_placement(policy: &mut Value) {
     }
 }
 
-pub(super) fn preview_placement_policy(argv: &[String]) -> Value {
+fn preview_placement_policy(
+    argv: &[String],
+    preflight: Option<&ParsedCommandPreflightResult>,
+) -> Value {
     let argv = crate::command_capability::homeboy_owned_args(argv);
-    let placement = homeboy::core::parsed_command_preflight::captured_result()
+    let placement = preflight
         .map(|result| cli_placement_str(result.placement.requested))
         .unwrap_or("auto");
-    let runner =
-        homeboy::core::parsed_command_preflight::captured_result().and_then(|result| match result
-            .input
-            .runner
-        {
-            homeboy::core::parsed_command_preflight::RunnerIntent::Explicit(id) => Some(id),
-            _ => None,
-        });
+    let runner = preflight.and_then(|result| match &result.input.runner {
+        homeboy::core::parsed_command_preflight::RunnerIntent::Explicit(id) => Some(id),
+        _ => None,
+    });
     serde_json::json!({
         "requested": placement,
         "runner": runner,

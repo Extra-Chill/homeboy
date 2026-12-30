@@ -106,7 +106,7 @@ pub fn task_history(options: AgentTaskHistoryOptions) -> Result<AgentTaskHistory
     // A Cook admitted for this task that has not written its lifecycle record
     // yet is the newest attempt; a duplicate launch follows it (#20791).
     if after.is_none() {
-        let key = pr_url_path(&task_url).to_ascii_lowercase();
+        let key = task_cook_reservation_key(&task_url);
         for (reservation, state) in
             task_cook_reservation::unrecorded_task_cooks(&reader.lifecycle, &key)?
         {
@@ -291,7 +291,7 @@ pub fn admit_task_cook(request: TaskCookAdmission<'_>) -> Result<TaskCookAdmissi
         return Ok(TaskCookAdmissionDecision::Admit(None));
     }
     let lifecycle = AgentTaskLifecycleStore::from_environment()?;
-    let lock = TaskCookReservationLock::acquire(&pr_url_path(query).to_ascii_lowercase())?;
+    let lock = TaskCookReservationLock::acquire(&task_cook_reservation_key(query))?;
     let observations = lifecycle.open_observation_readonly()?;
     let reservations = lock.settle(&lifecycle, &observations)?;
     let decision = decide_task_cook(&lifecycle, &reservations, request)?;
@@ -316,6 +316,15 @@ pub fn admit_task_cook(request: TaskCookAdmission<'_>) -> Result<TaskCookAdmissi
         )?;
     }
     Ok(decision)
+}
+
+/// Withdraw a refused Cook without settling other admissions for the task.
+pub fn withdraw_task_cook_reservation(task_url: &str, cook_id: &str) -> Result<()> {
+    TaskCookReservationLock::acquire(&task_cook_reservation_key(task_url))?.remove(cook_id)
+}
+
+fn task_cook_reservation_key(task_url: &str) -> String {
+    pr_url_path(task_url.trim()).to_ascii_lowercase()
 }
 
 fn decide_task_cook(

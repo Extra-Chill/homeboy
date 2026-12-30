@@ -15,6 +15,7 @@
 //! launching Cook from its reservation, so the Cook a duplicate launch follows
 //! is never "not found" (#20791).
 //!
+//! A refused launch removes its own reservation without recording a Cook.
 //! A launcher that exits or is killed before recording its Cook (a client
 //! timeout during admission) abandons it. The next admission for the task URL,
 //! or the reconcile sweep, leaves a terminal lifecycle record naming the
@@ -307,6 +308,20 @@ impl TaskCookReservationLock {
             homeboy_core::engine::local_files::write_json_file_owner_only(&self.path, &held)?;
         }
         Ok(held)
+    }
+
+    /// Remove only the refused Cook, without settling any of the other entries.
+    pub fn remove(&self, cook_id: &str) -> Result<()> {
+        let mut held = read_reservations(&self.path)?;
+        let count = held.len();
+        held.retain(|entry| entry.cook_id != cook_id);
+        if held.len() == count {
+            Ok(())
+        } else if held.is_empty() {
+            remove_reservation_file(&self.path)
+        } else {
+            homeboy_core::engine::local_files::write_json_file_owner_only(&self.path, &held)
+        }
     }
 
     /// Record a new admission alongside the still-launching Cooks.

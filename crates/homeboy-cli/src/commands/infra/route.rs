@@ -79,6 +79,7 @@ pub(crate) fn route_after_parse_with_provenance(
     normalized_args: &[String],
     output_file: Option<&str>,
     provenance: Option<&crate::cli_surface::CommandArgumentProvenance>,
+    launch: Option<&crate::commands::agent_task::run::ResolvedCookLaunch>,
 ) -> homeboy::core::Result<Option<i32>> {
     // Contradictory argument combinations are rejected before any transport
     // context is consulted. The bail-outs below skip routing, not validation:
@@ -248,14 +249,17 @@ pub(crate) fn route_after_parse_with_provenance(
     if cook_requires_unmaterialized_admission(cli, &preflight) {
         // Persist before provider execution. The scoped replay selector owns
         // ready-runner admission after this durable boundary.
-        return admit_unmaterialized_cook(
-            cli,
-            &normalized_args,
-            &preflight,
-            output_file,
-            provenance,
-        )
-        .map(Some);
+        let owned_step;
+        let launch = match launch {
+            Some(launch) => launch,
+            None => {
+                // An already-owned step did not run the submission compiler.
+                owned_step = resolve_owned_cook_admission(cli, provenance)?;
+                &owned_step
+            }
+        };
+        return admit_unmaterialized_cook(cli, launch, &normalized_args, &preflight, output_file)
+            .map(Some);
     }
     if preflight.deferred_workload
         == homeboy::core::parsed_command_preflight::DeferredWorkloadDecision::Defer
@@ -1048,16 +1052,10 @@ fn admission_digest(value: impl AsRef<[u8]>) -> String {
     )
 }
 
-/// Admit a detached Cook without compiling an executable plan or touching its
-/// destination. Only references, identities, counts, and one-way request
-/// bindings enter durable state; execution inputs remain at their owning source.
-fn admit_unmaterialized_cook(
+fn resolve_owned_cook_admission(
     cli: &Cli,
-    normalized_args: &[String],
-    preflight: &homeboy::core::parsed_command_preflight::ParsedCommandPreflightResult,
-    output_file: Option<&str>,
     provenance: Option<&crate::cli_surface::CommandArgumentProvenance>,
-) -> homeboy::core::Result<i32> {
+) -> homeboy::core::Result<crate::commands::agent_task::run::ResolvedCookLaunch> {
     let Commands::AgentTask(crate::commands::agent_task::AgentTaskArgs {
         command: crate::commands::agent_task::AgentTaskCommand::Cook(cook),
     }) = &cli.command
@@ -1068,10 +1066,7 @@ fn admit_unmaterialized_cook(
     };
     let mut args = *cook.clone();
     let repository = crate::commands::agent_task::run::prepare_cook_request(&mut args, provenance)?;
-    if !cook.no_progress {
-        eprintln!("Cook: checking runner resource admission; waiting for eligibility");
-    }
-    let resolved =
+    let args =
         crate::commands::agent_task::run::resolve_cook_destination(args, repository.as_ref())?;
     // Run every check the replay worker will run, including model-override
     // confirmation, before any admission record is persisted (#15009). A
@@ -1079,17 +1074,30 @@ fn admit_unmaterialized_cook(
     // needs `--acknowledge-model-override` is refused here, named, at submit
     // time — not admitted only to fail the same deterministic check on every
     // bounded replay attempt for the next hour.
-    crate::commands::agent_task::run::require_model_override_acknowledgement_for_cook(&resolved)?;
+    crate::commands::agent_task::run::require_model_override_acknowledgement_for_cook(&args)?;
+    Ok(crate::commands::agent_task::run::ResolvedCookLaunch { args, repository })
+}
+
+/// Persist references and request bindings without materializing the destination.
+fn admit_unmaterialized_cook(
+    cli: &Cli,
+    launch: &crate::commands::agent_task::run::ResolvedCookLaunch,
+    normalized_args: &[String],
+    preflight: &homeboy::core::parsed_command_preflight::ParsedCommandPreflightResult,
+    output_file: Option<&str>,
+) -> homeboy::core::Result<i32> {
+    let resolved = &launch.args;
+    if !resolved.no_progress {
+        eprintln!("Cook: checking runner resource admission; waiting for eligibility");
+    }
     crate::commands::agent_task::run::preflight_cook_source_history(
-        &resolved,
-        repository.as_ref(),
+        resolved,
+        launch.repository.as_ref(),
         false,
+        Some(preflight),
     )?;
     let mut replay_args = normalized_args.to_vec();
-    crate::commands::agent_task::run::rewrite_cook_identity_replay_argv(
-        &mut replay_args,
-        &resolved,
-    );
+    crate::commands::agent_task::run::rewrite_cook_identity_replay_argv(&mut replay_args, resolved);
     let cook_id = resolved.dispatch.run_id.clone().unwrap_or_else(new_cook_id);
     let readiness_state = cook_runner_readiness_label(preflight.lab_readiness.as_ref());
     let (state, reason) = unmaterialized_admission_state(preflight.lab_readiness.as_ref());
@@ -1141,7 +1149,7 @@ fn admit_unmaterialized_cook(
         None
     };
     let caller_workspace =
-        crate::commands::agent_task::run::existing_cook_caller_workspace(&resolved)?;
+        crate::commands::agent_task::run::existing_cook_caller_workspace(resolved)?;
     let binding = staged_intent.as_ref().map(|staged| serde_json::json!({
         "schema": "homeboy/unmaterialized-cook-binding/v1",
         "caller_workspace": caller_workspace,
@@ -1164,7 +1172,7 @@ fn admit_unmaterialized_cook(
         "worktree_ref": resolved.to_worktree,
         "task": {
             "goal_ref": resolved.goal.as_ref().map(|value| admission_digest(value)),
-            "prompt_ref": crate::commands::agent_task::run::cook_prompt_ref(&resolved),
+            "prompt_ref": crate::commands::agent_task::run::cook_prompt_ref(resolved),
             "task_count": resolved.dispatch.tasks.len().max(1),
         },
         "gates": {
@@ -5571,7 +5579,7 @@ mod workflow_read_routing_tests {
             assert!(controller_owns_agent_task_lifecycle_command(&cli).unwrap());
             let normalized = argv.iter().map(|s| s.to_string()).collect::<Vec<_>>();
             assert_eq!(
-                route_after_parse_with_provenance(&cli, &normalized, None, None).unwrap(),
+                route_after_parse_with_provenance(&cli, &normalized, None, None, None).unwrap(),
                 None
             );
         }

@@ -78,7 +78,7 @@ fn linked_local_rig_check_stays_local_without_runner() {
     let cli = Cli::parse_from(&normalized);
     let _preflight = capture_fixture_preflight(&cli, &normalized);
 
-    let outcome = route_after_parse_with_provenance(&cli, &normalized, None, None)
+    let outcome = route_after_parse_with_provenance(&cli, &normalized, None, None, None)
         .expect("linked local rig check should skip automatic Lab offload");
 
     assert_eq!(outcome, None);
@@ -160,7 +160,7 @@ fn commands_owning_their_runner_or_local_diagnostics_route_locally() {
         let cli = Cli::parse_from(&normalized);
         let _preflight = capture_fixture_preflight(&cli, &normalized);
 
-        let outcome = route_after_parse_with_provenance(&cli, &normalized, None, None)
+        let outcome = route_after_parse_with_provenance(&cli, &normalized, None, None, None)
             .unwrap_or_else(|error| panic!("{argv:?} must route locally: {error}"));
 
         assert_eq!(outcome, None, "{argv:?}");
@@ -194,7 +194,7 @@ fn global_runner_on_runs_reads_is_rejected_with_local_guidance() {
         let normalized = argv.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
         let cli = Cli::parse_from(&normalized);
 
-        let err = route_after_parse_with_provenance(&cli, &normalized, None, None)
+        let err = route_after_parse_with_provenance(&cli, &normalized, None, None, None)
             .expect_err("global runner on a runs read is rejected with guidance");
 
         assert_eq!(err.code.as_str(), "validation.invalid_argument");
@@ -321,6 +321,7 @@ fn default_placement_provider_discovery_stays_local_despite_connected_default_ru
                 ],
                 None,
                 Some(&compiled.provenance),
+                None,
             )
             .expect("unscoped discovery must not select the default runner"),
             None
@@ -830,6 +831,7 @@ fn controller_local_record_owns_lifecycle_reads_and_cook_retries_before_lab_sele
             route_after_parse_with_provenance(
                 &executable_retry,
                 &executable_retry_args,
+                None,
                 None,
                 None,
             )
