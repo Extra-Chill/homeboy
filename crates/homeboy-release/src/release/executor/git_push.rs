@@ -1015,28 +1015,28 @@ mod tests {
     }
 
     #[test]
-    fn exact_push_reconciles_only_declared_versions_after_overlapping_releases() {
+    fn exact_push_reconciles_only_version_edits_after_overlapping_releases() {
         use homeboy_core::component::VersionTarget;
         use homeboy_test_support::git::{commit_all, commit_file, output, repo, GitFixture};
 
-        for (case, remote_manifest_edit, conflicting_lock, expected) in [
-            ("version only", None, false, ReleaseStepStatus::Success),
+        for (case, remote_manifest_edit, remote_lock_edit, expected) in [
+            ("version only", None, None, ReleaseStepStatus::Success),
             (
-                "dependency edit",
+                "manifest dependency edit",
                 Some("[dependencies]\nexample = \"2\"\n"),
-                false,
+                None,
                 ReleaseStepStatus::Failed,
             ),
             (
                 "trailing whitespace edit",
                 Some("[dependencies]\nexample = \"1\"\n\n"),
-                false,
+                None,
                 ReleaseStepStatus::Failed,
             ),
             (
-                "undeclared lock file",
+                "lock dependency edit",
                 None,
-                true,
+                Some("2.0.0"),
                 ReleaseStepStatus::Failed,
             ),
         ] {
@@ -1055,8 +1055,16 @@ mod tests {
             let manifest = |version, dependencies| {
                 format!("[workspace.package]\nversion = \"{version}\"\n\n{dependencies}")
             };
+            let lockfile = |version, dependency_version| {
+                format!(
+                    "version = 4\n\n[[package]]\nname = \"example\"\nversion = \"{dependency_version}\"\n\n\
+                     [[package]]\nname = \"fixture\"\nversion = \"{version}\"\ndependencies = [\"example\", \"other\"]\n\n\
+                     [[package]]\nname = \"other\"\nversion = \"0.575.18\"\n"
+                )
+            };
             let prepare = |version, history| {
                 std::fs::write(local.join("Cargo.toml"), manifest(version, dependencies)).unwrap();
+                std::fs::write(local.join("Cargo.lock"), lockfile(version, "1.0.0")).unwrap();
                 std::fs::write(
                     local.join("CHANGELOG.md"),
                     format!("# Changelog\n\n## [{version}]\n\n- Release {version}\n\n{history}"),
@@ -1069,7 +1077,7 @@ mod tests {
                 format!("# Changelog\n\n{base_log}"),
             )
             .unwrap();
-            std::fs::write(local.join("Cargo.lock"), "base lock\n").unwrap();
+            std::fs::write(local.join("Cargo.lock"), lockfile("0.575.17", "1.0.0")).unwrap();
             commit_all(local, "release: v0.575.17");
             git(local, &["push", "origin", "main"]);
 
@@ -1100,9 +1108,6 @@ mod tests {
             // commit lands on .18 while .19 is still waiting to push.
             git(local, &["checkout", "-b", "late-release"]);
             prepare("0.575.19", base_log);
-            if conflicting_lock {
-                std::fs::write(local.join("Cargo.lock"), "late lock\n").unwrap();
-            }
             tag_release("v0.575.19");
             git(local, &["checkout", "main"]);
             prepare("0.575.18", base_log);
@@ -1124,6 +1129,16 @@ mod tests {
                 );
                 git(local, &["push", "origin", "HEAD:main"]);
             }
+            if let Some(dependency_version) = remote_lock_edit {
+                git(local, &["checkout", "--detach", "origin/main"]);
+                commit_file(
+                    local,
+                    "Cargo.lock",
+                    &lockfile("0.575.19", dependency_version),
+                    "fix: remote lock edit",
+                );
+                git(local, &["push", "origin", "HEAD:main"]);
+            }
             let remote_before = rev(remote, "main");
 
             git(local, &["checkout", "main"]);
@@ -1131,11 +1146,24 @@ mod tests {
                 "0.575.20",
                 &format!("## [0.575.18]\n\n- Release 0.575.18\n\n{base_log}"),
             );
-            if conflicting_lock {
-                std::fs::write(local.join("Cargo.lock"), "candidate lock\n").unwrap();
-            }
             tag_release("v0.575.20");
             let candidate = rev(local, "HEAD");
+            let conflicts = GitFixture::new(local).execute(&[
+                "merge-tree",
+                "--write-tree",
+                "--name-only",
+                "--no-messages",
+                &remote_before,
+                &candidate,
+            ]);
+            assert_eq!(conflicts.status.code(), Some(1), "{case}");
+            let conflicts = String::from_utf8(conflicts.stdout).unwrap();
+            for path in ["Cargo.toml", "Cargo.lock", "CHANGELOG.md"] {
+                assert!(
+                    conflicts.lines().skip(1).any(|line| line == path),
+                    "{case}: missing conflict in {path}"
+                );
+            }
             let result = push("v0.575.20");
             assert_eq!(result.status, expected, "{case}: {:?}", result.error);
             assert_eq!(rev(local, "HEAD"), candidate, "{case}");
@@ -1147,6 +1175,10 @@ mod tests {
                 assert_eq!(
                     output(remote, &["show", "main:Cargo.toml"]),
                     manifest("0.575.20", dependencies).trim_end()
+                );
+                assert_eq!(
+                    output(remote, &["show", "main:Cargo.lock"]),
+                    lockfile("0.575.20", "1.0.0").trim_end()
                 );
                 let changelog = output(remote, &["show", "main:CHANGELOG.md"]);
                 assert!(changelog.contains("## [0.575.20]\n\n- Release 0.575.20\n\n## [0.575.19]\n\n- Release 0.575.19"), "{changelog}");

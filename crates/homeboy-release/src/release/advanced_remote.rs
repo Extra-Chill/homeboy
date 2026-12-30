@@ -163,6 +163,7 @@ fn merge_release_metadata<'a>(
     tree: &str,
     conflicts: impl Iterator<Item = &'a str>,
 ) -> Result<String> {
+    use super::version::{parse_versions, resolve_target_pattern, resolve_version_file_path};
     use homeboy_core::Error;
 
     let repo = Path::new(&scope.git_root);
@@ -192,24 +193,27 @@ fn merge_release_metadata<'a>(
         return Err(conflict());
     }
     let changelog = changelog::resolve_changelog_path(component)?;
-    let targets = component
-        .version_targets
-        .as_deref()
-        .unwrap_or_default()
-        .iter()
-        .map(|target| {
-            let file =
-                super::version::resolve_version_file_path(&component.local_path, &target.file);
-            (file, target)
-        })
-        .collect::<Vec<_>>();
+    let targets = component.version_targets.as_deref().unwrap_or_default();
     let target_files = targets
         .iter()
-        .map(|(file, _)| file.clone())
+        .map(|target| resolve_version_file_path(&component.local_path, &target.file))
         .collect::<Vec<_>>();
     let allowed =
         super::planning_worktree::get_release_allowed_files(&changelog, &target_files, repo);
     let source = format!("{release}^");
+    let primary = targets.first().ok_or_else(conflict)?;
+    let primary_path = Path::new(&target_files[0])
+        .strip_prefix(repo)
+        .ok()
+        .and_then(Path::to_str)
+        .ok_or_else(conflict)?;
+    let primary_content = read_metadata_blob(repo, &source, primary_path)?.ok_or_else(conflict)?;
+    let versions =
+        parse_versions(&primary_content, &resolve_target_pattern(primary)?).ok_or_else(conflict)?;
+    let source_version = text::require_identical(&versions, &primary.file)
+        .ok()
+        .filter(|version| !version.is_empty())
+        .ok_or_else(conflict)?;
     let index = git::private_index(repo)?;
     let env = [(
         "GIT_INDEX_FILE".to_string(),
@@ -257,23 +261,17 @@ fn merge_release_metadata<'a>(
                 &["hash-object", "-w", "--", &file.path().to_string_lossy()],
             )?
         } else {
-            let patterns = targets
-                .iter()
-                .filter(|(file, _)| {
-                    Path::new(file).strip_prefix(repo).ok() == Some(Path::new(path))
-                })
-                .map(|(_, target)| super::version::resolve_target_pattern(target))
-                .collect::<Result<Vec<_>>>()?;
-            // Derived lockfiles are allowed in the release, but their conflicts
-            // cannot be resolved without a declared version target.
-            if patterns.is_empty() {
-                return Err(conflict());
-            }
-            let before = read_version_blob(repo, &source, path)?.ok_or_else(conflict)?;
-            let published = read_version_blob(repo, remote, path)?.ok_or_else(conflict)?;
-            let before = unmasked_version_content(&before, &patterns).ok_or_else(conflict)?;
-            let published = unmasked_version_content(&published, &patterns).ok_or_else(conflict)?;
-            if before != published {
+            let before = read_metadata_blob(repo, &source, path)?.ok_or_else(conflict)?;
+            let prepared = read_metadata_blob(repo, release, path)?.ok_or_else(conflict)?;
+            let published = read_metadata_blob(repo, remote, path)?.ok_or_else(conflict)?;
+            if !matches_release_version_edits(
+                &before,
+                &prepared,
+                &published,
+                &source_version,
+                &candidate,
+                &prior_version,
+            ) {
                 return Err(conflict());
             }
             git::run_git_trimmed(
@@ -298,11 +296,11 @@ fn merge_release_metadata<'a>(
     index_git(&["write-tree"])
 }
 
-fn read_version_blob(repo: &Path, rev: &str, path: &str) -> Result<Option<String>> {
+fn read_metadata_blob(repo: &Path, rev: &str, path: &str) -> Result<Option<String>> {
     let output = git::run_git_output(
         repo,
         &["cat-file", "blob", &format!("{rev}:{path}")],
-        "read release version file",
+        "read release metadata file",
     )?;
     Ok(output
         .status
@@ -311,27 +309,35 @@ fn read_version_blob(repo: &Path, rev: &str, path: &str) -> Result<Option<String
         .flatten())
 }
 
-/// Keep the exact text between version captures, comparing the slices rather
-/// than inserting a sentinel that might already appear in the file.
-fn unmasked_version_content<'a>(content: &'a str, patterns: &[String]) -> Option<Vec<&'a str>> {
-    let mut ranges = Vec::new();
-    for pattern in patterns {
-        let found = text::extract_all_ranges(content, pattern)?;
-        if found.is_empty() || found.iter().any(|range| range.is_empty()) {
-            return None;
+/// Only lines the candidate bumped may differ on the remote. Keep the line
+/// endings in the comparison so unrelated byte changes also refuse the merge.
+fn matches_release_version_edits(
+    source: &str,
+    candidate: &str,
+    remote: &str,
+    source_version: &str,
+    candidate_version: &str,
+    prior_version: &str,
+) -> bool {
+    let mut candidate_lines = candidate.split_inclusive('\n');
+    let mut remote_lines = remote.split_inclusive('\n');
+    for source_line in source.split_inclusive('\n') {
+        let (Some(candidate_line), Some(remote_line)) =
+            (candidate_lines.next(), remote_lines.next())
+        else {
+            return false;
+        };
+        let matches = if candidate_line == source_line {
+            remote_line == source_line
+        } else {
+            candidate_line == source_line.replace(source_version, candidate_version)
+                && remote_line == source_line.replace(source_version, prior_version)
+        };
+        if !matches {
+            return false;
         }
-        ranges.extend(found);
     }
-    ranges.sort_unstable_by_key(|range| (range.start, range.end));
-    ranges.dedup();
-    let mut end = 0;
-    let mut unmasked = Vec::with_capacity(ranges.len() + 1);
-    for range in ranges {
-        unmasked.push(content.get(end..range.start)?);
-        end = range.end;
-    }
-    unmasked.push(&content[end..]);
-    Some(unmasked)
+    candidate_lines.next().is_none() && remote_lines.next().is_none()
 }
 
 /// Rebase onto the advanced remote head and update the changelog, without

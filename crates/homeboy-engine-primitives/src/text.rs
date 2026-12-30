@@ -174,25 +174,12 @@ pub fn extract_first(content: &str, pattern: &str) -> Option<String> {
 
 /// Extract all matches from content using regex pattern with capture group.
 pub fn extract_all(content: &str, pattern: &str) -> Option<Vec<String>> {
-    Some(
-        extract_all_ranges(content, pattern)?
-            .into_iter()
-            .map(|range| content[range].to_owned())
-            .collect(),
-    )
-}
-
-/// Locate the same capture groups as [`extract_all`], using byte offsets in
-/// the original content so callers can preserve surrounding whitespace.
-pub fn extract_all_ranges(content: &str, pattern: &str) -> Option<Vec<std::ops::Range<usize>>> {
     let re = Regex::new(&ensure_multiline(pattern)).ok()?;
-    let start_trimmed = content.trim_start();
-    let offset = content.len() - start_trimmed.len();
-    Some(
-        re.captures_iter(start_trimmed.trim_end())
-            .filter_map(|caps| caps.get(1).map(|m| offset + m.start()..offset + m.end()))
-            .collect(),
-    )
+    let matches: Vec<String> = re
+        .captures_iter(content.trim())
+        .filter_map(|caps| caps.get(1).map(|m| m.as_str().to_string()))
+        .collect();
+    Some(matches)
 }
 
 /// Replace all matches of capture group with new value.
