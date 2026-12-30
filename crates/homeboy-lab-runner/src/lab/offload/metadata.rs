@@ -34,11 +34,24 @@ pub fn direct_runner_capability_handshake(
     status: &RunnerStatusReport,
     homeboy: &str,
 ) -> Result<LabCapabilityHandshake> {
-    let controller = homeboy_product_identity::build_identity();
+    direct_runner_capability_handshake_with_controller(
+        runner,
+        status,
+        homeboy,
+        &homeboy_product_identity::build_identity(),
+    )
+}
+
+pub fn direct_runner_capability_handshake_with_controller(
+    runner: &Runner,
+    status: &RunnerStatusReport,
+    homeboy: &str,
+    controller: &homeboy_product_identity::BuildIdentity,
+) -> Result<LabCapabilityHandshake> {
     let controller_identity = LabRuntimeIdentity {
-        build_identity: controller.display,
+        build_identity: controller.display.clone(),
         lab_contract_version: Some(homeboy_lab_contract::LAB_CONTRACT_VERSION),
-        source_revision: controller.git_commit.unwrap_or_default(),
+        source_revision: controller.git_commit.clone().unwrap_or_default(),
         clean: controller.git_dirty == Some(false),
     };
     let command_evidence = crate::configured_runner_homeboy_handshake_evidence(runner, homeboy)?;

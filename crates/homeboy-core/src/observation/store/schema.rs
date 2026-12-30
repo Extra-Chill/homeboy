@@ -1315,9 +1315,6 @@ mod tests {
 
     #[test]
     fn dev_build_leaves_the_triggers_of_the_operators_store() {
-        if homeboy_product_identity::is_release_build() {
-            return;
-        }
         crate::test_support::with_isolated_home(|home| {
             let _allow =
                 crate::test_support::EnvVarGuard::unset("HOMEBOY_ALLOW_DEV_STORE_MIGRATION");

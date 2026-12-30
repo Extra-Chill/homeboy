@@ -844,6 +844,14 @@ pub(super) fn operator_summary(
     report: &RunnerStatusReport,
     admission: Option<&runner::RunnerAdmissionSummary>,
 ) -> RunnerOperatorSummary {
+    operator_summary_with_skew(report, admission, report.version_skew())
+}
+
+pub(super) fn operator_summary_with_skew(
+    report: &RunnerStatusReport,
+    admission: Option<&runner::RunnerAdmissionSummary>,
+    skew: Option<runner::RunnerVersionSkew>,
+) -> RunnerOperatorSummary {
     let mut risk = Vec::new();
     if !report.connected {
         risk.push("disconnected".to_string());
@@ -867,7 +875,6 @@ pub(super) fn operator_summary(
     if let Some(reason) = report.observation_degraded_reason() {
         risk.push(format!("degraded: {reason}"));
     }
-    let skew = report.version_skew();
     let next_action = terminal_daemon_ownership_diagnostic(report)
         .or_else(|| {
             skew.as_ref()
@@ -2024,9 +2031,7 @@ mod tests {
     }
 
     fn stale_daemon_report() -> RunnerStatusReport {
-        let controller_commit = homeboy_product_identity::build_identity()
-            .git_commit
-            .expect("test build has an immutable controller commit");
+        let daemon_commit = "7e29bde24e00";
         RunnerStatusReport {
             runner_id: "homeboy-lab".to_string(),
             connected: true,
@@ -2047,7 +2052,7 @@ mod tests {
                 remote_daemon_pid: Some(23456),
                 remote_daemon_lease_id: Some("lease-23456".to_string()),
                 homeboy_version: "homeboy 0.259.0".to_string(),
-                homeboy_build_identity: Some(format!("homeboy 0.259.0+{controller_commit}")),
+                homeboy_build_identity: Some(format!("homeboy 0.259.0+{daemon_commit}")),
                 machine_id: None,
                 connected_at: "2026-06-26T00:00:00Z".to_string(),
                 worker_identity: None,
@@ -2059,7 +2064,7 @@ mod tests {
                     "homeboy-lab",
                     "homeboy 0.259.0".to_string(),
                     "homeboy 0.262.0".to_string(),
-                    Some(format!("homeboy 0.259.0+{controller_commit}")),
+                    Some(format!("homeboy 0.259.0+{daemon_commit}")),
                     Some("homeboy 0.262.0+binary".to_string()),
                 )
                 .with_runtime_paths(

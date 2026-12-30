@@ -20,6 +20,8 @@ fn upgrade_daemon_step_resumes_live_controller_work() {
             );
             serde_json::from_slice(&output.stdout).unwrap()
         };
+        let installed = invoke(&["self", "identity"]);
+        let identity = installed["data"]["display"].as_str().unwrap();
         invoke(&["daemon", "ensure-running"]);
         let definition = home.path().join("upgrade-work.json");
         std::fs::write(&definition, serde_json::json!({
@@ -35,9 +37,8 @@ fn upgrade_daemon_step_resumes_live_controller_work() {
             std::thread::sleep(delay);
             let status = homeboy_core::daemon::read_status().unwrap();
             let lease = status.freshness.lease_id.as_deref().unwrap();
-            let identity = homeboy_core::build_identity::current().display;
             assert!(
-                homeboy_upgrade::upgrade::start_installed_daemon(&identity, Some(lease)).unwrap()
+                homeboy_upgrade::upgrade::start_installed_daemon(identity, Some(lease)).unwrap()
             );
             let restarted = homeboy_core::daemon::read_status().unwrap();
             assert_ne!(restarted.freshness.lease_id, status.freshness.lease_id);

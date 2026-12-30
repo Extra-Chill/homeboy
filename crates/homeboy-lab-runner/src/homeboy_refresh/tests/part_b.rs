@@ -939,9 +939,7 @@ fn daemonless_runner_refresh_promotes_without_reconnecting() {
     crate::test_support::with_isolated_home(|_| {
         let fixture = tempfile::tempdir().expect("fixture");
         let binary = fixture.path().join("homeboy");
-        let commit = homeboy_product_identity::build_identity()
-            .git_commit
-            .unwrap_or_else(|| "exact-remote-sha".to_string());
+        let commit = "93bc3e103459";
         std::fs::write(
             &binary,
             format!(

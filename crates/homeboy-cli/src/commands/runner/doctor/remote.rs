@@ -8,6 +8,7 @@ pub fn report(
     server: &Server,
     client: &SshClient,
     options: &RunnerDoctorOptions,
+    controller: &homeboy_product_identity::BuildIdentity,
 ) -> RunnerDoctorOutput {
     let scoped = options.scope == RunnerDoctorScope::LabOffload;
     let (per_probe, overall) = probe_limits(options.scope);
@@ -110,8 +111,7 @@ pub fn report(
     ));
 
     let homeboy_command = runner.settings.homeboy_path.as_deref().unwrap_or("homeboy");
-    let local_homeboy_identity = homeboy_product_identity::build_identity();
-    let local_homeboy_version = local_homeboy_identity.version.as_str();
+    let local_homeboy_version = controller.version.as_str();
     let homeboy = HomeboyProbe {
         version: common::remote_line(
             client,
@@ -136,7 +136,12 @@ pub fn report(
         ));
     }
     if let Some(status) = persisted_status.filter(|status| status.session.is_some()) {
-        match runner::runner_capability_handshake(runner, status, homeboy_command) {
+        match runner::runner_capability_handshake_with_controller(
+            runner,
+            status,
+            homeboy_command,
+            controller,
+        ) {
             Ok(handshake) => {
                 checks.extend(checks::homeboy_version_skew_checks(
                     local_homeboy_version,

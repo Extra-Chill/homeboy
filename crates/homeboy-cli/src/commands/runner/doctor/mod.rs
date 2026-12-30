@@ -58,11 +58,23 @@ pub fn run(runner_id: &str) -> CmdResult<RunnerDoctorOutput> {
 
 pub(crate) fn run_with_options(
     runner_id: &str,
+    options: RunnerDoctorOptions,
+) -> CmdResult<RunnerDoctorOutput> {
+    run_with_controller(
+        runner_id,
+        options,
+        &homeboy_product_identity::build_identity(),
+    )
+}
+
+fn run_with_controller(
+    runner_id: &str,
     mut options: RunnerDoctorOptions,
+    controller: &homeboy_product_identity::BuildIdentity,
 ) -> CmdResult<RunnerDoctorOutput> {
     options.scope = repair_scope(options.scope, options.repair);
     let target = target::resolve(runner_id)?;
-    let mut report = report_for_target(&target, &options);
+    let mut report = report_for_target(&target, &options, controller);
 
     let migration = runner::secret_env_migration_plan(runner_id)?;
     report.secret_env_migration = (!migration.is_empty()).then_some(migration);
@@ -70,7 +82,7 @@ pub(crate) fn run_with_options(
     if options.repair {
         repair::apply(&target, &options, &mut report);
         let mut repairs = std::mem::take(&mut report.repairs);
-        report = reprobe_after_repair(&target, &options, runner_id, &mut repairs)?;
+        report = reprobe_after_repair(&target, &options, controller, runner_id, &mut repairs)?;
         report.repairs = repairs;
 
         let mut history = Vec::new();
@@ -90,6 +102,7 @@ pub(crate) fn run_with_options(
                             report = reprobe_after_repair(
                                 &target,
                                 &options,
+                                controller,
                                 runner_id,
                                 &mut action_repairs,
                             )?;
@@ -204,6 +217,7 @@ pub(crate) fn run_with_options(
 fn report_for_target(
     target: &target::RunnerTarget,
     options: &RunnerDoctorOptions,
+    controller: &homeboy_product_identity::BuildIdentity,
 ) -> RunnerDoctorOutput {
     match target {
         target::RunnerTarget::Local { id, runner } => {
@@ -219,17 +233,18 @@ fn report_for_target(
             runner,
             server,
             client,
-        } => remote::report(id, runner, server, client, &options),
+        } => remote::report(id, runner, server, client, options, controller),
     }
 }
 
 fn reprobe_after_repair(
     target: &target::RunnerTarget,
     options: &RunnerDoctorOptions,
+    controller: &homeboy_product_identity::BuildIdentity,
     runner_id: &str,
     repairs: &mut Vec<types::RunnerRepair>,
 ) -> homeboy::core::Result<RunnerDoctorOutput> {
-    let mut report = report_for_target(target, options);
+    let mut report = report_for_target(target, options, controller);
     match target.ensure_current() {
         Ok(()) => {
             let migration = runner::secret_env_migration_plan(runner_id)?;
