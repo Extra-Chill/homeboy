@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.575.10] - 2026-12-30
+
+### Fixed
+- keep the shared gate setup when an extension updates mid-Cook
+
 ## [0.575.9] - 2026-12-29
 
 ### Fixed
