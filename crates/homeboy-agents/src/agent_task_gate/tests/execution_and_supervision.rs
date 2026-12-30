@@ -1586,6 +1586,8 @@ fn diagnosis_artifact_surfaces_only_reviewer_facing_fields() {
 
 #[test]
 fn local_gate_records_phase_markers_from_its_whole_stdout() {
+    // Keep the runtime root alive across both gate executions.
+    let _home = homeboy_core::test_support::HomeGuard::new();
     let workspace = tempfile::tempdir().expect("workspace");
     // The first marker precedes more output than the report's bounded stdout
     // tail retains, so only the streamed parse can still see it.

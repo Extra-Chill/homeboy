@@ -2217,61 +2217,27 @@ fn execute_with_context_and_resources(
     // gate is about to execute in, so a gate that needs installed dependencies
     // finds them (#16262). The controller never hydrates its own checkout for
     // Lab placement; this receipt carries the setup evidence instead.
-    let mut materialize_timing = homeboy_engine_primitives::phase_timing::PhaseTimer::new();
     use homeboy_core::deps::{DependencyHydrationRoots, PREPARED_DEPENDENCY_ROOTS_ENV};
     let needs_hydration = !request.preflight_only && environment.hydrate_dependencies;
     let reused_roots = needs_hydration
         .then(|| DependencyHydrationRoots::from_environment(LAB_GATE_REUSED_DEPENDENCY_ROOTS_ENV))
         .flatten();
     let hydrated = needs_hydration && reused_roots.is_none();
-    let setup = if !hydrated {
-        Vec::new()
-    } else {
-        emit_lab_gate_phase("gate.lab.materialize.dependency_hydration");
-        let phase = materialize_timing.start("gate.lab.materialize.dependency_hydration");
-        let writes_before = telemetry::write_bytes();
-        let setup = hydrate_lab_gate_workspace(cwd, &environment, setup_limit, &request);
-        let mut phase = match telemetry::writes_since(writes_before) {
-            Some(bytes) => phase.with_attribute("proc_write_bytes", bytes),
-            None => phase,
-        };
-        phase.complete(setup.as_ref().map_or(true, |outcomes| {
-            outcomes.iter().any(|outcome| {
-                outcome.status == homeboy_core::deps::DependencyHydrationStatus::Failed
-            })
-        }));
-        drop(phase);
-        match setup {
-            Ok(setup) => setup,
-            Err(error) => {
-                run_dir.finish(false);
-                return failed_lab_gate_setup_receipt(&request, context, Vec::new(), error).map(
-                    |mut receipt| {
-                        receipt.materialization =
-                            Some(serde_json::json!({"phase_spans": materialize_timing.report()}));
-                        receipt
-                    },
-                );
-            }
+    let (setup, materialization) = if hydrated {
+        let ((setup, error), timing) =
+            homeboy_engine_primitives::phase_timing::capture_spans(|| {
+                time_lab_gate_hydration(cwd, &environment, setup_limit, &request)
+            });
+        let materialization = Some(serde_json::json!({"phase_spans": timing}));
+        if let Some(error) = error {
+            // Failed setup is non-execution evidence, not candidate blame (#16262).
+            run_dir.finish(false);
+            return failed_lab_gate_setup_receipt(&request, context, setup, error, materialization);
         }
+        (setup, materialization)
+    } else {
+        (Vec::new(), None)
     };
-    if let Some(failed) = setup
-        .iter()
-        .find(|outcome| outcome.status == homeboy_core::deps::DependencyHydrationStatus::Failed)
-    {
-        // A failed setup must not run the gate: the receipt stays non-execution
-        // evidence with the recorded outcome, and the controller surfaces it as
-        // a gate-setup failure rather than candidate blame (#16262).
-        let error = lab_dependency_setup_error(failed);
-        run_dir.finish(false);
-        return failed_lab_gate_setup_receipt(&request, context, setup, error).map(
-            |mut receipt| {
-                receipt.materialization =
-                    Some(serde_json::json!({"phase_spans": materialize_timing.report()}));
-                receipt
-            },
-        );
-    }
     let setup_paths = match &request.candidate {
         AgentTaskPromotionCandidate::Git { fingerprint } if !setup.is_empty() => {
             crate::agent_task_dependency_paths::DependencyPaths::capture(
@@ -2417,8 +2383,7 @@ fn execute_with_context_and_resources(
     }
     Ok(LabGateReceipt {
         readiness,
-        materialization: (!materialize_timing.is_empty())
-            .then(|| serde_json::json!({"phase_spans": materialize_timing.into_report()})),
+        materialization,
         artifact_ref: None,
         schema: LAB_GATE_RECEIPT_SCHEMA.to_string(),
         request_sha256: request.identity()?,
@@ -2530,6 +2495,37 @@ fn lab_gate_hydration_commands(cwd: &Path, request: &LabGateRequest) -> String {
         .unwrap_or_else(|| request.argv.join(" "))
 }
 
+fn time_lab_gate_hydration(
+    cwd: &Path,
+    environment: &AgentTaskGateEnvironmentPolicy,
+    timeout: Duration,
+    request: &LabGateRequest,
+) -> (Vec<AgentTaskGateSetupEvidence>, Option<Error>) {
+    const PHASE: &str = "gate.lab.materialize.dependency_hydration";
+    emit_lab_gate_phase(PHASE);
+    let phase = homeboy_engine_primitives::phase_timing::PhaseTimer::current().into_guard(PHASE);
+    let writes_before = telemetry::write_bytes();
+    let setup = hydrate_lab_gate_workspace(cwd, environment, timeout, request);
+    let mut phase = match telemetry::writes_since(writes_before) {
+        Some(bytes) => phase.with_attribute("proc_write_bytes", bytes),
+        None => phase,
+    };
+    let (setup, error) = match setup {
+        Ok(setup) => {
+            let error = setup
+                .iter()
+                .find(|outcome| {
+                    outcome.status == homeboy_core::deps::DependencyHydrationStatus::Failed
+                })
+                .map(lab_dependency_setup_error);
+            (setup, error)
+        }
+        Err(error) => (Vec::new(), Some(error)),
+    };
+    phase.complete(error.is_some());
+    (setup, error)
+}
+
 fn hydrate_lab_gate_workspace(
     cwd: &Path,
     environment: &AgentTaskGateEnvironmentPolicy,
@@ -2603,6 +2599,7 @@ fn failed_lab_gate_setup_receipt(
     context: &homeboy_core::runner_job_execution_context::RunnerJobExecutionContext,
     setup: Vec<AgentTaskGateSetupEvidence>,
     mut setup_error: Error,
+    materialization: Option<serde_json::Value>,
 ) -> Result<LabGateReceipt> {
     setup_error.details["gate_disposition"] = serde_json::json!("unavailable");
     setup_error.details["stage"] = serde_json::json!("dependency_setup");
@@ -2616,7 +2613,7 @@ fn failed_lab_gate_setup_receipt(
         readiness: Some(
             serde_json::json!({"schema":"homeboy/lab-gate-readiness/v1", "status":"unavailable", "executed_gate":false}),
         ),
-        materialization: None,
+        materialization,
         artifact_ref: None,
         schema: LAB_GATE_RECEIPT_SCHEMA.to_string(),
         request_sha256: request.identity()?,
@@ -4740,12 +4737,13 @@ mod tests {
     /// gate commands see the runner's persistent package-manager download
     /// cache, so a verify program that reinstalls on its own stays warm.
     #[test]
-    fn lab_gates_reuse_the_lockfile_output_cache_and_carry_the_download_cache() {
+    fn lab_gate_receipt_splits_dependency_setup_time() {
+        use homeboy_engine_primitives::phase_timing::{PhaseStatus, PhaseTimingReport};
         homeboy_core::test_support::with_isolated_home(|home| {
             let bin = tempfile::tempdir().unwrap();
             homeboy_test_support::write_executable(
                 bin.path().join("fixture-install"),
-                "#!/bin/sh\nif test \"$1\" = --version; then echo fixture-1; exit 0; fi\nmkdir -p deps && printf installed > deps/marker\n",
+                "#!/bin/sh\nif test \"$1\" = --version; then echo fixture-1; exit 0; fi\nif test -f deps/marker; then\n  test \"$FAIL_RESTORE\" != 1 && printf replayed > deps/marker\nelse\n  mkdir -p deps && printf installed > deps/marker\nfi\n",
                 0o755,
             )
             .unwrap();
@@ -4754,11 +4752,11 @@ mod tests {
                 .join(".config/homeboy/extensions/dependency-adapters");
             fs::create_dir_all(&adapters).unwrap();
             fs::write(adapters.join("index.json"), r#"{"schema":"homeboy-extension/dependency-adapter-index/v1","manifests":[{"id":"fixture","ecosystem":"fixture","path":"fixture.json"}]}"#).unwrap();
-            fs::write(adapters.join("fixture.json"), r#"{"schema":"homeboy-extension/dependency-adapter-manifest/v1","id":"fixture","version":1,"ecosystem":"fixture","project_signals":{"root_files":["project.json"]},"lockfile_priority":["fixture.lock"],"package_managers":[{"id":"fixture","download_cache":{"env":"FIXTURE_DOWNLOAD_CACHE"},"outputs":[{"path":"deps","kind":"directory"}],"selection":{"priority":1,"files":["fixture.lock"],"search":"upward"},"commands":{"install":{"command":"fixture-install","requires_lockfile":true}}}]}"#).unwrap();
+            fs::write(adapters.join("fixture.json"), r#"{"schema":"homeboy-extension/dependency-adapter-manifest/v1","id":"fixture","version":1,"ecosystem":"fixture","project_signals":{"root_files":["project.json"]},"lockfile_priority":["fixture.lock"],"package_managers":[{"id":"fixture","after_restore_install":true,"download_cache":{"env":"FIXTURE_DOWNLOAD_CACHE"},"outputs":[{"path":"deps","kind":"directory"}],"selection":{"priority":1,"files":["fixture.lock"],"search":"upward"},"commands":{"install":{"command":"fixture-install","requires_lockfile":true}}}]}"#).unwrap();
             let download_cache = homeboy_core::deps::dependency_download_cache_root()
                 .unwrap()
                 .join("fixture");
-            let run_gate = |lockfile: &str| {
+            let run_gate = |lockfile: &str, marker: &str, fail_restore: bool| {
                 let temp = tempfile::tempdir().unwrap();
                 repository(temp.path());
                 fs::write(temp.path().join("project.json"), "{}").unwrap();
@@ -4772,11 +4770,17 @@ mod tests {
                     "PATH".to_string(),
                     format!("{}:/usr/bin:/bin", bin.path().display()),
                 );
+                if fail_restore {
+                    request
+                        .environment
+                        .variables
+                        .insert("FAIL_RESTORE".into(), "1".into());
+                }
                 request.argv = vec![
                     "sh".to_string(),
                     "-c".to_string(),
                     format!(
-                        "test \"$(cat deps/marker)\" = installed && test \"$FIXTURE_DOWNLOAD_CACHE\" = '{}' && printf gate-local > deps/marker",
+                        "test \"$(cat deps/marker)\" = {marker} && test \"$FIXTURE_DOWNLOAD_CACHE\" = '{}' && printf gate-local > deps/marker",
                         download_cache.display()
                     ),
                 ];
@@ -4784,17 +4788,63 @@ mod tests {
             };
 
             use homeboy_core::deps::HydrationCacheStatus::{Hit, Miss};
-            for (lockfile, expected_cache) in
-                [("lock-v1", Miss), ("lock-v1", Hit), ("lock-v2", Miss)]
-            {
-                let receipt = run_gate(lockfile);
+            use PhaseStatus::{Failed, Ok};
+            for (lockfile, expected_cache, marker, fail_restore) in [
+                ("lock-v1", Miss, "installed", false),
+                ("lock-v1", Hit, "replayed", false),
+                ("lock-v2", Miss, "installed", false),
+                ("lock-v1", Hit, "replayed", true),
+            ] {
+                let receipt = run_gate(lockfile, marker, fail_restore);
                 assert_eq!(receipt.setup.len(), 1, "{:?}", receipt.setup);
                 assert_eq!(receipt.setup[0].output_cache, Some(expected_cache));
                 assert_eq!(
                     receipt.report.status,
-                    AgentTaskGateStatus::Succeeded,
+                    if fail_restore {
+                        AgentTaskGateStatus::Unavailable
+                    } else {
+                        AgentTaskGateStatus::Succeeded
+                    },
                     "{expected_cache:?}: {}",
                     receipt.report.stderr
+                );
+                let timing: PhaseTimingReport =
+                    serde_json::from_value(receipt.materialization.unwrap()["phase_spans"].clone())
+                        .unwrap();
+                let assert_phase = |id: &str, expected: Option<PhaseStatus>| {
+                    let spans = timing
+                        .spans
+                        .iter()
+                        .filter(|span| span.id == id)
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        spans.len(),
+                        usize::from(expected.is_some()),
+                        "{id}: {timing:?}"
+                    );
+                    if let Some(status) = expected {
+                        assert_eq!(spans[0].status, status, "{id}");
+                        assert!(spans[0].duration_ms.is_some(), "{id}");
+                    }
+                };
+                let miss = expected_cache == Miss;
+                assert_phase(
+                    "gate.lab.materialize.dependency_hydration",
+                    Some(if fail_restore { Failed } else { Ok }),
+                );
+                assert_phase("stage.dependency_hydration.cache_wait", Some(Ok));
+                assert_phase("stage.dependency_hydration.install", miss.then_some(Ok));
+                assert_phase(
+                    "stage.dependency_hydration.cache_publish",
+                    miss.then_some(Ok),
+                );
+                assert_phase(
+                    "stage.dependency_hydration.cache_restore",
+                    (!miss).then_some(Ok),
+                );
+                assert_phase(
+                    "stage.dependency_hydration.after_restore",
+                    (!miss).then_some(if fail_restore { Failed } else { Ok }),
                 );
             }
             assert!(
@@ -5155,6 +5205,7 @@ mod tests {
                     &context,
                     vec![setup.clone()],
                     lab_dependency_setup_error(&setup),
+                    None,
                 )
             }
         }

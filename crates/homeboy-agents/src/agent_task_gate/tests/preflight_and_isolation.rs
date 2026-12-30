@@ -846,6 +846,16 @@ fn isolated_gate_download_cache_uses_injected_data_root() {
 #[cfg(unix)]
 #[test]
 fn isolated_gate_caches_share_only_downloads() {
+    // A private home alone does not stop concurrent gates from leasing its caches.
+    {
+        let _guard = env_mutex();
+        if !rerun_alone_for_process_isolation(
+            module_path!(),
+            "isolated_gate_caches_share_only_downloads",
+        ) {
+            return;
+        }
+    }
     let _home = homeboy_core::test_support::HomeGuard::new();
     let policy = AgentTaskGateEnvironmentPolicy::default();
     let first = selected_gate_environment(&policy, None).expect("first gate environment");

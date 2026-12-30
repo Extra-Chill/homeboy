@@ -87,7 +87,10 @@ set to `hit`, `miss`, or `bypassed` where available. On Linux, the receipt's
 when measured. This is a `/proc/self/io` delta including reaped descendants,
 separate from the gate command's write count. It does not cover the earlier
 workspace transfer or separate dependency clones or runtime setup performed
-inside the command.
+inside the command. The receipt's `materialization.phase_spans` also records
+cache wait, restore, publication, and the provider's `after_restore` command
+when they run. Each install attempt has its own span, including failed attempts
+that are retried. If setup fails, the receipt retains the spans recorded so far.
 
 The Node.js adapter uses `yarn install --immutable` for Yarn Berry (a `.yarnrc.yml`
 or a `packageManager` version of Yarn 2 or later), and `--frozen-lockfile` for

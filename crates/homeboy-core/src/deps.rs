@@ -424,6 +424,8 @@ const HYDRATION_CACHE_PUBLISH_PHASE: &str = "stage.dependency_hydration.cache_pu
 /// Time a hydration spent running the provider's install command.
 pub const HYDRATION_INSTALL_PHASE: &str = "stage.dependency_hydration.install";
 
+const HYDRATION_AFTER_RESTORE_PHASE: &str = "stage.dependency_hydration.after_restore";
+
 /// Hydrate dependencies through provider-declared reusable-state, install, and
 /// output contracts. Package manifests, command argv, and freshness semantics
 /// remain provider-owned; this function only supervises and records outcomes.
@@ -973,6 +975,8 @@ fn hydrate_declared_dependencies_unlocked(
                 cache.evict();
             }
             if let Some(replay) = &plan.after_restore {
+                let mut phase = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+                    .into_guard(HYDRATION_AFTER_RESTORE_PHASE);
                 let execution = run_hydration_command(
                     replay,
                     &provider_id,
@@ -982,9 +986,10 @@ fn hydrate_declared_dependencies_unlocked(
                     policy,
                     deadline,
                 );
-                if execution.termination != DependencyHydrationTermination::Completed
-                    || execution.exit_code != Some(0)
-                {
+                let failed = execution.termination != DependencyHydrationTermination::Completed
+                    || execution.exit_code != Some(0);
+                phase.complete(failed);
+                if failed {
                     let termination =
                         if execution.termination == DependencyHydrationTermination::Completed {
                             DependencyHydrationTermination::ExitFailure
@@ -1038,10 +1043,10 @@ fn hydrate_declared_dependencies_unlocked(
             last_progress_ms_ago: None,
         });
         let mut install_attempts = 0;
-        let mut install_phase = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
-            .into_guard(HYDRATION_INSTALL_PHASE);
-        let execution = loop {
+        let (execution, accepted_exit) = loop {
             install_attempts += 1;
+            let mut phase = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+                .into_guard(HYDRATION_INSTALL_PHASE);
             let execution = run_hydration_command(
                 &plan.install,
                 &provider_id,
@@ -1050,6 +1055,13 @@ fn hydrate_declared_dependencies_unlocked(
                 &secrets,
                 policy,
                 deadline,
+            );
+            let accepted_exit = execution
+                .exit_code
+                .is_some_and(|code| plan.install_success_exit_codes.contains(&code));
+            phase.complete(
+                execution.termination != DependencyHydrationTermination::Completed
+                    || !accepted_exit,
             );
             // Retry only watchdog stops, sharing the original hydration deadline.
             // Cancellation and an exhausted deadline must never start another try.
@@ -1061,10 +1073,9 @@ fn hydrate_declared_dependencies_unlocked(
                 )
                 || hydration_deadline_expired(policy, deadline)
             {
-                break execution;
+                break (execution, accepted_exit);
             }
         };
-        install_phase.complete(execution.exit_code != Some(0));
         if execution.termination != DependencyHydrationTermination::Completed {
             outcomes.push(hydration_outcome(
                 workspace,
@@ -1090,7 +1101,7 @@ fn hydrate_declared_dependencies_unlocked(
             break;
         }
         let exit_code = execution.exit_code;
-        if !exit_code.is_some_and(|code| plan.install_success_exit_codes.contains(&code)) {
+        if !accepted_exit {
             outcomes.push(hydration_outcome(
                 workspace,
                 package_root,
@@ -4164,19 +4175,32 @@ pwd -P > vendor/composer/installed.php
                 r#"{"id":"fixture-deps","deps":{"provider":"fixture-provider","commands":{"install":{"argv":["sh","-c","if [ ! -f attempted ]; then touch attempted; sleep 5; fi; touch prepared.state"]}},"outputs":[{"path":"prepared.state","kind":"file"}]}}"#,
             )
             .expect("provider manifest");
-            let outcomes = hydrate_declared_dependencies(
-                root.path(),
-                "fixture",
-                ".",
-                &DependencyHydrationPolicy {
-                    no_progress_timeout: Duration::from_millis(150),
-                    ..hydration_policy(
-                        Arc::new(AtomicBool::new(false)),
-                        Arc::new(Mutex::new(Vec::new())),
-                    )
-                },
-            )
-            .expect("retried hydration outcome");
+            use homeboy_engine_primitives::phase_timing::{capture_spans, PhaseStatus};
+            let (outcomes, timing) = capture_spans(|| {
+                hydrate_declared_dependencies(
+                    root.path(),
+                    "fixture",
+                    ".",
+                    &DependencyHydrationPolicy {
+                        no_progress_timeout: Duration::from_millis(150),
+                        ..hydration_policy(
+                            Arc::new(AtomicBool::new(false)),
+                            Arc::new(Mutex::new(Vec::new())),
+                        )
+                    },
+                )
+                .expect("retried hydration outcome")
+            });
+            let installs = timing
+                .spans
+                .iter()
+                .filter(|span| span.id == HYDRATION_INSTALL_PHASE)
+                .map(|span| (span.status, span.duration_ms.is_some()))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                installs,
+                [(PhaseStatus::Failed, true), (PhaseStatus::Ok, true)]
+            );
 
             assert_eq!(outcomes.len(), 1);
             assert_eq!(outcomes[0].status, DependencyHydrationStatus::Succeeded);
