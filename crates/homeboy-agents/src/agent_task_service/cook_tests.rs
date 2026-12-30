@@ -20177,8 +20177,11 @@ fn review_form_no_change_ends_the_cook_only_for_a_verified_unchanged_checkout() 
     ] {
         homeboy_core::test_support::with_isolated_home(|home| {
             let cook_id = "cook-21207";
-            let (repository, mut options, _) =
-                repro_cook_fixture(cook_id, "grep -q '^fixed$' tracked.txt");
+            let (repository, mut options, _) = repro_cook_fixture(cook_id, "exit 1");
+            // Exercise the review-form decision without an overlapping base
+            // check. A candidate gate still drives the retry in the last case.
+            options.gates.repro.clear();
+            options.gates.verify = vec!["grep -q '^base$' tracked.txt".into()];
             let base =
                 homeboy_core::git::run_git(repository.path(), &["rev-parse", "HEAD"], "test base")
                     .unwrap();
@@ -20228,7 +20231,10 @@ fn review_form_no_change_ends_the_cook_only_for_a_verified_unchanged_checkout() 
             ))
             .expect(case);
 
-            let ran = std::fs::read_to_string(&runs).expect(case).lines().count();
+            let ran = std::fs::read_to_string(&runs)
+                .unwrap_or_else(|error| panic!("{case}: {error}: {result:#?}"))
+                .lines()
+                .count();
             assert_eq!(
                 (result.value.status.as_str(), ran),
                 (status, attempts),
@@ -20603,28 +20609,272 @@ fn base_check_that_could_not_be_measured_is_not_red() {
 #[path = "cook_tests/cook_test_delta_new_tests.rs"]
 mod cook_test_delta_new_tests;
 
-/// #17653: a repro that already passes on the base does not reproduce the
-/// issue, so Cook stops before dispatch with `repro_passes_on_base`.
+struct ReproConcurrentAgent {
+    started: std::path::PathBuf,
+    wait_for_cancellation: bool,
+}
+
+impl AgentTaskExecutorAdapter for ReproConcurrentAgent {
+    fn execute(
+        &self,
+        request: AgentTaskRequest,
+        context: crate::agent_task_schedule::AgentTaskExecutionContext,
+    ) -> crate::agent_task::AgentTaskOutcome {
+        std::fs::write(&self.started, b"running").unwrap();
+        if self.wait_for_cancellation {
+            let limit = Instant::now() + Duration::from_secs(30);
+            while !context.cancellation.is_cancelled() {
+                assert!(Instant::now() < limit, "agent was not cancelled");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+        TestDeltaCandidate("candidate\n").execute(request, context)
+    }
+}
+
+// Bound the wait so the old sequential path fails instead of hanging.
+const WAIT_FOR_REPRO_AGENT: &str = "for n in $(seq 1 100); do [ ! -f \"$STARTED\" ] || break; sleep 0.1; done; test -f \"$STARTED\"";
+
+fn concurrent_repro_cook(passes: bool) -> (tempfile::TempDir, CookRequest, ReproConcurrentAgent) {
+    let base_result = if passes { "exit 0" } else { "exit 1" };
+    let command = format!("if grep -q '^base$' tracked.txt; then {WAIT_FOR_REPRO_AGENT} || exit 0; touch \"$BASE_SAW_AGENT\"; {base_result}; fi; test -f \"$BASE_SAW_AGENT\"");
+    let (repository, mut options, _) = repro_cook_fixture("cook-concurrent-repro", &command);
+    let started = repository.path().join("started");
+    options.gates.gate_environment.variables.extend([
+        ("STARTED".into(), started.display().to_string()),
+        (
+            "BASE_SAW_AGENT".into(),
+            repository
+                .path()
+                .join("base-saw-agent")
+                .display()
+                .to_string(),
+        ),
+    ]);
+    options.provider_transport.attempt_dispatcher = None;
+    options.gates.hydrate_dependencies = false;
+    (
+        repository,
+        options,
+        ReproConcurrentAgent {
+            started,
+            wait_for_cancellation: passes,
+        },
+    )
+}
+
 #[test]
-fn cook_repro_that_passes_on_base_stops_before_dispatch() {
+fn agent_starts_while_the_repro_runs_on_base() {
     homeboy_core::test_support::with_isolated_home(|_| {
-        let (_repository, options, dispatches) =
-            repro_cook_fixture("cook-repro-passes-on-base", "test -f tracked.txt");
-
-        let report = run_cook(CookContext::new(options.clone(), Arc::new(UnusedExecutor)))
-            .expect("a passing repro is a typed Cook outcome");
-
-        assert_eq!(
-            report.value.status.as_str(),
-            "repro_passes_on_base",
+        let (repository, options, agent) = concurrent_repro_cook(false);
+        let report = run_cook(CookContext::new(options, Arc::new(agent))).unwrap();
+        assert!(
+            repository.path().join("base-saw-agent").exists(),
             "{report:#?}"
         );
-        assert_eq!(dispatches.load(Ordering::SeqCst), 0);
-        let record = agent_task_lifecycle::reconcile_status(&options.identity.initial_run_id)
-            .expect("the stopped Cook has a durable run");
-        assert_eq!(record.state(), RunExecutionState::Failed);
-        assert_eq!(record.provider_executions_consumed(), 0);
+        assert!(
+            report
+                .value
+                .attempts
+                .iter()
+                .any(|attempt| attempt.promotion.is_some()),
+            "{report:#?}"
+        );
     });
+}
+
+#[test]
+fn repro_passing_on_base_cancels_the_running_agent() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let (repository, options, agent) = concurrent_repro_cook(true);
+        let run_id = options.identity.initial_run_id.clone();
+        let report = run_cook(CookContext::new(options, Arc::new(agent))).unwrap();
+        assert!(
+            repository.path().join("base-saw-agent").exists(),
+            "{report:#?}"
+        );
+        assert_eq!(
+            report.value.status,
+            CookStatus::ReproPassesOnBase,
+            "{report:#?}"
+        );
+        assert_eq!(report.exit_code, 1);
+        assert_eq!(
+            report.value.terminal_phase.as_deref(),
+            Some("repro_base_check")
+        );
+        assert_eq!(
+            report.value.terminal_failure_classification.as_deref(),
+            Some("repro_passes_on_base")
+        );
+        assert!(report
+            .value
+            .stop_reason
+            .as_deref()
+            .unwrap()
+            .contains("so it does not reproduce the issue"));
+        assert!(report.value.finalization.is_none());
+        assert!(persisted_promotion_for_attempt(&run_id).unwrap().is_none());
+        assert_eq!(
+            test_lifecycle_store().read_record(&run_id).unwrap().state(),
+            RunExecutionState::Cancelled
+        );
+    });
+}
+
+#[test]
+fn resumed_cook_finishes_its_repro_check_before_gating() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let (repository, mut options, _) = repro_cook_fixture(
+            "cook-resumed-repro",
+            r#"
+if grep -q '^base$' tracked.txt; then
+    echo base >> "$ORDER"
+    exit 1
+fi
+echo candidate >> "$ORDER"
+test "$(head -n 1 "$ORDER")" = base
+"#,
+        );
+        let order = repository.path().join("order");
+        options
+            .gates
+            .gate_environment
+            .variables
+            .insert("ORDER".into(), order.display().to_string());
+        options.provider_transport.attempt_dispatcher = None;
+        options.gates.hydrate_dependencies = false;
+        let run_id = options.identity.initial_run_id.clone();
+        // Model a controller that only got as far as persisting the provider result.
+        let source = repository.path().join("source");
+        pin_cook_workspace_base_at(&mut options, &source).unwrap();
+        persist_initial_recipe(&options).unwrap();
+        super::super::materialize_initial_cook_attempt(&options).unwrap();
+        let store = test_lifecycle_store();
+        let plan = store.read_controller_plan(&run_id).unwrap();
+        run_loaded_plan_with_derived_cook_baseline_in_store(
+            &store,
+            plan,
+            Some(&run_id),
+            Arc::new(TestDeltaCandidate("candidate\n")),
+            None,
+            None,
+        )
+        .unwrap();
+        agent_task_lifecycle::rewrite_record_for_test(&run_id, |record| {
+            record.set_provider_execution_for_test(
+                crate::agent_task_lifecycle::ProviderExecutionState::Succeeded,
+            );
+        })
+        .unwrap();
+        assert_eq!(
+            store
+                .read_record(&run_id)
+                .unwrap()
+                .provider_executions_consumed(),
+            1
+        );
+        assert!(super::super::cook_repro::recorded_repro_base_evidence(
+            &store,
+            &options.identity.cook_id
+        )
+        .is_none());
+        let report = run_cook(CookContext::new(options, Arc::new(UnusedExecutor))).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(order).unwrap(),
+            "base\ncandidate\n",
+            "{report:#?}"
+        );
+    });
+}
+
+#[test]
+fn adoption_finishes_the_repro_check_before_gating() {
+    for passes_on_base in [false, true] {
+        homeboy_core::test_support::with_isolated_home(|_| {
+            let (repository, mut options, _) = repro_cook_fixture(
+                "cook-adoption-repro",
+                r#"
+if grep -q '^base$' tracked.txt; then
+    echo base >> "$ORDER"
+    test "$PASSES_ON_BASE" = true
+else
+    echo candidate >> "$ORDER"
+    test "$(head -n 1 "$ORDER")" = base
+fi
+"#,
+            );
+            let order = repository.path().join("order");
+            options.gates.gate_environment.variables.extend([
+                ("ORDER".into(), order.display().to_string()),
+                ("PASSES_ON_BASE".into(), passes_on_base.to_string()),
+            ]);
+            options.provider_transport.attempt_dispatcher = None;
+            options.gates.hydrate_dependencies = false;
+            let source = repository.path().join("source");
+            pin_cook_workspace_base_at(&mut options, &source).unwrap();
+            persist_initial_recipe(&options).unwrap();
+            super::super::materialize_initial_cook_attempt(&options).unwrap();
+            let store = test_lifecycle_store();
+            let run_id = &options.identity.initial_run_id;
+            run_loaded_plan_with_derived_cook_baseline_in_store(
+                &store,
+                store.read_controller_plan(run_id).unwrap(),
+                Some(run_id),
+                Arc::new(ImmediateSuccessExecutor),
+                None,
+                None,
+            )
+            .unwrap();
+            std::fs::write(source.join("tracked.txt"), "candidate\n").unwrap();
+            let git = |args: &[&str]| {
+                homeboy_core::test_support::run_git_fixture_command(&source, args);
+            };
+            git(&["add", "tracked.txt"]);
+            git(&[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.com",
+                "commit",
+                "-qm",
+                "candidate",
+            ]);
+            git(&["branch", "candidate"]);
+            git(&["reset", "--hard", "HEAD^"]);
+
+            let report = adopt_cook_candidate(
+                run_id,
+                "candidate",
+                AgentTaskCandidateAdoptionOptions {
+                    executor: Some(Arc::new(UnusedExecutor)),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let record = store.read_record(run_id).unwrap();
+            let adoption = record.candidate_adoption().unwrap();
+            assert_eq!(adoption.phase, "terminal", "{report:#?}");
+            assert!(adoption.completed_at.is_some());
+            let promotion = persisted_promotion_for_attempt(run_id).unwrap();
+            if passes_on_base {
+                assert_eq!(report.value.status, CookStatus::ReproPassesOnBase);
+                assert_eq!(report.exit_code, 1);
+                assert!(promotion.is_none());
+            } else {
+                assert!(promotion.is_some(), "{report:#?}");
+            }
+            assert_eq!(
+                std::fs::read_to_string(order).unwrap(),
+                if passes_on_base {
+                    "base\n"
+                } else {
+                    "base\ncandidate\n"
+                },
+                "{report:#?}"
+            );
+        });
+    }
 }
 
 fn repro_candidate_promotion(
@@ -20654,8 +20904,7 @@ fn repro_pr_body(options: &CookRequest, promotion: &AgentTaskPromotionReport) ->
     )
 }
 
-/// #17653: a repro that fails on base runs before dispatch, the Cook
-/// proceeds, and a candidate that passes it is recorded as `repro: verified`.
+/// A reproducing base and a passing candidate gate prove `repro: verified`.
 #[test]
 fn cook_repro_that_fails_on_base_and_passes_on_candidate_is_verified() {
     homeboy_core::test_support::with_isolated_home(|_| {

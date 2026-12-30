@@ -896,115 +896,6 @@ fn admit_cook_spine(
             )));
         }
     }
-    // A repro must fail on the pinned base before any provider work starts;
-    // one that passes there does not reproduce the issue (#17653).
-    if !options.gates.repro.is_empty()
-        && !verification_pending_continuation
-        && recipe.attempts.len() == 1
-        && cook_attempt_needs_execution_with_store(
-            lifecycle_store,
-            &options.identity.initial_run_id,
-        )
-        && !cook_has_provider_execution_in_store(lifecycle_store, &options.identity.cook_id)?
-        && super::cook_repro::recorded_repro_base_evidence(
-            lifecycle_store,
-            &options.identity.cook_id,
-        )
-        .is_none_or(|evidence| !evidence.reproduces())
-    {
-        let base_sha = pinned_cook_base_sha(&options);
-        let evidence = run_cook_startup_phase(
-            lifecycle_store,
-            durable_observer,
-            &options.identity.cook_id,
-            &options.identity.initial_run_id,
-            "repro_base_check",
-            || {
-                let base_sha = base_sha.as_deref().ok_or_else(|| {
-                    Error::validation_invalid_argument(
-                        "repro",
-                        "--repro needs a pinned Cook base to run against before dispatch",
-                        Some(options.workspace.to_worktree.clone()),
-                        None,
-                    )
-                })?;
-                let evidence = super::cook_repro::run_repro_on_base(&options, base_sha)?;
-                super::cook_repro::record_repro_base_evidence(
-                    lifecycle_store,
-                    &options.identity.cook_id,
-                    &options.identity.initial_run_id,
-                    &evidence,
-                )?;
-                Ok(evidence)
-            },
-        );
-        let evidence = match evidence {
-            Ok(evidence) => evidence,
-            Err(error) => {
-                let error = with_pre_execution_phase(error, "repro_base_check");
-                record_pre_execution_failure(
-                    stores,
-                    &options.identity.cook_id,
-                    &options.identity.initial_plan,
-                    &options.identity.initial_run_id,
-                    &error,
-                    "repro_base_check",
-                )?;
-                return Ok(ControlFlow::Break(pre_execution_failure_report(
-                    stores,
-                    options.identity.cook_id.clone(),
-                    Vec::new(),
-                    pre_execution_failure_details(
-                        agent_task_lifecycle::exact_record_in_store(
-                            lifecycle_store,
-                            &options.identity.initial_run_id,
-                        )
-                        .ok()
-                        .as_ref(),
-                        &error,
-                    ),
-                    error,
-                    Some(&options.identity.initial_run_id),
-                )));
-            }
-        };
-        if !evidence.reproduces() {
-            let stop_reason = super::cook_repro::repro_passes_on_base_stop_reason(&evidence);
-            let mut error = with_pre_execution_phase(
-                Error::validation_invalid_argument(
-                    "repro",
-                    stop_reason.clone(),
-                    Some(evidence.base_sha.clone()),
-                    None,
-                ),
-                "repro_base_check",
-            );
-            error.details["classification"] =
-                Value::String(super::cook_repro::REPRO_PASSES_ON_BASE.to_string());
-            record_pre_execution_failure(
-                stores,
-                &options.identity.cook_id,
-                &options.identity.initial_plan,
-                &options.identity.initial_run_id,
-                &error,
-                "repro_base_check",
-            )?;
-            let mut report = stores.report(CookReportInput {
-                cook_id: options.identity.cook_id.clone(),
-                status: CookStatus::ReproPassesOnBase,
-                disposition: CookDisposition::Terminal,
-                attempts: Vec::new(),
-                finalization: None,
-                stop_reason: Some(stop_reason),
-                exit_code: 1,
-                invocation_latest_run_id: Some(&options.identity.initial_run_id),
-            });
-            report.value.terminal_phase = Some("repro_base_check".to_string());
-            report.value.terminal_failure_classification =
-                Some(super::cook_repro::REPRO_PASSES_ON_BASE.to_string());
-            return Ok(ControlFlow::Break(report));
-        }
-    }
     if let Some(latest_attempt) = recipe.attempts.last() {
         // Recipe attempts retain logical input provenance. The controller plan
         // is the canonical dispatch contract once pending workspace resolution
@@ -1284,72 +1175,74 @@ pub(super) fn run_cook_spine(
                     attempt_limit,
                 );
             }
-            let mut failed_dispatch_plan = None;
-            let execution = (|| {
-                let preparation = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
-                    .into_guard("cook.prepare_attempt");
-                let record = lifecycle_store.read_record_bounded(&run_id)?;
-                let repair_snapshot =
-                    super::cook_attempt_workspace::delivery_repair_snapshot(&record, &plan)?;
-                let workspace_base = if let Some(snapshot) = repair_snapshot {
-                    Some(snapshot)
-                } else if options.provider_transport.attempt_dispatcher.is_none()
-                    || options.workspace.source_worktree_path.is_some()
-                {
-                    super::cook_task_pr::recheck_cook_task_pr(&plan)?;
-                    validate_cook_workspace_with_adopted_candidate(
-                        lifecycle_store,
-                        &options,
-                        options.workspace.source_worktree_path.is_some()
-                            && !cook_uses_explicit_cwd_workspace(&options),
-                    )?
-                } else {
-                    None
-                };
-                let base_snapshot = workspace_base.or_else(|| {
-                    record
-                        .cook_workspace_binding()
-                        .and_then(|binding| binding.base_snapshot.clone())
-                });
-                if options.provider_transport.attempt_dispatcher.is_none() {
-                    homeboy_core::cleanup::admit_reconstructable_artifact_work(
-                        plan.tasks
-                            .iter()
-                            .filter_map(|task| task.workspace.root.as_ref())
-                            .map(PathBuf::from)
-                            .collect(),
-                        None,
-                    )
-                    .map_err(|error| {
-                        with_pre_execution_phase(error, "worktree_capacity_admission")
-                    })?;
-                }
-                let initial_baseline = if attempt == 1 {
-                    materialize_initial_candidate_baseline(
-                        &plan,
-                        options.workspace.source_worktree_path.as_deref(),
-                        &run_id,
-                    )
-                    .map_err(|error| {
-                        with_pre_execution_phase(error, "materialize_initial_candidate_baseline")
-                    })?
-                } else {
-                    None
-                };
-                // For follow-up attempts (attempt > 1), the plan's workspace.root
-                // was set by a previous dispatch_cook_follow_up to a baseline
-                // worktree path. If that worktree was reaped (e.g. by tmp cleanup,
-                // disk-pressure cleanup, or git worktree prune), re-materialize it
-                // at the same path so the provider preflight check passes.
-                let re_materialized_baseline = if attempt > 1 && initial_baseline.is_none() {
-                    let root = plan
-                        .tasks
-                        .first()
-                        .and_then(|t| t.workspace.root.as_deref())
-                        .map(std::path::Path::new);
-                    match root {
-                        Some(path) if !path.exists() => {
-                            let source_run_id = plan.tasks[0]
+        }
+        let mut failed_dispatch_plan = None;
+        let dispatch = || {
+            if !needs_execution {
+                return Ok(());
+            }
+            let preparation = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+                .into_guard("cook.prepare_attempt");
+            let record = lifecycle_store.read_record_bounded(&run_id)?;
+            let repair_snapshot =
+                super::cook_attempt_workspace::delivery_repair_snapshot(&record, &plan)?;
+            let workspace_base = if let Some(snapshot) = repair_snapshot {
+                Some(snapshot)
+            } else if options.provider_transport.attempt_dispatcher.is_none()
+                || options.workspace.source_worktree_path.is_some()
+            {
+                super::cook_task_pr::recheck_cook_task_pr(&plan)?;
+                validate_cook_workspace_with_adopted_candidate(
+                    lifecycle_store,
+                    &options,
+                    options.workspace.source_worktree_path.is_some()
+                        && !cook_uses_explicit_cwd_workspace(&options),
+                )?
+            } else {
+                None
+            };
+            let base_snapshot = workspace_base.or_else(|| {
+                record
+                    .cook_workspace_binding()
+                    .and_then(|binding| binding.base_snapshot.clone())
+            });
+            if options.provider_transport.attempt_dispatcher.is_none() {
+                homeboy_core::cleanup::admit_reconstructable_artifact_work(
+                    plan.tasks
+                        .iter()
+                        .filter_map(|task| task.workspace.root.as_ref())
+                        .map(PathBuf::from)
+                        .collect(),
+                    None,
+                )
+                .map_err(|error| with_pre_execution_phase(error, "worktree_capacity_admission"))?;
+            }
+            let initial_baseline = if attempt == 1 {
+                materialize_initial_candidate_baseline(
+                    &plan,
+                    options.workspace.source_worktree_path.as_deref(),
+                    &run_id,
+                )
+                .map_err(|error| {
+                    with_pre_execution_phase(error, "materialize_initial_candidate_baseline")
+                })?
+            } else {
+                None
+            };
+            // For follow-up attempts (attempt > 1), the plan's workspace.root
+            // was set by a previous dispatch_cook_follow_up to a baseline
+            // worktree path. If that worktree was reaped (e.g. by tmp cleanup,
+            // disk-pressure cleanup, or git worktree prune), re-materialize it
+            // at the same path so the provider preflight check passes.
+            let re_materialized_baseline = if attempt > 1 && initial_baseline.is_none() {
+                let root = plan
+                    .tasks
+                    .first()
+                    .and_then(|t| t.workspace.root.as_deref())
+                    .map(std::path::Path::new);
+                match root {
+                    Some(path) if !path.exists() => {
+                        let source_run_id = plan.tasks[0]
                                 .inputs["cook_loop"]["artifact_provenance"]["source_run_id"]
                                 .as_str()
                                 .ok_or_else(|| {
@@ -1363,209 +1256,206 @@ pub(super) fn run_cook_spine(
                                         "re_materialize_follow_up_baseline",
                                     )
                                 })?;
-                            let promotion = persisted_promotion_for_attempt_in_store(
-                                lifecycle_store,
-                                source_run_id,
-                            )?
-                            .ok_or_else(|| {
-                                with_pre_execution_phase(
-                                    Error::validation_invalid_argument(
-                                        "promotion",
-                                        format!(
-                                            "source attempt {source_run_id} has no persisted \
-                                                 promotion for baseline re-materialization"
-                                        ),
-                                        Some(source_run_id.to_string()),
-                                        None,
-                                    ),
-                                    "re_materialize_follow_up_baseline",
-                                )
-                            })?;
-                            let task_id = &plan.tasks[0].task_id;
-                            Some(
-                                re_materialize_follow_up_baseline(
-                                    &promotion,
-                                    path,
-                                    source_run_id,
-                                    task_id,
-                                )
-                                .map_err(|error| {
-                                    with_pre_execution_phase(
-                                        error,
-                                        "re_materialize_follow_up_baseline",
-                                    )
-                                })?,
-                            )
-                        }
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                let effective_baseline = initial_baseline
-                    .as_ref()
-                    .or(re_materialized_baseline.as_ref());
-                // Live admission belongs to the scheduler on the execution
-                // host. Keep the complete route policy intact so local
-                // persistence and external transports retain restart authority.
-                let mut dispatch_plan = plan.clone();
-                if let Some(snapshot) = base_snapshot {
-                    lifecycle_store.advance_cook_workspace(&run_id, |binding| {
-                        binding.base_snapshot = Some(snapshot.clone());
-                    })?;
-                    for task in &mut dispatch_plan.tasks {
-                        WorkspaceEvidence::BaseSnapshot
-                            .set(&mut task.metadata, snapshot.request_evidence());
-                    }
-                }
-                if let Some(baseline) = effective_baseline {
-                    for task in &mut dispatch_plan.tasks {
-                        // The baseline is immutable evidence for this dispatch,
-                        // never the durable workspace a retry continues in.
-                        WorkspaceEvidence::Continuation.set(
-                            &mut task.metadata,
-                            serde_json::json!({
-                                "candidate_source_root": options.workspace.source_worktree_path,
-                                "task_workspace": {
-                                    "root": task.workspace.root.clone(),
-                                    "kind": task.workspace.kind.clone(),
-                                    "materialization": task.workspace.materialization.clone(),
-                                },
-                            }),
-                        );
-                        task.workspace.root = Some(baseline.path.display().to_string());
-                        task.bind_initial_candidate_baseline(InitialCandidateBaseline {
-                            source_root: options.workspace.source_worktree_path.clone(),
-                            commit: baseline.capability.commit().to_string(),
-                            tree: baseline.capability.tree().to_string(),
-                        });
-                    }
-                }
-                // A detached engine reads its own data root, which holds none
-                // of this Cook's operator feedback: hand it over in the plan.
-                let detached_feedback = options
-                    .provider_transport
-                    .attempt_dispatcher
-                    .as_ref()
-                    .map(|_| {
-                        crate::agent_task_feedback::hand_off_for_detached_dispatch(
-                            &mut dispatch_plan,
+                        let promotion = persisted_promotion_for_attempt_in_store(
                             lifecycle_store,
-                            &cook_id,
+                            source_run_id,
+                        )?
+                        .ok_or_else(|| {
+                            with_pre_execution_phase(
+                                Error::validation_invalid_argument(
+                                    "promotion",
+                                    format!(
+                                        "source attempt {source_run_id} has no persisted \
+                                                 promotion for baseline re-materialization"
+                                    ),
+                                    Some(source_run_id.to_string()),
+                                    None,
+                                ),
+                                "re_materialize_follow_up_baseline",
+                            )
+                        })?;
+                        let task_id = &plan.tasks[0].task_id;
+                        Some(
+                            re_materialize_follow_up_baseline(
+                                &promotion,
+                                path,
+                                source_run_id,
+                                task_id,
+                            )
+                            .map_err(|error| {
+                                with_pre_execution_phase(error, "re_materialize_follow_up_baseline")
+                            })?,
+                        )
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let effective_baseline = initial_baseline
+                .as_ref()
+                .or(re_materialized_baseline.as_ref());
+            // Live admission belongs to the scheduler on the execution
+            // host. Keep the complete route policy intact so local
+            // persistence and external transports retain restart authority.
+            let mut dispatch_plan = plan.clone();
+            if let Some(snapshot) = base_snapshot {
+                lifecycle_store.advance_cook_workspace(&run_id, |binding| {
+                    binding.base_snapshot = Some(snapshot.clone());
+                })?;
+                for task in &mut dispatch_plan.tasks {
+                    WorkspaceEvidence::BaseSnapshot
+                        .set(&mut task.metadata, snapshot.request_evidence());
+                }
+            }
+            if let Some(baseline) = effective_baseline {
+                for task in &mut dispatch_plan.tasks {
+                    // The baseline is immutable evidence for this dispatch,
+                    // never the durable workspace a retry continues in.
+                    WorkspaceEvidence::Continuation.set(
+                        &mut task.metadata,
+                        serde_json::json!({
+                            "candidate_source_root": options.workspace.source_worktree_path,
+                            "task_workspace": {
+                                "root": task.workspace.root.clone(),
+                                "kind": task.workspace.kind.clone(),
+                                "materialization": task.workspace.materialization.clone(),
+                            },
+                        }),
+                    );
+                    task.workspace.root = Some(baseline.path.display().to_string());
+                    task.bind_initial_candidate_baseline(InitialCandidateBaseline {
+                        source_root: options.workspace.source_worktree_path.clone(),
+                        commit: baseline.capability.commit().to_string(),
+                        tree: baseline.capability.tree().to_string(),
+                    });
+                }
+            }
+            // A detached engine reads its own data root, which holds none
+            // of this Cook's operator feedback: hand it over in the plan.
+            let detached_feedback = options
+                .provider_transport
+                .attempt_dispatcher
+                .as_ref()
+                .map(|_| {
+                    crate::agent_task_feedback::hand_off_for_detached_dispatch(
+                        &mut dispatch_plan,
+                        lifecycle_store,
+                        &cook_id,
+                    )
+                })
+                .transpose()?;
+            // A controller-owned baseline replaces the admitted workspace
+            // for both local and detached dispatch. Attest that exact
+            // replacement before either path can persist or hand it off.
+            if effective_baseline.is_some()
+                || options.provider_transport.attempt_dispatcher.is_none()
+            {
+                bind_dispatch_workspace_attestations(&mut dispatch_plan)?;
+            }
+            failed_dispatch_plan = Some(dispatch_plan.clone());
+            drop(preparation);
+            if let Some(dispatcher) = &options.provider_transport.attempt_dispatcher {
+                admit_explicit_cook_workspace_before_provider(lifecycle_store, &options)?;
+                let dispatched = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+                    .time("cook.dispatch_provider", || {
+                        super::cook_task_pr::recheck_cook_task_pr(&dispatch_plan)?;
+                        dispatcher.dispatch_attempt(
+                            dispatch_plan,
+                            &run_id,
+                            effective_baseline.map(CookFollowUpBaseline::capability),
+                        )
+                    });
+                // A detached dispatcher hands the baseline to Lab staging,
+                // which materializes it from a separate controller job
+                // after `dispatch_attempt` returns. Dropping the guard at
+                // the end of this scope ran `git worktree remove` under
+                // that job, failing every first-attempt Lab Cook with
+                // "workspace identity does not match its admission
+                // attestation" (IO error). Transfer cleanup to the durable
+                // Cook lifecycle on handoff; a rejected dispatch still drops
+                // its local guard.
+                if dispatched.is_ok() {
+                    // An unacknowledged finding stays pending and is
+                    // handed to the next revision again; nothing is lost.
+                    if let Some((store, pending)) = &detached_feedback {
+                        let _ = store.acknowledge_attempt(&cook_id, pending, Some(&run_id));
+                    }
+                    if let Some(baseline) = initial_baseline {
+                        baseline.preserve_for_retry();
+                    }
+                    if let Some(baseline) = re_materialized_baseline {
+                        baseline.preserve_for_retry();
+                    }
+                }
+                dispatched
+            } else {
+                admit_explicit_cook_workspace_before_provider(lifecycle_store, &options)?;
+                // Host-level admission for this local attempt only. The
+                // slot is held while the provider runs and released when
+                // this dispatch scope ends.
+                let heartbeat_provider_timeout_ms = dispatch_plan
+                    .tasks
+                    .first()
+                    .map(|task| {
+                        crate::agent_task_timeout::effective_provider_timeout_ms(
+                            task.limits.timeout_ms.or(dispatch_plan.options.timeout_ms),
+                            task.limits.max_runtime_ms,
                         )
                     })
-                    .transpose()?;
-                // A controller-owned baseline replaces the admitted workspace
-                // for both local and detached dispatch. Attest that exact
-                // replacement before either path can persist or hand it off.
-                if effective_baseline.is_some()
-                    || options.provider_transport.attempt_dispatcher.is_none()
-                {
-                    bind_dispatch_workspace_attestations(&mut dispatch_plan)?;
-                }
-                failed_dispatch_plan = Some(dispatch_plan.clone());
-                drop(preparation);
-                if let Some(dispatcher) = &options.provider_transport.attempt_dispatcher {
-                    admit_explicit_cook_workspace_before_provider(lifecycle_store, &options)?;
-                    let dispatched = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
-                        .time("cook.dispatch_provider", || {
-                            super::cook_task_pr::recheck_cook_task_pr(&dispatch_plan)?;
-                            dispatcher.dispatch_attempt(
-                                dispatch_plan,
-                                &run_id,
-                                effective_baseline.map(CookFollowUpBaseline::capability),
-                            )
-                        });
-                    // A detached dispatcher hands the baseline to Lab staging,
-                    // which materializes it from a separate controller job
-                    // after `dispatch_attempt` returns. Dropping the guard at
-                    // the end of this scope ran `git worktree remove` under
-                    // that job, failing every first-attempt Lab Cook with
-                    // "workspace identity does not match its admission
-                    // attestation" (IO error). Transfer cleanup to the durable
-                    // Cook lifecycle on handoff; a rejected dispatch still drops
-                    // its local guard.
-                    if dispatched.is_ok() {
-                        // An unacknowledged finding stays pending and is
-                        // handed to the next revision again; nothing is lost.
-                        if let Some((store, pending)) = &detached_feedback {
-                            let _ = store.acknowledge_attempt(&cook_id, pending, Some(&run_id));
-                        }
-                        if let Some(baseline) = initial_baseline {
-                            baseline.preserve_for_retry();
-                        }
-                        if let Some(baseline) = re_materialized_baseline {
-                            baseline.preserve_for_retry();
-                        }
-                    }
-                    dispatched
-                } else {
-                    admit_explicit_cook_workspace_before_provider(lifecycle_store, &options)?;
-                    // Host-level admission for this local attempt only. The
-                    // slot is held while the provider runs and released when
-                    // this dispatch scope ends.
-                    let heartbeat_provider_timeout_ms = dispatch_plan
+                    .unwrap_or(crate::agent_task_timeout::DEFAULT_PROVIDER_TIMEOUT_MS);
+                let _local_dispatch_lease =
+                    super::cook_local_dispatch::admit_local_provider_attempt(
+                        lifecycle_store,
+                        durable_observer,
+                        &cook_id,
+                        &run_id,
+                        attempt,
+                        Duration::from_millis(heartbeat_provider_timeout_ms),
+                    )?;
+                super::cook_task_pr::recheck_cook_task_pr(&dispatch_plan)?;
+                let (heartbeat_stop, heartbeat_wait) = mpsc::channel();
+                let heartbeat_run_id = run_id.clone();
+                let heartbeat_cook_id = cook_id.clone();
+                // Bind the probe to the workspace this dispatch actually
+                // hands the provider, not to the cook's configured
+                // destination: a follow-up attempt runs in a baseline
+                // worktree, and measuring the wrong tree would report
+                // "no files written" while the provider was editing.
+                let heartbeat_activity = CookActivityProbe::new(
+                    dispatch_plan
                         .tasks
                         .first()
-                        .map(|task| {
-                            crate::agent_task_timeout::effective_provider_timeout_ms(
-                                task.limits.timeout_ms.or(dispatch_plan.options.timeout_ms),
-                                task.limits.max_runtime_ms,
-                            )
-                        })
-                        .unwrap_or(crate::agent_task_timeout::DEFAULT_PROVIDER_TIMEOUT_MS);
-                    let _local_dispatch_lease =
-                        super::cook_local_dispatch::admit_local_provider_attempt(
-                            lifecycle_store,
-                            durable_observer,
-                            &cook_id,
-                            &run_id,
-                            attempt,
-                            Duration::from_millis(heartbeat_provider_timeout_ms),
-                        )?;
-                    super::cook_task_pr::recheck_cook_task_pr(&dispatch_plan)?;
-                    let (heartbeat_stop, heartbeat_wait) = mpsc::channel();
-                    let heartbeat_run_id = run_id.clone();
-                    let heartbeat_cook_id = cook_id.clone();
-                    // Bind the probe to the workspace this dispatch actually
-                    // hands the provider, not to the cook's configured
-                    // destination: a follow-up attempt runs in a baseline
-                    // worktree, and measuring the wrong tree would report
-                    // "no files written" while the provider was editing.
-                    let heartbeat_activity = CookActivityProbe::new(
-                        dispatch_plan
-                            .tasks
-                            .first()
-                            .and_then(|task| task.workspace.root.as_deref())
-                            .map(PathBuf::from)
-                            .or_else(|| options.workspace.source_worktree_path.clone()),
-                    );
-                    // The provider runs as a descendant of this controller
-                    // process, so the controller pid is the root of the tree to
-                    // sample — and, when a budget orders a stop, the root of
-                    // the tree to terminate. `terminate_process_tree` excludes
-                    // the calling process, so this ends the provider's work
-                    // without ending the controller that has to record why.
-                    let heartbeat_owner_pid = std::process::id();
-                    // Resolved before the thread so a malformed policy document
-                    // fails the attempt loudly. An operator who declared a stop
-                    // budget and silently got none believes this host is
-                    // protected and is not (#7015).
-                    let supervision_policy = resolve_supervision_policy()?;
-                    let supervision_backend = dispatch_plan
-                        .tasks
-                        .first()
-                        .map(|task| task.executor.backend.clone());
-                    // Captured before the spawn: the budget lives in a
-                    // thread-local, and the heartbeat runs on a thread of its
-                    // own that would otherwise start unbudgeted.
-                    let heartbeat_deadline = capture_cook_deadline();
-                    // Bound before the `move` closure: naming the store inside
-                    // it would capture the store itself by value rather than
-                    // this borrow.
-                    let heartbeat_lifecycle_store = &lifecycle_store;
-                    std::thread::scope(|scope| {
-                        scope.spawn(homeboy_core::observation::phase_context::inherit(move || {
+                        .and_then(|task| task.workspace.root.as_deref())
+                        .map(PathBuf::from)
+                        .or_else(|| options.workspace.source_worktree_path.clone()),
+                );
+                // The provider runs as a descendant of this controller
+                // process, so the controller pid is the root of the tree to
+                // sample — and, when a budget orders a stop, the root of
+                // the tree to terminate. `terminate_process_tree` excludes
+                // the calling process, so this ends the provider's work
+                // without ending the controller that has to record why.
+                let heartbeat_owner_pid = std::process::id();
+                // Resolved before the thread so a malformed policy document
+                // fails the attempt loudly. An operator who declared a stop
+                // budget and silently got none believes this host is
+                // protected and is not (#7015).
+                let supervision_policy = resolve_supervision_policy()?;
+                let supervision_backend = dispatch_plan
+                    .tasks
+                    .first()
+                    .map(|task| task.executor.backend.clone());
+                // Captured before the spawn: the budget lives in a
+                // thread-local, and the heartbeat runs on a thread of its
+                // own that would otherwise start unbudgeted.
+                let heartbeat_deadline = capture_cook_deadline();
+                // Bound before the `move` closure: naming the store inside
+                // it would capture the store itself by value rather than
+                // this borrow.
+                let heartbeat_lifecycle_store = &lifecycle_store;
+                std::thread::scope(|scope| {
+                    scope.spawn(homeboy_core::observation::phase_context::inherit(move || {
                             let mut supervisor =
                                 CookSupervisor::new(supervision_policy, supervision_backend);
                             let provider_started_at = Instant::now();
@@ -1734,36 +1624,46 @@ pub(super) fn run_cook_spine(
                                 }
                             }
                         }));
-                        let baseline = effective_baseline.map(CookFollowUpBaseline::capability);
-                        let harvest_context =
-                            Some(cook_attempt_harvest_context(&options.harvest_context));
-                        let result = if lifecycle_store.read_record(&run_id)?.state()
-                            == homeboy_lifecycle_contract::RunExecutionState::Running
-                        {
-                            run_claimed_loaded_plan_with_derived_cook_baseline_in_store(
-                                lifecycle_store,
-                                dispatch_plan,
-                                &run_id,
-                                executor.clone(),
-                                baseline,
-                                harvest_context,
-                            )
-                        } else {
-                            run_loaded_plan_with_derived_cook_baseline_in_store(
-                                lifecycle_store,
-                                dispatch_plan,
-                                Some(&run_id),
-                                executor.clone(),
-                                baseline,
-                                harvest_context,
-                            )
-                        }
-                        .map(|_| ());
-                        let _ = heartbeat_stop.send(());
-                        result
-                    })
-                }
-            })();
+                    let baseline = effective_baseline.map(CookFollowUpBaseline::capability);
+                    let harvest_context =
+                        Some(cook_attempt_harvest_context(&options.harvest_context));
+                    let result = if lifecycle_store.read_record(&run_id)?.state()
+                        == homeboy_lifecycle_contract::RunExecutionState::Running
+                    {
+                        run_claimed_loaded_plan_with_derived_cook_baseline_in_store(
+                            lifecycle_store,
+                            dispatch_plan,
+                            &run_id,
+                            executor.clone(),
+                            baseline,
+                            harvest_context,
+                        )
+                    } else {
+                        run_loaded_plan_with_derived_cook_baseline_in_store(
+                            lifecycle_store,
+                            dispatch_plan,
+                            Some(&run_id),
+                            executor.clone(),
+                            baseline,
+                            harvest_context,
+                        )
+                    }
+                    .map(|_| ());
+                    let _ = heartbeat_stop.send(());
+                    result
+                })
+            }
+        };
+        let execution = match super::cook_repro::with_base_repro(
+            stores,
+            &options,
+            &run_id,
+            super::cook_repro::BaseReproWork::Attempt(dispatch),
+        )? {
+            ControlFlow::Break(report) => return Ok(report),
+            ControlFlow::Continue(execution) => execution,
+        };
+        if needs_execution {
             if let Err(error) = execution {
                 if error.details["pre_execution_phase"] == "local_dispatch_admission" {
                     if provider_lookup_cancelled(lifecycle_store, &cook_id, &run_id) {

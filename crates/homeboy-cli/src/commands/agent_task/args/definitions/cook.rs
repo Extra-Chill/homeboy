@@ -138,10 +138,10 @@ impl SelfReviewArgs {
 #[derive(Args, Debug, Clone, PartialEq, Default)]
 pub struct ReproGateArgs {
     /// Command that reproduces the issue: it must fail on the Cook's base and
-    /// pass once the issue is fixed. Before the provider starts, Cook runs it
-    /// against the base checkout in the same placement as the gates and records
-    /// the result. If it passes on base, the Cook stops with
-    /// `repro_passes_on_base` before dispatch. Otherwise it also runs as a
+    /// pass once the issue is fixed. Cook checks the base alongside the first
+    /// attempt, in the same placement as the gates, and records the result
+    /// before gating. If it passes on base, Cook cancels the attempt and stops
+    /// with `repro_passes_on_base`. Otherwise it also runs as a
     /// visible gate on the candidate, and the review evidence records
     /// `repro: verified` or `repro: failed_on_candidate`. Without a repro the
     /// review evidence records `repro: none`. Repeatable.

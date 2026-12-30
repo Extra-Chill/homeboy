@@ -1,7 +1,8 @@
 //! Cook repro gates (#17653).
 //!
-//! A repro gate is a command that must fail on the Cook's pinned base before
-//! any provider work starts, and pass on the candidate. Without one, green
+//! A repro gate must fail on the Cook's pinned base and pass on the
+//! candidate. The base run overlaps the first agent attempt, but must finish
+//! before candidate verification. Without a repro, green
 //! gates only show the candidate did not break them, not that it fixed the
 //! issue. Cook runs each repro against a detached checkout of the base using
 //! the same gate runner and placement as its candidate gates, records the
@@ -9,9 +10,14 @@
 //! repro does not reproduce the issue. Each repro also runs as a visible
 //! candidate gate, and the review dossier records whether it proved the fix.
 
+use std::{ops::ControlFlow, sync::Arc};
+
 use serde::{Deserialize, Serialize};
 
-use super::cook::CookRequest;
+use super::cook::{AgentTaskCookReport, CookReportInput, CookRequest, CookStores};
+use super::cook_pre_execution::{
+    pre_execution_failure_report, with_pre_execution_phase, PreExecutionFailureDetails,
+};
 use crate::agent_task_gate::lint_scope::COOK_BASE_SHA_PLACEHOLDER;
 use crate::agent_task_gate::{
     run_gate_command_with_timeout, AgentTaskGateReport, AgentTaskGateRevealPolicy,
@@ -20,6 +26,9 @@ use crate::agent_task_gate::{
 use crate::agent_task_lifecycle::AgentTaskLifecycleStore;
 use crate::agent_task_promotion::AgentTaskPromotionReport;
 use crate::agent_task_review_dossier::AgentTaskReviewRepro;
+use crate::agent_task_service::AgentTaskRunResult;
+use crate::agent_task_timeout::{capture_cook_deadline, expired_cook_deadline};
+use homeboy_core::cook_status::{CookDisposition, CookStatus};
 use homeboy_core::observation::store::coordination::{
     ExpectedRevision, RecordOutcome, RecordWrite,
 };
@@ -65,10 +74,216 @@ impl CookReproBaseEvidence {
     }
 }
 
+pub(super) const REPRO_BASE_CHECK: &str = "repro_base_check";
+
+type CookReport = AgentTaskRunResult<AgentTaskCookReport>;
+
+pub(super) enum BaseReproWork<D> {
+    Attempt(D),
+    Adoption,
+}
+
+/// Join the base check before settling an attempt or gating an adoption.
+/// Provider evidence alone does not prove the repro ran.
+pub(super) fn with_base_repro(
+    stores: CookStores<'_>,
+    options: &CookRequest,
+    run_id: &str,
+    work: BaseReproWork<impl FnOnce() -> Result<()>>,
+) -> Result<ControlFlow<CookReport, Result<()>>> {
+    let adopting = matches!(&work, BaseReproWork::Adoption);
+    let dispatch = || match work {
+        BaseReproWork::Attempt(dispatch) => dispatch(),
+        BaseReproWork::Adoption => Ok(()),
+    };
+    let stop_attempt = |reason: &str| {
+        if adopting {
+            Ok(())
+        } else {
+            cancel_attempt(stores.lifecycle, run_id, reason)
+        }
+    };
+    let cook_id = &options.identity.cook_id;
+    if options.gates.repro.is_empty() {
+        return Ok(ControlFlow::Continue(dispatch()));
+    }
+    let recorded = recorded_repro_base_evidence(stores.lifecycle, cook_id);
+    if recorded
+        .as_ref()
+        .is_some_and(CookReproBaseEvidence::reproduces)
+    {
+        return Ok(ControlFlow::Continue(dispatch()));
+    }
+    let foreground = homeboy_core::foreground_wait::current();
+    let deadline = capture_cook_deadline();
+    let cancelled = {
+        let store = stores.lifecycle.clone();
+        let cook_id = cook_id.clone();
+        let run_id = run_id.to_owned();
+        move || {
+            foreground
+                .as_ref()
+                .is_some_and(|scope| scope.stop_requested().is_some())
+                || if adopting {
+                    store
+                        .candidate_adoption_cancel_requested(&run_id)
+                        .unwrap_or(false)
+                } else {
+                    super::cook_spine::provider_lookup_cancelled(&store, &cook_id, &run_id)
+                }
+        }
+    };
+    let outcome = |evidence: Result<CookReproBaseEvidence>| -> Result<Option<CookReport>> {
+        let (status, reason) = if cancelled() {
+            (
+                CookStatus::Cancelled,
+                "Cook cancelled during the repro base check".to_owned(),
+            )
+        } else if let Some(deadline) = expired_cook_deadline() {
+            stop_attempt("Cook deadline expired during the repro base check")?;
+            return Ok(Some(super::cook_admission::cook_deadline_report(
+                stores,
+                cook_id.clone(),
+                Vec::new(),
+                run_id,
+                &deadline,
+                "the repro base check finished",
+            )));
+        } else {
+            match evidence {
+                Ok(evidence) if evidence.reproduces() => return Ok(None),
+                Ok(evidence) => (
+                    CookStatus::ReproPassesOnBase,
+                    repro_passes_on_base_stop_reason(&evidence),
+                ),
+                Err(error) => {
+                    let error = with_pre_execution_phase(error, REPRO_BASE_CHECK);
+                    stop_attempt(&error.message)?;
+                    crate::agent_task_lifecycle::record_cook_controller_failure_in_store(
+                        stores.lifecycle,
+                        run_id,
+                        &super::cook_gate_setup::bounded_error_diagnostic(&error),
+                    )?;
+                    return Ok(Some(pre_execution_failure_report(
+                        stores,
+                        cook_id.clone(),
+                        Vec::new(),
+                        PreExecutionFailureDetails {
+                            retryable:
+                                crate::agent_task_lifecycle::pre_execution_failure_is_retryable(
+                                    &error,
+                                ),
+                            error_code: error.code.as_str().to_string(),
+                            phase: Some(REPRO_BASE_CHECK.to_string()),
+                            classification: serde_json::to_value(
+                                crate::agent_task_lifecycle::pre_execution_failure_classification(
+                                    &error,
+                                ),
+                            )?
+                            .as_str()
+                            .map(str::to_owned),
+                            detail: None,
+                        },
+                        error,
+                        Some(run_id),
+                    )));
+                }
+            }
+        };
+        stop_attempt(&reason)?;
+        let mut report = stores.report(CookReportInput {
+            cook_id: cook_id.clone(),
+            status,
+            disposition: CookDisposition::Terminal,
+            attempts: Vec::new(),
+            finalization: None,
+            stop_reason: Some(reason),
+            exit_code: 1,
+            invocation_latest_run_id: Some(run_id),
+        });
+        if status == CookStatus::ReproPassesOnBase {
+            report.value.terminal_phase = Some(REPRO_BASE_CHECK.to_string());
+            report.value.terminal_failure_classification = Some(REPRO_PASSES_ON_BASE.to_string());
+        }
+        Ok(Some(report))
+    };
+    if let Some(evidence) = recorded {
+        // The previous controller may have stopped after recording a passing
+        // repro but before stopping its attempt. Never dispatch it again.
+        return Ok(ControlFlow::Break(
+            outcome(Ok(evidence))?.expect("non-reproducing result"),
+        ));
+    }
+    let check = || {
+        deadline.bind(|| {
+            let stopped = Arc::new({
+                let cancelled = cancelled.clone();
+                move || deadline.deadline().is_some_and(|limit| limit.is_expired()) || cancelled()
+            });
+            let run = || {
+                let base_sha =
+                    super::cook_workspace::pinned_cook_base_sha(options).ok_or_else(|| {
+                        Error::invalid_argument(
+                            "repro",
+                            "--repro needs a pinned Cook base to run against",
+                        )
+                    })?;
+                let evidence = run_repro_on_base(options, &base_sha, stopped.clone())?;
+                if !stopped() {
+                    record_repro_base_evidence(stores.lifecycle, cook_id, run_id, &evidence)?;
+                }
+                Ok(evidence)
+            };
+            let evidence = match stores.lifecycle.open_observation_initialized() {
+                Ok(store) => store.phase_timer(run_id).time(REPRO_BASE_SPAN, run),
+                Err(error) => Err(error),
+            };
+            outcome(evidence)
+        })
+    };
+    let (report, execution) = if adopting {
+        (check()?, Ok(()))
+    } else {
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(homeboy_core::observation::phase_context::inherit(check));
+            let execution = dispatch();
+            let report = worker
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+            Ok::<_, Error>((report, execution))
+        })?
+    };
+    match report {
+        Some(report) => Ok(ControlFlow::Break(report)),
+        None => Ok(ControlFlow::Continue(execution)),
+    }
+}
+
+const REPRO_BASE_SPAN: &str = "stage.repro_base_check";
+
+fn cancel_attempt(store: &AgentTaskLifecycleStore, run_id: &str, reason: &str) -> Result<()> {
+    use crate::agent_task_lifecycle::{
+        cancel_exact_run_in_store, is_already_terminal_cancel_error,
+    };
+    match cancel_exact_run_in_store(
+        store,
+        run_id,
+        Some(reason),
+        Some(serde_json::json!({
+            "actor": "controller", "cause": REPRO_BASE_CHECK, "reason": reason,
+        })),
+    ) {
+        Ok(_) => Ok(()),
+        Err(error) if is_already_terminal_cancel_error(&error) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Run every declared repro gate against a detached checkout of `base_sha`.
-pub(crate) fn run_repro_on_base(
+fn run_repro_on_base(
     options: &CookRequest,
     base_sha: &str,
+    is_cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> Result<CookReproBaseEvidence> {
     let repository_root = options
         .workspace
@@ -77,7 +292,7 @@ pub(crate) fn run_repro_on_base(
         .ok_or_else(|| {
             Error::validation_invalid_argument(
                 "repro",
-                "--repro needs a controller-local source checkout to run against the Cook base before dispatch",
+                "--repro needs a controller-local source checkout to run against the Cook base",
                 Some(options.workspace.to_worktree.clone()),
                 None,
             )
@@ -95,7 +310,10 @@ pub(crate) fn run_repro_on_base(
         .map(|command| command.replace(COOK_BASE_SHA_PLACEHOLDER, base_sha))
         .collect();
     let results = crate::agent_task_promotion::with_gate_supervision(
-        gates.declared_supervision(),
+        crate::agent_task_gate::GateSupervision {
+            is_cancelled,
+            ..gates.declared_supervision()
+        },
         || {
             with_detached_base_checkout(&repository_root, base_sha, |base_workspace| {
                 hydrate_base_workspace(
@@ -152,7 +370,12 @@ fn repro_base_result(command: &str, gate: AgentTaskGateReport) -> Result<CookRep
         return Err(error);
     }
     let failed_on_base = match gate.status {
-        AgentTaskGateStatus::Failed => true,
+        AgentTaskGateStatus::Failed
+            if gate.termination == crate::agent_task_gate::AgentTaskGateTermination::Completed
+                && !gate.environment_unavailable() =>
+        {
+            true
+        }
         AgentTaskGateStatus::Succeeded => false,
         status => {
             return Err(Error::internal_unexpected(format!(
@@ -292,7 +515,13 @@ pub(super) fn hydrate_base_workspace(
     let policy = homeboy_core::deps::DependencyHydrationPolicy {
         timeout,
         environment: hydration.environment(),
-        ..Default::default()
+        ..crate::agent_task_promotion::active_gate_supervision().map_or_else(
+            homeboy_core::deps::DependencyHydrationPolicy::default,
+            |supervision| homeboy_core::deps::DependencyHydrationPolicy {
+                is_cancelled: supervision.is_cancelled.clone(),
+                ..Default::default()
+            },
+        )
     };
     let setup = crate::agent_task_gate::hydrate_gate_dependencies(
         workspace,
@@ -482,16 +711,18 @@ mod tests {
 
     #[test]
     fn only_a_repro_that_ran_decides_whether_base_reproduces() {
-        for (status, expected) in [
-            ("failed", Some(true)),
-            ("succeeded", Some(false)),
-            ("unavailable", None),
-            ("deferred", None),
-            ("skipped", None),
+        for (status, termination, expected) in [
+            ("failed", "completed", Some(true)),
+            ("failed", "timed_out", None),
+            ("succeeded", "completed", Some(false)),
+            ("unavailable", "completed", None),
+            ("deferred", "completed", None),
+            ("skipped", "completed", None),
         ] {
             let gate: AgentTaskGateReport = serde_json::from_value(serde_json::json!({
                 "id": "gate-1",
                 "status": status,
+                "termination": termination,
                 "command": ["sh", "-c", "repro"],
                 "exit_code": 0,
                 "stdout": "",

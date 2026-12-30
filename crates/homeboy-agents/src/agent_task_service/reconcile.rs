@@ -1817,12 +1817,10 @@ mod tests {
 
     #[test]
     fn fresh_cook_progress_prevents_fleet_cancellation_before_lab_job_binding() {
-        // Every controller-owned startup phase, including the repro base check
-        // that runs a full gate before dispatch.
+        // Controller-owned startup phases before Lab accepts the attempt.
         for phase in [
             "workspace_capacity_reservation",
             "prior_attempt_candidate_preservation",
-            "repro_base_check",
         ] {
             with_isolated_home(|_| {
                 register_orchestration_driver();

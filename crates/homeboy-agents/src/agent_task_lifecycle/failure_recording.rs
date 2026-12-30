@@ -993,7 +993,7 @@ fn candidate_adoption_recovery(phase: &str, error: &Error) -> Option<serde_json:
     }))
 }
 
-pub(super) fn pre_execution_failure_classification(
+pub(crate) fn pre_execution_failure_classification(
     error: &Error,
 ) -> AgentTaskFailureClassification {
     if crate::agent_task_service::is_store_contention(error)
@@ -1023,7 +1023,7 @@ pub(super) fn pre_execution_failure_classification(
 /// not invalid caller input. They may be retried manually after the operator
 /// repairs the backing store, while the existing retry reservation still
 /// prevents duplicate active attempts.
-pub(super) fn pre_execution_failure_is_retryable(error: &Error) -> bool {
+pub(crate) fn pre_execution_failure_is_retryable(error: &Error) -> bool {
     error.retryable == Some(true)
         || homeboy_core::admission_verdict::AdmissionVerdict::for_error(error).is_wait()
         || is_controller_infrastructure_failure(error)

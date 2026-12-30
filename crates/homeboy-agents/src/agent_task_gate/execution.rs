@@ -1360,6 +1360,7 @@ pub(crate) fn run_gate_command_with_timeout(
     gate_environment: &AgentTaskGateEnvironmentPolicy,
     package_artifacts: &[AgentTaskGatePackageArtifactRequirement],
 ) -> Result<AgentTaskGateReport> {
+    let supervision = crate::agent_task_promotion::active_gate_supervision();
     run_gate_argv(
         cwd,
         index,
@@ -1371,7 +1372,7 @@ pub(crate) fn run_gate_command_with_timeout(
             materialized_workspace: None,
             runtime_tmpdir: Some(runtime_tmpdir),
             timeout: Some(timeout),
-            supervision: None,
+            supervision: supervision.as_deref(),
             baseline_timeout_diagnostic: true,
             cpus: None,
             queued: Duration::ZERO,

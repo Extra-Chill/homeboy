@@ -4207,7 +4207,7 @@ fn cook_review_dossier_with_stores_and_review_form(
     } else {
         super::cook_repro::candidate_repro_verdict(
             &options.gates.repro,
-            // The base repro result is recorded on the Cook before dispatch (#17653).
+            // Candidate gating requires a recorded reproducing base result.
             super::cook_repro::recorded_repro_base_evidence(
                 lifecycle_store,
                 &options.identity.cook_id,

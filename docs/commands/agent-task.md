@@ -50,7 +50,7 @@ explains what to add before running it for real.
 Preview does not execute verification gates. A live Cook compares supported
 [test gates](../agent-task-gate-verdicts.md#cook-gate-execution) against the
 pinned base and runs other ordinary gates only on the candidate. An explicit
-repro must fail on the pinned base before Cook starts the provider, then pass
+repro must fail on the pinned base before Cook gates the candidate, then pass
 on the candidate.
 
 ### Issue and repository resolution
@@ -1001,12 +1001,13 @@ homeboy agent-task cook --prompt @task.md --to-worktree project@fix-reload \
   --verify 'cargo test -p project'
 ```
 
-- Before the provider starts, Cook runs each repro against a detached checkout
-  of the pinned base, in the same placement and gate environment as the gates.
-  The result is recorded on the Cook's first run as `cook_baseline.repro_base`.
-- If a repro passes on the base, it does not reproduce the issue. The Cook
-  stops before dispatch with the outcome `repro_passes_on_base` and a next
-  action: change the repro to a command that fails on this base.
+- Cook checks each repro against a detached checkout of the pinned base while
+  the first agent attempt runs. It uses the candidate gates' placement and
+  environment and records the result as `cook_baseline.repro_base`.
+- If a repro passes on the base, Cook cancels the running agent and stops with
+  `repro_passes_on_base`. Change the repro to a command that fails on this base.
+- Candidate gates wait for a recorded result that reproduces the issue. On
+  resume, Cook runs a missing base check and reuses a recorded reproducing result.
 - If every repro fails on the base, the Cook proceeds and each repro also runs
   as a visible gate on the candidate.
 - The PR body's Verification section records `repro: verified` (failed on base

@@ -86,13 +86,6 @@ pub fn cook_pre_provider_wait_at(record: &AgentTaskRunRecord, now: DateTime<Utc>
                 with_detail(label),
             ))
         }
-        "repro_base_check" => Some(wait_value(
-            "repro_base_check",
-            phase,
-            since,
-            now,
-            with_detail("repro check on the base"),
-        )),
         "provider_ready" | "provider_start" | "retry" | "in_flight" => Some(wait_value(
             "provider_dispatch",
             phase,
