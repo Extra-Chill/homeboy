@@ -1032,6 +1032,18 @@ pub struct AgentTaskCookRecipe {
 }
 
 impl AgentTaskCookRecipe {
+    /// The repository component resolved at admission, not by a follow-up plan.
+    pub(crate) fn admitted_repository_component(
+        &self,
+    ) -> Option<agent_task_lifecycle::CookRepositoryComponent> {
+        self.attempts
+            .first()?
+            .plan
+            .metadata
+            .get("cook_repository_identity")
+            .and_then(agent_task_lifecycle::CookRepositoryComponent::from_admission)
+    }
+
     /// Whether this Cook keeps gate output out of what Homeboy publishes.
     pub(crate) fn withholds_gate_output(&self) -> bool {
         self.gate_policy["withhold_gate_output"] == true

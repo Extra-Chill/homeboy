@@ -2706,10 +2706,7 @@ fn prepare_record_write(
             object.remove("homeboy_reconciled");
         }
     }
-    if let Some(cook_id) = record
-        .cook_id()
-        .filter(|cook_id| !cook_id.is_empty() && *cook_id != record.run_id)
-    {
+    if let Some(cook_id) = parent_cook_id(&record) {
         metadata_json["parent_run_id"] = json!(cook_id);
     }
     // The revision versions the run snapshot. A rewrite that leaves it
@@ -2796,7 +2793,21 @@ pub(super) fn write_record_guarded(
         ControlFlow::Continue(prepared) => prepared,
     };
     let resource_projection = agent_task_record_write_projection(&store, &record)?;
-    let mission = crate::agent_task_lifecycle::canonical_mission(&record)?;
+    let canonical_mission = super::canonical_mission(&record)?;
+    let mission = match parent_cook_id(&record) {
+        // Fill an unbound mission without replacing any existing binding.
+        Some(cook_id)
+            if record
+                .submission()
+                .is_none_or(|bound| bound.fanout.is_none()) =>
+        {
+            store
+                .get_run_mission(&record.run_id)?
+                .is_none()
+                .then_some(cook_id)
+        }
+        _ => canonical_mission.as_ref().map(|mission| mission.as_str()),
+    };
     let mut intents = work_intents_for_record(&record)?;
     intents.extend(execution_intent);
     let applied = store.upsert_imported_run_with_events_intents_and_revision(
@@ -2805,7 +2816,7 @@ pub(super) fn write_record_guarded(
         preserve_terminal
             && !(record.state() == RunExecutionState::Queued
                 && stored_state.is_some_and(RunExecutionState::is_terminal)),
-        mission.as_ref().map(|mission| mission.as_str()),
+        mission,
         Some(&resource_projection),
         &events,
         &intents,
@@ -3618,6 +3629,12 @@ fn terminal_finished_at(record: &AgentTaskRunRecord) -> Option<String> {
     }
 }
 
+fn parent_cook_id(record: &AgentTaskRunRecord) -> Option<&str> {
+    record
+        .cook_id()
+        .filter(|cook_id| !cook_id.is_empty() && *cook_id != record.run_id)
+}
+
 fn plan_id_component(record: &AgentTaskRunRecord) -> Option<String> {
     let source = record
         .unmaterialized_admission()
@@ -3636,12 +3653,6 @@ fn plan_id_component(record: &AgentTaskRunRecord) -> Option<String> {
             .and_then(|source| source["repository"].as_str())
             .filter(|component| !component.is_empty())
             .map(ToString::to_string)
-    })
-    .or_else(|| {
-        record
-            .runner_phase()
-            .kind
-            .map(|kind| kind.as_str().to_string())
     })
 }
 
