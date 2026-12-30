@@ -161,8 +161,11 @@ pub(crate) fn sync_workspace_with_prepared_source(
     reuse_prepared_source: bool,
 ) -> Result<(RunnerWorkspaceSyncOutput, i32)> {
     control.checkpoint()?;
-    let runner = load(runner_id)?;
-    let local_path = canonical_workspace_path(&options.path)?;
+    let mut timer = homeboy_engine_primitives::phase_timing::PhaseTimer::current();
+    let (runner, local_path) = timer
+        .time::<_, Error>("stage.lab.source_materialization.sync_inputs", || {
+            Ok((load(runner_id)?, canonical_workspace_path(&options.path)?))
+        })?;
     let workspace_root = runner.workspace_root.as_deref().ok_or_else(|| {
         Error::validation_invalid_argument(
             "workspace_root",
@@ -181,7 +184,9 @@ pub(crate) fn sync_workspace_with_prepared_source(
         ));
     }
     if options.mode == RunnerWorkspaceSyncMode::Git {
-        require_runner_workspace_disk_headroom(&runner, workspace_root)?;
+        timer.time("stage.lab.source_materialization.disk_headroom", || {
+            require_runner_workspace_disk_headroom(&runner, workspace_root)
+        })?;
     }
 
     match options.mode {
@@ -196,29 +201,35 @@ pub(crate) fn sync_workspace_with_prepared_source(
             Ok((output, 0))
         }
         RunnerWorkspaceSyncMode::Git => {
-            let mut excludes = super::types::default_excludes_for(&local_path);
-            for pattern in
-                runner.policy.snapshot_excludes.iter().cloned().chain(
-                    homeboy_core::source_snapshot::policy_for_path(&local_path).sync_excludes,
-                )
-            {
-                if !excludes.contains(&pattern) {
-                    excludes.push(pattern);
-                }
-            }
-            let mut includes = runner.policy.snapshot_includes.clone();
-            for pattern in &options.snapshot_includes {
-                if !includes.contains(pattern) {
-                    includes.push(pattern.clone());
-                }
-            }
-            let excludes = effective_snapshot_excludes(excludes, &includes);
-            let git = match git_snapshot_controlled(
-                &local_path,
-                options.changed_since_base.as_deref(),
-                options.git_fetch_refs.clone(),
-                options.controller_routed_git,
-                control,
+            let (excludes, includes) =
+                timer.time_ok("stage.lab.source_materialization.snapshot_policy", || {
+                    let mut excludes = super::types::default_excludes_for(&local_path);
+                    for pattern in runner.policy.snapshot_excludes.iter().cloned().chain(
+                        homeboy_core::source_snapshot::policy_for_path(&local_path).sync_excludes,
+                    ) {
+                        if !excludes.contains(&pattern) {
+                            excludes.push(pattern);
+                        }
+                    }
+                    let mut includes = runner.policy.snapshot_includes.clone();
+                    for pattern in &options.snapshot_includes {
+                        if !includes.contains(pattern) {
+                            includes.push(pattern.clone());
+                        }
+                    }
+                    (effective_snapshot_excludes(excludes, &includes), includes)
+                });
+            let git = match timer.time(
+                "stage.lab.source_materialization.git_source_preflight",
+                || {
+                    git_snapshot_controlled(
+                        &local_path,
+                        options.changed_since_base.as_deref(),
+                        options.git_fetch_refs.clone(),
+                        options.controller_routed_git,
+                        control,
+                    )
+                },
             ) {
                 Ok(git) => git,
                 Err(error) if controller_object_closure_unavailable(&error) => {
@@ -241,10 +252,15 @@ pub(crate) fn sync_workspace_with_prepared_source(
                 &git.head,
                 options.run_isolation_token.as_deref(),
             );
-            reject_existing_job_workspace(
-                &runner,
-                &remote_path,
-                options.run_isolation_token.as_deref(),
+            timer.time(
+                "stage.lab.source_materialization.checkout_admission",
+                || {
+                    reject_existing_job_workspace(
+                        &runner,
+                        &remote_path,
+                        options.run_isolation_token.as_deref(),
+                    )
+                },
             )?;
             let workspace_cleanliness = if options.allow_dirty_lab_workspace {
                 "dirty_remote_overwrite_allowed"
@@ -272,11 +288,16 @@ pub(crate) fn sync_workspace_with_prepared_source(
             let prepared_cache =
                 prepared_source_cache_path(workspace_root, &git.remote_url, &git.head);
             let reused_prepared_source = reuse_prepared_source
-                && materialize_prepared_source_view_controlled(
-                    &runner,
-                    &prepared_cache,
-                    &remote_path,
-                    control,
+                && timer.time(
+                    "stage.lab.source_materialization.prepared_source_view",
+                    || {
+                        materialize_prepared_source_view_controlled(
+                            &runner,
+                            &prepared_cache,
+                            &remote_path,
+                            control,
+                        )
+                    },
                 )?;
             let materialized = if reused_prepared_source {
                 materialization_plan.actual_materialization_mode =
@@ -319,22 +340,27 @@ pub(crate) fn sync_workspace_with_prepared_source(
                     return Err(workspace_sync_effect_error(error, &runner.id, &remote_path))
                 }
             }
-            let metadata = workspace_metadata(WorkspaceMetadataRequest {
-                runner_id: &runner.id,
-                local_path: &local_path,
-                remote_path: &remote_path,
-                sync_mode: RunnerWorkspaceSyncMode::Git,
-                actual_materialization_mode: materialization_plan
-                    .actual_materialization_mode
-                    .as_deref(),
-                fallback_reason: materialization_plan.fallback_reason.as_deref(),
-                source_transfer: materialization_plan.controller_git_bundle.as_ref(),
-                snapshot_identity: &git.head,
-                snapshot_excludes: &excludes,
-                content_manifest: None,
-                run_id: options.run_isolation_token.as_deref(),
-                cleanup_policy: ResourceCleanupPolicy::DeleteOnSuccess,
-            });
+            let metadata = timer.time_ok(
+                "stage.lab.source_materialization.workspace_metadata",
+                || {
+                    workspace_metadata(WorkspaceMetadataRequest {
+                        runner_id: &runner.id,
+                        local_path: &local_path,
+                        remote_path: &remote_path,
+                        sync_mode: RunnerWorkspaceSyncMode::Git,
+                        actual_materialization_mode: materialization_plan
+                            .actual_materialization_mode
+                            .as_deref(),
+                        fallback_reason: materialization_plan.fallback_reason.as_deref(),
+                        source_transfer: materialization_plan.controller_git_bundle.as_ref(),
+                        snapshot_identity: &git.head,
+                        snapshot_excludes: &excludes,
+                        content_manifest: None,
+                        run_id: options.run_isolation_token.as_deref(),
+                        cleanup_policy: ResourceCleanupPolicy::DeleteOnSuccess,
+                    })
+                },
+            );
             let resource_lifecycle = metadata.resource_lifecycle.clone().unwrap_or_else(|| {
                 workspace_resource_lifecycle(
                     &runner.id,
@@ -373,12 +399,17 @@ pub(crate) fn sync_workspace_with_prepared_source(
                     ));
                 }
             };
-            let current_workspace = current_workspace_summary(
-                &local_path,
-                &remote_path,
-                RunnerWorkspaceSyncMode::Git,
-                true,
-                None,
+            let current_workspace = timer.time_ok(
+                "stage.lab.source_materialization.checkout_provenance",
+                || {
+                    current_workspace_summary(
+                        &local_path,
+                        &remote_path,
+                        RunnerWorkspaceSyncMode::Git,
+                        true,
+                        None,
+                    )
+                },
             );
             let workspace_lease = workspace_lease(&runner.id, &current_workspace);
             Ok((
@@ -2418,13 +2449,18 @@ fn write_metadata_and_sync_validation_dependencies(
             write_workspace_metadata(runner, metadata)
         })?;
     control.checkpoint()?;
-    sync_validation_dependency_workspaces(
-        runner,
-        local_path,
-        remote_path,
-        excludes,
-        selected_dependency_ids,
-        control,
+    homeboy_engine_primitives::phase_timing::PhaseTimer::current().time(
+        "stage.lab.source_materialization.validation_dependencies",
+        || {
+            sync_validation_dependency_workspaces(
+                runner,
+                local_path,
+                remote_path,
+                excludes,
+                selected_dependency_ids,
+                control,
+            )
+        },
     )
 }
 

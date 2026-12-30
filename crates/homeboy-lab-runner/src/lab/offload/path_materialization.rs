@@ -9,6 +9,7 @@ use super::*;
 pub(crate) struct PathMaterializationPlanner {
     pub(crate) args: Vec<String>,
     pub(crate) extra_workspaces: Vec<ExtraLabWorkspace>,
+    pub(crate) primary_pins: Vec<String>,
     pub(crate) validation_dependency_ids: Option<Vec<String>>,
 }
 
@@ -33,7 +34,9 @@ impl PathMaterializationPlanner {
             validation_dependency_settings.as_deref().unwrap_or(&[]),
         )?;
         extra_workspaces.extend(provider_config_extra_workspaces(&args, source_path)?);
-        extra_workspaces.extend(agent_task_plan_extra_workspaces(&args, source_path)?);
+        let plan_inputs =
+            crate::lab_workspaces::agent_task_plan_workspace_inputs(&args, source_path)?;
+        extra_workspaces.extend(plan_inputs.extras);
         extra_workspaces.extend(workspace_ref_extra_workspaces(
             &workspace_ref_resolutions,
             source_path,
@@ -58,6 +61,7 @@ impl PathMaterializationPlanner {
         Ok(Self {
             args,
             extra_workspaces,
+            primary_pins: plan_inputs.primary_pins,
             validation_dependency_ids,
         })
     }

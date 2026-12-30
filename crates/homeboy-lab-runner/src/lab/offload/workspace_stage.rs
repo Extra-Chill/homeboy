@@ -12,6 +12,7 @@ use homeboy_core::defaults::{caller_data_limit_bytes, CALLER_DATA_LIMIT_SETTING}
 use homeboy_core::runner_execution_envelope::{
     PathMaterializationEntry, PathMaterializationPlan, PATH_MATERIALIZATION_STATUS_MATERIALIZED,
 };
+use homeboy_engine_primitives::phase_timing::PhaseTimer;
 use homeboy_lab_contract::path_materialization::{
     PATH_MATERIALIZATION_OWNER_LAB_EXECUTION_CONTEXT,
     PATH_MATERIALIZATION_OWNER_LAB_PROVIDER_CONFIG,
@@ -221,15 +222,44 @@ fn prepare_lab_offload_workspace_stage_inner(
     preferred_attempt_run_id: Option<&str>,
     control: &crate::workspace::WorkspaceControl,
 ) -> Result<LabOffloadWorkspaceStage> {
-    let mut sync_mode =
-        lab_workspace_sync_mode(contract.workspace_mode_policy, lifecycle_args, source_path)?;
-    let mut changed_since_preflight = if sync_mode == RunnerWorkspaceSyncMode::Git {
-        prepare_git_lab_offload_changed_since(lifecycle_args, source_path)?
-    } else {
-        preflight_lab_offload_changed_since(lifecycle_args, sync_mode)?
-    };
+    let mut timer = PhaseTimer::current();
+    let (mut sync_mode, mut changed_since_preflight) = timer.time::<_, Error>(
+        "stage.lab.source_materialization.changed_since_preflight",
+        || {
+            let mode = lab_workspace_sync_mode(
+                contract.workspace_mode_policy,
+                lifecycle_args,
+                source_path,
+            )?;
+            let preflight = if mode == RunnerWorkspaceSyncMode::Git {
+                prepare_git_lab_offload_changed_since(lifecycle_args, source_path)?
+            } else {
+                preflight_lab_offload_changed_since(lifecycle_args, mode)?
+            };
+            Ok((mode, preflight))
+        },
+    )?;
+    let (runner, offload_args) = timer.time::<_, Error>(
+        "stage.lab.source_materialization.provider_preflight",
+        || {
+            let args =
+                inject_agent_task_default_provider_config_in_args(&changed_since_preflight.args)?;
+            let args = inject_agent_task_resolved_provider_policy_in_args(&args)?;
+            let runner = load(runner_id)?;
+            Ok((runner, args))
+        },
+    )?;
+    let materialization_planner =
+        timer.time("stage.lab.source_materialization.path_planning", || {
+            PathMaterializationPlanner::plan(
+                &offload_args,
+                contract.workload.as_ref(),
+                source_path,
+                request.allow_dirty_lab_workspace,
+            )
+        })?;
+    let primary_pins = materialization_planner.primary_pins;
     let mut git_fetch_refs = changed_since_preflight.git_fetch_refs.clone();
-    let primary_pins = primary_workspace_base_pins(lifecycle_args, source_path)?;
     for pin in &primary_pins {
         if !git_fetch_refs.contains(pin) {
             git_fetch_refs.push(pin.clone());
@@ -250,26 +280,22 @@ fn prepare_lab_offload_workspace_stage_inner(
             }
         );
     }
-    let offload_args =
-        inject_agent_task_default_provider_config_in_args(&changed_since_preflight.args)?;
-    let offload_args = inject_agent_task_resolved_provider_policy_in_args(&offload_args)?;
-    let runner = load(runner_id)?;
-    let offload_args = stage_gate_input_args(&runner, &offload_args)?;
-    preflight_agent_task_secret_env_before_workspace_stage(
-        contract,
-        runner_id,
-        &runner,
-        &offload_args,
-    )?;
-    let materialization_planner = PathMaterializationPlanner::plan(
-        &offload_args,
-        contract.workload.as_ref(),
-        source_path,
-        request.allow_dirty_lab_workspace,
-    )?;
-    let mut offload_args = materialization_planner.args;
+    let mut offload_args = timer.time("stage.lab.source_materialization.gate_inputs", || {
+        stage_gate_input_args(&runner, &materialization_planner.args)
+    })?;
+    timer.time("stage.lab.source_materialization.secret_preflight", || {
+        preflight_agent_task_secret_env_before_workspace_stage(
+            contract,
+            runner_id,
+            &runner,
+            &offload_args,
+        )
+    })?;
     let validation_dependency_ids = materialization_planner.validation_dependency_ids;
-    verify_cook_workspace_attestations_in_args(&offload_args, source_path)?;
+    timer.time(
+        "stage.lab.source_materialization.cook_workspace_attestation",
+        || verify_cook_workspace_attestations_in_args(&offload_args, source_path),
+    )?;
     let extra_workspaces = materialization_planner.extra_workspaces;
     // Isolate the primary workspace per cook/dispatch run. Without a per-run
     // token the git-mode remote path is keyed only on (source path, HEAD), so a
@@ -277,11 +303,13 @@ fn prepare_lab_offload_workspace_stage_inner(
     // can observe its leftover untracked artifacts (#4393). Resolve the
     // agent-task run id (existing or freshly generated) up front and fold it
     // into the workspace identity so each run gets a clean, isolated directory.
-    let replay_snapshot = prepare_replay_snapshot(
-        &runner,
-        source_path,
-        request.expected_source_snapshot_identity,
-    )?;
+    let replay_snapshot = timer.time("stage.lab.source_materialization.replay_seal", || {
+        prepare_replay_snapshot(
+            &runner,
+            source_path,
+            request.expected_source_snapshot_identity,
+        )
+    })?;
     let transfer_source_path = replay_snapshot
         .as_ref()
         .map_or_else(|| source_path.to_path_buf(), |snapshot| snapshot.path());
@@ -289,7 +317,9 @@ fn prepare_lab_offload_workspace_stage_inner(
         // Sealed content need not contain .git (and a worktree's .git file
         // points outside the artifact). Build an independent object store from
         // the controller, not from the older destination HEAD's closure.
-        materialize_replay_base_pins(source_path, &transfer_source_path, &primary_pins, control)?;
+        timer.time("stage.lab.source_materialization.replay_base_pins", || {
+            materialize_replay_base_pins(source_path, &transfer_source_path, &primary_pins, control)
+        })?;
     }
     let sync_options = RunnerWorkspaceSyncOptions {
         path: transfer_source_path.display().to_string(),
@@ -307,23 +337,33 @@ fn prepare_lab_offload_workspace_stage_inner(
     // Compatible snapshots are mutable runner workspaces, not shared immutable
     // source objects. A job-owned execution view must therefore materialize its
     // own checkout instead of borrowing a snapshot another job may reap.
-    let requires_evidence_transfer = !declared_agent_task_evidence_inputs(&offload_args).is_empty();
+    let evidence_inputs = timer.time_ok("stage.lab.source_materialization.evidence_inputs", || {
+        declared_agent_task_evidence_inputs(&offload_args)
+    });
     let mut batched_extras = None;
     let mut synced = preflight_before_workspace_sync(
-        requires_evidence_transfer,
-        || lab_runner_file_transfer(runner_id).map(|_| ()),
+        !evidence_inputs.is_empty(),
+        || {
+            PhaseTimer::current().time("stage.lab.source_materialization.evidence_channel", || {
+                lab_runner_file_transfer(runner_id).map(|_| ())
+            })
+        },
         || {
             control.checkpoint()?;
             if sync_mode != RunnerWorkspaceSyncMode::Git {
                 let primary_path = sync_options.path.clone();
-                let (primary, extras, mapping) =
-                    crate::lab_workspaces::sync_lab_workspace_roots_controlled(
-                        runner_id,
-                        &primary_path,
-                        Some(sync_options),
-                        &extra_workspaces,
-                        control,
-                    )?;
+                let (primary, extras, mapping) = PhaseTimer::current().time(
+                    "stage.lab.source_materialization.workspace_batch",
+                    || {
+                        crate::lab_workspaces::sync_lab_workspace_roots_controlled(
+                            runner_id,
+                            &primary_path,
+                            Some(sync_options),
+                            &extra_workspaces,
+                            control,
+                        )
+                    },
+                )?;
                 batched_extras = Some((extras, mapping));
                 return Ok((primary.expect("primary root"), 0));
             }
@@ -367,8 +407,10 @@ fn prepare_lab_offload_workspace_stage_inner(
     let mut completed_extras = serde_json::Value::Null;
     (|| -> Result<LabOffloadWorkspaceStage> {
         control.checkpoint()?;
-        let mut source_snapshot =
-            snapshot_for_workspace_stage(runner_id, &transfer_source_path, &synced, &remote_cwd)?;
+        let mut source_snapshot = timer
+            .time("stage.lab.source_materialization.source_snapshot", || {
+                snapshot_for_workspace_stage(runner_id, &transfer_source_path, &synced, &remote_cwd)
+            })?;
         if replay_snapshot.is_some() {
             // Keep the verified transfer identity, but do not persist the
             // temporary copy as the checkout for path remapping or hydration.
@@ -448,9 +490,13 @@ fn prepare_lab_offload_workspace_stage_inner(
         );
 
         let at_file_specs =
-            lab_at_file_specs(&offload_args, Path::new(&synced.local_path), &remote_cwd)?;
-        control.checkpoint()?;
-        materialize_lab_at_files_on_runner(runner_id, &at_file_specs)?;
+            timer.time::<_, Error>("stage.lab.source_materialization.at_files", || {
+                let specs =
+                    lab_at_file_specs(&offload_args, Path::new(&synced.local_path), &remote_cwd)?;
+                control.checkpoint()?;
+                materialize_lab_at_files_on_runner(runner_id, &specs)?;
+                Ok(specs)
+            })?;
         if !at_file_specs.is_empty() {
             plan = with_step(
                 plan,
@@ -473,11 +519,14 @@ fn prepare_lab_offload_workspace_stage_inner(
             );
         }
 
-        let evidence_entries = materialize_agent_task_evidence_inputs_on_runner(
-            runner_id,
-            &offload_args,
-            &remote_cwd,
-        )?;
+        let evidence_entries =
+            timer.time("stage.lab.source_materialization.evidence_transfer", || {
+                materialize_agent_task_evidence_inputs_on_runner(
+                    runner_id,
+                    evidence_inputs,
+                    &remote_cwd,
+                )
+            })?;
         if !evidence_entries.is_empty() {
             let evidence_count = evidence_entries.len();
             workspace_mapping.extend(evidence_entries);
@@ -494,17 +543,20 @@ fn prepare_lab_offload_workspace_stage_inner(
 
         let (synced_extra_workspaces, extra_mapping) = match batched_extras {
             Some(batched) => batched,
-            None => {
-                let (_, extras, mapping) =
-                    crate::lab_workspaces::sync_lab_workspace_roots_controlled(
-                        runner_id,
-                        &synced.local_path,
-                        None,
-                        &extra_workspaces,
-                        control,
-                    )?;
-                (extras, mapping)
-            }
+            None => timer.time::<_, Error>(
+                "stage.lab.source_materialization.extra_workspaces",
+                || {
+                    let (_, extras, mapping) =
+                        crate::lab_workspaces::sync_lab_workspace_roots_controlled(
+                            runner_id,
+                            &synced.local_path,
+                            None,
+                            &extra_workspaces,
+                            control,
+                        )?;
+                    Ok((extras, mapping))
+                },
+            )?,
         };
         workspace_mapping.extend(extra_mapping);
         completed_extras = serde_json::json!(synced_extra_workspaces);
@@ -527,15 +579,18 @@ fn prepare_lab_offload_workspace_stage_inner(
         // runtimes a deterministic way to install their deps remotely without
         // syncing huge dependency trees. No-overlay offload returns an empty list
         // here, leaving behavior unchanged (#3831).
-        let synced_runtime_overlays = crate::lab_workspaces::sync_lab_runtime_overlays(
-            runner_id,
-            &synced.local_path,
-            lab_runtime_overlays()?,
-            &mut workspace_mapping,
-            request.skip_deps_hydration,
-            &runner.settings,
-            control,
-        )?;
+        let synced_runtime_overlays =
+            timer.time("stage.lab.source_materialization.runtime_overlays", || {
+                crate::lab_workspaces::sync_lab_runtime_overlays(
+                    runner_id,
+                    &synced.local_path,
+                    lab_runtime_overlays()?,
+                    &mut workspace_mapping,
+                    request.skip_deps_hydration,
+                    &runner.settings,
+                    control,
+                )
+            })?;
         let runtime_overlay_env = runtime_overlay_env_overrides(&synced_runtime_overlays);
         let runtime_overlay_metadata = lab_runtime_overlay_metadata(&synced_runtime_overlays);
         if !synced_runtime_overlays.is_empty() {
@@ -553,11 +608,16 @@ fn prepare_lab_offload_workspace_stage_inner(
 
         let mut workspace_snapshots = vec![source_snapshot.clone()];
         for extra in &synced_extra_workspaces {
-            let mut snapshot = homeboy_core::source_snapshot::collect_local_checked(
-                runner_id,
-                Path::new(&extra.local_path),
-                Some(&extra.remote_path),
-                "lab_offload",
+            let mut snapshot = timer.time(
+                "stage.lab.source_materialization.extra_workspace_snapshot",
+                || {
+                    homeboy_core::source_snapshot::collect_local_checked(
+                        runner_id,
+                        Path::new(&extra.local_path),
+                        Some(&extra.remote_path),
+                        "lab_offload",
+                    )
+                },
             )?;
             snapshot.sync_excludes = extra.excludes.clone();
             snapshot.workspace_snapshot_identity = Some(extra.snapshot_identity.clone());
@@ -576,24 +636,30 @@ fn prepare_lab_offload_workspace_stage_inner(
             );
         }
 
-        let rig_component_sync = rig_materialization::sync_lab_offload_rig_component_dependencies(
-            runner_id,
-            &changed_since_preflight.args,
-            &request.job_overrides.env,
-            &synced.local_path,
-            &remote_cwd,
-            runner_workspace_root,
-            request.allow_dirty_lab_workspace,
-        )?;
+        let rig_component_sync =
+            timer.time("stage.lab.source_materialization.rig_components", || {
+                rig_materialization::sync_lab_offload_rig_component_dependencies(
+                    runner_id,
+                    &changed_since_preflight.args,
+                    &request.job_overrides.env,
+                    &synced.local_path,
+                    &remote_cwd,
+                    runner_workspace_root,
+                    request.allow_dirty_lab_workspace,
+                )
+            })?;
         let synced_rig_dependencies = rig_component_sync.materializations;
         let synced_lab_stacks = rig_component_sync.lab_stack_materializations;
         let rig_component_path_overrides = rig_component_sync.component_path_env;
         let selected_rig_component_path = rig_component_sync.selected_component_path;
-        let broker_target_sync = rig_materialization::sync_lab_offload_broker_targets(
-            runner_id,
-            &changed_since_preflight.args,
-            &remote_cwd,
-        )?;
+        let broker_target_sync =
+            timer.time("stage.lab.source_materialization.broker_targets", || {
+                rig_materialization::sync_lab_offload_broker_targets(
+                    runner_id,
+                    &changed_since_preflight.args,
+                    &remote_cwd,
+                )
+            })?;
         let broker_target_home = broker_target_sync.home;
         let broker_target_ids = broker_target_sync
             .targets
@@ -667,60 +733,66 @@ fn prepare_lab_offload_workspace_stage_inner(
             &provider_config_materialization_plan,
             Some((source_path, &remote_cwd)),
         );
-        preflight_provider_config_source_cli_dependencies(&offload_args, &synced.excludes)?;
-        preflight_provider_config_paths_materialized_in_args(&offload_args, &path_remaps)?;
-        let remapped_args = rig_materialization::remap_rig_default_component_to_primary_snapshot(
-            &offload_args,
-            selected_rig_component_path.as_deref(),
-        )?;
-        let remapped_args = remap_provider_config_with_materialization_plan_in_args(
-            &remapped_args,
-            &provider_config_materialization_plan,
-        )?;
-        let agent_task_specs = materialize_agent_task_specs_in_args(
-            &remapped_args,
-            &path_remaps,
-            Path::new(&synced.local_path),
-            |spec| {
-                let temp = tempfile::tempdir().map_err(|err| {
-                    Error::internal_io(
-                        err.to_string(),
-                        Some("create remapped agent-task plan workspace".to_string()),
-                    )
-                })?;
-                let plan_file = temp.path().join(spec.filename);
-                if spec.role == "agent_task_attempt_plan_remapped" {
-                    crate::lab::agent_task_bridge::write_private_remapped_agent_task_plan(
-                        &plan_file, spec.spec,
+        let agent_task_specs = timer.time::<_, Error>(
+            "stage.lab.source_materialization.argument_remapping",
+            || {
+                preflight_provider_config_source_cli_dependencies(&offload_args, &synced.excludes)?;
+                preflight_provider_config_paths_materialized_in_args(&offload_args, &path_remaps)?;
+                let remapped_args =
+                    rig_materialization::remap_rig_default_component_to_primary_snapshot(
+                        &offload_args,
+                        selected_rig_component_path.as_deref(),
                     )?;
-                } else {
-                    std::fs::write(&plan_file, spec.spec).map_err(|err| {
-                        Error::internal_io(
-                            err.to_string(),
-                            Some("write remapped agent-task plan".to_string()),
-                        )
-                    })?;
-                }
-                let mut specs = lab_at_file_specs(
-                    &[format!("@{}", plan_file.display())],
-                    Path::new(&synced.local_path),
-                    &remote_cwd,
+                let remapped_args = remap_provider_config_with_materialization_plan_in_args(
+                    &remapped_args,
+                    &provider_config_materialization_plan,
                 )?;
-                for file in &mut specs {
-                    file.require_private();
-                }
-                materialize_lab_at_files_on_runner(runner_id, &specs)?;
-                let file = specs.into_iter().next().ok_or_else(|| {
-                    Error::internal_unexpected("missing remapped agent-task file")
-                })?;
-                Ok(Some((
-                    file.remote_spec.clone(),
-                    workspace_mapping_entry_for_materialized_file(
-                        spec.role,
-                        file.local_path.display().to_string(),
-                        file.remote_path,
-                    ),
-                )))
+                materialize_agent_task_specs_in_args(
+                    &remapped_args,
+                    &path_remaps,
+                    Path::new(&synced.local_path),
+                    |spec| {
+                        let temp = tempfile::tempdir().map_err(|err| {
+                            Error::internal_io(
+                                err.to_string(),
+                                Some("create remapped agent-task plan workspace".to_string()),
+                            )
+                        })?;
+                        let plan_file = temp.path().join(spec.filename);
+                        if spec.role == "agent_task_attempt_plan_remapped" {
+                            crate::lab::agent_task_bridge::write_private_remapped_agent_task_plan(
+                                &plan_file, spec.spec,
+                            )?;
+                        } else {
+                            std::fs::write(&plan_file, spec.spec).map_err(|err| {
+                                Error::internal_io(
+                                    err.to_string(),
+                                    Some("write remapped agent-task plan".to_string()),
+                                )
+                            })?;
+                        }
+                        let mut specs = lab_at_file_specs(
+                            &[format!("@{}", plan_file.display())],
+                            Path::new(&synced.local_path),
+                            &remote_cwd,
+                        )?;
+                        for file in &mut specs {
+                            file.require_private();
+                        }
+                        materialize_lab_at_files_on_runner(runner_id, &specs)?;
+                        let file = specs.into_iter().next().ok_or_else(|| {
+                            Error::internal_unexpected("missing remapped agent-task file")
+                        })?;
+                        Ok(Some((
+                            file.remote_spec.clone(),
+                            workspace_mapping_entry_for_materialized_file(
+                                spec.role,
+                                file.local_path.display().to_string(),
+                                file.remote_path,
+                            ),
+                        )))
+                    },
+                )
             },
         )?;
         let remapped_args = agent_task_specs.argv;
@@ -755,10 +827,15 @@ fn prepare_lab_offload_workspace_stage_inner(
         let remote_output_file = request
             .output_file_requested
             .then(|| remote_lab_output_file(&remote_cwd));
-        let runner_command_plan = RunnerCommandPlan::for_offload(
-            contract.workload.as_ref(),
-            &contract.required_extensions,
-            Path::new(&synced.local_path),
+        let runner_command_plan = timer.time(
+            "stage.lab.source_materialization.runner_command_plan",
+            || {
+                RunnerCommandPlan::for_offload(
+                    contract.workload.as_ref(),
+                    &contract.required_extensions,
+                    Path::new(&synced.local_path),
+                )
+            },
         )?;
         let runner_required_extensions = runner_command_plan.required_extensions.clone();
         let accepted_extension_settings = runner_command_plan.accepted_settings.clone();
@@ -876,10 +953,9 @@ fn stage_gate_input_args(runner: &crate::Runner, args: &[String]) -> Result<Vec<
 
 fn materialize_agent_task_evidence_inputs_on_runner(
     runner_id: &str,
-    args: &[String],
+    paths: std::collections::BTreeMap<String, DeclaredProviderEvidence>,
     remote_cwd: &str,
 ) -> Result<Vec<LabWorkspaceMappingEntry>> {
-    let paths = declared_agent_task_evidence_inputs(args);
     if paths.is_empty() {
         return Ok(Vec::new());
     }
@@ -3769,7 +3845,9 @@ mod tests {
             "--plan".into(),
             plan.to_string(),
         ];
-        let refs = primary_workspace_base_pins(&args, &destination).unwrap();
+        let refs = crate::lab_workspaces::agent_task_plan_workspace_inputs(&args, &destination)
+            .unwrap()
+            .primary_pins;
         assert!(
             refs.contains(&pin),
             "primary stage must transport the admitted pin"
@@ -3865,18 +3943,6 @@ mod tests {
             validation_dependencies: Vec::new(),
         }
     }
-}
-fn primary_workspace_base_pins(args: &[String], source: &Path) -> Result<Vec<String>> {
-    let canonical = source
-        .canonicalize()
-        .unwrap_or_else(|_| source.to_path_buf());
-    Ok(
-        crate::lab_workspaces::agent_task_plan_workspace_base_pins(args, source)?
-            .into_iter()
-            .filter(|(root, _)| root == &canonical)
-            .map(|(_, pin)| pin)
-            .collect(),
-    )
 }
 
 fn materialize_replay_base_pins(

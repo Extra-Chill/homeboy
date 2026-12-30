@@ -125,17 +125,19 @@ pub fn exclusive_wall_ms<'a, K: Ord + Copy>(
     spans: &'a [PhaseSpan],
     key: impl Fn(&'a PhaseSpan) -> K,
 ) -> BTreeMap<K, f64> {
+    exclusive_wall_intervals(spans.iter().map(|span| (key(span), span)))
+}
+
+pub(super) fn exclusive_wall_intervals<'a, K: Ord + Copy>(
+    spans: impl Iterator<Item = (K, &'a PhaseSpan)>,
+) -> BTreeMap<K, f64> {
     let mut owned = BTreeMap::new();
     let mut events = Vec::new();
-    for span in spans
-        .iter()
-        .filter(|span| span.status != PhaseStatus::Skipped)
-    {
+    for (key, span) in spans.filter(|(_, span)| span.status != PhaseStatus::Skipped) {
         let duration = span_wall_ms(span);
         if duration <= 0.0 {
             continue;
         }
-        let key = key(span);
         match chrono::DateTime::parse_from_rfc3339(&span.started_at) {
             Ok(start) => {
                 let start = start.timestamp_micros() as f64 / 1_000.0;

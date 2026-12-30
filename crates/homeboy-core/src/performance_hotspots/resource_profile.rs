@@ -186,6 +186,30 @@ fn cook_usage(
     }
 }
 
+/// Profile source-copy wall time by the most specific measured span. CPU
+/// samples already report self usage; only the elapsed samples overlap.
+fn source_copy_wall_ms(spans: &[PhaseSpan]) -> BTreeMap<usize, f64> {
+    let mut wall = BTreeMap::new();
+    let exclusive = super::usage_buckets::exclusive_wall_intervals(
+        spans.iter().enumerate().filter_map(|(index, span)| {
+            let depth = if span.id == "stage.lab.workspace" {
+                0
+            } else {
+                let suffix = span.id.strip_prefix("stage.lab.source_materialization")?;
+                if !suffix.is_empty() && !suffix.starts_with('.') {
+                    return None;
+                }
+                1 + suffix.matches('.').count()
+            };
+            measured(span)?;
+            wall.insert(index, 0.0);
+            Some(((std::cmp::Reverse(depth), index), span))
+        }),
+    );
+    wall.extend(exclusive.into_iter().map(|((_, index), ms)| (index, ms)));
+    wall
+}
+
 /// Usage recorded on one run's spans, with Cook timing as a separate drill-down.
 pub fn run_resources(store: &ObservationStore, run_id: &str) -> Result<Option<RunResources>> {
     let mut rows: BTreeMap<String, PhaseUsageRow> = BTreeMap::new();
@@ -360,7 +384,8 @@ pub fn resource_profile(
         }
         let mut has_usage = false;
         let mut estimated = false;
-        for span in &spans {
+        let source_wall = source_copy_wall_ms(&spans);
+        for (index, span) in spans.iter().enumerate() {
             let Some(usage) = measured(span) else {
                 continue;
             };
@@ -371,7 +396,12 @@ pub fn resource_profile(
             add_overhead(&mut overhead, phase, cpu, seconds(usage.homeboy_cpu_usec));
             let group = groups.entry(phase.to_string()).or_default();
             group.cpu.push(cpu);
-            group.wall.push(usage.wall_ms as f64);
+            group.wall.push(
+                source_wall
+                    .get(&index)
+                    .copied()
+                    .unwrap_or(usage.wall_ms as f64),
+            );
             group.estimated += usize::from(usage.estimated);
         }
         runs_with_usage += usize::from(has_usage);
@@ -481,6 +511,54 @@ mod tests {
             .other_spans
             .iter()
             .all(|span| span.cpu_seconds.is_none()));
+    }
+
+    #[test]
+    fn resource_profile_does_not_double_count_nested_lab_source_copy_wall_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            ObservationStore::open_initialized_at(&dir.path().join("usage.sqlite")).unwrap();
+        let run = store
+            .start_run(crate::observation::NewRunRecordBuilder::new("agent-task").build())
+            .unwrap();
+        let mut spans = Vec::new();
+        for (id, start, duration) in [
+            ("stage.lab.workspace", 0, 100),
+            ("stage.lab.source_materialization", 10, 80),
+            ("stage.lab.source_materialization.storage_admission", 20, 30),
+        ] {
+            spans.push(serde_json::from_value(serde_json::json!({
+                "id": id, "status": "ok", "started_at": format!("2026-01-01T00:00:00.{start:03}Z"),
+                "duration_ms": duration, "usage": {"cpu_usage_usec": 1000, "cpu_user_usec": 1000,
+                    "cpu_system_usec": 0, "homeboy_cpu_usec": 1000, "wall_ms": duration, "source": homeboy_engine_primitives::resource_usage::USAGE_SOURCE_THREAD, "estimated": true}
+            })).unwrap());
+        }
+        store
+            .record_phase_spans(&run.id, "copy", &PhaseTimingReport { spans })
+            .unwrap();
+        let profile = resource_profile(
+            &store,
+            &ResourceProfileQuery {
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let wall = |id| {
+            profile
+                .phases
+                .iter()
+                .find(|row| row.phase == id)
+                .unwrap()
+                .wall_ms
+                .p50
+        };
+        assert_eq!(wall("stage.lab.workspace"), 20.0);
+        assert_eq!(wall("stage.lab.source_materialization"), 50.0);
+        assert_eq!(
+            wall("stage.lab.source_materialization.storage_admission"),
+            30.0
+        );
     }
 
     #[test]

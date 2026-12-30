@@ -815,19 +815,9 @@ pub(super) fn provider_config_extra_workspaces(
 /// Read validated Cook pins with their task roots using the same plan input
 /// contract as extra-workspace discovery. Recorded continuation candidates are
 /// required source objects: validate them before admitting any runner work.
-pub(crate) fn agent_task_plan_workspace_base_pins(
-    args: &[String],
-    source_path: &Path,
+fn agent_task_plan_workspace_base_pins(
+    value: &serde_json::Value,
 ) -> Result<Vec<(PathBuf, String)>> {
-    let Some(spec) = agent_task_plan_spec(args) else {
-        return Ok(Vec::new());
-    };
-    let Some(value) = read_agent_task_plan_spec_to_string(&spec, source_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-    else {
-        return Ok(Vec::new());
-    };
     use homeboy_agents::agent_task_candidate_tree::{
         continues_from_recorded_candidate, cook_loop_candidate_value,
     };
@@ -913,12 +903,18 @@ pub(crate) fn agent_task_plan_workspace_base_pins(
 /// Discover a controller-local `agent-task run-plan --plan @file` checkout so
 /// Lab offload can remap the plan path instead of asking the runner to read a
 /// controller-only filesystem path.
-pub(super) fn agent_task_plan_extra_workspaces(
+#[derive(Debug, Default)]
+pub(crate) struct AgentTaskPlanWorkspaceInputs {
+    pub(crate) extras: Vec<ExtraLabWorkspace>,
+    pub(crate) primary_pins: Vec<String>,
+}
+
+pub(crate) fn agent_task_plan_workspace_inputs(
     args: &[String],
     source_path: &Path,
-) -> Result<Vec<ExtraLabWorkspace>> {
+) -> Result<AgentTaskPlanWorkspaceInputs> {
     let Some(spec) = agent_task_plan_spec(args) else {
-        return Ok(Vec::new());
+        return Ok(AgentTaskPlanWorkspaceInputs::default());
     };
     let source_canon = source_path
         .canonicalize()
@@ -945,15 +941,16 @@ pub(super) fn agent_task_plan_extra_workspaces(
         }
     }
 
-    let raw = match read_agent_task_plan_spec_to_string(&spec, source_path) {
-        Ok(raw) => raw,
-        Err(_) => return Ok(workspaces),
+    let Some(value) = read_agent_task_plan_spec_to_string(&spec, source_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+    else {
+        return Ok(AgentTaskPlanWorkspaceInputs {
+            extras: workspaces,
+            primary_pins: Vec::new(),
+        });
     };
-    let value: serde_json::Value = match serde_json::from_str(&raw) {
-        Ok(value) => value,
-        Err(_) => return Ok(workspaces),
-    };
-    let workspace_base_pins = agent_task_plan_workspace_base_pins(args, source_path)?;
+    let workspace_base_pins = agent_task_plan_workspace_base_pins(&value)?;
     // A derived Cook baseline can be the primary Lab source while its plan
     // still targets the issue worktree it was derived from. Materialize that
     // target separately so committed harvest selects its own provenance.
@@ -1013,7 +1010,14 @@ pub(super) fn agent_task_plan_extra_workspaces(
         )?;
     }
 
-    Ok(workspaces)
+    Ok(AgentTaskPlanWorkspaceInputs {
+        extras: workspaces,
+        primary_pins: workspace_base_pins
+            .into_iter()
+            .filter(|(root, _)| root == &source_canon)
+            .map(|(_, pin)| pin)
+            .collect(),
+    })
 }
 
 pub(super) fn declared_path_input_values(args: &[String], path_inputs: &[String]) -> Vec<String> {
