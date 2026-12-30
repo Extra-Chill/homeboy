@@ -998,13 +998,7 @@ pub fn resolve_runner_staging_transport(
         )
     })?;
     let broker_token = broker_submit_token_for_runner(runner_id)?;
-    let capabilities = production_capabilities(&session, broker_token.as_deref())?;
-    Ok(ProductionRunnerStagingTransport {
-        runner_id: runner_id.to_string(),
-        session,
-        capabilities,
-        broker_token,
-    })
+    ProductionRunnerStagingTransport::for_session(session, broker_token)
 }
 
 pub struct ProductionRunnerStagingTransport {
@@ -1012,6 +1006,25 @@ pub struct ProductionRunnerStagingTransport {
     session: RunnerSession,
     capabilities: Vec<String>,
     broker_token: Option<String>,
+}
+
+impl ProductionRunnerStagingTransport {
+    pub(crate) fn for_session(
+        session: RunnerSession,
+        broker_token: Option<String>,
+    ) -> Result<Self> {
+        let capabilities = production_capabilities(&session, broker_token.as_deref())?;
+        Ok(Self {
+            runner_id: session.runner_id.clone(),
+            session,
+            capabilities,
+            broker_token,
+        })
+    }
+
+    pub(crate) fn daemon_route(&self) -> (&RunnerSession, Option<&str>) {
+        (&self.session, self.broker_token.as_deref())
+    }
 }
 
 impl RemoteRunnerStagingTransport for ProductionRunnerStagingTransport {
@@ -1167,7 +1180,7 @@ impl RunnerStagingMaterializer for SealedPayloadMaterializer {
     }
 }
 
-struct ProductionStagingProvider;
+pub(crate) struct ProductionStagingProvider;
 
 impl homeboy_core::daemon::runner_staging::RunnerStagingProvider for ProductionStagingProvider {
     fn stage_direct(
@@ -1225,7 +1238,7 @@ impl homeboy_core::daemon::runner_staging::RunnerStagingProvider for ProductionS
 }
 
 impl ProductionStagingProvider {
-    fn stage(
+    pub(crate) fn stage(
         &self,
         request: serde_json::Value,
         jobs: &homeboy_core::api_jobs::JobStore,
