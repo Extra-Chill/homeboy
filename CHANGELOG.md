@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.575.18] - 2026-12-30
+
+### Changed
+- reap SSH workspaces in two connections
+
+### Fixed
+- time every part of the source copy before an agent attempt
+
 ## [0.575.17] - 2026-12-30
 
 ### Fixed
