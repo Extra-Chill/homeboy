@@ -209,7 +209,10 @@ When a preflight only needs to resolve bare executable names on the runner's
 unmodified gate PATH, the controller first asks the admitted daemon to confirm
 all the names without staging a workspace or submitting a job. If it cannot
 confirm every name, the readiness job still supplies the verdict and diagnostics.
-Command probes and preflights with declared gate inputs still use the readiness lane.
+Named extensions and recorded extension sources do not change this lookup;
+regular gate execution still links or provisions them as needed. Command probes
+and preflights with explicit extension inputs, data inputs, or package artifacts
+still use the readiness lane.
 
 ## Controller execution steps
 

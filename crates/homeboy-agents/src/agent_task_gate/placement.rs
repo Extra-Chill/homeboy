@@ -1956,11 +1956,10 @@ pub(super) fn preflight(
 }
 
 fn gate_tool_lookup_names(request: &LabGateRequest) -> Option<Vec<&str>> {
+    // Named extensions and their recorded sources don't change the gate PATH.
     let environment = &request.environment;
     if !request.package_artifacts.is_empty()
         || !environment.extension_inputs.is_empty()
-        || !environment.extension_sources.is_empty()
-        || !environment.named_extensions.is_empty()
         || !environment.data_inputs.is_empty()
         || environment.requirements != AgentTaskGateRequirements::default()
         || environment.mode != AgentTaskGateEnvironmentMode::Inherit

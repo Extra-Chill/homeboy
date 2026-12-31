@@ -15,14 +15,25 @@ use super::*;
 
 const RUNNER: &str = "gate-tool-lookup-fixture";
 const MISSING: &str = "homeboy-missing-executable-21593";
+const EXTENSION: &str = "lookup-fixture";
+const EXTENSION_SOURCE: &str = "https://example.invalid/lookup-fixture.git";
 
 struct FixtureTransport {
     session: crate::RunnerSession,
     jobs: AtomicUsize,
+    installed_extension: bool,
 }
 
 impl LabGateTransport for FixtureTransport {
-    fn confirm_gate_tools(&self, _request: &LabGateRequest, names: &[&str]) -> bool {
+    fn confirm_gate_tools(&self, request: &LabGateRequest, names: &[&str]) -> bool {
+        if self.installed_extension {
+            assert!(request.environment.isolate_home);
+            let [source] = request.environment.extension_sources.as_slice() else {
+                panic!("preflight request must carry the installed extension source");
+            };
+            assert_eq!(source.id, EXTENSION);
+            assert_eq!(source.source, EXTENSION_SOURCE);
+        }
         confirm_daemon_gate_tools(&self.session, names)
     }
 
@@ -50,14 +61,31 @@ fn check_preflight(
     old_runner: bool,
     lookup_names: &[&str],
     jobs: usize,
+    installed_extension: bool,
 ) -> Result<()> {
     // Use the real daemon route and runner HTTP client. Only admission and the
     // full job's transport are fixtures; the fallback still produces a real
     // readiness receipt through runner-side gate execution.
     homeboy_core::test_support::with_isolated_home(|home| {
         let root = tempfile::tempdir().unwrap();
+        homeboy_core::git::run_git_trimmed(root.path(), &["init", "-q"]).unwrap();
+        if installed_extension {
+            std::fs::write(
+                root.path().join("homeboy.json"),
+                json!({"id": "lookup-component", "extensions": { (EXTENSION): {} }}).to_string(),
+            )
+            .unwrap();
+            let dir = homeboy_core::paths::extension(EXTENSION).unwrap();
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join(format!("{EXTENSION}.json")),
+                json!({"id": EXTENSION, "name": "Lookup Fixture", "version": "1.0.0"}).to_string(),
+            )
+            .unwrap();
+            std::fs::write(dir.join(".source-url"), EXTENSION_SOURCE).unwrap();
+        }
         for args in [
-            &["init", "-q"][..],
+            &["add", "--all"][..],
             &[
                 "-c",
                 "user.name=Fixture",
@@ -82,6 +110,7 @@ fn check_preflight(
         let transport = Arc::new(FixtureTransport {
             session,
             jobs: AtomicUsize::new(0),
+            installed_extension,
         });
         register_lab_gate_transport(transport.clone());
         let store = JobStore::open_without_reconciliation(home.path().join("jobs.db")).unwrap();
@@ -121,6 +150,7 @@ fn check_preflight(
                     root.path(),
                     &AgentTaskGateEnvironmentPolicy {
                         lab_runner: Some(RUNNER.into()),
+                        isolate_home: true,
                         hydrate_dependencies: false,
                         hydrate_rust_cache: false,
                         ..Default::default()
@@ -164,8 +194,14 @@ fn bare_executables_are_confirmed_without_a_gate_job() {
         false,
         &["sh", "git"],
         0,
+        false,
     )
     .unwrap();
+}
+
+#[test]
+fn a_component_with_an_installed_extension_uses_the_quick_lookup() {
+    check_preflight(&[executable("sh")], false, &["sh"], 0, true).unwrap();
 }
 
 #[test]
@@ -175,6 +211,7 @@ fn a_missing_executable_falls_back_to_the_full_preflight() {
         false,
         &["sh", MISSING],
         1,
+        false,
     )
     .expect_err("full preflight must refuse a missing executable");
     assert_eq!(error.code, homeboy_core::ErrorCode::GateRuntimeUnavailable);
@@ -185,7 +222,7 @@ fn a_missing_executable_falls_back_to_the_full_preflight() {
 
 #[test]
 fn an_older_runner_falls_back_to_the_full_preflight() {
-    check_preflight(&[executable("sh")], true, &["sh"], 1).unwrap();
+    check_preflight(&[executable("sh")], true, &["sh"], 1, false).unwrap();
 }
 
 #[test]
@@ -199,6 +236,7 @@ fn command_probes_keep_the_full_preflight() {
         false,
         &[],
         1,
+        false,
     )
     .unwrap();
 }
