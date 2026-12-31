@@ -825,8 +825,8 @@
       "id": "wp_codebox_phpunit_parallel",
       "label": "Parallel WP Codebox PHPUnit sandboxes",
       "type": "boolean",
-      "default": false,
-      "description": "Opt in to splitting eligible managed SQLite PHPUnit suites across the job's available CPUs and memory. Tests that rely on state left by other files can fail when split. Explicitly scoped and coverage runs remain serial."
+      "default": true,
+      "description": "Split eligible managed SQLite PHPUnit suites across up to four sandboxes. Failed parts are confirmed in one sandbox within the same suite timeout. Set false to run in one sandbox from the start; explicitly scoped and coverage runs remain serial."
     },
     {
       "id": "wp_codebox_phpunit_suites",

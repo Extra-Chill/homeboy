@@ -1,6 +1,11 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
+export function partDiagnosis({ name, files, status, exitCode, termination, error, diagnosis }) {
+  return { part: name, files, status, exit_code: exitCode, termination, error,
+    diagnosis: diagnosis ?? { cause: 'phpunit_part_start_failed' } };
+}
+
 export async function mergePhpunitPartArtifacts(root, parts, status, phpunitAggregate) {
   const files = path.join(root, 'files');
   await mkdir(files, { recursive: true });
@@ -21,12 +26,9 @@ export async function mergePhpunitPartArtifacts(root, parts, status, phpunitAggr
   const timeouts = [];
   const diagnostics = [];
   for (const part of parts) {
-    const { name, files: selected, exitCode, termination, error, directory } = part;
-    const identity = { part: name, files: selected, status: part.status, exit_code: exitCode, termination, error };
-    if (!directory) {
-      diagnoses.push(identity);
-      continue;
-    }
+    const { name, directory } = part;
+    diagnoses.push(partDiagnosis(part));
+    if (!directory) continue;
     const results = JSON.parse(await read(part, 'test-results.json'));
     for (const key of Object.keys(summary)) summary[key] += results.summary[key] || 0;
     // The parts retain the original recipe, runtime artifacts and log paths.
@@ -35,7 +37,6 @@ export async function mergePhpunitPartArtifacts(root, parts, status, phpunitAggr
     const output = await read(part, 'phpunit-output.log');
     assertions += results.summary.assertions ?? phpunitAggregate(output)?.assertions ?? 0;
     outputs.push(`=== PHPUnit ${name} ===\n${output}`);
-    diagnoses.push({ ...identity, diagnosis: JSON.parse(await read(part, 'phpunit-execution-diagnosis.json')) });
     steps.push({ part: name, ledger: JSON.parse(await read(part, 'recipe-run-steps.json')) });
     const timeout = await optional(part, 'wp-codebox-timeout-diagnostics.json');
     if (timeout) timeouts.push({ part: name, timeout });

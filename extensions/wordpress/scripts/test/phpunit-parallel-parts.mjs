@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 
 const MIN_FILES_PER_PART = 8;
+const MAX_PARTS = 4;
 const BYTES_PER_SANDBOX = 1024 ** 3;
 
 async function readKernelFile(file) {
@@ -39,7 +40,7 @@ export async function sandboxSlots() {
 }
 
 export async function parallelParts(files, slots, sourcePath, durationCache) {
-  const count = Math.min(slots, Math.floor(files.length / MIN_FILES_PER_PART));
+  const count = Math.min(MAX_PARTS, slots, Math.floor(files.length / MIN_FILES_PER_PART));
   if (count < 2) return [];
   if (new Set(files).size !== files.length) {
     throw new Error('Canonical PHPUnit selection contains duplicate files');
@@ -55,7 +56,7 @@ export async function parallelParts(files, slots, sourcePath, durationCache) {
     try { php = await readFile(source, 'utf8'); } catch { return null; }
     if (/@depends\b|\bDepends(?:External|OnClass|OnClassUsingDeepClone|OnClassUsingShallowClone|UsingDeepClone|UsingShallowClone)?\s*\(|\bflock\s*\(/i.test(php)) return null;
     const classNames = [...php.matchAll(/\bclass\s+(\w+)/g)].map(([, name]) => name);
-    return { file, classNames, namespace: php.match(/\bnamespace\s+([\w\\]+)\s*[;{]/)?.[1] };
+    return { classNames, namespace: php.match(/\bnamespace\s+([\w\\]+)\s*[;{]/)?.[1] };
   }));
   if (weights.includes(null)) return [];
 
@@ -73,18 +74,21 @@ export async function parallelParts(files, slots, sourcePath, durationCache) {
   const known = weights.filter((entry) => entry.seconds > 0);
   const estimate = known.length ? known.reduce((sum, entry) => sum + entry.seconds, 0) / known.length : 1;
   for (const entry of weights) entry.seconds ||= estimate;
-  weights.sort((a, b) => b.seconds - a.seconds || a.file.localeCompare(b.file));
-  const bins = Array.from({ length: count }, () => ({ files: [], seconds: 0 }));
-  for (const { file, seconds } of weights) {
-    const bin = bins.reduce((a, b) => a.seconds <= b.seconds ? a : b);
-    bin.files.push(file);
-    bin.seconds += seconds;
+  // Split at the boundary closest to each remaining time share, leaving
+  // at least one file for each subsequent part. Slicing preserves discovery order.
+  let remaining = weights.reduce((sum, entry) => sum + entry.seconds, 0);
+  const parts = [];
+  let start = 0;
+  for (let left = count; left > 1; left--) {
+    const target = remaining / left;
+    let end = start + 1;
+    let seconds = weights[start].seconds;
+    while (end <= files.length - left && seconds + weights[end].seconds / 2 <= target) {
+      seconds += weights[end++].seconds;
+    }
+    parts.push(files.slice(start, end));
+    start = end;
+    remaining -= seconds;
   }
-  const parts = bins.map((bin) => bin.files.sort());
-  const assigned = new Set(parts.flat());
-  if (parts.some((part) => !part.length) || parts.reduce((total, part) => total + part.length, 0) !== files.length
-    || assigned.size !== files.length || files.some((file) => !assigned.has(file))) {
-    throw new Error('PHPUnit parts do not partition the canonical selection');
-  }
-  return parts;
+  return [...parts, files.slice(start)];
 }

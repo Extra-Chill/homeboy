@@ -25,7 +25,7 @@ import { validateObjectSettings } from '../lib/wp-codebox-object-settings.mjs';
 import { createPhpunitSuiteResults, readPhpunitSuiteResults } from '../lib/phpunit-suite-results.mjs';
 import { discoveryCache, discoveryDirectoryPaths, discoveryPath, discoveryXmlPaths } from './phpunit-discovery-cache.mjs';
 import { parallelParts, sandboxSlots } from './phpunit-parallel-parts.mjs';
-import { mergePhpunitPartArtifacts } from './phpunit-part-artifacts.mjs';
+import { mergePhpunitPartArtifacts, partDiagnosis } from './phpunit-part-artifacts.mjs';
 
 const sandboxCancellation = new AbortController();
 setMaxListeners(0, sandboxCancellation.signal); // One listener per active sandbox.
@@ -287,13 +287,17 @@ try {
       sandboxCancellation.signal.throwIfAborted();
       const profile = suite === activeSuite ? phpunitProfile : await resolvePhpunitProfile(settings, pluginSourceDirectory, suite.config);
       const bootstrap = suite === activeSuite ? phpunitBootstrap : resolvePhpunitBootstrap(settings, profile);
-      const result = await runSandboxSuite(suite, profile, bootstrap, slots, version);
+      const result = await runSandboxSuite(suite, profile, bootstrap, slots, version).catch((error) => {
+        if (error.exitCode !== 124) throw error;
+        process.stderr.write(`${error.message}\n`);
+        return { status: 'failed', exitCode: 124 };
+      });
       if (suite.name) process.stdout.write(`PHPUNIT_SUITE_RESULT:name=${suite.name} status=${result.status}\n`);
-      exitCode ||= result.exitCode;
+      exitCode = suiteExitCode(exitCode, result.exitCode);
     }
     sandboxCancellation.signal.throwIfAborted();
     const hostExitCode = await runHostSuites(hostSuites);
-    process.exitCode = exitCode || hostExitCode;
+    process.exitCode = suiteExitCode(exitCode, hostExitCode);
     if (!process.exitCode) process.stdout.write('WP Codebox test run complete.\n');
   }
 } catch (error) {
@@ -341,13 +345,25 @@ function suiteArtifactRoot(suite) {
   return path.join(artifacts, `wp-codebox-phpunit.${process.pid}${suite.name ? `.${suite.name}` : ''}`);
 }
 
-async function executeRecipe(options, root, profile, plan) {
+function suiteDeadline() {
+  return performance.now() + phpunitTimeoutSeconds * 1000;
+}
+
+function remainingRecipeTime(deadline) {
+  const remaining = Math.ceil(deadline - performance.now());
+  if (remaining > 0) return remaining;
+  const error = new Error('WP Codebox PHPUnit suite deadline expired.');
+  error.exitCode = 124;
+  throw error;
+}
+
+async function executeRecipe(options, root, profile, plan, deadline = suiteDeadline()) {
   const work = await mkdtemp(path.join(invocationDirectory, 'recipe-'));
   const optionsPath = path.join(work, 'options.json');
   const recipePath = path.join(work, 'recipe.json');
   await writeFile(optionsPath, `${JSON.stringify(options)}\n`);
   sandboxCancellation.signal.throwIfAborted();
-  run(['recipe', 'build', 'phpunit', '--options', optionsPath, '--output', recipePath]);
+  run(['recipe', 'build', 'phpunit', '--options', optionsPath, '--output', recipePath], remainingRecipeTime(deadline));
   await mkdir(root, { recursive: true });
   const args = ['recipe-run', '--recipe', recipePath, '--artifacts', root, '--json'];
   if (!options.discoveryOnly) {
@@ -357,7 +373,7 @@ async function executeRecipe(options, root, profile, plan) {
       args.push('--approve-external-service-writes', '--policy', JSON.stringify(databaseService.policy));
     }
   }
-  return runCaptured(args, phpunitTimeoutSeconds, root);
+  return runCaptured(args, deadline, root);
 }
 
 async function discoverSuite(suite, profile, bootstrap, version) {
@@ -374,11 +390,14 @@ async function discoverSuite(suite, profile, bootstrap, version) {
   try {
     const execution = await executeRecipe(options, root);
     sandboxCancellation.signal.throwIfAborted();
-    if (execution.status !== 0) {
+    if (execution.status !== 0 || execution.timedOut) {
       const stdout = (await readBoundedText(execution.stdoutPath, 8 * 1024)).text.trim();
       const stderr = (await readBoundedText(execution.stderrPath, 8 * 1024)).text.trim();
       const diagnostic = [stdout, stderr].filter(Boolean).join('\n');
-      throw new Error(`WP Codebox PHPUnit discovery failed with exit ${execution.status}${diagnostic ? `: ${diagnostic}` : '.'}`);
+      const exitCode = execution.timedOut ? 124 : execution.status;
+      const error = new Error(`WP Codebox PHPUnit discovery failed with exit ${exitCode}${diagnostic ? `: ${diagnostic}` : '.'}`);
+      if (exitCode === 124) error.exitCode = exitCode;
+      throw error;
     }
     const result = await readDiscoveryResult(execution.stdoutPath, cache);
     process.stderr.write('WP Codebox PHPUnit discovery: computed\n');
@@ -391,7 +410,8 @@ async function discoverSuite(suite, profile, bootstrap, version) {
 async function planSuiteParts(suite, profile, bootstrap, options, slots, version) {
   // Keep explicitly scoped invocations on their existing selection protocol.
   // Similarly, coverage and custom PHPUnit arguments keep their serial owner.
-  if (settings.wp_codebox_phpunit_parallel !== true || slots < 2
+  const parallel = settings.wp_codebox_phpunit_parallel ?? extensionManifest.settings.find(({ id }) => id === 'wp_codebox_phpunit_parallel').default;
+  if (parallel !== true || slots < 2
     || bootstrap.mode !== 'managed' || databaseService || (options.databaseType && options.databaseType !== 'sqlite')
     || componentIsTheme || selectedTestFile || changedTestFiles.length || options.phpunitArgs?.length
     || process.env.HOMEBOY_TEST_SHARD_MANIFEST || process.env.HOMEBOY_COVERAGE === '1' || compareVersions(version, '0.64.1') < 0
@@ -415,18 +435,23 @@ async function runSandboxSuite(suite, profile, bootstrap, slots, version) {
   const options = suiteOptions(suite, profile, bootstrap, plan, false);
   const root = suiteArtifactRoot(suite);
   const parts = await planSuiteParts(suite, profile, bootstrap, options, slots, version);
+  const deadline = suiteDeadline();
   const execute = async (runOptions, artifactRoot, expectedFiles) => {
-    const execution = await executeRecipe(runOptions, artifactRoot, profile, plan);
+    const execution = await executeRecipe(runOptions, artifactRoot, profile, plan, deadline);
     sandboxCancellation.signal.throwIfAborted();
     const prepared = await preparePhpunitArtifacts(artifactRoot, execution, suite, plan, expectedFiles);
-    const exitCode = execution.timedOut ? 124 : (execution.status || (['passed', 'skipped'].includes(prepared.status) ? 0 : 1));
+    // A crash grace termination is confirmable if the suite still has time.
+    // An unsplit execution keeps its existing crash verdict.
+    const crashedPart = expectedFiles !== undefined && execution.termination.result === 'runtime_crash';
+    const exitCode = execution.timedOut ? (crashedPart ? 1 : 124)
+      : (execution.status || (['passed', 'skipped'].includes(prepared.status) ? 0 : 1));
     return { ...prepared, status: exitCode ? 'failed' : prepared.status, exitCode, termination: execution.termination };
   };
-  if (!parts.length) {
-    const result = await execute(options, root);
+  const publish = async (result) => {
     await parsePublishedArtifacts(await publishPhpunitArtifacts(result.directory));
     return result;
-  }
+  };
+  if (!parts.length) return publish(await execute(options, root));
   process.stdout.write(`WP Codebox PHPUnit: running ${parts.length} parallel parts for ${suite.name || 'default'}\n`);
   const settled = await Promise.allSettled(parts.map(async (files, index) => {
     const name = `part-${index + 1}`;
@@ -440,14 +465,63 @@ async function runSandboxSuite(suite, profile, bootstrap, slots, version) {
     const name = `part-${index + 1}`;
     const error = redactSecrets(String(entry.reason));
     process.stderr.write(`PHPUNIT_PART_RESULT:suite=${suite.name || 'default'} part=${name} status=failed: ${error}\n`);
-    return { name, files: parts[index], status: 'failed', exitCode: entry.reason.exitCode || 1, error };
+    return { name, files: parts[index], status: 'failed', exitCode: entry.reason?.exitCode || 1, error };
   });
-  const exitCode = results.find((part) => part.exitCode === 124)?.exitCode || results.find((part) => part.exitCode)?.exitCode || 0;
+  const splitExitCode = results.reduce((code, part) => suiteExitCode(code, part.exitCode), 0);
+  if (splitExitCode && splitExitCode !== 124 && performance.now() < deadline) {
+    process.stdout.write(`WP Codebox PHPUnit: confirming ${suite.name || 'default'} in one sandbox\n`);
+    const serial = await execute(options, path.join(root, 'serial'));
+    const splitOnlyTests = serial.status === 'passed' ? await splitFailureIds(suite, results) : [];
+    await writeFile(path.join(serial.directory, 'files', 'phpunit-execution-diagnosis.json'), `${JSON.stringify({
+      ...serial.diagnosis,
+      parts: results.map(partDiagnosis),
+      split_only_tests: splitOnlyTests,
+    }, null, 2)}\n`);
+    return publish(serial);
+  }
+  const exitCode = splitExitCode ? 124 : 0;
   const status = exitCode ? 'failed' : results.every((part) => part.status === 'skipped') ? 'skipped' : 'passed';
   await mergePhpunitPartArtifacts(root, results, status, phpunitAggregate);
-  await parsePublishedArtifacts(await publishPhpunitArtifacts(root));
-  return { status, exitCode };
+  return publish({ directory: root, status, exitCode });
 }
+
+async function splitFailureIds(suite, parts) {
+  const ids = new Set();
+  for (const part of parts.filter(({ exitCode }) => exitCode)) {
+    const partIds = new Set();
+    if (part.directory) {
+      const output = path.join(invocationDirectory, 'split-test-failures.json');
+      try {
+        runScript('parse-test-failures.sh', [part.directory, componentPath], { HOMEBOY_TEST_FAILURES_FILE: output });
+        const parsed = await readFile(output, 'utf8').catch((error) => {
+          if (error.code !== 'ENOENT') throw error;
+          return '';
+        });
+        for (const { test_id, suite: failureSuite } of failureRecords(json(parsed, null))) {
+          if (failureSuite !== 'wp-codebox-diagnostics' && typeof test_id === 'string' && test_id.includes('::')) {
+            partIds.add(test_id);
+          }
+        }
+      } finally {
+        await rm(output, { force: true });
+      }
+    }
+    const identity = `suite=${suite.name || 'default'} part=${part.name}`;
+    for (const id of partIds) {
+      ids.add(id);
+      process.stdout.write(`PHPUNIT_SPLIT_ONLY_FAILURE:${identity} test=${id}\n`);
+    }
+    if (!partIds.size) {
+      process.stdout.write(`PHPUNIT_SPLIT_ONLY_FAILURE:${identity} cause=${partDiagnosis(part).diagnosis.cause}\n`);
+    }
+  }
+  return [...ids];
+}
+
+function suiteExitCode(previous, next) {
+  return next === 124 ? next : previous || next;
+}
+
 async function runHostSuites(suites) {
   let exitCode = 0;
   for (const suite of suites) {
@@ -456,7 +530,7 @@ async function runHostSuites(suites) {
       process.stdout.write(`${result.diagnostic}\n`);
     }
     process.stdout.write(`PHPUNIT_SUITE_RESULT:name=${suite.name} status=${result.status}\n`);
-    exitCode ||= result.exitCode;
+    exitCode = suiteExitCode(exitCode, result.exitCode);
   }
   return exitCode;
 }
@@ -751,7 +825,7 @@ function discoveryHash(value) {
   return createHash('sha256').update(value).digest('hex');
 }
 
-async function runCaptured(args, timeoutSeconds, artifactRoot) {
+async function runCaptured(args, deadline, artifactRoot) {
   const logsDirectory = path.join(artifactRoot, 'logs');
   const stdoutPath = path.join(logsDirectory, 'recipe-run.stdout.log');
   const stderrPath = path.join(logsDirectory, 'recipe-run.stderr.log');
@@ -759,6 +833,7 @@ async function runCaptured(args, timeoutSeconds, artifactRoot) {
   const cancellation = sandboxCancellation.signal;
   cancellation.throwIfAborted();
   const secretValues = configuredSecretValues();
+  const timeoutMs = remainingRecipeTime(deadline);
 
   return new Promise((resolve, reject) => {
     const [command, ...prefix] = wpCodeboxCommand();
@@ -769,7 +844,7 @@ async function runCaptured(args, timeoutSeconds, artifactRoot) {
     const stderrRedactor = createTimeoutLineRedactor(secretValues);
     const crashDetector = createWpCodeboxRuntimeCrashDetector();
     let childError;
-    let timedOut = false;
+    let stopReason;
     let crashTimer;
     const startedAt = Date.now();
     let stdoutPreview = Buffer.alloc(0);
@@ -785,9 +860,9 @@ async function runCaptured(args, timeoutSeconds, artifactRoot) {
     };
     cancellation.addEventListener('abort', terminate, { once: true });
     const timer = setTimeout(() => {
-      timedOut = true;
+      stopReason ||= 'timeout';
       terminate();
-    }, timeoutSeconds * 1000);
+    }, timeoutMs);
 
     // A wasm trap the runtime never claimed will not resolve on its own, so
     // stop paying the full budget for it. The grace window is what keeps this
@@ -800,7 +875,7 @@ async function runCaptured(args, timeoutSeconds, artifactRoot) {
       process.stdout.write(`WP Codebox runtime crash detected (${crash.id}): ${crash.message}\n`);
       process.stdout.write(`Terminating the recipe-run in ${runtimeCrashGraceSeconds}s unless it completes first.\n`);
       crashTimer = setTimeout(() => {
-        timedOut = true;
+        stopReason ||= 'runtime_crash';
         terminate();
       }, runtimeCrashGraceSeconds * 1000);
     };
@@ -845,22 +920,14 @@ async function runCaptured(args, timeoutSeconds, artifactRoot) {
           stdoutPath,
           stderrPath,
           stdoutPreview: stdoutPreview.toString('utf8'),
-          timedOut,
+          timedOut: Boolean(stopReason),
           runtimeCrash,
           elapsedSeconds: Math.ceil((Date.now() - startedAt) / 1000),
-          // A crash that we terminated on is reported as such: naming the
-          // budget would describe the symptom and hide the cause.
-          termination: { result: terminationResult(runtimeCrash, timedOut), signal, code: status },
+          termination: { result: stopReason || (runtimeCrash ? 'runtime_crash' : 'exited'), signal, code: status },
         });
       }, reject);
     });
   });
-}
-function terminationResult(runtimeCrash, timedOut) {
-  if (runtimeCrash) {
-    return 'runtime_crash';
-  }
-  return timedOut ? 'timeout' : 'exited';
 }
 function killChildGroup(child, signal) {
   if (!child || typeof child.pid !== 'number') {
@@ -889,9 +956,10 @@ function redactSecrets(text, secretValues = configuredSecretValues()) {
   return text;
 }
 
-function run(args) {
+function run(args, timeout) {
   const [command, ...prefix] = wpCodeboxCommand();
-  const result = spawnSync(command, [...prefix, ...args], { cwd: componentPath, env: environmentWithoutDatabaseAdministration(), encoding: 'utf8', stdio: 'inherit' });
+  const result = spawnSync(command, [...prefix, ...args], { cwd: componentPath, env: environmentWithoutDatabaseAdministration(), encoding: 'utf8', stdio: 'inherit', timeout, killSignal: 'SIGKILL' });
+  if (result.error?.code === 'ETIMEDOUT') result.error.exitCode = 124;
   if (result.error) {
     throw result.error;
   }
@@ -1658,8 +1726,7 @@ async function preparePhpunitArtifacts(artifactRoot, execution, suite, plan, exp
   const hasRuntime = typeof runtime === 'string' && /^runtime-[A-Za-z0-9][A-Za-z0-9-]*$/.test(runtime);
   const directory = hasRuntime ? path.join(artifactRoot, runtime) : artifactRoot;
   const services = hasRuntime && Array.isArray(pointer.managedRuntimeServices) ? pointer.managedRuntimeServices : [];
-  const status = await preservePhpunitOutput(directory, execution, services, suite, plan, expectedFiles);
-  return { directory, status };
+  return { directory, ...await preservePhpunitOutput(directory, execution, services, suite, plan, expectedFiles) };
 }
 async function publishPhpunitArtifacts(artifactDirectory) {
   const invocationArtifacts = process.env.HOMEBOY_INVOCATION_ARTIFACT_DIR;
@@ -2110,8 +2177,9 @@ async function preservePhpunitOutput(artifactDirectory, execution, managedRuntim
     results.status = stageFailure ? 'failed' : normalizedTestStatus(results, aggregate, execution.status, validResults, suite);
     const references = Array.isArray(results.rawLogReferences) ? results.rawLogReferences : [];
     results.rawLogReferences = [
-      ...references.filter((reference) => reference?.path !== 'files/phpunit-output.log'),
+      // Once preserved, this is the canonical PHPUnit stream, not a stage or command log.
       { path: 'files/phpunit-output.log', kind: 'phpunit-output' },
+      ...references.filter((reference) => reference?.path !== 'files/phpunit-output.log'),
       { path: 'logs/recipe-run.stdout.log', kind: 'recipe-run-stdout' },
       { path: 'logs/recipe-run.stderr.log', kind: 'recipe-run-stderr' },
     ];
@@ -2192,7 +2260,7 @@ async function preservePhpunitOutput(artifactDirectory, execution, managedRuntim
   if (managedRuntimeServices.length > 0) {
     process.stdout.write('Managed runtime service evidence: artifact://files/managed-runtime-services.json\n');
   }
-  return results.status;
+  return { status: results.status, diagnosis };
 }
 // A selected test set must either execute or say why it did not. The sandbox
 // bootstrap logs stage markers to a diagnostic file; classify them so a zero
@@ -3118,8 +3186,8 @@ async function persistRecipeEvidence(artifactDirectory, recipeOptions, generated
     writeFile(path.join(artifactDirectory, 'wp-codebox-phpunit-provenance.json'), `${JSON.stringify({ source_refs: sourceRefs, activation: { target_load_mode: plan.targetLoadMode, order: plan.order.map((entry) => ({ ...entry, activate: true })) }, scope: { selected_test_file: selectedTestFile || null, changed_test_files: changedTestFiles, changed_test_files_sandbox: changedTestFileScope.sandbox, changed_test_files_by_suite: Object.fromEntries([...suiteChangedScopeBySuite].map(([suite, suiteScope]) => [suite.name || 'default', suiteScope.sandbox])), orphaned_changed_test_files: orphanedChangedTestFiles }, wp_codebox: { cli_bin: wpCodeboxCli, resolved_cli_path: wpCodeboxCli, command: wpCodeboxArgv } }, null, 2)}\n`),
   ]);
 }
-function runScript(script, args) {
-  const result = spawnSync('bash', [path.join(scriptDirectory, script), ...args], { cwd: componentPath, env: environmentWithoutDatabaseAdministration(), encoding: 'utf8', stdio: 'inherit' });
+function runScript(script, args, env) {
+  const result = spawnSync('bash', [path.join(scriptDirectory, script), ...args], { cwd: componentPath, env: { ...environmentWithoutDatabaseAdministration(), ...env }, encoding: 'utf8', stdio: 'inherit' });
   if (result.error) {
     throw result.error;
   }

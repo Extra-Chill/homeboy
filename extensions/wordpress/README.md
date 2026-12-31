@@ -1249,16 +1249,22 @@ for suites that stub WordPress functions rather than load WordPress.
 WordPress integration configs stay in the sandbox, as does the default suite
 in explicit `managed` or `project` mode.
 
-Sandbox suites run in one WP Codebox sandbox per suite by default. On Linux,
-set `wp_codebox_phpunit_parallel: true` to opt eligible managed SQLite suites
-into parallel sandboxes. Tests that rely on state left by other files can fail
-when split.
+On Linux, eligible managed SQLite suites use parallel WP Codebox sandboxes by
+default. Set `wp_codebox_phpunit_parallel: false` to run in one sandbox from
+the start.
 
-The adapter divides the canonical PHPUnit file list using existing PHPUnit
-result-cache timings where available, otherwise by file count. Each part is
-budgeted at least eight files and 1 GiB of available memory, up to the job's
-CPU affinity and cgroup quota. The Lab's measured gate weight does not limit
-this concurrency. Homeboy publishes one combined result and names failed parts.
+The adapter splits the canonical PHPUnit file list into at most four contiguous
+ranges. It balances ranges using existing PHPUnit result-cache timings when
+available, otherwise by file count. The part count is limited by the suite size
+(one slot per eight files), available memory (1 GiB per sandbox), and the job's
+CPU affinity and cgroup quota, not the Lab's measured gate weight.
+
+A passing split run publishes its combined result. If any part fails or can't
+start, the full suite runs once in one sandbox and only that result counts.
+If confirmation passes, the output and execution diagnosis name the split-only
+tests, or report the part and its cause when no test ID is available. Both runs
+share the suite's timeout; a timeout or cancellation does not start a
+confirmation run. A suite timeout does not skip the remaining suites.
 
 Small suites, coverage runs, explicit file scopes, custom PHPUnit arguments,
 and suites with detected ordering or locking requirements stay serial even
