@@ -316,18 +316,21 @@ pub(crate) struct ResolvedCookRepository {
 
 /// Preview and execution infer the lint and changed-component test gates only after PR/default base
 /// resolution, so the gate is scoped to the Cook's final base.
-pub(crate) fn resolve_cook_destination_with_component_lint_gate(
+pub(crate) fn resolve_cook_destination_with_component_gates(
     args: AgentTaskCookArgs,
     repository: Option<&ResolvedCookRepository>,
     retained_gate_contract: bool,
-) -> homeboy::core::Result<AgentTaskCookArgs> {
+) -> homeboy::core::Result<(AgentTaskCookArgs, Vec<String>)> {
     let mut args = resolve_cook_destination(args, repository)?;
-    apply_component_gates(
+    let skipped_tests = apply_component_gates(
         &mut args,
         retained_gate_contract,
         repository.map(|repo| &repo.component),
     )?;
-    Ok(args)
+    for skipped in &skipped_tests {
+        eprintln!("cook: {skipped}");
+    }
+    Ok((args, skipped_tests))
 }
 
 /// A registered primary checkout can attest the source, never the mutation

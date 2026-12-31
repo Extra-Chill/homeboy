@@ -129,7 +129,7 @@ pub(super) fn apply_component_gates(
     args: &mut AgentTaskCookArgs,
     retained_gate_contract: bool,
     component: Option<&homeboy::core::component::Component>,
-) -> homeboy::core::Result<()> {
+) -> homeboy::core::Result<Vec<String>> {
     use homeboy::agents::agent_task_gate::{
         lint_scope::{is_lint_gate, scope_plain_lint_gates},
         AgentTaskGateExecutionPolicy,
@@ -143,9 +143,7 @@ pub(super) fn apply_component_gates(
         None => Vec::new(),
     };
     // Test inference must see the caller's gates before lint can add one.
-    if !siblings.is_empty() {
-        apply_component_test_gate_for_siblings(args, &siblings)?;
-    }
+    let skipped_tests = apply_component_test_gate_for_siblings(args, &siblings)?;
     let gates = &mut args.gates;
     for (declared, scoped) in scope_plain_lint_gates(
         &mut gates.verify,
@@ -163,7 +161,7 @@ pub(super) fn apply_component_gates(
         );
     }
     if retained_gate_contract {
-        return Ok(());
+        return Ok(skipped_tests);
     }
     if let Some(component) = component {
         add_component_lint_gate(args, component, &siblings)?;
@@ -182,7 +180,7 @@ pub(super) fn apply_component_gates(
             eprintln!("cook: reordered verification gates to run lint first");
         }
     }
-    Ok(())
+    Ok(skipped_tests)
 }
 
 fn add_component_lint_gate(
@@ -318,20 +316,22 @@ fn changed_path_guarded_gate(base: &str, path: &str, gate: &str) -> String {
 /// Per-component CI tests every component a change touches, so Cook runs
 /// each sibling's Cook test gate (see [`component_cook_test_gate`]) when it
 /// declares test support and changed since the Cook base. Components a caller
-/// gate already tests are not run twice; retained gate contracts and
+/// gate already tests, directly or through declared coverage, are not run
+/// twice; retained gate contracts and
 /// `--no-component-test-gate` add nothing. A single-component checkout gets an
 /// extension-inferred gate instead (see [`apply_single_component_test_gate`]).
 pub(super) fn apply_component_test_gate_for_siblings(
     args: &mut AgentTaskCookArgs,
     siblings: &[homeboy::core::component::Component],
-) -> homeboy::core::Result<()> {
+) -> homeboy::core::Result<Vec<String>> {
     if args.gates.no_component_test_gate {
-        return Ok(());
+        return Ok(Vec::new());
     }
     if let [component] = siblings {
-        return apply_single_component_test_gate(args, component);
+        apply_single_component_test_gate(args, component)?;
+        return Ok(Vec::new());
     }
-    let uncovered: Vec<_> = siblings
+    let mut uncovered: Vec<_> = siblings
         .iter()
         .filter(|sibling| {
             !args
@@ -345,8 +345,9 @@ pub(super) fn apply_component_test_gate_for_siblings(
         .filter(|sibling| component_declares_test(sibling))
         .cloned()
         .collect();
+    let skipped_tests = skip_declared_covered_tests(args, siblings, &mut uncovered);
     if uncovered.is_empty() {
-        return Ok(());
+        return Ok(skipped_tests);
     }
     // Promotion binds this token to the harvested candidate's recorded base SHA.
     let gate = changed_component_test_gate(&uncovered, "__HOMEBOY_COOK_BASE_SHA__")?;
@@ -360,7 +361,49 @@ pub(super) fn apply_component_test_gate_for_siblings(
     };
     let label = changed_component_gate_label("tests", uncovered.iter().map(|c| c.id.as_str()));
     args.gates.push_controller_verify(gate, source, Some(label));
-    Ok(())
+    Ok(skipped_tests)
+}
+
+/// Drop inferred tests only when all defaults of a covering component are
+/// already scheduled or will be inferred. In the latter case, a change below
+/// the covering directory also triggers its existing changed-path guard.
+fn skip_declared_covered_tests(
+    args: &AgentTaskCookArgs,
+    siblings: &[homeboy::core::component::Component],
+    inferred: &mut Vec<homeboy::core::component::Component>,
+) -> Vec<String> {
+    let mut owners: Vec<_> = siblings
+        .iter()
+        .filter(|c| !c.default_verify_gates_cover.is_empty() && !c.default_verify_gates.is_empty())
+        .filter_map(|c| Some((Path::new(&c.local_path).canonicalize().ok()?, c)))
+        .collect();
+    // Parents come first: an inferred gate dropped by a parent cannot itself
+    // cover another component. Caller gates and applied defaults still run.
+    owners.sort_by(|(a, _), (b, _)| a.cmp(b));
+    let mut skipped = Vec::new();
+    for (dir, owner) in owners {
+        if !inferred.iter().any(|c| c.id == owner.id)
+            && !component_default_gates_present(args, owner)
+        {
+            continue;
+        }
+        inferred.retain(|component| {
+            if owner.default_verify_gates_cover.contains(&component.id)
+                && Path::new(&component.local_path)
+                    .canonicalize()
+                    .is_ok_and(|path| path != dir && path.starts_with(&dir))
+            {
+                skipped.push(format!(
+                    "skipping inferred tests for `{}`: covered by `{}` default verification gates",
+                    component.id, owner.id
+                ));
+                false
+            } else {
+                true
+            }
+        });
+    }
+    skipped
 }
 
 /// A component alone in its checkout gets its inferred test gate only when the
@@ -1039,7 +1082,7 @@ pub(super) use super::run_destination::preflight_pull_request_branch_claim;
 pub(super) use super::run_destination::project_preview_dirty_admission;
 pub(crate) use super::run_destination::provision_cook_destination;
 pub(crate) use super::run_destination::resolve_cook_destination;
-pub(crate) use super::run_destination::resolve_cook_destination_with_component_lint_gate;
+pub(crate) use super::run_destination::resolve_cook_destination_with_component_gates;
 #[cfg(test)]
 pub(super) use super::run_destination::resolve_cook_issue;
 #[cfg(test)]

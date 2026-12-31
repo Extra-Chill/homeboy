@@ -274,6 +274,9 @@ pub struct Component {
     /// does not provide verification gates explicitly.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub default_verify_gates: Vec<String>,
+    /// IDs of nested components tested by these default verification gates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub default_verify_gates_cover: Vec<String>,
 }
 
 impl Component {
@@ -357,6 +360,7 @@ impl Component {
             baselines: None,
             review_profile: None,
             default_verify_gates: Vec::new(),
+            default_verify_gates_cover: Vec::new(),
         }
     }
 
@@ -607,7 +611,8 @@ mod tests {
             "extra_drift_files": ["sdk/generated.ts"],
             "baselines": { "lint": { "findings": 0 } },
             "review_profile": { "reviewers": ["chubes"] },
-            "default_verify_gates": ["cargo test --workspace"]
+            "default_verify_gates": ["cargo test --workspace"],
+            "default_verify_gates_cover": ["agents-sdk"]
         });
 
         let component: Component =

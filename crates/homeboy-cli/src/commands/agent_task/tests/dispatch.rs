@@ -217,7 +217,7 @@ fn existing_pr_cook_resolution_uses_canonical_refs_for_preview_and_update() {
             ),
         );
 
-        let resolved = {
+        let (resolved, _) = {
             let mut input = cook_args_from_raw_cli(vec![
                 "homeboy".into(),
                 "agent-task".into(),
@@ -234,13 +234,11 @@ fn existing_pr_cook_resolution_uses_canonical_refs_for_preview_and_update() {
                 "--no-finalize".into(),
             ]);
             match crate::commands::agent_task::run::resolve_cook_repository(&mut input) {
-                Ok(repository) => {
-                    super::super::run::resolve_cook_destination_with_component_lint_gate(
-                        input,
-                        repository.as_ref(),
-                        false,
-                    )
-                }
+                Ok(repository) => super::super::run::resolve_cook_destination_with_component_gates(
+                    input,
+                    repository.as_ref(),
+                    false,
+                ),
                 Err(error) => Err(error),
             }
         }
