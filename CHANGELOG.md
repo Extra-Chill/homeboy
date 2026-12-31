@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.575.35] - 2026-12-31
+
+### Fixed
+- trim stale Cargo incremental state in pooled slots
+
 ## [0.575.34] - 2026-12-31
 
 ### Changed
