@@ -4,6 +4,7 @@ pub mod component_script;
 pub mod deployment_api;
 pub mod external_check_detail_api;
 pub mod invoke;
+pub mod isolated_home;
 pub mod lifecycle;
 pub mod lint;
 mod manifest_sidecar;

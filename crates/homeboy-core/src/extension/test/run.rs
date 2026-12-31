@@ -1623,24 +1623,21 @@ fn run_main_test_workflow_inner(
     }
 
     let test_context = crate::extension::test::resolve_test_command(component).ok();
-    let test_config = test_context
+    let test_extension = test_context
         .as_ref()
-        .and_then(|context| crate::extension::catalog::load_extension(&context.extension_id).ok())
-        .and_then(|extension| extension.test);
-    let result_parse = test_config
+        .and_then(|context| crate::extension::catalog::load_extension(&context.extension_id).ok());
+    let test_config = test_extension
         .as_ref()
-        .and_then(|test| test.result_parse.as_ref());
+        .and_then(|extension| extension.test.as_ref());
+    let result_parse = test_config.and_then(|test| test.result_parse.as_ref());
     let no_tests_policy_enabled = test_config
-        .as_ref()
         .and_then(|test| test.no_tests_applicable.as_ref())
         .is_some();
     let no_tests_evidence_file = run_dir.step_file(run_dir::files::NO_TESTS_APPLICABLE);
     let no_tests_nonce = uuid::Uuid::new_v4().to_string();
     let write_results_helper = write_test_results_helper(run_dir)?;
     let (suite_timeout_env, suite_timeout_value) = args.test_execution_plan.suite_timeout_env();
-    let inventory_config = test_config
-        .as_ref()
-        .and_then(|test| test.inventory.as_ref());
+    let inventory_config = test_config.and_then(|test| test.inventory.as_ref());
     let inventory_profile = test_context
         .as_ref()
         .and_then(|_| InventoryProfile::resolve(inventory_config));
@@ -1680,6 +1677,13 @@ fn run_main_test_workflow_inner(
         })?;
     let home = sandbox.path();
     let real_home = crate::paths::home_root()?;
+    if let Some(extension) = test_extension.as_ref() {
+        crate::extension::isolated_home::link_declared_home_paths(
+            &real_home,
+            home,
+            &extension.isolated_home_paths,
+        )?;
+    }
     let mut sandbox_env = vec![("HOME".to_string(), home.to_path_buf())];
     for (name, fallback) in [("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")] {
         sandbox_env.push((
@@ -3381,6 +3385,116 @@ mod tests {
                 )
                 .expect("positive timeout"),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_home_links_only_declared_extension_paths() {
+        homeboy_core::test_support::with_isolated_home(|home| {
+            // Like a Cook gate's HOME, the calling HOME can already link a cache.
+            let host_cache = tempfile::tempdir().expect("host cache");
+            std::fs::write(host_cache.path().join("seed"), "cached").expect("cache contents");
+            std::fs::create_dir(home.path().join(".cache")).expect("calling HOME cache root");
+            std::os::unix::fs::symlink(host_cache.path(), home.path().join(".cache/fixture"))
+                .expect("calling HOME cache link");
+            std::fs::create_dir(home.path().join(".private-fixture"))
+                .expect("undeclared directory");
+
+            let source = tempfile::tempdir().expect("source workspace");
+            std::fs::write(source.path().join("fixture.toml"), "fixture = true\n")
+                .expect("workspace marker");
+            let extension_dir = home
+                .path()
+                .join(".config/homeboy/extensions/test-home-fixture");
+            std::fs::create_dir_all(&extension_dir).expect("extension directory");
+            std::fs::write(
+                extension_dir.join("test-home-fixture.json"),
+                r#"{
+                    "name":"Test home fixture",
+                    "version":"1.0.0",
+                    "isolated_home_paths":[".cache/fixture"],
+                    "test":{
+                        "extension_script":"test.sh",
+                        "inventory":{
+                            "root_markers":["fixture.toml"],
+                            "fingerprint_names":["fixture.toml"],
+                            "runners":[{"id":"nextest","version_command":["sh","-c","echo fixture"]}]
+                        }
+                    }
+                }"#,
+            )
+            .expect("extension manifest");
+            let component = Component {
+                id: "test-home-fixture".to_string(),
+                local_path: source.path().to_string_lossy().to_string(),
+                extensions: Some(HashMap::from([(
+                    "test-home-fixture".to_string(),
+                    ScopedExtensionConfig::default(),
+                )])),
+                ..Default::default()
+            };
+            let manifest = crate::extension::catalog::load_extension("test-home-fixture")
+                .expect("fixture manifest");
+            let profile = InventoryProfile::resolve(manifest.test.unwrap().inventory.as_ref())
+                .expect("fixture inventory profile");
+            let run_dir = RunDir::create().expect("run directory");
+            let binding = test_inventory_binding(&[], source.path(), &run_dir, &profile, false)
+                .expect("fixture inventory binding");
+            let inventory = valid_inventory_document(&binding, "fixture", "executed");
+            homeboy_test_support::write_executable(
+                extension_dir.join("test.sh"),
+                &format!(
+                    r#"#!/bin/sh
+set -eu
+[ -L "$HOME/.cache/fixture" ]
+[ "$(cat "$HOME/.cache/fixture/seed")" = cached ]
+[ ! -e "$HOME/.private-fixture" ]
+[ ! -e "$HOME/.config/homeboy/extensions" ]
+if [ "${{HOMEBOY_TEST_INVENTORY_ONLY:-0}}" = 1 ]; then
+    printf '%s' "$HOME" > "$HOMEBOY_COMPONENT_PATH/producer-home"
+    printf '%s' '{inventory}' > "$HOMEBOY_TEST_INVENTORY_FILE"
+else
+    [ "$HOME" = "$(cat "$HOMEBOY_COMPONENT_PATH/producer-home")" ]
+    printf '%s\n' '{{"total":1,"passed":1}}' > "$HOMEBOY_TEST_RESULTS_FILE"
+fi
+"#,
+                ),
+                0o755,
+            )
+            .expect("fixture script");
+
+            let result = run_main_test_workflow(
+                &component,
+                source.path(),
+                fixture_workflow_args(&component),
+                &run_dir,
+            )
+            .expect("run workflow");
+
+            assert_eq!(
+                result.status, "passed",
+                "runner exit: {:?}; output: {:?}",
+                result.runner_exit_code, result.raw_output
+            );
+            assert!(
+                matches!(
+                    result.test_runtime_evidence,
+                    Some(TestRuntimeEvidence::Complete { .. })
+                ),
+                "inventory producer must succeed: {:?}",
+                result.test_runtime_evidence
+            );
+            let sandbox = std::fs::read_to_string(source.path().join("producer-home"))
+                .expect("producer HOME");
+            assert!(
+                !Path::new(&sandbox).exists(),
+                "private HOME should be removed"
+            );
+            assert_eq!(
+                std::fs::read_to_string(host_cache.path().join("seed")).unwrap(),
+                "cached"
+            );
+        });
     }
 
     #[test]
