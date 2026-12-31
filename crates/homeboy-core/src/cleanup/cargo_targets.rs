@@ -155,11 +155,12 @@ impl ManagedCargoTarget {
         self.resolution
     }
 
-    /// Publish reusable timestamps only if the passing gate left its source
-    /// inputs intact. Interrupted gates leave no confirmed source stamps.
-    pub fn finish_gate_sources(&mut self, passed: bool) -> Result<()> {
+    /// Confirm reusable timestamps after the gate process tree has finished,
+    /// regardless of verdict, if the source inputs are unchanged. Always restore
+    /// the checkout, even when the gate was interrupted or confirmation failed.
+    pub fn finish_gate_sources(&mut self, completed: bool) -> Result<()> {
         if let Some(source) = &mut self.gate_source {
-            let confirmation = if passed {
+            let confirmation = if completed {
                 gate_pool::confirm(
                     source.source(),
                     source.source().parent().expect("gate slot"),

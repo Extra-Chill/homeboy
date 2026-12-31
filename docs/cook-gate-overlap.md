@@ -30,8 +30,11 @@ symlink. The exchange is reversed before either lease is released, or recovered
 by the next slot holder if the gate process was interrupted. The slot remembers the
 content and mtime of each tracked or non-ignored source file from its last
 confirmed gate. Identical files recover their saved mtimes; edits and reverts
-get a new mtime even if the checkout arrived with older timestamps. Failed,
-interrupted, and source-mutating gates do not confirm their timestamps.
+get a new mtime even if the checkout arrived with older timestamps. A completed
+process tree can confirm timestamps regardless of the gate verdict, but only
+if input paths, contents, and mtimes are unchanged. Cargo still rebuilds any
+crate without a fresh artifact, including a crate that failed to compile.
+Interrupted and source-mutating gates do not confirm their timestamps.
 
 Gates use a cold private target at the original working directory if no slot
 is safe to reuse, including for linked worktrees, caller-owned checkouts, and
