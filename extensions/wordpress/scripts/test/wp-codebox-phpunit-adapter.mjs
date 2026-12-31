@@ -14,7 +14,7 @@ import { createRequire } from 'node:module';
  * Internal dependencies
  */
 import { createTimeoutLineRedactor, recipeRunProjection, readBoundedText, wpCodeboxTimeoutDiagnostics } from '../lib/wp-codebox-timeout-diagnostics.mjs';
-import { detectProjectPhpunit, discoverPhpunitConfig, HARNESS_PHPUNIT_MAJOR } from '../lib/wp-codebox-phpunit-discovery.mjs';
+import { detectProjectPhpunit, discoverPhpunitConfig, HARNESS_PHPUNIT_MAJOR, isPhpunitConfigName } from '../lib/wp-codebox-phpunit-discovery.mjs';
 import { configuredWpCodeboxPhpunitTimeoutSeconds } from '../lib/wp-codebox-phpunit-timeout.mjs';
 import { configuredWpCodeboxRuntimeCrashGraceSeconds, createWpCodeboxRuntimeCrashDetector } from '../lib/wp-codebox-runtime-crash.mjs';
 import { applyLocalWorkspaceDependenciesBeforePrepare } from '../lib/local-workspace-prepare.mjs';
@@ -22,11 +22,13 @@ import { assertIsolatedDatabaseTarget } from '../lib/wordpress-database-isolatio
 import { validateObjectSettings } from '../lib/wp-codebox-object-settings.mjs';
 
 import { createPhpunitSuiteResults, readPhpunitSuiteResults } from '../lib/phpunit-suite-results.mjs';
+import { discoveryCache, discoveryDirectoryPaths, discoveryPath, discoveryXmlPaths } from './phpunit-discovery-cache.mjs';
 
 const recordSuiteResults = createPhpunitSuiteResults(process.env.HOMEBOY_TEST_RESULTS_FILE);
 const require = createRequire(import.meta.url);
-const { formatWpCodeboxPreflightFailure, preflightWpCodeboxCommand } = require('../../lib/wp-codebox-runtime-selection.js');
-const { theme_phpunit_minimum_version: themeMinimumVersion } = require('../../wordpress.json').wp_codebox;
+const { compareVersions, formatWpCodeboxPreflightFailure, preflightWpCodeboxCommand } = require('../../lib/wp-codebox-runtime-selection.js');
+const extensionManifest = require('../../wordpress.json');
+const { theme_phpunit_minimum_version: themeMinimumVersion } = extensionManifest.wp_codebox;
 
 // Diagnostic codes that describe a managed runtime service which never became
 // usable, so nothing downstream of it could have run. `teardown-failed` is
@@ -126,6 +128,7 @@ if (!activeSuite) {
     if (discoveryOnly) {
       // This protocol lists sandbox files only. Never run the host suite to
       // answer a discovery request.
+      process.stderr.write('WP Codebox PHPUnit discovery: computed\n');
       process.stdout.write(`${JSON.stringify({ schema: 'wp-codebox/phpunit-discovery/v1', plugin_slug: slug, files: [] })}\n`);
     } else {
       process.exitCode = await runHostSuites(hostSuites);
@@ -189,14 +192,14 @@ const selectedTestFile = (process.env.HOMEBOY_WORDPRESS_PHPUNIT_TEST_FILE || '')
 // Host-relative form is what an operator reads in the diagnosis and provenance
 // artifacts. The sandbox-absolute form is what WP Codebox can actually match.
 // Keep both, deliberately, and hand each consumer the one it can use.
-const changedTestFiles = phpunitChangedTestFiles();
+const changedTestFiles = discoveryOnly ? [] : phpunitChangedTestFiles();
 const changedTestFileScope = resolveChangedTestFileScope(changedTestFiles);
 // Per-suite scope (#14761): each suite receives only the changed files its own
 // PHPUnit config declares. A suite that declares none of them receives no
 // scope at all and runs its full declared set, so file selection can never
 // replace or suppress what a suite declares — and a file no suite declares is
 // reported as orphaned instead of being injected into every suite.
-const suiteMemberships = await Promise.all(phpunitSuites.map(async (suite) => [suite, await readSuiteMembership(suite)]));
+const suiteMemberships = discoveryOnly ? [] : await Promise.all(phpunitSuites.map(async (suite) => [suite, await readSuiteMembership(suite)]));
 const suiteChangedScopeBySuite = new Map();
 const declaringSuitesByChangedFile = new Map();
 for (const [suite, membership] of suiteMemberships) {
@@ -281,6 +284,23 @@ try {
   if (componentIsTheme) {
     requireThemeComponentSupport(runtimePreflight.selected.version);
   }
+  const cache = discoveryOnly ? await discoveryCache(
+    process.env.HOMEBOY_TEST_DISCOVERY_CACHE_DIR,
+    () => discoveryInputs(runtimePreflight.selected.version),
+    validDiscoveryResult,
+  ) : null;
+  const reused = await cache?.read();
+  if (reused) {
+    process.stderr.write('WP Codebox PHPUnit discovery: reused\n');
+    process.stdout.write(`${JSON.stringify(reused)}\n`);
+  } else {
+    await runRecipe(cache);
+  }
+} finally {
+  await rm(invocationDirectory, { recursive: true, force: true });
+}
+
+async function runRecipe(cache) {
   // Every other WordPress test backend announces itself (standalone-php,
   // node-test, package-script, and the core-dev wp-codebox runner). ca924281
   // replaced this runner's shell implementation with the Node adapter and the
@@ -313,7 +333,9 @@ try {
         const diagnostic = [stdout, stderr].filter(Boolean).join('\n');
         throw new Error(`WP Codebox PHPUnit discovery failed with exit ${execution.status}${diagnostic ? `: ${diagnostic}` : '.'}`);
       }
-      process.stdout.write(`${JSON.stringify(await readDiscoveryResult(execution.stdoutPath))}\n`);
+      const result = await readDiscoveryResult(execution.stdoutPath, cache);
+      process.stderr.write('WP Codebox PHPUnit discovery: computed\n');
+      process.stdout.write(`${JSON.stringify(result)}\n`);
     } finally {
       await rm(runArtifacts, { recursive: true, force: true });
     }
@@ -348,8 +370,6 @@ try {
       process.stdout.write('WP Codebox test run complete.\n');
     }
   }
-} finally {
-  await rm(invocationDirectory, { recursive: true, force: true });
 }
 
 // Execute one additional declared suite in its own sandbox.
@@ -555,20 +575,139 @@ function parseHostPhpunitSummary(output) {
   return { total, passed: Math.max(0, total - failed - skipped), failed, skipped, assertions: read('Assertions') };
 }
 
-async function readDiscoveryResult(stdoutPath) {
+async function readDiscoveryResult(stdoutPath, cache) {
   const payload = JSON.parse(await readFile(stdoutPath, 'utf8'));
   const execution = Array.isArray(payload?.executions)
     ? payload.executions.find((entry) => entry?.command === 'wordpress.phpunit')
     : undefined;
   const result = JSON.parse(execution?.stdout || 'null');
-  if (result?.schema !== 'wp-codebox/phpunit-discovery/v1'
-    || result.plugin_slug !== slug
-    || !Array.isArray(result.files)
-    || result.files.some((file) => typeof file !== 'string' || !file.startsWith('/'))) {
+  if (!validDiscoveryResult(result)) {
     throw new Error('WP Codebox returned an invalid PHPUnit discovery result.');
+  }
+  if (payload.success === true && execution.exitCode === 0) {
+    await cache?.write(result);
   }
   return result;
 }
+function validDiscoveryResult(result) {
+  return result?.schema === 'wp-codebox/phpunit-discovery/v1'
+    && result.plugin_slug === slug
+    && Array.isArray(result.files)
+    && result.files.every((file) => typeof file === 'string' && file.startsWith('/'));
+}
+
+// This projection owns the discovery inputs. It bounds the filesystem that
+// canonical WP Codebox discovery can see; it does not reproduce its matching
+// or return a locally generated file list.
+async function discoveryInputs(codeboxVersion) {
+  // Only reuse on runners with the audited discovery-only recipe: it
+  // returns before installing or activating the recipe's plugins.
+  if (compareVersions(codeboxVersion, '0.64.1') < 0
+    || !/^[a-zA-Z0-9_-]+$/.test(slug)
+    || !/^\d+\.\d+(?:\.\d+)?$/.test(options.wordpressVersion || '')
+    || !/^\d+\.\d+$/.test(options.phpVersion || '')
+    || componentIsTheme || options.bootstrapMode !== 'managed'
+    || options.preloadFiles || extraPlugins.length
+    || options.mounts?.some((mount) => mount !== managedDefaultSuiteMount)
+    || options.wpConfigDefines && Object.keys(options.wpConfigDefines).length
+    || options.cwd !== componentSandboxDirectory) {
+    throw new Error('PHPUnit discovery inputs are not bounded to a static component');
+  }
+  const relative = (sandboxPath) => {
+    if (!sandboxPath.startsWith('/')) return sandboxPath;
+    if (sandboxPath === componentSandboxDirectory) return '';
+    if (sandboxPath.startsWith(`${componentSandboxDirectory}/`)) return sandboxPath.slice(componentSandboxDirectory.length + 1);
+    throw new Error('PHPUnit path is outside the component');
+  };
+  await discoveryPath(root, subpath || '', 'directory');
+  // Require the conventional entrypoint so WP Codebox need not inspect
+  // unrelated PHP bodies to resolve the component mount.
+  await discoveryPath(pluginSourceDirectory, `${slug}.php`, 'file');
+  const config = relative(options.phpunitXml || '');
+  const configs = new Set((await readdir(pluginSourceDirectory)).filter(isPhpunitConfigName));
+  for (const suite of phpunitSuites) {
+    if (suite.config) configs.add(relative(suite.config));
+  }
+  if (config) configs.add(config);
+  const configInputs = [];
+  const testRoot = relative(options.testRoot);
+  await discoveryPath(pluginSourceDirectory, testRoot, 'directory');
+  const directories = new Set([testRoot]);
+  const files = new Set();
+  for (const name of [...configs].sort()) {
+    const source = managedDefaultSuiteMount && name === config
+      ? managedDefaultSuiteMount.source
+      : await discoveryPath(pluginSourceDirectory, name, 'file');
+    const xml = await readFile(source);
+    configInputs.push([name, discoveryHash(xml)]);
+    for (const [type, value] of discoveryXmlPaths(xml)) {
+      if (type === 'exclude') continue;
+      const base = path.posix.dirname(name);
+      const candidate = value.startsWith('/') ? relative(value) : base === '.' ? value : `${base}/${value}`;
+      if (type === 'directory') {
+        directories.add(candidate);
+      } else {
+        await discoveryPath(pluginSourceDirectory, candidate, 'file');
+        files.add(candidate);
+      }
+    }
+  }
+  const paths = await Promise.all([...directories].sort().map(async (directory) => [
+    directory, await discoveryDirectoryPaths(pluginSourceDirectory, directory),
+  ]));
+  // The recipe contains the effective settings, including the sandbox runtime
+  // pins. Host paths are not discovery inputs once they have been mapped to a
+  // component-relative path. Keep the runner's overrides, not per-run Homeboy
+  // output paths, isolated HOME or TMPDIR in the key.
+  const runtimeEnvironment = Object.entries(process.env)
+    .filter(([name]) => /^(?:WP_CODEBOX_|PLAYGROUND_|NODE_OPTIONS$|NODE_PATH$|LANG$|LC_)/.test(name))
+    .sort(([a], [b]) => a.localeCompare(b));
+  if (runtimeEnvironment.some(([name, value]) => value && /^(WP_CODEBOX_(PHP_WASM_|RUNTIME_OVERLAY_)|NODE_(OPTIONS|PATH)$)/.test(name))) {
+    throw new Error('PHPUnit runtime has external overrides');
+  }
+  return {
+    configs: configInputs,
+    paths,
+    files: [...files].sort(),
+    settings,
+    options: { ...options, extra_plugins: undefined, mounts: undefined },
+    environment: { runtimeEnvironment, phpunitTimeoutSeconds, runtimeCrashGraceSeconds },
+    runner: [await discoveryRunnerIdentity(), codeboxVersion, extensionManifest.version, process.version,
+      await Promise.all([
+        import.meta.url,
+        new URL('./phpunit-discovery-cache.mjs', import.meta.url),
+        new URL('./phpunit-discovery-input-paths.php', import.meta.url),
+        new URL('../lib/wp-codebox-phpunit-discovery.mjs', import.meta.url),
+      ].map(async (source) => discoveryHash(await readFile(new URL(source)))))],
+  };
+}
+
+// Distinguish commands rebuilt in place with the same reported version.
+async function discoveryRunnerIdentity() {
+  const argv = wpCodeboxCommand();
+  if (argv.length !== 1 && !(argv.length === 2 && path.basename(argv[0]) === 'node' && path.isAbsolute(argv[1]))) {
+    throw new Error('unsupported WP Codebox command shape for discovery reuse');
+  }
+  const entry = argv.at(-1);
+  const candidates = entry.includes('/') ? [path.resolve(componentPath, entry)]
+    : (process.env.PATH || '').split(path.delimiter).map((directory) => path.resolve(componentPath, directory, entry));
+  for (const candidate of candidates) {
+    let resolved;
+    try {
+      resolved = await realpath(candidate);
+      await access(resolved, argv.length === 1 ? constants.X_OK : constants.R_OK);
+    } catch {
+      continue;
+    }
+    return [argv, resolved, discoveryHash(await readFile(resolved))];
+  }
+  throw new Error('cannot identify WP Codebox runner');
+}
+
+function discoveryHash(value) {
+  return createHash('sha256').update(value).digest('hex');
+}
+
 async function runCaptured(args, timeoutSeconds, artifactRoot = runArtifacts) {
   const logsDirectory = path.join(artifactRoot, 'logs');
   const stdoutPath = path.join(logsDirectory, 'recipe-run.stdout.log');

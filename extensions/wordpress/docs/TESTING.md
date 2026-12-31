@@ -81,6 +81,14 @@ component's Composer autoloader when it vendors PHPUnit; otherwise it keeps
 the extension's PHPUnit 9.6 harness, as does managed mode. The PHPUnit profile
 records the selected config, source, and major.
 
+When Homeboy supplies a shared runtime cache, inventory and shard replay can
+reuse the canonical WP Codebox file list for static PHPUnit configs with pinned
+WordPress and PHP versions. Test path and config changes invalidate the list;
+editing a test body does not. Configs with project bootstraps or paths the
+adapter cannot map to the component still use canonical discovery directly.
+The discovery log says `reused` or `computed`. This cache does not change the
+inventory fingerprint or the shard manifest.
+
 ## Real-WordPress host smokes
 
 PHP smokes are discovered by convention. Every `tests/**/*-smoke.php` file,

@@ -24,6 +24,11 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TestInventoryConfig {
+    /// Let the producer reuse reconstructable discovery data in a host-owned
+    /// runtime cache. The producer owns the key and the cached format.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared_discovery_cache: bool,
+
     /// Marker file names identifying the workspace root, searched upward from
     /// the component source path. The first ancestor containing any marker
     /// wins. When empty, the component source path is the root.

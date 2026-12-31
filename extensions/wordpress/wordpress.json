@@ -452,6 +452,7 @@
       "inline_tests": false
     },
     "inventory": {
+      "shared_discovery_cache": true,
       "root_markers": ["composer.json", "readme.txt", "style.css"],
       "fingerprint_names": ["composer.json", "composer.lock", "package.json", "package-lock.json", "phpunit.xml", "phpunit.xml.dist"],
       "fingerprint_extensions": ["php", "js", "jsx", "ts", "tsx", "sh"],
