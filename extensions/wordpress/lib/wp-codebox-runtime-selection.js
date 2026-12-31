@@ -13,6 +13,7 @@ const { minimum_version: REQUIRED_WP_CODEBOX_VERSION } = require('../wordpress.j
 
 const BROWSER_PREVIEW_SCHEMA = 'wp-codebox/browser-contained-site-open/v1';
 const MANAGED_IDENTITY_SCHEMA = 'homeboy/wp-codebox-managed-runtime-identity/v1';
+const MANAGED_RELEASE_IDENTITY_SCHEMA = 'homeboy-wordpress/wp-codebox-managed-release/v1';
 const DEFAULT_DESCRIPTOR_PROBE_TIMEOUT_MS = 30_000;
 const DEFAULT_VERSION_PROBE_TIMEOUT_MS = 30_000;
 const VERSION_PROBE_OUTPUT_LIMIT = 512;
@@ -36,7 +37,7 @@ function selectWpCodeboxRuntime(options = {}) {
     settings.wpCodeboxBin,
     installedExtensionSettingDefaults(options, env).wp_codebox_bin,
   );
-  const installDir = env.HOMEBOY_WP_CODEBOX_INSTALL_DIR || path.join(env.HOME || os.homedir(), '.cache', 'homeboy', 'wp-codebox');
+  const installDir = managedInstallDir(options);
   const managedSource = path.join(installDir, 'source');
   const managed = path.join(managedSource, 'packages', 'cli', 'dist', 'index.js');
   const updating = managedCacheUpdateInProgress(installDir, options);
@@ -78,20 +79,7 @@ function preflightWpCodeboxRuntime(options = {}) {
     return failure(selection, requiredVersion, '', `wp_codebox_${selection.selected.source}_binary_missing`, 'homeboy extension setup wordpress');
   }
   const invocation = wpCodeboxCommand(selection.selected.path);
-  const probe = preflightWpCodeboxVersion(invocation.command, invocation.args, selection, requiredVersion, options);
-  if (probe.failure) { return probe.failure; }
-  const { version } = probe;
-	const descriptorProbe = probeWpCodeboxRuntimeDescriptorResult(selection.selected.path, options);
-	if (descriptorProbe.reason) {
-		return failure(selection, requiredVersion, version, descriptorProbe.reason, 'homeboy extension setup wordpress');
-	}
-	if (!browserPreviewContractAvailable(descriptorProbe.descriptor)) {
-    return failure(selection, requiredVersion, version, 'wp_codebox_browser_preview_capability_missing', 'homeboy extension setup wordpress');
-  }
-  if (selection.selected.source === 'managed' && !managedIdentityMatches(selection.selected.path, options)) {
-    return failure(selection, requiredVersion, version, 'wp_codebox_managed_source_identity_invalid', 'homeboy extension setup wordpress');
-  }
-  return { ready: true, required_version: requiredVersion, selected: { ...selection.selected, version }, candidates: selection.candidates, remediation: '' };
+  return preflightSelectedWpCodebox(invocation.command, invocation.args, selection, requiredVersion, options);
 }
 
 // Consumers that received an already-resolved argv must validate that exact
@@ -101,26 +89,55 @@ function preflightWpCodeboxCommand(command, options = {}) {
   const [binary, ...args] = Array.isArray(command) ? command : [];
   const managed = managedCommandBinary(binary, args, options);
   const selected = { path: managed || binary || '', source: managed ? 'managed' : 'resolved-command', available: Boolean(binary) };
+  const selection = { selected, candidates: {} };
   if (!binary) {
-    return failure({ selected, candidates: {} }, requiredVersion, '', 'wp_codebox_not_found', 'homeboy extension setup wordpress');
+    return failure(selection, requiredVersion, '', 'wp_codebox_not_found', 'homeboy extension setup wordpress');
   }
   if (managed && managedCacheUpdateInProgress(managedInstallDir(options), options)) {
-    return failure({ selected, candidates: {} }, requiredVersion, '', 'wp_codebox_managed_updating', 'retry after the managed WP Codebox cache update completes');
+    return failure(selection, requiredVersion, '', 'wp_codebox_managed_updating', 'retry after the managed WP Codebox cache update completes');
   }
-  const probe = preflightWpCodeboxVersion(binary, args, { selected, candidates: {} }, requiredVersion, options);
+  return preflightSelectedWpCodebox(binary, args, selection, requiredVersion, options);
+}
+
+function preflightSelectedWpCodebox(binary, args, selection, requiredVersion, options) {
+  const probe = preflightWpCodeboxVersion(binary, args, selection, requiredVersion, options);
   if (probe.failure) { return probe.failure; }
   const { version } = probe;
-	const descriptorProbe = probeWpCodeboxRuntimeDescriptorResult(binary, options, args);
-	if (descriptorProbe.reason) {
-		return failure({ selected, candidates: {} }, requiredVersion, version, descriptorProbe.reason, 'homeboy extension setup wordpress');
-	}
-	if (!browserPreviewContractAvailable(descriptorProbe.descriptor)) {
-    return failure({ selected, candidates: {} }, requiredVersion, version, 'wp_codebox_browser_preview_capability_missing', 'homeboy extension setup wordpress');
+  const { selected, candidates } = selection;
+  const setup = 'homeboy extension setup wordpress';
+  const ready = { ready: true, required_version: requiredVersion, selected: { ...selected, version }, candidates, remediation: '' };
+  if (selected.source === 'managed') {
+    // Managed setup checks the descriptor before recording the capability.
+    return managedIdentityMatches(selected.path, options) ? ready
+      : failure(selection, requiredVersion, version, 'wp_codebox_managed_source_identity_invalid', setup);
   }
-  if (managed && !managedIdentityMatches(managed, options)) {
-    return failure({ selected, candidates: {} }, requiredVersion, version, 'wp_codebox_managed_source_identity_invalid', 'homeboy extension setup wordpress');
+
+  const installDir = managedInstallDir(options);
+  const releaseBin = path.join(installDir, 'release', 'wp-codebox-cli', 'bin', 'wp-codebox');
+  const managedRelease = args.length === 0 && sameFile(binary, releaseBin, options);
+  // A setup refresh must check the descriptor even if an older record matches.
+  const identity = managedRelease && options.releaseProofMode !== 'refresh'
+    ? readIdentity(path.join(installDir, 'managed-release-identity.json'), options) : null;
+  const recordedCapability = identity?.schema === MANAGED_RELEASE_IDENTITY_SCHEMA
+    && identity.version === version && identityHasCapability(identity);
+  const cliHash = managedRelease && (recordedCapability || options.releaseProofMode)
+    ? cliSha256(releaseBin, options) : null;
+  if (recordedCapability && cliHash && cliHash === identity.cli_sha256) {
+    return ready;
   }
-  return { ready: true, required_version: requiredVersion, selected: { ...selected, version }, candidates: {}, remediation: '' };
+
+  const { descriptor, reason } = probeWpCodeboxRuntimeDescriptorResult(binary, options, args);
+  if (reason) {
+    return failure(selection, requiredVersion, version, reason, setup);
+  }
+  if (!browserPreviewContractAvailable(descriptor)) {
+    return failure(selection, requiredVersion, version, 'wp_codebox_browser_preview_capability_missing', setup);
+  }
+  // Only a live descriptor check can mint proof for setup to record.
+  if (options.releaseProofMode && cliHash) {
+    ready.releaseProof = { version, cli_sha256: cliHash, required_capabilities: [BROWSER_PREVIEW_SCHEMA] };
+  }
+  return ready;
 }
 
 function preflightWpCodeboxVersion(binary, args, selection, requiredVersion, options) {
@@ -165,9 +182,7 @@ function versionProbeOutput(output) {
 }
 
 function managedCommandBinary(binary, args, options = {}) {
-  const env = options.env || process.env;
-  const installDir = env.HOMEBOY_WP_CODEBOX_INSTALL_DIR || path.join(env.HOME || os.homedir(), '.cache', 'homeboy', 'wp-codebox');
-  const managed = path.join(installDir, 'source', 'packages', 'cli', 'dist', 'index.js');
+  const managed = path.join(managedInstallDir(options), 'source', 'packages', 'cli', 'dist', 'index.js');
   return [binary, ...args].some((entry) => sameFile(entry, managed, options)) ? managed : '';
 }
 
@@ -251,21 +266,30 @@ function browserPreviewContractAvailable(descriptor) {
 
 function managedIdentityMatches(bin, options = {}) {
   const source = path.resolve(bin, '../../../../');
-  const identityPath = path.join(source, '.homeboy-runtime-identity.json');
-  let identity;
-  try {
-    identity = JSON.parse((options.fs || fs).readFileSync(identityPath, 'utf8'));
-  } catch {
-    return false;
-  }
-  if (identity?.schema !== MANAGED_IDENTITY_SCHEMA || !/^[0-9a-f]{40}$/i.test(identity?.source_sha || '') || !/^[0-9a-f]{64}$/i.test(identity?.cli_sha256 || '') || !Array.isArray(identity.required_capabilities) || !identity.required_capabilities.includes(BROWSER_PREVIEW_SCHEMA)) { return false; }
+  const identity = readIdentity(path.join(source, '.homeboy-runtime-identity.json'), options);
+  if (identity?.schema !== MANAGED_IDENTITY_SCHEMA || !/^[0-9a-f]{40}$/i.test(identity.source_sha || '') || !/^[0-9a-f]{64}$/i.test(identity.cli_sha256 || '') || !identityHasCapability(identity)) { return false; }
   const result = (options.spawnSync || spawnSync)('git', ['-C', source, 'rev-parse', 'HEAD'], { encoding: 'utf8', timeout: options.timeoutMs || 5_000 });
   if (result.status !== 0 || result.stdout.trim() !== identity.source_sha) { return false; }
+  return cliSha256(bin, options) === identity.cli_sha256;
+}
+
+function readIdentity(identityPath, options) {
   try {
-    const executable = (options.fs || fs).readFileSync(bin);
-    return crypto.createHash('sha256').update(executable).digest('hex') === identity.cli_sha256;
+    return JSON.parse((options.fs || fs).readFileSync(identityPath, 'utf8'));
   } catch {
-    return false;
+    return null;
+  }
+}
+
+function identityHasCapability(identity) {
+  return Array.isArray(identity.required_capabilities) && identity.required_capabilities.includes(BROWSER_PREVIEW_SCHEMA);
+}
+
+function cliSha256(bin, options) {
+  try {
+    return crypto.createHash('sha256').update((options.fs || fs).readFileSync(bin)).digest('hex');
+  } catch {
+    return null;
   }
 }
 

@@ -68,7 +68,22 @@ try {
 	const client = createCodeboxClient({ wp_codebox_bin: bin, env: {} });
 	assert.equal(client.identity().bin, bin);
 	assert.deepEqual(client.publicCliInvocation(), { command: process.execPath, args: [bin] });
-	assert.deepEqual(publicJsonArgs('run-fuzz-suite', '/tmp/input.json', { runnerMode: 'runtime-backed' }), ['run-fuzz-suite', '--runner-mode=runtime-backed', '--input-file', '/tmp/input.json', '--json']);
+	// The no-artifact case must not inherit the gate's artifact directory.
+	assert.deepEqual(publicJsonArgs('run-fuzz-suite', '/tmp/input.json', {
+		runnerMode: 'runtime-backed',
+		env: {
+			artifactsRoot: '',
+			artifactRoot: '',
+			artifacts_root: '',
+			artifact_root: '',
+			HOMEBOY_FUZZ_ARTIFACTS_DIR: '',
+			HOMEBOY_ARTIFACT_ROOT: '',
+			HOMEBOY_ARTIFACT_DIR: '',
+			HOMEBOY_ARTIFACTS_DIR: '',
+			HOMEBOY_RUN_ARTIFACT_ROOT: '',
+			HOMEBOY_RUN_ARTIFACT_DIR: '',
+		},
+	}), ['run-fuzz-suite', '--runner-mode=runtime-backed', '--input-file', '/tmp/input.json', '--json']);
 	assert.deepEqual(publicJsonArgs('run-fuzz-suite', '/tmp/input.json', { runnerMode: 'runtime-backed', artifactRoot: '/tmp/artifacts' }), ['run-fuzz-suite', '--runner-mode=runtime-backed', '--input-file', '/tmp/input.json', '--json', '--artifacts', '/tmp/artifacts']);
 	assert.deepEqual(publicJsonArgs('run-fuzz-suite', '/tmp/input.json', { env: { artifactRoot: '/tmp/normalized-artifacts' } }), ['run-fuzz-suite', '--input-file', '/tmp/input.json', '--format=json', '--artifacts', '/tmp/normalized-artifacts']);
 	assert.deepEqual(publicArtifactApplyPreflightArgs({

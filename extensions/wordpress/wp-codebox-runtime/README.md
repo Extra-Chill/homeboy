@@ -16,9 +16,18 @@ CLI resolution uses exact configured pins in this order:
 pin must name a usable executable. With no configured pin, a present managed
 cache is selected, followed by `PATH`.
 
-Managed setup records the source Git revision and SHA-256 of the built CLI in
-`.homeboy-runtime-identity.json`. Readiness verifies both values. The WordPress
-extension manifest owns the minimum supported WP Codebox version.
+Managed source builds check the browser preview contract in the runtime
+descriptor and record that capability, the source Git revision, and the CLI
+SHA-256 in `.homeboy-runtime-identity.json`. Source preflight verifies the record
+instead of probing the descriptor and rejects an invalid record. Managed release
+setup records the checked capability and CLI SHA-256 alongside the version and
+distribution digest in `managed-release-identity.json`. Setup checks the live
+descriptor once to add the proof to an already-current release with an older
+record. Release preflight skips the descriptor only when the record matches the
+observed version, CLI hash, and required capability. Unmanaged commands and
+releases without a matching record still check the live descriptor, as do
+operations that need its contents.
+The WordPress extension manifest owns the minimum supported WP Codebox version.
 
 ## Installed Layout
 
