@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [4.5.1] - 2026-12-31
+
+### Changed
+- reuse the PHPUnit file list instead of booting WordPress for it
+
 ## [4.5.0] - 2026-12-28
 
 ### Added
