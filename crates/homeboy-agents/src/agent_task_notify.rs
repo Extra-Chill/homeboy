@@ -61,11 +61,8 @@ fn should_deliver(kind: NotifyEventKind, has_explicit_route: bool) -> bool {
 /// event went to the ambient default transport instead of the thread that
 /// launched the work. The route is already persisted on the durable record, and
 /// both the daemon completion backstop and `runs watch` already read it back
-/// from there; this closes the same gap for cook lifecycle events (#11115).
-///
-/// In-process thread hops are still covered by
-/// `notification_route::capture`/`bind`; the thread-local deliberately wins so
-/// an explicitly bound route is never overridden by durable metadata.
+/// from there. A new ambient session is not an explicit override of that
+/// durable destination.
 ///
 /// # Precedence
 ///
@@ -87,8 +84,19 @@ fn should_deliver(kind: NotifyEventKind, has_explicit_route: bool) -> bool {
 /// launching process — operator `agent-task recover`, controller adoption, a claimed
 /// continuation — so both remain load-bearing.
 fn effective_route(run_id: &str) -> Option<NotificationRoute> {
-    notification_route::current()
-        .or_else(|| crate::agent_task_lifecycle::durable_notification_route(run_id))
+    bound_or_durable_route(|| crate::agent_task_lifecycle::durable_notification_route(run_id))
+}
+
+fn bound_or_durable_route(
+    durable: impl FnOnce() -> Option<NotificationRoute>,
+) -> Option<NotificationRoute> {
+    if notification_route::current_resolution()
+        .is_some_and(|resolution| resolution.classification == "session")
+    {
+        durable().or_else(notification_route::current)
+    } else {
+        notification_route::current().or_else(durable)
+    }
 }
 
 fn deliver(event: NotifyEvent, run_id: &str) {
@@ -384,7 +392,7 @@ pub(crate) fn cook_started(
     // Cook identity, not attempt or recipe creation: a crash or a rejected
     // delivery may retry, but a delivered (or queued) start must not be
     // announced again.
-    let Some(route) = notification_route::current().or_else(|| {
+    let Some(route) = bound_or_durable_route(|| {
         crate::agent_task_lifecycle::durable_notification_route_in_store(lifecycle_store, run_id)
     }) else {
         return;
@@ -827,17 +835,18 @@ fn cook_terminal_in_store_with(
         .clone()
         .filter(|run_id| !run_id.trim().is_empty())
         .unwrap_or_else(|| report.cook_id.clone());
-    let route = notification_route::current()
+    let route = bound_or_durable_route(|| {
+        crate::agent_task_lifecycle::durable_notification_route_in_store(
+            lifecycle_store,
+            &route_run_id,
+        )
         .or_else(|| {
-            crate::agent_task_lifecycle::durable_notification_route_in_store(
-                lifecycle_store,
-                &route_run_id,
-            )
+            lifecycle_store
+                .read_record(&report.cook_id)
+                .ok()?
+                .notification_route()
         })
-        .or_else(|| {
-            let parent = lifecycle_store.read_record(&report.cook_id).ok()?;
-            parent.notification_route()
-        });
+    });
     let mut payload = terminal_payload(report, component, exit_code);
     if let Some(fact) = returned {
         if !homeboy_core::daemon::workflow_job::announced_by_live_instance(&report.cook_id) {
@@ -1059,9 +1068,14 @@ fn cook_continuation_failed_with(
     else {
         return;
     };
-    let route = effective_route(run_id).or_else(|| {
-        let parent = lifecycle_store.read_record(cook_id).ok()?;
-        parent.notification_route()
+    let route = bound_or_durable_route(|| {
+        crate::agent_task_lifecycle::durable_notification_route_in_store(&lifecycle_store, run_id)
+            .or_else(|| {
+                lifecycle_store
+                    .read_record(cook_id)
+                    .ok()?
+                    .notification_route()
+            })
     });
     // An explicitly routed continuation failure is the Cook's outcome, not
     // a separate alert that can race or duplicate the driver's final report.

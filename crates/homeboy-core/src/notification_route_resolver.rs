@@ -1,7 +1,7 @@
-//! Extension-owned notification route resolution.
+//! Resolve run-scoped notification routes at admission.
 //!
-//! Core supplies only the transport identity. Resolvers own all interpretation
-//! of their inherited caller context and return a small, versioned JSON result.
+//! Installed resolvers own the interpretation of their inherited caller
+//! context and return a small, versioned JSON result.
 
 use homeboy_engine_primitives::bounded_io::{read_bounded, BoundedRead, CaptureMode};
 use std::{
@@ -130,12 +130,12 @@ fn select_match(
     }
 }
 
-/// Resolve explicit argv or propagated environment context with its source.
+/// Resolve explicit or propagated context first, then the invoking session.
 pub fn resolve_from_cli_or_env_with_evidence(
     cli_transport: Option<&str>,
     cli_route: Option<&str>,
 ) -> Result<ResolvedNotificationRoute> {
-    use crate::notification_route::NotificationRouteContext;
+    use crate::{notification_route::NotificationRouteContext, notify_session};
 
     let context = crate::notification_route::from_cli_or_env(cli_transport, cli_route)
         .map_err(with_invalid_resolution_evidence)?;
@@ -144,7 +144,10 @@ pub fn resolve_from_cli_or_env_with_evidence(
             // Only argv is operator input. A propagated environment route was
             // validated by the ancestor that bound it, and a child such as a
             // gate may run in a home without that transport installed.
-            if cli_transport.is_some() {
+            if route.transport == notify_session::TRANSPORT {
+                notify_session::validate_thread(&route.route)
+                    .map_err(with_invalid_resolution_evidence)?;
+            } else if cli_transport.is_some() {
                 let catalog =
                     load_notification_catalog().map_err(with_invalid_resolution_evidence)?;
                 let (_, declared) = catalog
@@ -166,17 +169,58 @@ pub fn resolve_from_cli_or_env_with_evidence(
             }
         }
         NotificationRouteContext::TransportOnly(transport) => {
-            resolve_declared_transport_route(&transport)
-                .map_err(with_invalid_resolution_evidence)?
+            if transport == notify_session::TRANSPORT {
+                let route = notify_session::route_from_env()
+                    .and_then(|route| {
+                        route.ok_or_else(|| {
+                            Error::validation_invalid_argument(
+                                "notification_route",
+                                "the session transport requires a thread ID",
+                                None,
+                                None,
+                            )
+                        })
+                    })
+                    .map_err(with_invalid_resolution_evidence)?;
+                let mut evidence = NotificationRouteResolution::new(if cli_transport.is_some() {
+                    "explicit"
+                } else {
+                    "environment"
+                });
+                evidence.transport = Some(transport);
+                ResolvedNotificationRoute {
+                    route: Some(route),
+                    evidence,
+                }
+            } else {
+                resolve_declared_transport_route(&transport)
+                    .map_err(with_invalid_resolution_evidence)?
+            }
         }
-        NotificationRouteContext::None => ResolvedNotificationRoute {
-            route: None,
-            evidence: NotificationRouteResolution::new("route_less"),
-        },
+        NotificationRouteContext::None => {
+            if let Some(evidence) = crate::notification_route::propagated_resolution_from_env(None)
+                .filter(|evidence| evidence.transport.is_some())
+            {
+                return Ok(ResolvedNotificationRoute {
+                    route: None,
+                    evidence,
+                });
+            }
+            let route =
+                notify_session::ambient_route().map_err(with_invalid_resolution_evidence)?;
+            let mut evidence = NotificationRouteResolution::new(if route.is_some() {
+                "session"
+            } else {
+                "route_less"
+            });
+            evidence.transport = route.as_ref().map(|route| route.transport.clone());
+            ResolvedNotificationRoute { route, evidence }
+        }
     };
     if cli_transport.is_none() {
         if let Some(propagated) =
             crate::notification_route::propagated_resolution_from_env(resolved.route.as_ref())
+                .filter(|evidence| evidence.transport == resolved.evidence.transport)
         {
             resolved.evidence = propagated;
         }
@@ -586,6 +630,14 @@ mod tests {
     fn explicit_route_wins_without_invoking_a_resolver() {
         crate::test_support::with_isolated_home(|_| {
             install_resolver("resolver-test", "sleep 3");
+            let _thread = crate::test_support::EnvVarGuard::set(
+                "HOMEBOY_SESSION_THREAD_ID",
+                "ambient-thread",
+            );
+            let _sender = crate::test_support::EnvVarGuard::set(
+                "HOMEBOY_SESSION_SEND_COMMAND",
+                "unused-sender",
+            );
             let started = Instant::now();
             let route = resolve_from_cli_or_env_with_evidence(
                 Some("synthetic.completed"),

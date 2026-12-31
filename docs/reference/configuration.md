@@ -31,7 +31,7 @@ the higher-level system model and core/extension boundary, see
 - `placement` — Whether workloads may run on this host. See [`PlacementConfig`](#placementconfig).
 - `lab` — Preferred runner and runner workspace retention policy.
 - `agent_task` — Default backend, secret sources, provider rotation policy, and optional independently signed acceptance verification for agent-task dispatch. `acceptance_verifier` uses controller-owned `trust: { kind: hmac_sha256, key_id, key_env }`; Homeboy removes `key_env` from the verifier subprocess, verifies its base64 HMAC-SHA-256 over the canonical verdict binding, and stores the signature plus key ID with the durable run record. `prompt_templates` holds the operator's per-purpose agent prompt templates; see [Agent-task prompt templates](prompt-templates.md).
-- `notifications` — Default notification transport for Cook route resolution and route-less completed operations.
+- `notifications` — Session sender configuration and the default transport for route-less outcomes.
 - `github_hosts` — Host-scoped environment for `gh` and remote-capable Git subprocesses, keyed by hostname. Component-level `github.hosts` entries override these global defaults. Git applies matching host proxy/env only to the child process so stored remotes and persistent Git config stay unchanged.
 - `settings` — Generic extension and executor settings, addressed through `/settings/...`.
 - `artifact_root` — Optional directory where persisted run artifacts are copied. Override per command with `homeboy --artifact-root <dir>` or per process with `HOMEBOY_ARTIFACT_ROOT`.
@@ -43,22 +43,19 @@ the higher-level system model and core/extension boundary, see
 Progress status lines (such as `[deploy] …`) go to stderr only when it is a terminal. Set `HOMEBOY_STATUS=1` to emit them when stderr is redirected, e.g. in CI logs.
 
 Notification caller context can be supplied per process with
-`HOMEBOY_NOTIFICATION_TRANSPORT` and `HOMEBOY_NOTIFICATION_ROUTE`; both are
-required together, and setting only one is an error.
+`HOMEBOY_NOTIFICATION_TRANSPORT` and `HOMEBOY_NOTIFICATION_ROUTE`. A route
+requires a transport; a transport can be selected on its own.
 
-A run resolves its destination in this order, most explicit first:
-
-1. Explicit `--notification-transport` and `--notification-route` CLI values.
-2. `HOMEBOY_NOTIFICATION_TRANSPORT` and `HOMEBOY_NOTIFICATION_ROUTE`.
-3. The route persisted on the durable run record, which is what lets a run
-   resumed in another process — `agent-task recover`, controller adoption, a
-   claimed continuation — keep reporting to the destination that launched it.
+A new run prefers explicit CLI notification context, then propagated
+notification context, then a [session route](#session-notifications), then
+normal default transport resolution. A run resumed in another process keeps
+its persisted route rather than taking that process's ambient session.
 
 Homeboy sets both environment variables on the child processes it spawns when a
 route is in scope, so a detached or deferred run inherits its caller's
 destination. They are always written as a pair or not at all. The route itself
-is an opaque, non-secret value owned by the transport; credentials belong to the
-transport extension, never to the route.
+is an opaque, non-secret value owned by the transport; credentials are never
+part of the route.
 
 ## Storage Locations
 
@@ -173,8 +170,46 @@ persisted default that would silently apply to every future sweep.
 
 ### `NotificationConfig`
 
-- `default_transport` — Optional installed extension transport used when a completed operation has no persisted route. Cook and cook-batch also consult its resolver at launch when no explicit or propagated notification context is present.
-- `transport_env` — Non-secret environment every notification transport on this host runs with, whichever process delivers (CLI, local daemon, or runner service daemon). A variable the delivering process sets itself wins. Secret-looking keys are refused; pass secrets as `*_FILE` paths.
+- `default_transport` — Optional installed extension transport used for route-less outcomes. Cook and cook-batch also consult its resolver at launch when there is no explicit, propagated, or session route.
+- `transport_env` — Non-secret settings for notification transports on this host, whether delivery runs in the CLI, local daemon, or runner service daemon. The delivering process's environment takes precedence. Secret-looking keys are refused; pass secrets as `*_FILE` paths.
+
+#### Session notifications
+
+Homeboy can deliver an outcome as a turn in the agent session that started the
+run, without an extension. An explicit transport or route (including propagated
+notification context) wins. Otherwise, Homeboy selects the built-in `session`
+transport when the caller supplies both a thread ID and a sender, before
+falling back to the normal extension/default path.
+
+| Variable | Meaning |
+| --- | --- |
+| `HOMEBOY_SESSION_THREAD_ID` | The caller's opaque, non-secret thread ID, up to 4096 bytes on a single line with no control characters. Set this in the invoking session's environment. |
+| `HOMEBOY_SESSION_SEND_COMMAND` | Sender command, split on whitespace and executed without a shell as `<command...> --thread <thread-id> --prompt <text>`. Exit zero confirms delivery. |
+| `HOMEBOY_SESSION_SEND_URL` | HTTP(S) sender endpoint, instead of the command. |
+| `HOMEBOY_SESSION_SEND_TOKEN` / `HOMEBOY_SESSION_SEND_TOKEN_FILE` | HTTP bearer token from the delivering process's environment or from a file. Use the file option with `transport_env`. |
+
+The run stores the thread ID, not the sender configuration. A daemon, an outbox
+retry, or a recovered run uses that stored ID rather than its own session
+context. Configure the sender on the delivering host; for example:
+
+```sh
+homeboy config set /notifications/transport_env '{
+  "HOMEBOY_SESSION_SEND_URL":"http://127.0.0.1:29989/send",
+  "HOMEBOY_SESSION_SEND_TOKEN_FILE":"/path/to/session-send-token"}'
+```
+
+The HTTP sender receives a POST with `Authorization: Bearer <token>` and this
+JSON body:
+
+```json
+{"options":{"thread":"<thread-id>","prompt":"<notification text>"}}
+```
+
+A 2xx response confirms delivery unless the last NDJSON `{"exit":<code>}`
+reports a non-zero exit. HTTP 401 and 403 are authentication errors. Delivery
+diagnostics do not include the token, its file path, or the endpoint. Failures
+use the notification outbox's existing retry policy. The prompt is plain
+Markdown; queued, started, and progress events do not start turns.
 
 ### `ResidentServiceConfig`
 

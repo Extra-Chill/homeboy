@@ -13,8 +13,7 @@
       "find scripts tests -name '*.mjs' -print0 | xargs -0 -r -n1 node --check"
     ],
     "test": [
-      "node tests/notify.test.mjs",
-      "node tests/resolve-route.test.mjs"
+      "node tests/notify.test.mjs"
     ]
   },
   "github": {

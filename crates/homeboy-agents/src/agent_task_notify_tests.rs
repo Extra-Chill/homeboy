@@ -1225,6 +1225,18 @@ fn effective_route_prefers_the_bound_route_then_the_durable_record() {
             effective_route("cook-resumed-attempt-1-aaaa")
         });
         assert_eq!(bound, Some(route("live-thread")));
+        let session = notification_route::with_current_resolution(
+            Some(notification_route::NotificationRouteResolution::new(
+                "session",
+            )),
+            || {
+                notification_route::with_current(
+                    Some(NotificationRoute::new("session", "other-session").unwrap()),
+                    || effective_route("cook-resumed-attempt-1-aaaa"),
+                )
+            },
+        );
+        assert_eq!(session, Some(route("thread-42")));
         assert!(effective_route("no-such-run").is_none());
         assert!(effective_route("").is_none());
     });

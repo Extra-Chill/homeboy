@@ -47,7 +47,7 @@ impl NotificationRouteResolution {
         self.schema == "homeboy/notification-route-resolution/v1"
             && matches!(
                 self.classification.as_str(),
-                "explicit" | "environment" | "resolver" | "route_less" | "invalid"
+                "explicit" | "environment" | "resolver" | "session" | "route_less" | "invalid"
             )
             && self.transport.as_deref().is_none_or(valid_transport_id)
             && self
@@ -62,7 +62,7 @@ impl NotificationRouteResolution {
     }
 }
 
-/// An opaque, non-secret destination owned by an installed notification transport.
+/// An opaque, non-secret destination owned by a notification transport.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotificationRoute {
     pub transport: String,
@@ -262,6 +262,8 @@ pub fn propagated_resolution_from_env(
     let matching_transport = match (resolution.transport.as_deref(), route) {
         (Some(transport), Some(route)) => transport == route.transport,
         (None, None) => true,
+        // A route-less explicit transport is propagated as evidence alone.
+        (Some(_), None) => resolution.classification == "route_less",
         _ => false,
     };
     (resolution.validate() && matching_transport).then_some(resolution)
