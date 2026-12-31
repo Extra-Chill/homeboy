@@ -45,48 +45,62 @@ pub(crate) fn record_cook_delivery(
     ) -> Option<CookDeliveryCommit>,
 ) -> Result<AgentTaskRunRecord> {
     let run_id = sanitize_run_id(run_id);
-    let committed = lifecycle_store.transition_when(&run_id, |current, write| {
-        let mut prepared = current.clone();
-        let previous = current.cook_delivery().delivery();
-        let mut draft = CookDeliveryDraft {
-            artifacts: current.cook_delivery().artifacts().clone(),
-            recorded: previous.clone(),
+    let (record, changed) = lifecycle_store.with_store_lock(|| {
+        let committed = lifecycle_store.transition_when(&run_id, |current, write| {
+            let mut prepared = current.clone();
+            let previous = current.cook_delivery().delivery();
+            let mut draft = CookDeliveryDraft {
+                artifacts: current.cook_delivery().artifacts().clone(),
+                recorded: previous.clone(),
+            };
+            let commit = record_step(&mut prepared, &mut draft, write)?;
+            let delivery = CookDelivery::project(&draft.artifacts, draft.recorded.as_ref());
+            let recorded = current.cook_delivery();
+            let mut next = recorded.clone();
+            next.store(delivery.as_ref(), &draft.artifacts);
+            if next != *recorded {
+                *prepared.cook_delivery_mut(write) = next;
+            }
+            let next_state = match commit {
+                CookDeliveryCommit::FollowDelivery => {
+                    delivery_run_state(previous.as_ref(), delivery.as_ref(), current)
+                }
+            }
+            .filter(|state| *state != current.state());
+            if next_state.is_none() && prepared == *current {
+                return None;
+            }
+            prepared.updated_at = Some(now_timestamp());
+            if let Some(state) = next_state {
+                set_run_state(&mut prepared, state);
+            }
+            let prepared = Box::new(prepared);
+            Some(if prepared.state() == current.state() {
+                AgentTaskTransition::Advance {
+                    kind: AgentTaskAdvance::CookDelivery,
+                    prepared,
+                }
+            } else {
+                AgentTaskTransition::CommitRecord { prepared }
+            })
+        })?;
+        let Some(record) = committed else {
+            return Ok::<_, Error>((lifecycle_store.read_record(&run_id)?, false));
         };
-        let commit = record_step(&mut prepared, &mut draft, write)?;
-        let delivery = CookDelivery::project(&draft.artifacts, draft.recorded.as_ref());
-        let recorded = current.cook_delivery();
-        let mut next = recorded.clone();
-        next.store(delivery.as_ref(), &draft.artifacts);
-        if next != *recorded {
-            *prepared.cook_delivery_mut(write) = next;
+        if let Some(cook_id) = record.cook_id().filter(|id| *id != run_id) {
+            super::lifecycle_ops::project_cook_root_locked(
+                lifecycle_store,
+                cook_id,
+                &record,
+                None,
+            )?;
         }
-        let next_state = match commit {
-            CookDeliveryCommit::FollowDelivery => {
-                delivery_run_state(previous.as_ref(), delivery.as_ref(), current)
-            }
-        }
-        .filter(|state| *state != current.state());
-        if next_state.is_none() && prepared == *current {
-            return None;
-        }
-        prepared.updated_at = Some(now_timestamp());
-        if let Some(state) = next_state {
-            set_run_state(&mut prepared, state);
-        }
-        let prepared = Box::new(prepared);
-        Some(if prepared.state() == current.state() {
-            AgentTaskTransition::Advance {
-                kind: AgentTaskAdvance::CookDelivery,
-                prepared,
-            }
-        } else {
-            AgentTaskTransition::CommitRecord { prepared }
-        })
+        Ok((record, true))
     })?;
-    match committed {
-        Some(record) => Ok(record),
-        None => lifecycle_store.read_record(&run_id),
+    if changed {
+        lifecycle_store.project_terminal_record_after_unlock(&run_id)?;
     }
+    Ok(record)
 }
 
 /// The run state a delivery change moves its run to, if any.

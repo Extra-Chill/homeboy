@@ -122,6 +122,220 @@ fn published() -> Value {
     })
 }
 
+const COOK_ROOT: &str = "agent-task-detached-cook";
+const COOK_ATTEMPT: &str = "agent-task-detached-cook-attempt-1";
+
+fn detached_cook_with_recoverable_candidate() -> AgentTaskLifecycleStore {
+    let store = AgentTaskLifecycleStore::from_environment().unwrap();
+    store
+        .submit_plan_with_runtime_admission(&test_plan(), COOK_ATTEMPT, |_| Ok(json!({})))
+        .unwrap();
+    record_detached_cook_handoff_parent_in_store(&store, COOK_ROOT).unwrap();
+    store
+        .record_cook_attempt(COOK_ROOT, 1, COOK_ATTEMPT)
+        .unwrap();
+    record_cook_terminal_result_with_reason_in_store(
+        &store,
+        COOK_ATTEMPT,
+        CookStatus::CandidateRecoverable,
+        1,
+        Some("candidate retained"),
+    )
+    .unwrap();
+    assert_eq!(
+        store.read_record(COOK_ROOT).unwrap().state(),
+        RunExecutionState::CandidateRecoverable
+    );
+    store
+}
+
+fn assert_cook_root_outcome(
+    store: &AgentTaskLifecycleStore,
+    state: RunExecutionState,
+    status: CookStatus,
+    row_status: &str,
+    reason: Option<&str>,
+) {
+    let root = store.read_record(COOK_ROOT).unwrap();
+    assert_eq!(root.state(), state);
+    let outcome = root.cook_delivery().outcome().unwrap();
+    assert_eq!(outcome.status, Some(status));
+    assert_eq!(outcome.exit_code, Some(i32::from(row_status != "pass")));
+    assert_eq!(outcome.stop_reason.as_deref(), reason);
+    let row = store
+        .open_observation_readonly()
+        .unwrap()
+        .get_run(COOK_ROOT)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status.as_str(), row_status);
+}
+
+#[test]
+fn recoverable_candidate_that_publishes_settles_its_cook_as_passed() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let store = detached_cook_with_recoverable_candidate();
+        for (status, gates) in [
+            ("verification_pending", json!([])),
+            ("applied", gate("succeeded")),
+        ] {
+            record_promotion_in_store(&store, COOK_ATTEMPT, promotion(COOK_ATTEMPT, status, gates))
+                .unwrap();
+            let root = store.read_record(COOK_ROOT).unwrap();
+            assert!(!root.state().is_terminal());
+            assert!(root.lifecycle.execution.finished_at.is_none());
+        }
+        record_cook_finalization_in_store(&store, COOK_ATTEMPT, published()).unwrap();
+        assert_cook_root_outcome(
+            &store,
+            RunExecutionState::Succeeded,
+            CookStatus::ReviewReady,
+            "pass",
+            None,
+        );
+    });
+}
+
+#[test]
+fn recoverable_candidate_whose_gate_fails_settles_its_cook_as_failed() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let store = detached_cook_with_recoverable_candidate();
+        let failed = record_promotion_in_store(
+            &store,
+            COOK_ATTEMPT,
+            promotion(COOK_ATTEMPT, "gate_failed", gate("failed")),
+        )
+        .unwrap();
+        let reason = persisted_delivery(&failed).blocker.unwrap().message;
+        assert_cook_root_outcome(
+            &store,
+            RunExecutionState::Failed,
+            CookStatus::Gate(GateVerdict::GateFailed),
+            "fail",
+            Some(&reason),
+        );
+        assert_eq!(failed.state(), RunExecutionState::CandidateRecoverable);
+    });
+}
+
+#[test]
+fn reconciliation_settles_an_old_cook_with_a_published_attempt_without_side_effects() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let store = detached_cook_with_recoverable_candidate();
+        let stale_root = store.read_record(COOK_ROOT).unwrap();
+        let published_attempt =
+            record_cook_finalization_in_store(&store, COOK_ATTEMPT, published()).unwrap();
+        // Model a publication receipt written before roots followed delivery.
+        store
+            .rewrite_record_for_test(COOK_ROOT, |root| {
+                set_run_state(root, stale_root.state());
+                *root.cook_delivery_for_test() = stale_root.cook_delivery().clone();
+            })
+            .unwrap();
+        crate::agent_task_service::reconcile_run_in_store(&store, COOK_ROOT, true).unwrap();
+        assert_eq!(
+            store.read_record(COOK_ROOT).unwrap().state(),
+            stale_root.state()
+        );
+        for _ in 0..2 {
+            crate::agent_task_service::reconcile_run_in_store(&store, COOK_ROOT, false).unwrap();
+            assert_cook_root_outcome(
+                &store,
+                RunExecutionState::Succeeded,
+                CookStatus::ReviewReady,
+                "pass",
+                None,
+            );
+            assert_eq!(
+                store.read_record(COOK_ATTEMPT).unwrap().revision,
+                published_attempt.revision
+            );
+        }
+    });
+}
+
+#[test]
+fn unpromoted_recoverable_candidate_stays_recoverable() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let store = detached_cook_with_recoverable_candidate();
+        crate::agent_task_service::reconcile_run_in_store(&store, COOK_ROOT, false).unwrap();
+        assert_cook_root_outcome(
+            &store,
+            RunExecutionState::CandidateRecoverable,
+            CookStatus::CandidateRecoverable,
+            "fail",
+            Some("candidate retained"),
+        );
+        let attempt = store.read_record(COOK_ATTEMPT).unwrap();
+        assert!(CookRunState::of(&attempt).allows_regate());
+    });
+}
+
+fn begin_recoverable_candidate_promotion(store: &AgentTaskLifecycleStore) -> AgentTaskRunRecord {
+    let attempt = record_promotion_in_store(
+        store,
+        COOK_ATTEMPT,
+        promotion(COOK_ATTEMPT, "verification_pending", json!([])),
+    )
+    .unwrap();
+    assert!(persisted_delivery(&attempt).is_pending());
+    assert_eq!(
+        store.read_record(COOK_ROOT).unwrap().state(),
+        RunExecutionState::Queued
+    );
+    attempt
+}
+
+#[test]
+fn a_cook_whose_promotion_process_died_returns_to_recoverable() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let store = detached_cook_with_recoverable_candidate();
+        let recipes = crate::agent_task_service::CookRecipeStore::for_lifecycle_store(&store);
+        let driver = recipes.try_acquire_cook_driver(COOK_ROOT).unwrap().unwrap();
+        let attempt = begin_recoverable_candidate_promotion(&store);
+        drop(driver);
+
+        crate::agent_task_service::reconcile_stale_active_runs(false).unwrap();
+
+        assert_cook_root_outcome(
+            &store,
+            RunExecutionState::CandidateRecoverable,
+            CookStatus::CandidateRecoverable,
+            "fail",
+            Some("candidate retained"),
+        );
+        let current = store.read_record(COOK_ATTEMPT).unwrap();
+        assert_eq!(current.revision, attempt.revision);
+        assert!(CookRunState::of(&current).allows_regate());
+    });
+}
+
+#[test]
+fn a_sweep_leaves_a_cook_alone_while_its_promotion_runs() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let store = detached_cook_with_recoverable_candidate();
+        let recipes = crate::agent_task_service::CookRecipeStore::for_lifecycle_store(&store);
+        let _driver = recipes.try_acquire_cook_driver(COOK_ROOT).unwrap().unwrap();
+        let attempt = begin_recoverable_candidate_promotion(&store);
+        let promoting = store.read_record(COOK_ROOT).unwrap();
+
+        crate::agent_task_service::reconcile_stale_active_runs(false).unwrap();
+        assert_eq!(
+            store.read_record(COOK_ATTEMPT).unwrap().revision,
+            attempt.revision
+        );
+        assert_eq!(
+            store.read_record(COOK_ROOT).unwrap().revision,
+            promoting.revision
+        );
+
+        crate::agent_task_service::reconcile_run_in_store(&store, COOK_ROOT, false).unwrap();
+        let root = store.read_record(COOK_ROOT).unwrap();
+        assert!(!root.state().is_terminal());
+        assert_eq!(root.revision, promoting.revision);
+    });
+}
+
 fn persisted_delivery(record: &AgentTaskRunRecord) -> CookDelivery {
     record.cook_delivery().delivery().expect("delivery")
 }
