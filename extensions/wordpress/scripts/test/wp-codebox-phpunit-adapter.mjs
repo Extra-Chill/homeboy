@@ -1711,7 +1711,7 @@ async function publishPhpunitArtifacts(artifactDirectory) {
       path: path.join('wp-codebox-phpunit', 'files', file.name).replaceAll(path.sep, '/'),
     })));
   });
-  return { directory: artifactDirectory, failuresPath: path.join(publishedFilesDirectory, 'test-failures.json') };
+  return { directory: publishedDirectory, failuresPath: path.join(publishedFilesDirectory, 'test-failures.json') };
 }
 async function parsePublishedArtifacts(published) {
   if (process.env.HOMEBOY_TEST_RESULTS_FILE) {

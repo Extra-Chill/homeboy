@@ -1,8 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
+
+if [ "$(uname -s)" != Linux ]; then
+    printf 'SKIP: PHPUnit parallel parts smoke requires Linux cgroups\n'
+    exit 0
+fi
+
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+repo_root=$(cd "$script_dir/../../../.." && pwd)
+export HOMEBOY_RUNTIME_WRITE_TEST_RESULTS="$repo_root/crates/homeboy-core/src/extension/runtime/write-test-results.sh"
 work=$(mktemp -d)
-export HOMEBOY_RUNTIME_WRITE_TEST_RESULTS="${HOMEBOY_RUNTIME_WRITE_TEST_RESULTS:-${HOMEBOY_RUNTIME_SIDECAR_WRITER%/*}/write-test-results.sh}"
 trap 'rm -rf "$work"' EXIT
 export FIXTURE="$work" HOMEBOY_COMPONENT_PATH="$work/data-machine" HOMEBOY_COMPONENT_ID=data-machine
 export HOMEBOY_LAB_GATE_CPU_WEIGHT=1 HOMEBOY_TEST_DISCOVERY_CACHE_DIR="$work/cache"
@@ -142,6 +149,7 @@ setup parallel pass
 run 0 env
 parallel_membership
 cmp "$work/disabled/results.json" "$CASE_ARTIFACTS/results.json"
+jq -e '.total == 32 and .passed == 32 and .failed == 0 and .skipped == 0' "$HOMEBOY_TEST_RESULTS_FILE" >/dev/null
 jq -e '.summary.total == 32 and .status == "passed"' "$HOMEBOY_INVOCATION_ARTIFACT_DIR/wp-codebox-phpunit/files/test-results.json" >/dev/null
 
 setup weighted pass
@@ -154,7 +162,7 @@ rm "$HOMEBOY_COMPONENT_PATH/.phpunit.result.cache"
 setup failure failure
 run 1 env
 parallel_membership
-jq -e '.total == 32 and .passed == 31 and any(.failures[]; .test_id == "Case01Test::testFailure")' "$HOMEBOY_TEST_FAILURES_FILE" >/dev/null
+jq -e '.total == 32 and .passed == 31 and ([.failures[].test_id] == ["Case01Test::testFailure"])' "$HOMEBOY_TEST_FAILURES_FILE" >/dev/null
 setup mismatch mismatch
 run 1 env
 parallel_membership

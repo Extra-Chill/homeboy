@@ -128,6 +128,8 @@
       "bash scripts/test/parse-wp-codebox-artifacts-smoke.sh",
       "bash scripts/test/test-inventory-smoke.sh",
       "bash scripts/test/test-inventory-standalone-smoke.sh",
+      "bash scripts/test/phpunit-discovery-reuse-smoke.sh",
+      "bash scripts/test/phpunit-parallel-parts-smoke.sh",
       "bash scripts/validation/validate-playground-blueprint-smoke.sh",
       "node tests/block-quality-smoke.js",
       "node tests/codebox-runtime-profile-smoke.js",
