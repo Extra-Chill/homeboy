@@ -141,14 +141,15 @@ parallel_membership() {
     jq -se 'add | length == 32 and (unique | length == 32) and all(.[]; contains("/Case"))' "$CASE_ARTIFACTS"/*.files >/dev/null
 }
 
-setup disabled serial
-run 0 env HOMEBOY_SETTINGS_JSON="$(jq -c '.wp_codebox_phpunit_parallel = false' <<< "$settings")"
+setup default serial
+run 0 env HOMEBOY_SETTINGS_JSON="$settings"
 serial_count
+settings=$(jq -c '.wp_codebox_phpunit_parallel = true' <<< "$settings")
 export HOMEBOY_SETTINGS_JSON="$settings"
 setup parallel pass
 run 0 env
 parallel_membership
-cmp "$work/disabled/results.json" "$CASE_ARTIFACTS/results.json"
+cmp "$work/default/results.json" "$CASE_ARTIFACTS/results.json"
 jq -e '.total == 32 and .passed == 32 and .failed == 0 and .skipped == 0' "$HOMEBOY_TEST_RESULTS_FILE" >/dev/null
 jq -e '.summary.total == 32 and .status == "passed"' "$HOMEBOY_INVOCATION_ARTIFACT_DIR/wp-codebox-phpunit/files/test-results.json" >/dev/null
 

@@ -1249,7 +1249,11 @@ for suites that stub WordPress functions rather than load WordPress.
 WordPress integration configs stay in the sandbox, as does the default suite
 in explicit `managed` or `project` mode.
 
-On Linux, eligible managed SQLite suites run in parallel WP Codebox sandboxes.
+Sandbox suites run in one WP Codebox sandbox per suite by default. On Linux,
+set `wp_codebox_phpunit_parallel: true` to opt eligible managed SQLite suites
+into parallel sandboxes. Tests that rely on state left by other files can fail
+when split.
+
 The adapter divides the canonical PHPUnit file list using existing PHPUnit
 result-cache timings where available, otherwise by file count. Each part is
 budgeted at least eight files and 1 GiB of available memory, up to the job's
@@ -1257,9 +1261,8 @@ CPU affinity and cgroup quota. The Lab's measured gate weight does not limit
 this concurrency. Homeboy publishes one combined result and names failed parts.
 
 Small suites, coverage runs, explicit file scopes, custom PHPUnit arguments,
-and suites with detected ordering or locking requirements stay serial. Set
-`wp_codebox_phpunit_parallel: false` for suites that depend on shared state
-or locks in helpers the adapter cannot see.
+and suites with detected ordering or locking requirements stay serial even
+when parallel sandboxes are enabled.
 
 For multiple configs or explicit routing, set `wp_codebox_phpunit_suites`
 with a `name`, `config`, and optional `runtime` (`sandbox` by default, or
