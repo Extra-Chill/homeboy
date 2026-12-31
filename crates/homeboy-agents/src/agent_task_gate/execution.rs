@@ -1179,7 +1179,9 @@ pub(super) fn run_gate_argv_local(
             }
         });
     selected_environment.report.host_pressure_end = Some(host_pressure_end);
-    selected_environment.finish_cargo_target(exit_code == 0)?;
+    selected_environment.finish_cargo_target(
+        termination == AgentTaskGateTermination::Completed && cleanup_warning.is_none(),
+    )?;
     let bench_compare = homeboy_core::extension::workload::corpus::is_cook_gate_command(command)
         .then(|| {
             homeboy_core::extension::workload::corpus::parse_gate_evidence(&stderr)

@@ -606,7 +606,7 @@ impl SelectedGateEnvironment {
         Ok(())
     }
 
-    pub(super) fn finish_cargo_target(&mut self, passed: bool) -> Result<()> {
+    pub(super) fn finish_cargo_target(&mut self, completed: bool) -> Result<()> {
         let (Some(target), Some(evidence)) =
             (&mut self._cargo_target, &mut self.report.cargo_target)
         else {
@@ -617,7 +617,7 @@ impl SelectedGateEnvironment {
             .bytes_after
             .zip(evidence.bytes_before)
             .map(|(after, before)| after.saturating_sub(before));
-        target.finish_gate_sources(passed)
+        target.finish_gate_sources(completed)
     }
 }
 

@@ -1617,9 +1617,8 @@ fn gate_inherits_its_environment_from_current_component_metadata() {
     });
 }
 
-#[test]
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn cook_cargo_gates_skip_fmt_and_reuse_check_without_seeding() {
+fn with_cargo_gate_fixture(test: impl FnOnce()) {
     use homeboy_core::test_support::{env_lock, with_isolated_home, EnvVarGuard};
 
     // The wrapper normally exports these. For direct test runs, resolve only
@@ -1669,80 +1668,82 @@ fn cook_cargo_gates_skip_fmt_and_reuse_check_without_seeding() {
             let _cargo_color =
                 homeboy_core::test_support::EnvVarGuard::set("CARGO_TERM_COLOR", "never");
             configure_fixture_cargo_capacity();
-            let temp = tempfile::tempdir().unwrap();
-            let modified = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-            let mut reports = Vec::new();
-            let observations =
-                homeboy_core::observation::ObservationStore::open_initialized().unwrap();
-            let run = observations
-                .start_run(
-                    homeboy_core::observation::NewRunRecordBuilder::new("agent-task").build(),
+            test();
+        })
+    });
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn cook_cargo_gates_skip_fmt_and_reuse_check_without_seeding() {
+    with_cargo_gate_fixture(|| {
+        let temp = tempfile::tempdir().unwrap();
+        let modified = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mut reports = Vec::new();
+        let observations = homeboy_core::observation::ObservationStore::open_initialized().unwrap();
+        let run = observations
+            .start_run(homeboy_core::observation::NewRunRecordBuilder::new("agent-task").build())
+            .unwrap();
+        let _scope = homeboy_core::observation::phase_context::for_run(&observations, &run.id);
+        let mut policy = AgentTaskGateEnvironmentPolicy::default();
+        policy.shared_cargo_target = Some(true);
+        for index in 1..=4 {
+            // Repeat once, then use distinct candidates without cleaning
+            // up the previous workspaces.
+            let cwd = temp
+                .path()
+                .join(format!("gate-{}", if index == 2 { 1 } else { index }));
+            if index != 2 {
+                write_cargo_gate_workspace(&cwd);
+                commit_cargo_gate_workspace(&cwd);
+            }
+            let source = cwd.join("leaf/src/lib.rs");
+            if index == 3 {
+                fs::write(&source, "pub fn leaf() -> u32 { 2 }\n").unwrap();
+            }
+            // Changes and reverts must invalidate even when checked out with
+            // source mtimes older than the previous compile.
+            fs::File::open(source)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+            if index == 1 {
+                let fmt = super::super::execution::run_gate_argv_local(
+                    &cwd,
+                    10,
+                    vec![
+                        "sh".into(),
+                        "-c".into(),
+                        "set -e\ncargo fmt --all -- --check".into(),
+                    ],
+                    "cargo fmt --all -- --check",
+                    AgentTaskGateVisibility::Visible,
+                    AgentTaskGateRevealPolicy::FullEvidence,
+                    super::super::GateExecution {
+                        materialized_workspace: Some(&cwd),
+                        runtime_tmpdir: None,
+                        timeout: None,
+                        supervision: None,
+                        baseline_timeout_diagnostic: false,
+                        cpus: None,
+                        queued: Duration::ZERO,
+                    },
+                    &policy,
+                    &[],
+                    None,
                 )
                 .unwrap();
-            let _scope = homeboy_core::observation::phase_context::for_run(&observations, &run.id);
-            let mut policy = AgentTaskGateEnvironmentPolicy::default();
-            policy.shared_cargo_target = Some(true);
-            for index in 1..=5 {
-                // Repeat once, then use distinct candidates without cleaning
-                // up the previous workspaces.
-                let cwd = temp
-                    .path()
-                    .join(format!("gate-{}", if index == 2 { 1 } else { index }));
-                if index != 2 {
-                    write_cargo_gate_workspace(&cwd);
-                    commit_cargo_gate_workspace(&cwd);
-                }
-                let source = cwd.join("leaf/src/lib.rs");
-                match index {
-                    3 => fs::write(&source, "pub fn leaf() -> u32 { 2 }\n").unwrap(),
-                    5 => {
-                        fs::write(&source, "compile_error!(\"candidate must compile\");\n").unwrap()
-                    }
-                    _ => {}
-                }
-                // Changes and reverts must invalidate even when checked out with
-                // source mtimes older than the previous compile.
-                fs::File::open(source)
+                assert_eq!(fmt.exit_code, 0, "{}", fmt.stderr);
+                assert!(fmt.environment.cargo_target.is_none());
+                assert!(observations
+                    .phase_spans(&run.id)
                     .unwrap()
-                    .set_modified(modified)
-                    .unwrap();
-                if index == 1 {
-                    let fmt = super::super::execution::run_gate_argv_local(
-                        &cwd,
-                        10,
-                        vec![
-                            "sh".into(),
-                            "-c".into(),
-                            "set -e\ncargo fmt --all -- --check".into(),
-                        ],
-                        "cargo fmt --all -- --check",
-                        AgentTaskGateVisibility::Visible,
-                        AgentTaskGateRevealPolicy::FullEvidence,
-                        super::super::GateExecution {
-                            materialized_workspace: Some(&cwd),
-                            runtime_tmpdir: None,
-                            timeout: None,
-                            supervision: None,
-                            baseline_timeout_diagnostic: false,
-                            cpus: None,
-                            queued: Duration::ZERO,
-                        },
-                        &policy,
-                        &[],
-                        None,
-                    )
-                    .unwrap();
-                    assert_eq!(fmt.exit_code, 0, "{}", fmt.stderr);
-                    assert!(fmt.environment.cargo_target.is_none());
-                    assert!(observations
-                        .phase_spans(&run.id)
-                        .unwrap()
-                        .span("cargo_target.seed")
-                        .is_none());
-                }
-                let gate_cwd = cwd.join("consumer");
-                let candidate_source = fs::read(cwd.join("leaf/src/lib.rs")).unwrap();
-                let report = super::super::execution::run_gate_argv(
+                    .span("cargo_target.seed")
+                    .is_none());
+            }
+            let gate_cwd = cwd.join("consumer");
+            let candidate_source = fs::read(cwd.join("leaf/src/lib.rs")).unwrap();
+            let report = super::super::execution::run_gate_argv(
                     &gate_cwd,
                     index,
                     vec!["sh".into(), "-c".into(), "pwd -P; cargo check --workspace --all-targets --locked --verbose && cargo run --quiet --locked".into()],
@@ -1763,71 +1764,156 @@ fn cook_cargo_gates_skip_fmt_and_reuse_check_without_seeding() {
                     None,
                 )
                 .unwrap();
-                super::super::telemetry::record(&report, None);
-                assert!(cwd.symlink_metadata().unwrap().is_dir());
-                assert_eq!(
-                    fs::read(cwd.join("leaf/src/lib.rs")).unwrap(),
-                    candidate_source
-                );
-                assert_eq!(
-                    report.exit_code,
-                    if index == 5 { 101 } else { 0 },
-                    "{}",
+            super::super::telemetry::record(&report, None);
+            assert!(cwd.symlink_metadata().unwrap().is_dir());
+            assert_eq!(
+                fs::read(cwd.join("leaf/src/lib.rs")).unwrap(),
+                candidate_source
+            );
+            assert_eq!(report.exit_code, 0, "{}", report.stderr);
+            eprintln!(
+                "candidate gate {index}: {:?}, {:?}",
+                report.environment.resources, report.environment.cargo_target
+            );
+            reports.push(report);
+        }
+        assert!(reports[0].stderr.contains("Checking consumer"));
+        let warm = &reports[1].stderr;
+        for package in ["leaf", "consumer", "unrelated", "itoa"] {
+            assert!(warm.contains(&format!("Fresh {package} ")), "{warm}");
+        }
+        assert!(!warm.contains("Running `"), "{warm}");
+        let gate_cwd = reports[0].stdout.lines().next().unwrap();
+        assert!(gate_cwd.ends_with("/source/consumer"), "{gate_cwd}");
+        for (report, expected) in reports
+            .iter()
+            .zip([Some("1"), Some("1"), Some("2"), Some("1")])
+        {
+            let mut lines = report.stdout.lines();
+            assert_eq!(lines.next(), Some(gate_cwd));
+            assert_eq!(lines.next(), expected);
+        }
+        for report in &reports[2..4] {
+            let log = &report.stderr;
+            for package in ["leaf", "consumer"] {
+                assert!(log.contains(&format!("Checking {package} ")), "{log}");
+            }
+            for package in ["unrelated", "itoa"] {
+                assert!(log.contains(&format!("Fresh {package} ")), "{log}");
+            }
+        }
+        let first = reports[0].environment.cargo_target.as_ref().unwrap();
+        let second = reports[1].environment.cargo_target.as_ref().unwrap();
+        assert_eq!(first.path, second.path);
+        assert!(second.growth_bytes.unwrap() < 4096);
+        let third = reports[2].environment.cargo_target.as_ref().unwrap();
+        assert_eq!(second.path, third.path);
+        assert_eq!(first.state.as_deref(), Some("empty"));
+        assert_eq!(second.state.as_deref(), Some("reused"));
+        assert!(reports.iter().all(|report| report
+            .environment
+            .cargo_target
+            .as_ref()
+            .unwrap()
+            .seed_bytes
+            == Some(0)));
+        let spans = observations.phase_spans(&run.id).unwrap();
+        let span = spans.span("cargo_target.seed").unwrap();
+        assert!(span.duration_ms.is_some());
+        assert_eq!(span.usage.as_ref().unwrap().io_write_bytes, Some(0));
+    });
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn a_failed_gate_keeps_unchanged_crates_fresh() {
+    with_cargo_gate_fixture(|| {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("candidate");
+        write_cargo_gate_workspace(&cwd);
+        commit_cargo_gate_workspace(&cwd);
+        let leaf = cwd.join("leaf/src/lib.rs");
+        let policy = AgentTaskGateEnvironmentPolicy {
+            shared_cargo_target: Some(true),
+            ..AgentTaskGateEnvironmentPolicy::default()
+        };
+        let mut slot = None;
+        let mut run = |index, after_build, exit_code| {
+            let script = format!(
+                "set -e\ncargo build --workspace --offline --locked --verbose\n{after_build}"
+            );
+            let report = super::super::execution::run_gate_argv(
+                &cwd,
+                index,
+                vec!["sh".into(), "-c".into(), script.clone()],
+                &script,
+                AgentTaskGateVisibility::Visible,
+                AgentTaskGateRevealPolicy::FullEvidence,
+                super::super::GateExecution {
+                    materialized_workspace: Some(&cwd),
+                    runtime_tmpdir: None,
+                    timeout: None,
+                    supervision: None,
+                    baseline_timeout_diagnostic: false,
+                    cpus: None,
+                    queued: Duration::ZERO,
+                },
+                &policy,
+                &[],
+                None,
+            )
+            .unwrap();
+            assert_eq!(report.exit_code, exit_code, "{}", report.stderr);
+            let target = report.environment.cargo_target.as_ref().unwrap();
+            assert_eq!(target.resolution, "pooled");
+            assert_eq!(
+                *slot.get_or_insert_with(|| target.path.clone()),
+                target.path
+            );
+            report
+        };
+        let packages = ["leaf", "consumer", "unrelated", "itoa"];
+        let assert_build = |report: &AgentTaskGateReport, rebuilt: &[&str]| {
+            for package in packages {
+                let status = if rebuilt.contains(&package) {
+                    "Compiling"
+                } else {
+                    "Fresh"
+                };
+                assert!(
+                    report.stderr.contains(&format!("{status} {package} ")),
+                    "expected {status} {package}: {}",
                     report.stderr
                 );
-                eprintln!(
-                    "candidate gate {index}: {:?}, {:?}",
-                    report.environment.resources, report.environment.cargo_target
-                );
-                reports.push(report);
             }
-            assert!(reports[0].stderr.contains("Checking consumer"));
-            let warm = &reports[1].stderr;
-            for package in ["leaf", "consumer", "unrelated", "itoa"] {
-                assert!(warm.contains(&format!("Fresh {package} ")), "{warm}");
-            }
-            assert!(!warm.contains("Running `"), "{warm}");
-            let gate_cwd = reports[0].stdout.lines().next().unwrap();
-            assert!(gate_cwd.ends_with("/source/consumer"), "{gate_cwd}");
-            for (report, expected) in
-                reports
-                    .iter()
-                    .zip([Some("1"), Some("1"), Some("2"), Some("1"), None])
-            {
-                let mut lines = report.stdout.lines();
-                assert_eq!(lines.next(), Some(gate_cwd));
-                assert_eq!(lines.next(), expected);
-            }
-            for report in &reports[2..4] {
-                let log = &report.stderr;
-                for package in ["leaf", "consumer"] {
-                    assert!(log.contains(&format!("Checking {package} ")), "{log}");
-                }
-                for package in ["unrelated", "itoa"] {
-                    assert!(log.contains(&format!("Fresh {package} ")), "{log}");
-                }
-            }
-            let first = reports[0].environment.cargo_target.as_ref().unwrap();
-            let second = reports[1].environment.cargo_target.as_ref().unwrap();
-            assert_eq!(first.path, second.path);
-            assert!(second.growth_bytes.unwrap() < 4096);
-            let third = reports[2].environment.cargo_target.as_ref().unwrap();
-            assert_eq!(second.path, third.path);
-            assert_eq!(first.state.as_deref(), Some("empty"));
-            assert_eq!(second.state.as_deref(), Some("reused"));
-            assert!(reports.iter().all(|report| report
-                .environment
-                .cargo_target
-                .as_ref()
-                .unwrap()
-                .seed_bytes
-                == Some(0)));
-            let spans = observations.phase_spans(&run.id).unwrap();
-            let span = spans.span("cargo_target.seed").unwrap();
-            assert!(span.duration_ms.is_some());
-            assert_eq!(span.usage.as_ref().unwrap().io_write_bytes, Some(0));
-            assert!(reports[4].stderr.contains("candidate must compile"));
-        })
+        };
+
+        assert_build(&run(1, "exit 42", 42), &packages);
+        assert_build(&run(2, ":", 0), &[]);
+
+        fs::write(&leaf, "compile_error!(\"candidate must compile\");\n").unwrap();
+        let broken = run(3, ":", 101);
+        assert!(
+            broken.stderr.contains("candidate must compile"),
+            "{}",
+            broken.stderr
+        );
+        fs::write(&leaf, "pub fn leaf() -> u32 { 2 }\n").unwrap();
+        let fixed = run(4, "cargo run --offline --locked --quiet -p consumer", 0);
+        assert_build(&fixed, &["leaf", "consumer"]);
+        assert_eq!(fixed.stdout.trim(), "2");
+
+        let mutated = run(
+            5,
+            "printf '%s\\n' 'pub fn leaf() -> u32 { 3 }' > leaf/src/lib.rs\nexit 43",
+            43,
+        );
+        assert_build(&mutated, &[]);
+        assert_eq!(
+            fs::read_to_string(&leaf).unwrap(),
+            "pub fn leaf() -> u32 { 3 }\n"
+        );
+        assert_build(&run(6, ":", 0), &packages[..3]);
     });
 }
 

@@ -30,7 +30,7 @@ pub(super) fn prepare(workspace: &Path, slot: &Path) -> Result<bool> {
     };
     let previous = previous.map(|stamp| stamp.inputs).unwrap_or_default();
     // Invalidate confirmed timestamps before a partial build can update
-    // fingerprints. Only a passing gate can confirm them again.
+    // fingerprints. Confirm only after the gate finishes with unchanged inputs.
     match fs::rename(&marker, slot.join(PENDING_STAMP)) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
