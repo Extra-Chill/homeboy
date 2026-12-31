@@ -256,8 +256,13 @@ pub(super) fn select_gate_environment(
         // Nested dependency hydration (such as a lint baseline) runs after
         // HOMEBOY_DATA_DIR has been redirected into the gate's scratch space.
         let cache_root = match verdict::injected_data_root() {
-            Some(root) => root.map(|root| root.join("controller-state/dependency-download-cache")),
-            None => Some(homeboy_core::deps::dependency_download_cache_root()?),
+            Some(root) => root.map(|root| root.join("runtime/tmp")),
+            None => Some(
+                match std::env::var_os(homeboy_core::deps::DEPENDENCY_DOWNLOAD_CACHE_ROOT_ENV) {
+                    Some(root) => PathBuf::from(root),
+                    None => homeboy_core::engine::temp::runtime_tmp_root()?,
+                },
+            ),
         };
         if let Some(cache_root) = cache_root {
             values.insert(

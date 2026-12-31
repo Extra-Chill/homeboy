@@ -1045,9 +1045,9 @@ fn isolated_gate_setup_shares_declared_download_cache_and_honors_override() {
         fs::create_dir_all(&adapters).unwrap();
         fs::write(adapters.join("index.json"), r#"{"schema":"homeboy-extension/dependency-adapter-index/v1","manifests":[{"id":"fixture","ecosystem":"fixture","path":"fixture.json"}]}"#).unwrap();
         fs::write(adapters.join("fixture.json"), r#"{"schema":"homeboy-extension/dependency-adapter-manifest/v1","id":"fixture","version":1,"ecosystem":"fixture","project_signals":{"root_files":["project.json"]},"package_managers":[{"id":"fixture","download_cache":{"env":"FIXTURE_DOWNLOAD_CACHE"},"selection":{"priority":1,"files":["project.json"],"search":"upward"},"commands":{"install":{"command":"printf '%s' \"$FIXTURE_DOWNLOAD_CACHE\" > observed-cache; printf '%s' \"$HOME\" > observed-home"}}}]}"#).unwrap();
-        let expected = homeboy_core::paths::homeboy_data()
+        let expected = homeboy_core::engine::temp::runtime_tmp_root()
             .unwrap()
-            .join("controller-state/dependency-download-cache/fixture");
+            .join("cache-dependency-download-66697874757265");
         for explicit in [None, None, Some("/operator/cache")] {
             let mut gate_policy = AgentTaskGateEnvironmentPolicy::default();
             if let Some(value) = explicit {

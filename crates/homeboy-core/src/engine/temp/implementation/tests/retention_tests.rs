@@ -586,6 +586,38 @@ fn shared_caches_outlive_a_full_failed_run_budget() {
     });
 }
 
+#[cfg(unix)]
+#[test]
+fn runtime_cleanup_reclaims_idle_legacy_dependency_download_cache() {
+    use std::os::unix::fs::PermissionsExt;
+
+    with_isolated_home(|_| {
+        let legacy = paths::homeboy_data()
+            .unwrap()
+            .join("controller-state/dependency-download-cache");
+        let provider = legacy.join("provider");
+        let payload = provider.join("payload");
+        fs::create_dir_all(&provider).unwrap();
+        fs::set_permissions(&legacy, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&payload, "download").unwrap();
+        let aged = SystemTime::now() - Duration::from_secs(8 * 86_400);
+        let backdate = |path: &Path| fs::File::open(path).unwrap().set_modified(aged).unwrap();
+        backdate(&legacy);
+        backdate(&provider);
+
+        let mut options = bounded_options(true, Some("dependency-download-cache"));
+        options.older_than_days = 30;
+        options.managed_older_than_days = Some(7);
+        let recent = cleanup_runtime_tmp_bounded(options).unwrap();
+        assert_eq!(recent.removed_count, 0);
+        assert!(payload.is_file());
+        backdate(&payload);
+        let idle = cleanup_runtime_tmp_bounded(options).unwrap();
+        assert_eq!(idle.removed_count, 1);
+        assert!(!legacy.exists());
+    });
+}
+
 #[test]
 fn failed_runs_converge_under_count_and_byte_bounds() {
     with_isolated_home(|_| {

@@ -2250,8 +2250,8 @@ fn execute_with_context_and_resources(
         .then(|| DependencyHydrationRoots::from_environment(LAB_GATE_REUSED_DEPENDENCY_ROOTS_ENV))
         .flatten();
     let hydrated = needs_hydration && reused_roots.is_none();
-    let (setup, materialization) = if hydrated {
-        let ((setup, error), timing) =
+    let (setup, download_cache_leases, materialization) = if hydrated {
+        let (((setup, leases), error), timing) =
             homeboy_engine_primitives::phase_timing::capture_spans(|| {
                 time_lab_gate_hydration(cwd, &environment, setup_limit, &request)
             });
@@ -2261,9 +2261,9 @@ fn execute_with_context_and_resources(
             run_dir.finish(false);
             return failed_lab_gate_setup_receipt(&request, context, setup, error, materialization);
         }
-        (setup, materialization)
+        (setup, leases, materialization)
     } else {
-        (Vec::new(), None)
+        (Vec::new(), Vec::new(), None)
     };
     let setup_paths = match &request.candidate {
         AgentTaskPromotionCandidate::Git { fingerprint } if !setup.is_empty() => {
@@ -2344,6 +2344,8 @@ fn execute_with_context_and_resources(
             report
         })
     };
+    // The setup mappings are live inputs until the gate command is reaped.
+    drop(download_cache_leases);
     let result = result.and_then(|report| {
         if report.storage_unavailable() {
             return Err(Error::storage_exhausted("Lab gate ran out of space", None));
@@ -2528,7 +2530,7 @@ fn time_lab_gate_hydration(
     environment: &AgentTaskGateEnvironmentPolicy,
     timeout: Duration,
     request: &LabGateRequest,
-) -> (Vec<AgentTaskGateSetupEvidence>, Option<Error>) {
+) -> (super::dependency_setup::LeasedGateSetup, Option<Error>) {
     const PHASE: &str = "gate.lab.materialize.dependency_hydration";
     emit_lab_gate_phase(PHASE);
     let phase = homeboy_engine_primitives::phase_timing::PhaseTimer::current().into_guard(PHASE);
@@ -2539,16 +2541,16 @@ fn time_lab_gate_hydration(
         None => phase,
     };
     let (setup, error) = match setup {
-        Ok(setup) => {
+        Ok((setup, leases)) => {
             let error = setup
                 .iter()
                 .find(|outcome| {
                     outcome.status == homeboy_core::deps::DependencyHydrationStatus::Failed
                 })
                 .map(lab_dependency_setup_error);
-            (setup, error)
+            ((setup, leases), error)
         }
-        Err(error) => (Vec::new(), Some(error)),
+        Err(error) => ((Vec::new(), Vec::new()), Some(error)),
     };
     phase.complete(error.is_some());
     (setup, error)
@@ -2559,7 +2561,7 @@ fn hydrate_lab_gate_workspace(
     environment: &AgentTaskGateEnvironmentPolicy,
     timeout: Duration,
     request: &LabGateRequest,
-) -> Result<Vec<AgentTaskGateSetupEvidence>> {
+) -> Result<super::dependency_setup::LeasedGateSetup> {
     let started = Instant::now();
     let hydration = GateHydrationEnvironment::prepare(environment)?;
     let policy = homeboy_core::deps::DependencyHydrationPolicy {
@@ -2579,7 +2581,7 @@ fn hydrate_lab_gate_workspace(
         environment,
         &[hydration_commands],
     )
-    .map(|mut outcomes| {
+    .map(|(mut outcomes, leases)| {
         use homeboy_core::deps::{DependencyHydrationStatus, DependencyHydrationTermination};
         if started.elapsed() >= timeout
             && !outcomes
@@ -2608,9 +2610,9 @@ fn hydrate_lab_gate_workspace(
                 _ => {}
             }
         }
-        outcomes
+        (outcomes, leases)
     });
-    hydration.finish(setup.as_ref().is_ok_and(|setup| {
+    hydration.finish(setup.as_ref().is_ok_and(|(setup, _)| {
         setup
             .iter()
             .all(|outcome| outcome.status != homeboy_core::deps::DependencyHydrationStatus::Failed)
@@ -4783,9 +4785,9 @@ mod tests {
             fs::create_dir_all(&adapters).unwrap();
             fs::write(adapters.join("index.json"), r#"{"schema":"homeboy-extension/dependency-adapter-index/v1","manifests":[{"id":"fixture","ecosystem":"fixture","path":"fixture.json"}]}"#).unwrap();
             fs::write(adapters.join("fixture.json"), r#"{"schema":"homeboy-extension/dependency-adapter-manifest/v1","id":"fixture","version":1,"ecosystem":"fixture","project_signals":{"root_files":["project.json"]},"lockfile_priority":["fixture.lock"],"package_managers":[{"id":"fixture","after_restore_install":true,"download_cache":{"env":"FIXTURE_DOWNLOAD_CACHE"},"outputs":[{"path":"deps","kind":"directory"}],"selection":{"priority":1,"files":["fixture.lock"],"search":"upward"},"commands":{"install":{"command":"fixture-install","requires_lockfile":true}}}]}"#).unwrap();
-            let download_cache = homeboy_core::deps::dependency_download_cache_root()
+            let download_cache = homeboy_core::engine::temp::runtime_tmp_root()
                 .unwrap()
-                .join("fixture");
+                .join("cache-dependency-download-66697874757265");
             let run_gate = |lockfile: &str, marker: &str, fail_restore: bool| {
                 let temp = tempfile::tempdir().unwrap();
                 repository(temp.path());
@@ -4810,7 +4812,14 @@ mod tests {
                     "sh".to_string(),
                     "-c".to_string(),
                     format!(
-                        "test \"$(cat deps/marker)\" = {marker} && test \"$FIXTURE_DOWNLOAD_CACHE\" = '{}' && printf gate-local > deps/marker",
+                        "test \"$(cat deps/marker)\" = {marker} && test \"$FIXTURE_DOWNLOAD_CACHE\" = '{}' && \
+                         python3 -c 'import os, fcntl, sys
+fd = os.open(sys.argv[1], os.O_RDONLY)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(0)
+sys.exit(1)' \"$FIXTURE_DOWNLOAD_CACHE\" && printf gate-local > deps/marker",
                         download_cache.display()
                     ),
                 ];
@@ -4881,6 +4890,8 @@ mod tests {
                 download_cache.is_dir(),
                 "the download cache persists on the runner"
             );
+            let idle = fs::File::open(download_cache).unwrap();
+            assert!(fs4::fs_std::FileExt::try_lock_exclusive(&idle).unwrap());
         });
     }
 

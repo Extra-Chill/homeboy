@@ -833,7 +833,7 @@ fn isolated_gate_download_cache_uses_injected_data_root() {
     };
     let cache_env = homeboy_core::deps::DEPENDENCY_DOWNLOAD_CACHE_ROOT_ENV;
     let data_root = context.data_dir();
-    let expected = data_root.join("controller-state/dependency-download-cache");
+    let expected = data_root.join("runtime/tmp");
 
     let selected = verdict::with_data_root(Some(&data_root), || {
         selected_gate_environment(&policy, None).expect("gate environment")

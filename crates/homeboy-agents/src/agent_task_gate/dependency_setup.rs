@@ -1,5 +1,7 @@
 use super::*;
-use homeboy_core::deps::{DependencyDiscovery, DependencyInstallPlanStep};
+use homeboy_core::deps::{DependencyDiscovery, DependencyInstallPlanStep, DownloadCacheLease};
+
+pub(super) type LeasedGateSetup = (Vec<AgentTaskGateSetupEvidence>, Vec<DownloadCacheLease>);
 use std::collections::HashMap;
 
 /// Hydrate the checkout, admitted package, and any other dependency roots
@@ -11,9 +13,9 @@ pub(crate) fn hydrate_gate_dependencies(
     policy: &homeboy_core::deps::DependencyHydrationPolicy,
     environment: &AgentTaskGateEnvironmentPolicy,
     gate_commands: &[String],
-) -> Result<Vec<AgentTaskGateSetupEvidence>> {
+) -> Result<LeasedGateSetup> {
     if !enabled {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let (checkout, component_root) = gate_dependency_roots(checkout, environment)?;
     hydrate_dependency_roots(
@@ -164,6 +166,7 @@ pub(crate) fn hydrate_gate_dependency_roots_for_component(
         component_id,
         gate_commands,
     )
+    .map(|(evidence, _leases)| evidence)
 }
 
 fn hydrate_dependency_roots(
@@ -173,7 +176,7 @@ fn hydrate_dependency_roots(
     policy: &homeboy_core::deps::DependencyHydrationPolicy,
     component_id: Option<&str>,
     gate_commands: Option<&[String]>,
-) -> Result<Vec<AgentTaskGateSetupEvidence>> {
+) -> Result<LeasedGateSetup> {
     // One timing report covers the whole walk; per-root outcomes stay in the
     // returned setup evidence (#18027).
     homeboy_engine_primitives::phase_timing::PhaseTimer::current()
@@ -181,6 +184,7 @@ fn hydrate_dependency_roots(
             "stage.dependency_hydration",
             || {
                 let mut evidence = Vec::new();
+                let mut leases = Vec::new();
                 let mut roots = homeboy_core::deps::DependencyHydrationRoots::default();
                 if let Some(outcome) = walk_gate_dependency_roots(
                     (checkout, component_root),
@@ -190,10 +194,11 @@ fn hydrate_dependency_roots(
                     gate_commands,
                     &mut GateDependencySelections::default(),
                     |component, root, relative, _| {
-                        let mut outcomes =
+                        let (mut outcomes, caches) =
                             homeboy_core::deps::hydrate_declared_dependencies_with_component(
                                 component, root, workspace, relative, policy, &mut roots,
                             )?;
+                        leases.extend(caches);
                         let failed = outcomes.iter().any(|outcome| {
                             outcome.status == homeboy_core::deps::DependencyHydrationStatus::Failed
                         });
@@ -209,9 +214,9 @@ fn hydrate_dependency_roots(
                         .cmp(&right.package_root)
                         .then_with(|| left.provider_id.cmp(&right.provider_id))
                 });
-                Ok(evidence)
+                Ok((evidence, leases))
             },
-            |outcomes| {
+            |(outcomes, _)| {
                 outcomes.iter().any(|outcome| {
                     outcome.status == homeboy_core::deps::DependencyHydrationStatus::Failed
                 })

@@ -643,7 +643,7 @@ pub(super) fn hydrate_base_workspace(
         environment,
         gate_commands,
     );
-    let failed = setup.as_ref().ok().and_then(|setup| {
+    let failed = setup.as_ref().ok().and_then(|(setup, _)| {
         setup
             .iter()
             .find(|outcome| outcome.status == homeboy_core::deps::DependencyHydrationStatus::Failed)

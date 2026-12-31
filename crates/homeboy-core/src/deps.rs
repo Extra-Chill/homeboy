@@ -485,6 +485,7 @@ pub fn hydrate_declared_dependencies_for_component(
                 None,
                 &mut DependencyHydrationRoots::default(),
             )
+            .map(|(outcomes, _leases)| outcomes)
         }
         DependencyHydrationComponent::Unavailable => Ok(Vec::new()),
         DependencyHydrationComponent::DeadlineExceeded(outcome) => Ok(vec![outcome]),
@@ -615,6 +616,7 @@ impl<'a> FromIterator<&'a DependencyHydrationOutcome> for DependencyHydrationRoo
 
 /// Hydrate one root from a previously resolved component, with its own deadline.
 /// Share `roots` across the discovery walk so overlapping selections install once.
+/// Retain the returned leases if a gate will use the stores after hydration.
 pub fn hydrate_declared_dependencies_with_component(
     component: &Component,
     path: &Path,
@@ -622,7 +624,7 @@ pub fn hydrate_declared_dependencies_with_component(
     package_root: &str,
     policy: &DependencyHydrationPolicy,
     roots: &mut DependencyHydrationRoots,
-) -> Result<Vec<DependencyHydrationOutcome>> {
+) -> Result<(Vec<DependencyHydrationOutcome>, Vec<DownloadCacheLease>)> {
     hydrate_declared_dependencies_unlocked(
         component,
         path,
@@ -654,6 +656,7 @@ pub(crate) fn hydrate_comparison_dependencies(
         Some(candidate),
         &mut DependencyHydrationRoots::default(),
     )
+    .map(|(outcomes, _leases)| outcomes)
 }
 
 /// A command in a provider's hydration plan. Install and restore are
@@ -756,26 +759,25 @@ fn hydrate_declared_dependencies_unlocked(
     deadline: Instant,
     reuse_from: Option<&Path>,
     roots: &mut DependencyHydrationRoots,
-) -> Result<Vec<DependencyHydrationOutcome>> {
+) -> Result<(Vec<DependencyHydrationOutcome>, Vec<DownloadCacheLease>)> {
     let mut component = component.clone();
     if hydration_deadline_expired(policy, deadline) {
-        return Ok(vec![deadline_hydration_outcome(
-            policy,
-            workspace,
-            package_root,
-        )]);
+        return Ok((
+            vec![deadline_hydration_outcome(policy, workspace, package_root)],
+            Vec::new(),
+        ));
     }
     component.local_path = path.display().to_string();
     let Some(providers) = run_with_hydration_deadline(policy, deadline, |control| {
         provider::resolve_dependency_providers_optional_with_control(&component, path, control)
     })?
     else {
-        return Ok(vec![deadline_hydration_outcome(
-            policy,
-            workspace,
-            package_root,
-        )]);
+        return Ok((
+            vec![deadline_hydration_outcome(policy, workspace, package_root)],
+            Vec::new(),
+        ));
     };
+    let mut leases = Vec::new();
     let mut outcomes = Vec::new();
     let mut cache_mappings = BTreeMap::new();
     let mut auth_mappings = BTreeMap::new();
@@ -874,8 +876,8 @@ fn hydrate_declared_dependencies_unlocked(
                 hydration_download_auth(&plan, &policy.environment, &mut secrets)?;
             environment.extend(auth_environment);
             auth_mappings.insert(plan.provider_id.clone(), auth_evidence);
-            let mapping =
-                hydration_download_cache(&plan, &policy.environment, reuse_from.is_some())?;
+            let (mapping, lease) = hydration_download_cache(&plan, &policy.environment)?;
+            leases.extend(lease);
             environment.extend(mapping.clone());
             cache_mappings.insert(provider_id.clone(), mapping);
         }
@@ -1184,7 +1186,7 @@ fn hydrate_declared_dependencies_unlocked(
             .remove(&outcome.provider_id)
             .unwrap_or_default();
     }
-    Ok(outcomes)
+    Ok((outcomes, leases))
 }
 
 /// Shorter fragments are not credentials and would redact
@@ -1366,26 +1368,35 @@ fn hydration_download_auth(
 /// The gate's HOME and Homeboy data root stay isolated.
 pub const DEPENDENCY_DOWNLOAD_CACHE_ROOT_ENV: &str = "HOMEBOY_DEPENDENCY_DOWNLOAD_CACHE_ROOT";
 
-pub fn dependency_download_cache_root() -> Result<PathBuf> {
-    Ok(crate::paths::homeboy_data()?.join("controller-state/dependency-download-cache"))
-}
+#[cfg(unix)]
+pub use crate::engine::temp::SharedRuntimeCache as DownloadCacheLease;
+
+#[cfg(not(unix))]
+pub enum DownloadCacheLease {}
 
 fn hydration_download_cache(
     plan: &provider::DependencyProviderHydrationPlan,
     environment: &DependencyHydrationEnvironment,
-    comparison_checkout: bool,
-) -> Result<BTreeMap<String, String>> {
+) -> Result<(BTreeMap<String, String>, Option<DownloadCacheLease>)> {
     let mut mapping = BTreeMap::new();
-    let gate_root = comparison_checkout
-        .then(|| std::env::var_os(DEPENDENCY_DOWNLOAD_CACHE_ROOT_ENV))
-        .flatten()
-        .map(PathBuf::from);
+    let inherited_root = (!environment.clear
+        && !environment
+            .remove
+            .iter()
+            .any(|name| name == DEPENDENCY_DOWNLOAD_CACHE_ROOT_ENV))
+    .then(|| std::env::var_os(DEPENDENCY_DOWNLOAD_CACHE_ROOT_ENV))
+    .flatten();
+    let gate_root = environment
+        .set
+        .get(DEPENDENCY_DOWNLOAD_CACHE_ROOT_ENV)
+        .map(PathBuf::from)
+        .or_else(|| inherited_root.as_ref().map(PathBuf::from));
     let Some(cache) = plan
         .download_cache
         .as_ref()
         .filter(|_| environment.isolate_download_cache || gate_root.is_some())
     else {
-        return Ok(mapping);
+        return Ok((mapping, None));
     };
     let directory_names = || std::iter::once(&cache.env).chain(&cache.additional_env);
     let valid_env = directory_names().chain(cache.fixed_env.keys()).all(|name| {
@@ -1409,8 +1420,10 @@ fn hydration_download_cache(
     }
     let override_value = |name: &str| {
         environment.set.get(name).cloned().or_else(|| {
-            gate_root.as_ref()?;
-            std::env::var(name).ok()
+            inherited_root.as_ref()?;
+            (!environment.remove.iter().any(|removed| removed == name))
+                .then(|| std::env::var(name).ok())
+                .flatten()
         })
     };
     mapping.extend(cache.fixed_env.iter().map(|(name, value)| {
@@ -1427,7 +1440,11 @@ fn hydration_download_cache(
             needs_directory.push(name.clone());
         }
     }
-    if !needs_directory.is_empty() {
+    if needs_directory.is_empty() {
+        return Ok((mapping, None));
+    }
+    #[cfg(unix)]
+    {
         let root = match gate_root {
             Some(root) if root.is_absolute() => root,
             Some(_) => {
@@ -1436,19 +1453,30 @@ fn hydration_download_cache(
                     None,
                 ))
             }
-            None => dependency_download_cache_root()?,
+            None => crate::engine::temp::runtime_tmp_root()?,
         };
+        // Encode the full ID, including case, to avoid collisions even on
+        // case-insensitive filesystems. The store name is not an API.
+        use std::fmt::Write;
+        let mut key = String::from("dependency-download-");
+        for byte in plan.provider_id.bytes() {
+            write!(key, "{byte:02x}").expect("format cache name");
+        }
         ensure_safe_download_cache_root(&root)?;
-        let directory = root.join(&plan.provider_id);
-        ensure_safe_download_cache_root(&directory)?;
-        let directory = directory.display().to_string();
+        let lease = DownloadCacheLease::acquire_in_root(&root, &key)?;
+        let directory = lease.path().display().to_string();
         mapping.extend(
             needs_directory
                 .into_iter()
                 .map(|name| (name, directory.clone())),
         );
+        Ok((mapping, Some(lease)))
     }
-    Ok(mapping)
+    #[cfg(not(unix))]
+    Err(Error::internal_io(
+        "Shared dependency download caches are not supported on this platform",
+        None,
+    ))
 }
 
 /// Like gate-rust-cache, shared download storage must be runner-owned, private,
@@ -2948,8 +2976,11 @@ esac
                 0o755,
             )
             .unwrap();
-            let shared = dependency_download_cache_root().unwrap();
-            let pnpm_store = shared.join("pnpm").display().to_string();
+            let shared = crate::engine::temp::runtime_tmp_root().unwrap();
+            let pnpm_store = shared
+                .join("cache-dependency-download-706e706d")
+                .display()
+                .to_string();
             for (lockfile, script_cache, overrides, expected) in [
                 (
                     "pnpm-lock.yaml",
@@ -3052,7 +3083,112 @@ esac
                     expected,
                 );
             }
-            assert!(shared.join("pnpm").is_dir());
+            assert!(Path::new(&pnpm_store).is_dir());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dependency_download_stores_are_leased_shared_caches() {
+        use crate::engine::temp::{cleanup_runtime_tmp_bounded, RuntimeTempCleanupOptions};
+        use std::fs;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        crate::test_support::with_isolated_home(|home| {
+            let adapters = home
+                .path()
+                .join(".config/homeboy/extensions/dependency-adapters");
+            fs::create_dir_all(&adapters).unwrap();
+            fs::write(adapters.join("index.json"), r#"{"schema":"homeboy-extension/dependency-adapter-index/v1","manifests":[{"id":"fixture","ecosystem":"fixture","path":"fixture.json"}]}"#).unwrap();
+            fs::write(adapters.join("fixture.json"), r#"{"schema":"homeboy-extension/dependency-adapter-manifest/v1","id":"fixture","version":1,"ecosystem":"fixture","project_signals":{"root_files":["project.json"]},"package_managers":[{"id":"fixture.v1_test","download_cache":{"env":"FIXTURE_CACHE"},"selection":{"priority":1,"files":["project.json"],"search":"upward"},"commands":{"install":{"command":"set -eu; printf '%s' \"$FIXTURE_CACHE\" > cache-path; if test -f hold-install; then while ! test -f release-install; do sleep 0.02; done; test -f \"$FIXTURE_CACHE/payload\"; else touch \"$FIXTURE_CACHE/payload\"; fi"}}}]}"#).unwrap();
+            let first = tempfile::tempdir().unwrap();
+            let second = tempfile::tempdir().unwrap();
+            for project in [&first, &second] {
+                fs::write(project.path().join("homeboy.json"), r#"{"id":"fixture"}"#).unwrap();
+                fs::write(project.path().join("project.json"), "{}").unwrap();
+            }
+            fs::write(second.path().join("hold-install"), "").unwrap();
+            let policy = DependencyHydrationPolicy {
+                timeout: Duration::from_secs(30),
+                heartbeat_interval: Duration::from_millis(25),
+                environment: DependencyHydrationEnvironment {
+                    isolate_download_cache: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let hydrate = |root: &Path, policy: &DependencyHydrationPolicy| {
+                let outcomes = hydrate_declared_dependencies(root, "fixture", ".", policy).unwrap();
+                assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+                let outcome = &outcomes[0];
+                assert_eq!(
+                    outcome.status,
+                    DependencyHydrationStatus::Succeeded,
+                    "{outcome:?}"
+                );
+                PathBuf::from(&outcome.download_cache["FIXTURE_CACHE"])
+            };
+            let store = hydrate(first.path(), &policy);
+            let cleanup = || {
+                cleanup_runtime_tmp_bounded(RuntimeTempCleanupOptions {
+                    apply: true,
+                    older_than_days: 7,
+                    managed_older_than_days: None,
+                    prefix: Some("cache-dependency-download-"),
+                    limit: usize::MAX,
+                    run_max_bytes: u64::MAX,
+                    run_max_count: usize::MAX,
+                    cursor: None,
+                    deadline: None,
+                })
+                .unwrap()
+            };
+            let cleanup = Arc::new(cleanup);
+            let checked = Arc::new(AtomicBool::new(false));
+            let second_path = second.path().to_path_buf();
+            let during_install = {
+                let (store, cleanup, checked) =
+                    (store.clone(), Arc::clone(&cleanup), Arc::clone(&checked));
+                Arc::new(move |_: &DependencyHydrationProgress| {
+                    if !second_path.join("cache-path").is_file()
+                        || checked.swap(true, Ordering::Relaxed)
+                    {
+                        return;
+                    }
+                    fs::File::open(store.join(".homeboy-run-owner-v1.json"))
+                        .unwrap()
+                        .set_modified(
+                            std::time::SystemTime::now() - Duration::from_secs(8 * 86_400),
+                        )
+                        .unwrap();
+                    let report = cleanup();
+                    let row = report
+                        .rows
+                        .iter()
+                        .find(|row| Path::new(&row.path) == store)
+                        .unwrap();
+                    assert!(row.reason.contains("cache is in use"), "{}", row.reason);
+                    assert!(store.is_dir());
+                    fs::write(second_path.join("release-install"), "").unwrap();
+                })
+            };
+            assert_eq!(
+                hydrate(
+                    second.path(),
+                    &DependencyHydrationPolicy {
+                        on_progress: during_install,
+                        ..policy
+                    }
+                ),
+                store
+            );
+            assert!(checked.load(Ordering::Relaxed));
+            let report = cleanup();
+            assert!(report
+                .rows
+                .iter()
+                .any(|row| Path::new(&row.path) == store && row.action == "removed"));
+            assert!(!store.exists());
         });
     }
 
