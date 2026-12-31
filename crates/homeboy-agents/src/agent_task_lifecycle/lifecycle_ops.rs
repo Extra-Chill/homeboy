@@ -6136,7 +6136,8 @@ pub fn record_cook_attempt_in_store(
 /// hold the route. Terminal announcements resolve the route from the attempt,
 /// so an attempt without one fell back to the default transport. Retries
 /// already copy the route onto the new run; this is the same rule for every
-/// attempt the Cook registers. An attempt's own route is left as is.
+/// attempt the Cook registers. An explicitly routed attempt keeps its route;
+/// ambient session discovery during recovery cannot replace the Cook's route.
 fn inherit_cook_notification_route_locked_in_store(
     lifecycle_store: &AgentTaskLifecycleStore,
     cook_id: &str,
@@ -6160,7 +6161,10 @@ fn inherit_cook_notification_route_locked_in_store(
         &run_id,
         AgentTaskAdvance::CookMembership,
         |attempt, write| {
-            if attempt.notification_route().is_some() {
+            let ambient_session = attempt
+                .annotation(RunAnnotation::NotificationResolution)
+                .is_some_and(|resolution| resolution["classification"] == "session");
+            if attempt.notification_route().is_some() && !ambient_session {
                 return false;
             }
             attempt.set_notification_route(write, &route);

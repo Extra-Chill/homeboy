@@ -1463,6 +1463,7 @@ fn stage_cook_admission_inputs(
     let mut index = 0usize;
     let mut has_run_id = false;
     let mut has_notification_route = false;
+    let mut has_notification_transport = false;
     // Only flags before the bare separator are Homeboy's own. Rewriting a
     // forwarded `--prompt` or `--verify` into a replay reference would corrupt
     // the argument the provider was asked to run (#11577).
@@ -1471,6 +1472,9 @@ fn stage_cook_admission_inputs(
         let arg = &normalized_args[index];
         if arg == "--notification-route" || arg.starts_with("--notification-route=") {
             has_notification_route = true;
+        }
+        if arg == "--notification-transport" || arg.starts_with("--notification-transport=") {
+            has_notification_transport = true;
         }
         if arg == "--runner" {
             require_admission_value(normalized_args, index, arg)?;
@@ -1593,12 +1597,13 @@ fn stage_cook_admission_inputs(
                 &notification.route,
                 input_refs.len(),
             )?;
-            argv.extend([
-                "--notification-transport".to_string(),
-                notification.transport.clone(),
-                "--notification-route".to_string(),
-                token,
-            ]);
+            if !has_notification_transport {
+                argv.extend([
+                    "--notification-transport".to_string(),
+                    notification.transport.clone(),
+                ]);
+            }
+            argv.extend(["--notification-route".to_string(), token]);
             input_refs.push(reference);
         }
     }

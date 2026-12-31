@@ -317,7 +317,8 @@ inspected later with `agent-task status`, `runs logs`, or `agent-task review`.
 
 Cook and cook-batch resolve notifications from the caller's environment before
 local or Lab placement, including in preview. Explicit or propagated notification
-context takes precedence. Otherwise, Homeboy consults the installed resolver for
+context takes precedence, followed by a [built-in session route](../reference/configuration.md#session-notifications).
+If neither is available, Homeboy consults the installed resolver for
 `notifications.default_transport` if it declares one, or uses ambient discovery
 when no default resolver is installed. Cook-batch preview and admission report
 `notification_resolution` without exposing the route itself.
@@ -329,8 +330,9 @@ context without launching provider work, run the normal read-only Cook preview:
 homeboy --output preview.json agent-task cook --preview --repo <repo> --task-url <issue-url> --prompt "verify notification resolver context" --no-finalize
 ```
 
-Inspect `resolved.notification_resolution` in `preview.json`: `resolver` proves the context selected
-a route, while `route_less`, `resolver_transport`, and `missing_context` provide
+Inspect `resolved.notification_resolution` in `preview.json`: `session` or
+`resolver` identifies how the route was selected, while `route_less`,
+`resolver_transport`, and `missing_context` provide
 safe remediation without exposing the opaque destination. Detached route-less
 submissions emit the same diagnosis before durable handoff, and `agent-task
 status <cook-id>` preserves it with the latest notification delivery outcome.

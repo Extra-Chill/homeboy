@@ -143,6 +143,7 @@ pub use homeboy_lab_contract::notification_route;
 pub mod notification_route_resolver;
 pub mod notify;
 pub mod notify_outbox;
+mod notify_session;
 pub mod observation;
 pub mod output;
 pub(crate) mod ownership;

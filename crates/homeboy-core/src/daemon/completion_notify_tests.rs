@@ -4,6 +4,8 @@ use super::completion_notifications;
 use crate::notification_payload::NotifyEventKind;
 use crate::observation::RunRecord;
 
+mod session;
+
 fn run(id: &str, status: &str, finished_at: &str, owner: Option<&str>) -> RunRecord {
     let mut metadata = serde_json::json!({});
     if let Some(owner) = owner {

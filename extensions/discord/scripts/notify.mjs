@@ -1,9 +1,7 @@
 #!/usr/bin/env node
 
-import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { deprecatedBotToken, deprecation, sessionSender, value } from './session.mjs';
 
 const DISCORD_CONTENT_LIMIT = 2000;
 const MAX_RETRIES = 2;
@@ -36,25 +34,6 @@ async function main() {
       attempts: 0,
       ...notes,
     });
-  }
-
-  if (validation.mode === 'skipped') {
-    return finish({
-      schema: 'homeboy/discord-notification-result/v1',
-      status: 'skipped',
-      delivery: { ...proof, reason: validation.reason },
-      attempts: 0,
-      ...notes,
-    });
-  }
-
-  if (validation.mode === 'session') {
-    const delivered = await sendToSession(validation, rendered.content);
-    return finish(
-      delivered.ok
-        ? { schema: 'homeboy/discord-notification-result/v1', status: 'delivered', delivery: proof, receipt: delivered.receipt, attempts: 1, ...notes }
-        : { ...failure(delivered.kind || 'delivery_error', delivered.error, proof, 1, delivered.httpStatus), ...notes },
-    );
   }
 
   let attempts = 0;
@@ -130,50 +109,13 @@ function validate(args, env) {
   if (parsedRoute?.error) return invalid('invalid_route', 'route', parsedRoute.error);
 
   const deprecations = [];
-  let sessionOnlyProgress = false;
-
-  // A chat bridge typically drops messages its own bot authored, so a REST post
-  // to the thread that owns this run never reaches that session. When the host
-  // configures a session sender, a thread route is delivered through it so the
-  // notification becomes a real turn the agent can act on.
-  //
-  // The route names the owning thread: resolve-route.mjs derives it from the
-  // launching session. Ownership is not re-derived from the *delivering*
-  // process's environment. A long-lived daemon, an outbox retry, or a
-  // continuation started elsewhere carries some other session's thread (or a
-  // stale one), and the sender can deliver to any thread its bot owns.
-  //
-  // Only a state the session might act on is worth a turn. A run that merely
-  // started reports no outcome and no decision, so it is posted for the human
-  // to read without interrupting the agent. With no bot or webhook to post it,
-  // there is nowhere for it to go, and that is a deliberate skip, not a failure.
-  if (parsedRoute?.kind === 'thread') {
-    const configured = sessionSender(env);
-    if (configured.error) return invalid('invalid_configuration', 'session_sender', configured.error);
-    deprecations.push(...configured.deprecations);
-    sessionOnlyProgress = Boolean(configured.sender) && ['queued', 'started', 'progress'].includes(notificationPayload(env)?.kind || env.HOMEBOY_NOTIFY_KIND);
-    if (configured.sender && !sessionOnlyProgress) {
-      return {
-        ok: true,
-        mode: 'session',
-        route_kind: 'thread',
-        destination: 'session_thread',
-        sender: configured.sender,
-        threadId: parsedRoute.id,
-        deprecations,
-      };
-    }
-  }
-
   let botToken = value(env.DISCORD_BOT_TOKEN);
-  if (botToken === undefined && deprecatedBotToken(env) !== undefined) {
-    botToken = deprecatedBotToken(env);
-    deprecations.push(deprecation('botToken'));
+  const deprecatedBotToken = value(env.KIMAKI_BOT_TOKEN);
+  if (botToken === undefined && deprecatedBotToken !== undefined) {
+    botToken = deprecatedBotToken;
+    deprecations.push({ name: 'KIMAKI_BOT_TOKEN', replacement: 'DISCORD_BOT_TOKEN' });
   }
   const webhookUrl = value(env.DISCORD_WEBHOOK_URL);
-  if (sessionOnlyProgress && !botToken && !webhookUrl) {
-    return { ok: true, mode: 'skipped', reason: 'progress_only_without_post_destination', deprecations };
-  }
   if (Boolean(botToken) === Boolean(webhookUrl)) {
     return invalid('not_configured', 'auth', 'Configure exactly one auth mode: DISCORD_BOT_TOKEN or DISCORD_WEBHOOK_URL.');
   }
@@ -223,8 +165,7 @@ function resolveBotDestination(route, operationsChannelId) {
 }
 
 function parseRoute(route) {
-  // Canonical guild-less form emitted by the session route resolver and the
-  // chat bridge (wp-coding-agents #261): discord:v1:<channel|thread>:<destination-id>.
+  // Canonical guild-less form: discord:v1:<channel|thread>:<destination-id>.
   const canonical = /^discord:v1:(channel|thread):(\d{17,20})$/.exec(route);
   if (canonical) return { kind: canonical[1], id: canonical[2] };
   // Legacy 4-segment form with a guild id. The guild is not used for delivery
@@ -341,75 +282,16 @@ function finish(result) {
   process.exitCode = result.status === 'failed' || result.status === 'rejected' ? 1 : 0;
 }
 
-function sendToSession(validation, content) {
-  return validation.sender.kind === 'http'
-    ? sendToSessionOverHttp(validation, content)
-    : sendToSessionCommand(validation, content);
-}
-
-function sendToSessionCommand(validation, content) {
-  const [command, ...prefix] = validation.sender.argv;
-  return new Promise((resolve) => {
-    const child = spawn(command, [...prefix, '--thread', validation.threadId, '--prompt', content], {
-      stdio: ['ignore', 'ignore', 'pipe'],
-    });
-    let stderr = '';
-    child.stderr.on('data', (chunk) => {
-      stderr += chunk;
-    });
-    child.once('error', () => resolve({ ok: false, error: 'Session delivery command could not be started.' }));
-    child.once('close', (code) =>
-      resolve(
-        code === 0
-          ? { ok: true, receipt: { exit_code: code } }
-          : { ok: false, error: `Session delivery command exited with status ${code}: ${compact(stderr).slice(0, 200)}` },
-      ),
-    );
-  });
-}
-
-async function sendToSessionOverHttp(validation, content) {
-  let response;
-  try {
-    response = await fetch(validation.sender.url, {
-      method: 'POST',
-      headers: { authorization: `Bearer ${validation.sender.token}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ options: { thread: validation.threadId, prompt: content } }),
-    });
-  } catch {
-    return { ok: false, error: 'Session delivery endpoint could not be reached.' };
-  }
-  let text = '';
-  try {
-    text = await response.text();
-  } catch {}
-  if (!response.ok) {
-    const kind = response.status === 401 || response.status === 403 ? 'auth_error' : 'delivery_error';
-    const detail = kind === 'auth_error' ? 'rejected the configured token' : `returned status ${response.status}`;
-    return { ok: false, kind, httpStatus: response.status, error: `Session delivery endpoint ${detail}.` };
-  }
-  // The endpoint may stream NDJSON progress ending in {"exit":<code>}; the last
-  // exit reported decides the outcome. A plain 2xx body means delivered.
-  let exit;
-  for (const line of text.split('\n')) {
-    if (!line.trim()) continue;
-    try {
-      const event = JSON.parse(line);
-      if (event && typeof event === 'object' && Number.isInteger(event.exit)) exit = event.exit;
-    } catch {}
-  }
-  if (exit !== undefined && exit !== 0) {
-    return { ok: false, error: `Session delivery endpoint reported exit status ${exit}.` };
-  }
-  return { ok: true, receipt: { http_status: response.status, ...(exit === undefined ? {} : { exit_code: exit }) } };
-}
-
 function ensureApiBase(base) {
   return base.endsWith('/') ? base : `${base}/`;
 }
 
 function compact(text) {
   return String(text).replace(/\s+/g, ' ').trim();
+}
+
+function value(input) {
+  return typeof input === 'string' && input.trim() ? input.trim() : undefined;
 }
 
 function nonEmpty(input) {

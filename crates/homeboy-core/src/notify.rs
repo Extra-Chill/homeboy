@@ -1,4 +1,4 @@
-//! Transport-neutral lifecycle notifications delivered by installed extensions.
+//! Transport-neutral lifecycle notifications delivered by core or installed extensions.
 //!
 //! An event has two halves. The prose half (`title`/`body`) is the stable argv
 //! contract every installed transport already implements. The structured half
@@ -157,6 +157,7 @@ impl NotifyEvent {
             }
             None => {
                 self.transport = crate::notification_route::current_resolution()
+                    .filter(|resolution| resolution.classification != "session")
                     .and_then(|resolution| resolution.transport);
             }
         }
@@ -566,7 +567,7 @@ pub(crate) fn declared_transport<'a>(
     ), None, None))
 }
 
-/// Deliver an event through the route's installed extension transport. Route-less
+/// Deliver an event through the route's transport. Route-less
 /// events use only the configured operations default and otherwise do nothing.
 pub fn dispatch(event: &NotifyEvent) -> NotifyOutcome {
     let outcome = run_transport(event, &[], DELIVERED_STATUS);
@@ -639,6 +640,15 @@ fn run_transport_within(
             result: None,
         };
     };
+
+    if transport_id == crate::notify_session::TRANSPORT {
+        return crate::notify_session::deliver(
+            event,
+            &config,
+            confirmation == DRY_RUN_STATUS,
+            deadline,
+        );
+    }
 
     let catalog = match crate::extension::catalog::load_notification_catalog() {
         Ok(catalog) => catalog,
@@ -759,7 +769,7 @@ fn run_transport_within(
 /// transports never inherit the caller's cwd. They run from the Homeboy config
 /// root that holds the notify outbox, created if needed; the system temp dir
 /// is the fallback when no config root is reachable.
-fn transport_working_dir() -> std::path::PathBuf {
+pub(crate) fn transport_working_dir() -> std::path::PathBuf {
     crate::paths::homeboy()
         .ok()
         .filter(|root| std::fs::create_dir_all(root).is_ok())

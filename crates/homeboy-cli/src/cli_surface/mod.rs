@@ -39,17 +39,10 @@ pub struct Cli {
     #[arg(long = "human", global = true)]
     pub human: bool,
 
-    /// Installed notification transport id for this run, or its unambiguous
-    /// short alias (`sample` for `sample.run-completion`). An unknown id
-    /// lists the installed ids (also shown by `homeboy extension list`). Pair
-    /// with `--notification-route`; the route is opaque, non-secret data owned
-    /// by that transport.
-    #[arg(
-        long,
-        global = true,
-        requires = "notification_route",
-        value_name = "TRANSPORT"
-    )]
+    /// Notification transport for this run: `session`, an installed id, or
+    /// its unambiguous short alias. Optionally supply an opaque destination
+    /// with `--notification-route`.
+    #[arg(long, global = true, value_name = "TRANSPORT")]
     pub notification_transport: Option<String>,
 
     /// Opaque, non-secret destination for `--notification-transport`.

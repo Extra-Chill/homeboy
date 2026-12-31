@@ -2469,6 +2469,10 @@ fn completion_notifications(
         run.as_ref().is_some_and(|run| {
             crate::observation::RunStatus::from_label(&run.status)
                 == Some(crate::observation::RunStatus::Stale)
+                // A session owns only its own outcomes, not a sweep from
+                // potentially unrelated threads.
+                && crate::notification_route::NotificationRoute::from_metadata(&run.metadata_json)
+                    .is_none_or(|route| route.transport != crate::notify_session::TRANSPORT)
         })
     };
     let stale_count = claimed.iter().filter(|(_, run)| is_stale(run)).count();
