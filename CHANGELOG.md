@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.579.0] - 2026-12-31
+
+### Added
+- deliver run outcomes to the session that started them
+
 ## [0.577.0] - 2026-12-31
 
 ### Added
