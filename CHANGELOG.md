@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.575.32] - 2026-12-31
+
+### Changed
+- keep the build cache valid after a failed gate
+
+### Fixed
+- put dependency download stores under the shared cache limit
+
 ## [0.575.30] - 2026-12-31
 
 ### Changed
