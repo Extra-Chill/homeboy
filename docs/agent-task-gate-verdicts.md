@@ -36,7 +36,8 @@ and linked-component gates still require a clean candidate run.
 Explicit repro gates are different: `--repro` and `--repro-file` must fail on
 the pinned base and pass on the candidate. Cook runs the base check alongside
 its first agent attempt and waits for the result before gating. A repro that
-passes on base stops Cook and cancels the running agent.
+passes on base stops Cook and cancels any in-flight agent attempt. Candidate
+adoption checks the base without starting an agent.
 
 ## Local host admission
 

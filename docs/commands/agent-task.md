@@ -1004,8 +1004,10 @@ homeboy agent-task cook --prompt @task.md --to-worktree project@fix-reload \
 - Cook checks each repro against a detached checkout of the pinned base while
   the first agent attempt runs. It uses the candidate gates' placement and
   environment and records the result as `cook_baseline.repro_base`.
-- If a repro passes on the base, Cook cancels the running agent and stops with
-  `repro_passes_on_base`. Change the repro to a command that fails on this base.
+- If a repro passes on the base, Cook stops with `repro_passes_on_base` and
+  cancels any in-flight agent attempt. Candidate adoption stops with the same
+  outcome without running an agent. Change the repro to a command that fails
+  on this base and passes once the issue is fixed.
 - Candidate gates wait for a recorded result that reproduces the issue. On
   resume, Cook runs a missing base check and reuses a recorded reproducing result.
 - If every repro fails on the base, the Cook proceeds and each repro also runs

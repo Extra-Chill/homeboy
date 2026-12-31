@@ -165,10 +165,10 @@ pub struct VerifyGateOptions {
     /// gated from follow-up agents.
     #[serde(default)]
     pub private_verify: Vec<String>,
-    /// Repro gates: commands that must fail on the Cook's base before provider
-    /// work starts and pass on the candidate. Cook also runs each one as a
-    /// visible candidate gate. Empty means the declared gates do not prove the
-    /// task's issue (`repro: none`).
+    /// Repro gates: commands that must fail on the Cook's base and pass on the
+    /// candidate. Cook checks the base alongside the first agent attempt and
+    /// runs each repro as a visible candidate gate. Empty means the declared
+    /// gates do not prove the task's issue (`repro: none`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repro: Vec<String>,
     /// A declared adapter-owned test plan. This stays typed in Cook recipes;

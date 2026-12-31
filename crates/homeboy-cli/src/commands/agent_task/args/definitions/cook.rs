@@ -132,9 +132,8 @@ impl SelfReviewArgs {
     }
 }
 
-/// Repro gates (#17653): commands that must fail on the Cook's base before
-/// the provider starts and pass on the candidate. Without one, green gates do
-/// not prove the issue is fixed.
+/// Repro gates (#17653): commands that must fail on the Cook's base and pass
+/// on the candidate. Without one, green gates do not prove the issue is fixed.
 #[derive(Args, Debug, Clone, PartialEq, Default)]
 pub struct ReproGateArgs {
     /// Command that reproduces the issue: it must fail on the Cook's base and
