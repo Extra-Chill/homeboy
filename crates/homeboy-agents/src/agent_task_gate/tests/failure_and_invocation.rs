@@ -1839,8 +1839,10 @@ fn a_failed_gate_keeps_unchanged_crates_fresh() {
         };
         let mut slot = None;
         let mut run = |index, after_build, exit_code| {
+            // CI disables incremental compilation for its own builds. Enable it
+            // only in this gate's shell so the trim exercise has real rustc state.
             let script = format!(
-                "set -e\ncargo build --workspace --offline --locked --verbose\n{after_build}"
+                "set -e\nexport CARGO_INCREMENTAL=1\ncargo build --workspace --offline --locked --verbose\n{after_build}"
             );
             let report = super::super::execution::run_gate_argv(
                 &cwd,
