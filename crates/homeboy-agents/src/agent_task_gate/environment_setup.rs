@@ -465,56 +465,6 @@ pub(super) fn preserve_playwright_cache_mapping(
     }
 }
 
-/// Link extension-declared HOME-relative runtime directories from the host
-/// HOME into the isolated gate HOME (#15836). Invalid declarations and
-/// directories absent on this host are skipped; an existing destination is
-/// left untouched. Returns the linked relative paths.
-pub(super) fn link_declared_home_paths(
-    host_home: &Path,
-    gate_home: &Path,
-    declared: &[String],
-) -> Result<Vec<String>> {
-    let mut linked = Vec::new();
-    for path in declared {
-        if homeboy_extension_contract_validate_home_path(path).is_err() {
-            continue;
-        }
-        let source = host_home.join(path);
-        if !source.is_dir() {
-            continue;
-        }
-        let destination = gate_home.join(path);
-        if fs::symlink_metadata(&destination).is_ok() {
-            continue;
-        }
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent).map_err(|error| {
-                Error::internal_io(error.to_string(), Some(parent.display().to_string()))
-            })?;
-        }
-        let source = source.canonicalize().map_err(|error| {
-            Error::internal_io(error.to_string(), Some(source.display().to_string()))
-        })?;
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&source, &destination).map_err(|error| {
-            Error::internal_io(error.to_string(), Some(destination.display().to_string()))
-        })?;
-        #[cfg(not(unix))]
-        {
-            let _ = (&source, &destination);
-            continue;
-        }
-        linked.push(path.clone());
-    }
-    Ok(linked)
-}
-
-pub(super) fn homeboy_extension_contract_validate_home_path(path: &str) -> Result<()> {
-    homeboy_extension_contract::manifest::validate_isolated_home_paths(std::slice::from_ref(
-        &path.to_string(),
-    ))
-}
-
 pub(super) struct LinkedRunnerExtension {
     pub(super) id: String,
     pub(super) source: PathBuf,

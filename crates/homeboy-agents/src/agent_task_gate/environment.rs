@@ -1,5 +1,6 @@
 use super::*;
 use homeboy_core::component::Component;
+use homeboy_core::extension::isolated_home::link_declared_home_paths;
 
 /// Prefix of the probe-failure sentence naming unprovisioned extensions.
 pub(super) const MISSING_GATE_EXTENSIONS: &str =

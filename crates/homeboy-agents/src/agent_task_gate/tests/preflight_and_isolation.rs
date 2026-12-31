@@ -1371,45 +1371,6 @@ fn declared_secret_env_is_carried_into_replaced_gate_environment() {
     );
 }
 
-/// Regression for #15836: declared HOME-relative runtime dirs are linked
-/// into the isolated HOME; undeclared, missing and invalid paths are not.
-#[cfg(unix)]
-#[test]
-fn declared_extension_home_paths_are_linked_into_isolated_home() {
-    let host = tempfile::tempdir().expect("host home");
-    std::fs::create_dir_all(host.path().join(".cache/homeboy/wp-codebox/source")).expect("cache");
-    std::fs::create_dir_all(host.path().join(".ssh")).expect("undeclared secret dir");
-    let gate = tempfile::tempdir().expect("gate home");
-    let declared = vec![
-        ".cache/homeboy/wp-codebox".to_string(),
-        ".cache/homeboy/missing".to_string(),
-        "../escape".to_string(),
-        "/abs".to_string(),
-    ];
-
-    let linked = link_declared_home_paths(host.path(), gate.path(), &declared).expect("link");
-
-    assert_eq!(linked, vec![".cache/homeboy/wp-codebox".to_string()]);
-    let dest = gate.path().join(".cache/homeboy/wp-codebox");
-    assert!(std::fs::symlink_metadata(&dest)
-        .unwrap()
-        .file_type()
-        .is_symlink());
-    assert!(dest.join("source").is_dir());
-    assert!(
-        !gate.path().join(".ssh").exists(),
-        "undeclared HOME state stays hidden"
-    );
-    assert!(!gate.path().join(".cache/homeboy/missing").exists());
-
-    // Re-linking is a no-op rather than an error.
-    assert!(
-        link_declared_home_paths(host.path(), gate.path(), &declared)
-            .expect("relink")
-            .is_empty()
-    );
-}
-
 /// #20914: the isolated data root is too deep for a socket-safe temp owner, so
 /// the gate is told which host root keeps its nested bulk temp on disk.
 #[cfg(unix)]
