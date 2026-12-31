@@ -464,6 +464,66 @@ fn fails_when_post_upload_inventory_does_not_match_rebuilt_digests() {
 }
 
 #[test]
+fn release_candidate_and_publication_use_the_source_build() {
+    let workflow: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(include_str!("../.github/workflows/release.yml")).unwrap();
+    let jobs = &workflow["jobs"];
+    let control_workflow: serde_yaml_ng::Value = serde_yaml_ng::from_str(include_str!(
+        "../.github/workflows/release-control-binary.yml"
+    ))
+    .unwrap();
+    let control = &control_workflow["jobs"]["build"];
+    assert_eq!(control["runs-on"].as_str(), Some("ubuntu-22.04"));
+    assert_eq!(
+        control["steps"][0]["with"]["ref"].as_str(),
+        Some("${{ github.sha }}")
+    );
+    for job in ["gate-build", "recovery-build"] {
+        assert_eq!(
+            jobs[job]["uses"].as_str(),
+            Some("./.github/workflows/release-control-binary.yml")
+        );
+    }
+    assert!(control["steps"].as_sequence().unwrap().iter().any(|step| {
+        step["uses"]
+            .as_str()
+            .is_some_and(|uses| uses.starts_with("actions/upload-artifact@"))
+            && step["with"]["name"].as_str() == Some("homeboy-binary")
+    }));
+    let mut consumers = Vec::new();
+    for (id, job) in jobs.as_mapping().unwrap() {
+        for step in job["steps"].as_sequence().into_iter().flatten() {
+            if step["with"]["name"].as_str() == Some("homeboy-binary")
+                && step["uses"]
+                    .as_str()
+                    .is_some_and(|uses| uses.starts_with("actions/download-artifact@"))
+            {
+                consumers.push(id.as_str().unwrap());
+            }
+        }
+    }
+    consumers.sort_unstable();
+    assert_eq!(consumers, ["candidate", "host", "prepare"]);
+    assert!(jobs["candidate"]["needs"]
+        .as_sequence()
+        .unwrap()
+        .contains(&serde_yaml_ng::Value::from("gate-build")));
+    assert!(jobs["prepare"]["if"]
+        .as_str()
+        .unwrap()
+        .contains("needs.gate-build.result == 'success'"));
+    assert_eq!(jobs["host"]["runs-on"], control["runs-on"]);
+    assert!(jobs["host"]["needs"]
+        .as_sequence()
+        .unwrap()
+        .contains(&serde_yaml_ng::Value::from("recovery-build")));
+    assert!(jobs["host"]["if"]
+        .as_str()
+        .unwrap()
+        .contains("needs.prepare.outputs.recovery-release != 'true' || needs.recovery-build.result == 'success'"));
+}
+
+#[test]
 fn release_workflow_shell_tests_pass() {
     for script in [
         ".github/build-macos-on-linux.test.sh",

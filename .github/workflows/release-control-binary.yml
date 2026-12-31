@@ -1,0 +1,56 @@
+name: Build release control binary
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # This binary is executed by the ubuntu-22.04 publication jobs. Build on
+    # the oldest consumer runtime so recovery finalizers cannot require a newer GLIBC.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          # Recovery checks out an older release tag downstream, but the
+          # finalizer must include the current recovery contract from main.
+          ref: ${{ github.sha }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.95.0
+
+      - name: Check out canonical Cargo cache resolver
+        uses: actions/checkout@v6
+        with:
+          repository: Extra-Chill/homeboy-action
+          ref: 8194050639aeb51728460051884f183aa74eade5
+          path: .homeboy-action
+
+      - name: Resolve Cargo build cache
+        id: cargo-cache
+        env:
+          SOURCE_PATH: .
+          SOURCE_BUILD_PROFILE: release
+        run: bash .homeboy-action/scripts/setup/resolve-source-cargo-cache.sh
+
+      - name: Cache cargo
+        uses: actions/cache@v5
+        with:
+          path: ${{ steps.cargo-cache.outputs.paths }}
+          key: ${{ steps.cargo-cache.outputs.key }}
+          restore-keys: ${{ steps.cargo-cache.outputs.restore-keys }}
+
+      - name: Build homeboy
+        env:
+          CARGO_TARGET_DIR: ${{ steps.cargo-cache.outputs.target-path }}
+        run: cargo build --release --locked
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: homeboy-binary
+          path: ${{ steps.cargo-cache.outputs.target-path }}/release/homeboy
+          retention-days: 1
+

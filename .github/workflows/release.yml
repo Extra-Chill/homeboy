@@ -2,8 +2,8 @@
 #
 # Triggers on push to main (and manual dispatch). Checks for releasable
 # conventional commits since the last tag. If found:
-#   1. Prepare a local version commit and tag while lint and test run
-#   2. Build binaries from that candidate without publishing
+#   1. Run lint and test alongside the build of the current release tooling
+#   2. Use that tooling to prepare a candidate and build its platform binaries
 #   3. After the gates, push the candidate or rebuild a replacement
 #   4. Publish GitHub Release assets and the Homebrew formula
 #
@@ -27,6 +27,10 @@ on:
     inputs:
       dry-run:
         description: 'Preview the release without making changes'
+        type: boolean
+        default: false
+      use-source:
+        description: 'Build the Homeboy driver from this commit instead of using a published release'
         type: boolean
         default: false
       release_tag:
@@ -80,6 +84,7 @@ jobs:
       release-version: ${{ steps.check.outputs['release-version'] }}
       release-tag: ${{ steps.check.outputs['release-tag'] }}
       verified-release-sha: ${{ steps.attach.outputs['release-sha'] }}
+      driver-version: ${{ steps.driver-version.outputs.resolved-version }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -168,15 +173,29 @@ jobs:
       # `steps.attach.outputs.superseded != 'true'` is what makes per-run
       # concurrency cheap (#11749). The attach step above already PROVED this
       # commit is behind the branch tip, and the decide step below turns that
-      # proof into `should-release=false` on its own — so running the dry run
-      # anyway burns ~12 minutes of runner time to re-derive an answer already
-      # in hand. Skipping it is what makes the design comment on `concurrency`
-      # ("zero wasted work") true rather than aspirational.
+      # proof into `should-release=false` on its own. Do not provision a
+      # driver or run a dry run just to re-derive that answer.
       #
       # Skipping leaves `release-check.outcome == 'skipped'` and an empty
       # `skipped-reason`, which the decide step's supersession branch already
       # accepts (`wrong-branch|''`). It cannot reach the #10685 hard failure,
       # which requires `outcome == 'success'`.
+      - name: Resolve one published Homeboy version
+        id: driver-version
+        if: inputs.release_tag == '' && steps.attach.outputs.superseded != 'true' && steps.failed-release.outputs.blocked != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE_SOURCE: ${{ inputs.use-source }}
+        run: bash .github/select-release-driver.sh resolve
+
+      - name: Select Homeboy driver
+        id: driver
+        if: inputs.release_tag == '' && steps.attach.outputs.superseded != 'true' && steps.failed-release.outputs.blocked != 'true'
+        env:
+          HOMEBOY_VERSION: ${{ steps.driver-version.outputs.resolved-version }}
+          FORCE_SOURCE: ${{ inputs.use-source }}
+        run: bash .github/select-release-driver.sh select
+
       - name: Dry-run release check
         id: release-check
         if: inputs.release_tag == '' && steps.attach.outputs.superseded != 'true' && steps.failed-release.outputs.blocked != 'true'
@@ -186,11 +205,9 @@ jobs:
         continue-on-error: true
         uses: Extra-Chill/homeboy-action@v2
         with:
-          source: '.'
-          # Planning is read-only and executes for seconds after compilation.
-          # Keep candidate-binary manifest compatibility without paying for
-          # release-profile optimization before the real build job.
-          source-build-profile: dev
+          binary-path: ${{ steps.driver.outputs.binary-path }}
+          # Read the same extension config the driver selector checked.
+          extension-source: ${{ github.workspace }}/extensions
           commands: release
           args: --skip-checks=lint,test
           release-dry-run: 'true'
@@ -325,65 +342,26 @@ jobs:
             echo "::notice::Release dry-run predicts v${RELEASE_VERSION} (${BUMP_TYPE})"
           fi
 
-  # ── Step 2: Build once ──
-  # Compile homeboy from source once and share the binary with all
-  # quality gate jobs. Eliminates 3× redundant cargo builds.
+  # Build the current release code for candidate preparation, push and host.
+  # Lint and Test only need a CLI driver and run alongside this build.
   gate-build:
     name: Build
     needs: check
-    if: needs.check.outputs.should-release == 'true'
-    # This binary is executed by the ubuntu-22.04 publication jobs. Build on
-    # the oldest consumer runtime so recovery finalizers cannot require a newer GLIBC.
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          # Recovery checks out an older release tag downstream, but the
-          # finalizer must include the current recovery contract from main.
-          ref: ${{ github.sha }}
+    if: needs.check.outputs.should-release == 'true' && needs.check.outputs.recovery-release != 'true'
+    uses: ./.github/workflows/release-control-binary.yml
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.95.0
-
-      - name: Check out canonical Cargo cache resolver
-        uses: actions/checkout@v6
-        with:
-          repository: Extra-Chill/homeboy-action
-          ref: 8194050639aeb51728460051884f183aa74eade5
-          path: .homeboy-action
-
-      - name: Resolve Cargo build cache
-        id: cargo-cache
-        env:
-          SOURCE_PATH: .
-          SOURCE_BUILD_PROFILE: release
-        run: bash .homeboy-action/scripts/setup/resolve-source-cargo-cache.sh
-
-      - name: Cache cargo
-        uses: actions/cache@v5
-        with:
-          path: ${{ steps.cargo-cache.outputs.paths }}
-          key: ${{ steps.cargo-cache.outputs.key }}
-          restore-keys: ${{ steps.cargo-cache.outputs.restore-keys }}
-
-      - name: Build homeboy
-        env:
-          CARGO_TARGET_DIR: ${{ steps.cargo-cache.outputs.target-path }}
-        run: cargo build --release --locked
-
-      - name: Upload binary
-        uses: actions/upload-artifact@v7
-        with:
-          name: homeboy-binary
-          path: ${{ steps.cargo-cache.outputs.target-path }}/release/homeboy
-          retention-days: 1
+  # When recovering a tag, only host needs the current control binary. Run
+  # this in parallel with inventory and platform builds, not before them.
+  recovery-build:
+    name: Build recovery finalizer
+    needs: check
+    if: needs.check.outputs.should-release == 'true' && needs.check.outputs.recovery-release == 'true'
+    uses: ./.github/workflows/release-control-binary.yml
 
   # ── Step 3: Quality checks ──
   gate-lint:
     name: Lint
-    needs:
-      - check
-      - gate-build
+    needs: check
     if: needs.check.outputs.should-release == 'true' && needs.check.outputs.recovery-release != 'true'
     runs-on: ubuntu-latest
     steps:
@@ -392,34 +370,26 @@ jobs:
           ref: ${{ inputs.release_tag || github.sha }}
           fetch-depth: 0
 
-      - name: Download homeboy binary
-        uses: actions/download-artifact@v7
-        with:
-          name: homeboy-binary
-          path: .homeboy-bin
-
-      - name: Verify homeboy binary present
-        run: |
-          if [ ! -f .homeboy-bin/homeboy ]; then
-            echo "::error::Build artifact missing from upstream Build job: .homeboy-bin/homeboy was not produced/uploaded by gate-build. This is a CI artifact-handoff problem, not a lint finding in this change. Re-run the failed Build job or investigate the homeboy-binary upload step." >&2
-            exit 1
-          fi
-          chmod +x .homeboy-bin/homeboy
+      - name: Select Homeboy driver
+        id: driver
+        env:
+          HOMEBOY_VERSION: ${{ needs.check.outputs.driver-version }}
+          FORCE_SOURCE: ${{ inputs.use-source }}
+        run: bash .github/select-release-driver.sh select
 
       # Keep release quality gates on the same reviewed action revision as PR
       # CI; a floating tag would invalidate cross-workflow gate equivalence.
       - uses: Extra-Chill/homeboy-action@f1805406709252e4ab25f983b3c72cdba113f2cf
         with:
-          binary-path: .homeboy-bin/homeboy
+          binary-path: ${{ steps.driver.outputs.binary-path }}
+          extension-source: ${{ github.workspace }}/extensions
           commands: review lint
           expected-commands: review lint,review test
           args: ${{ github.event.before && format('--changed-since {0}', github.event.before) || '' }}
 
   gate-test:
     name: Test
-    needs:
-      - check
-      - gate-build
+    needs: check
     if: needs.check.outputs.should-release == 'true' && needs.check.outputs.recovery-release != 'true'
     runs-on: ubuntu-latest
     # Match the repository-scoped Test budget in ci.yml. The inner Homeboy
@@ -432,23 +402,17 @@ jobs:
           ref: ${{ inputs.release_tag || github.sha }}
           fetch-depth: 0
 
-      - name: Download homeboy binary
-        uses: actions/download-artifact@v7
-        with:
-          name: homeboy-binary
-          path: .homeboy-bin
-
-      - name: Verify homeboy binary present
-        run: |
-          if [ ! -f .homeboy-bin/homeboy ]; then
-            echo "::error::Build artifact missing from upstream Build job: .homeboy-bin/homeboy was not produced/uploaded by gate-build. This is a CI artifact-handoff problem, not a test finding in this change. Re-run the failed Build job or investigate the homeboy-binary upload step." >&2
-            exit 1
-          fi
-          chmod +x .homeboy-bin/homeboy
+      - name: Select Homeboy driver
+        id: driver
+        env:
+          HOMEBOY_VERSION: ${{ needs.check.outputs.driver-version }}
+          FORCE_SOURCE: ${{ inputs.use-source }}
+        run: bash .github/select-release-driver.sh select
 
       - uses: Extra-Chill/homeboy-action@f1805406709252e4ab25f983b3c72cdba113f2cf
         with:
-          binary-path: .homeboy-bin/homeboy
+          binary-path: ${{ steps.driver.outputs.binary-path }}
+          extension-source: ${{ github.workspace }}/extensions
           commands: review test
           expected-commands: review lint,review test
           # Fresh releases require the full test suite on both push and dispatch.
@@ -517,9 +481,8 @@ jobs:
     needs: [check, gate-build, gate-lint, gate-test, candidate]
     if: >-
       ${{ !cancelled() && !inputs.dry-run && needs.check.outputs.should-release == 'true'
-      && needs.gate-build.result == 'success'
       && (needs.check.outputs.recovery-release == 'true'
-        || (needs.candidate.result == 'success' && needs.candidate.outputs.tag != ''
+        || (needs.gate-build.result == 'success' && needs.candidate.result == 'success' && needs.candidate.outputs.tag != ''
           && needs.gate-lint.result == 'success' && needs.gate-test.result == 'success')) }}
     runs-on: ubuntu-latest
     permissions:
@@ -857,10 +820,15 @@ jobs:
       - prepare
       - plan
       - build-global-artifacts
+      - recovery-build
     # The draft-complete fast path (#10519) skips the artifact matrix entirely,
     # so `host` must not require builds that were deliberately never run. It
     # still runs: the adoption finalizer below is what publishes the draft.
-    if: ${{ always() && needs.prepare.result == 'success' && needs.prepare.outputs.prepared == 'true' && needs.prepare.outputs['release-tag'] != '' && needs.plan.result == 'success' && (needs.plan.outputs.draft-complete == 'true' || needs.build-global-artifacts.result == 'success') }}
+    if: >-
+      ${{ always() && needs.prepare.result == 'success' && needs.prepare.outputs.prepared == 'true'
+        && needs.prepare.outputs['release-tag'] != '' && needs.plan.result == 'success'
+        && (needs.prepare.outputs.recovery-release != 'true' || needs.recovery-build.result == 'success')
+        && (needs.plan.outputs.draft-complete == 'true' || needs.build-global-artifacts.result == 'success') }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     runs-on: ubuntu-22.04
@@ -1163,37 +1131,10 @@ jobs:
       # object to inspect yet. Keep that lifecycle and its validation together
       # in the finalizer so both recovery states use the same fail-closed path.
 
-      # `binary-path` is now unconditional, and `source: '.'` is gone with it.
-      #
-      # This step used to rebuild homeboy from source on the fresh-release path
-      # — ~11m50s of release-profile codegen — while `binary-path` was supplied
-      # only for recovery. That was the single largest avoidable block in the
-      # run, and the binary it produced was already sitting in the workspace:
-      # "Download current Homeboy finalizer" above has NO `if:`, so the
-      # `gate-build` artifact is fetched into `.homeboy-bin/` on every path.
-      #
-      # It was also already TRUSTED on this path. "Create fresh artifact
-      # source-authority manifest" runs `.homeboy-bin/homeboy release
-      # artifact-source-authority` under `recovery-release != 'true'` — the
-      # fresh path — and that manifest is precisely what this finalizer then
-      # validates against. The pre-bump binary already authors the release's
-      # authoritative tag/version/commit record here.
-      #
-      # On the version-skew question: `gate-build` builds at `github.sha`, one
-      # commit before the version bump, so this binary reports the PREVIOUS
-      # version. That is cosmetic. `release --head` takes its version from the
-      # checked-out tree (`read_component_version` -> `read_target` -> the file
-      # on disk) and its tag from `git tags_pointing_at_commit` at HEAD; the
-      # running binary's version is never consulted. The only
-      # `build_identity::current()` calls in `homeboy-release` are in
-      # `containment.rs`, backing the `release contains` / `release gap`
-      # subcommands, which return before `run_execute` and cannot be reached
-      # with `--head`.
-      #
-      # `binary-path` short-circuits `source` inside the action anyway — every
-      # source-build step is gated on `inputs.binary-path == ''` — so leaving
-      # `source: '.'` here would have been dead config that reads like a
-      # fallback.
+      # Use the same source-built release code that authored the authority
+      # manifest above, not the published driver used by the quality gates.
+      # `release --head` reads the release version and tag from the checkout,
+      # not from the binary's pre-bump version string.
       - name: Finish Homeboy release pipeline at tag
         uses: Extra-Chill/homeboy-action@v2
         with:
@@ -1481,6 +1422,7 @@ jobs:
     needs:
       - check
       - gate-build
+      - recovery-build
       - gate-lint
       - gate-test
       - candidate
@@ -1515,6 +1457,7 @@ jobs:
     needs:
       - check
       - gate-build
+      - recovery-build
       - gate-lint
       - gate-test
       - candidate
