@@ -822,6 +822,13 @@
       "description": "Optional sandbox path to a PHPUnit config for wordpress.phpunit discovery. Leave empty to discover phpunit.xml, phpunit.xml.dist, or the highest compatible versioned config in the mounted component. For a component whose tests span several configs, declare wp_codebox_phpunit_suites instead."
     },
     {
+      "id": "wp_codebox_phpunit_parallel",
+      "label": "Parallel WP Codebox PHPUnit sandboxes",
+      "type": "boolean",
+      "default": true,
+      "description": "Split eligible managed SQLite PHPUnit suites across the job's available CPUs and memory. Set false for tests that depend on shared state or a process-wide lock. Explicitly scoped and coverage runs remain serial."
+    },
+    {
       "id": "wp_codebox_phpunit_suites",
       "label": "WP Codebox PHPUnit suites",
       "type": "array",
