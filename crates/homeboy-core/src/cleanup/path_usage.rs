@@ -59,9 +59,20 @@ pub fn measure_path(path: &Path, options: PathUsageOptions<'_>) -> Result<PathUs
 }
 
 pub(super) fn walk_paths(
+    pending: Vec<PathBuf>,
+    options: PathUsageOptions<'_>,
+    now: &mut impl FnMut() -> Instant,
+) -> Result<PathUsageWalk> {
+    walk_paths_with(pending, options, now, |_, _, _| {})
+}
+
+/// Observe each directory entry before inode deduplication, for callers that
+/// need to know which paths would have to disappear to reclaim an inode.
+pub(super) fn walk_paths_with(
     mut pending: Vec<PathBuf>,
     options: PathUsageOptions<'_>,
     now: &mut impl FnMut() -> Instant,
+    mut visit: impl FnMut(&Path, &fs::Metadata, u64),
 ) -> Result<PathUsageWalk> {
     let mut result = PathUsageWalk::default();
     let base_depth = pending
@@ -101,6 +112,9 @@ pub(super) fn walk_paths(
         if options.skip_symlinks && metadata.file_type().is_symlink() {
             continue;
         }
+        let logical = if metadata.is_dir() { 0 } else { metadata.len() };
+        let allocated = allocated_bytes(&metadata, logical);
+        visit(&path, &metadata, allocated);
         #[cfg(unix)]
         if options.dedupe_hard_links {
             use std::os::unix::fs::MetadataExt;
@@ -123,11 +137,8 @@ pub(super) fn walk_paths(
                     .map_or(modified, |old| old.max(modified)),
             );
         }
-        let logical = if metadata.is_dir() { 0 } else { metadata.len() };
         usage.logical_bytes = usage.logical_bytes.saturating_add(logical);
-        usage.allocated_bytes = usage
-            .allocated_bytes
-            .saturating_add(allocated_bytes(&metadata, logical));
+        usage.allocated_bytes = usage.allocated_bytes.saturating_add(allocated);
         if !metadata.is_dir() {
             continue;
         }

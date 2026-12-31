@@ -209,7 +209,55 @@ impl ManagedCargoTarget {
     }
 
     pub fn size_bytes(&self) -> Result<u64> {
+        if self.resolution == "pooled" {
+            return super::path_usage::measure_path(
+                &self.target_dir,
+                super::path_usage::PathUsageOptions {
+                    dedupe_hard_links: true,
+                    ..Default::default()
+                },
+            )
+            .map(|result| result.usage.allocated_bytes);
+        }
         path_size(&self.target_dir)
+    }
+
+    /// Measure output before eviction for growth evidence. Only an exclusive
+    /// gate pool lease may trim incremental state, after the child tree exits.
+    pub fn measure_finished_gate(&self, can_trim: bool) -> Option<u64> {
+        let Some(lease) = self
+            ._lease
+            .as_ref()
+            .filter(|_| self.resolution == "pooled" && can_trim)
+        else {
+            return self.size_bytes().ok();
+        };
+        let share = crate::defaults::load_config()
+            .retention
+            .shared_store_max_bytes
+            / (gate_pool::POOL_SLOTS as u64 + 1);
+        // The lease sidecar was written before Cargo started. Use a filesystem
+        // timestamp from the same slot rather than comparing to wall time.
+        let since = fs::metadata(lease.target_dir().join(LEASE_FILE))
+            .and_then(|metadata| metadata.modified());
+        if let Err(error) = &since {
+            crate::log_status!(
+                "cargo",
+                "Gate pool trim skipped: read lease timestamp: {error}"
+            );
+        }
+        match gate_pool::incremental::measure_and_trim(&self.target_dir, since.ok(), share) {
+            Ok((bytes, trim)) => {
+                if let Err(error) = trim {
+                    crate::log_status!("cargo", "Gate pool trim stopped: {}", error.message);
+                }
+                Some(bytes)
+            }
+            Err(error) => {
+                crate::log_status!("cargo", "Gate pool trim skipped: {}", error.message);
+                None
+            }
+        }
     }
 
     /// Publish this completed run's cache projection. Build callers invoke this
@@ -2115,6 +2163,87 @@ mod tests {
         set_modified(&artifact, stale);
         set_modified(&path, stale);
         path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gate_pool_trims_old_incremental_state_to_its_share() {
+        let cutoff = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let oldest = "custom/incremental/oldest-hash";
+        let older = "x86_64-unknown-linux-gnu/custom/incremental/older-hash";
+        let newer = "debug/incremental/newer-hash";
+        let current = "debug/incremental/current-hash";
+        let protected = [
+            "debug/deps",
+            "debug/.fingerprint",
+            "debug/build/incremental/not-a-crate",
+        ];
+        for (case, removed) in [
+            ("fits", &[][..]),
+            ("oldest first", &[oldest][..]),
+            ("links across candidates", &[oldest, older][..]),
+            ("current state over budget", &[oldest, older, newer][..]),
+        ] {
+            let root = TempDir::new().unwrap();
+            let target = root.path();
+            for path in [oldest, older, newer, current].into_iter().chain(protected) {
+                let path = target.join(path);
+                fs::create_dir_all(path.join("session")).unwrap();
+                fs::write(path.join("session/data"), vec![1; 64 * 1024]).unwrap();
+            }
+            fs::write(
+                target.join(oldest).join("session/unique"),
+                vec![2; 64 * 1024],
+            )
+            .unwrap();
+            let data = target.join(oldest).join("session/data");
+            fs::hard_link(&data, target.join(oldest).join("session/duplicate")).unwrap();
+            fs::hard_link(&data, target.join(older).join("session/shared")).unwrap();
+            fs::hard_link(&data, target.join(protected[0]).join("session/shared")).unwrap();
+            let pair = target.join(older).join("session/data");
+            fs::hard_link(&pair, target.join(oldest).join("session/pair")).unwrap();
+            for (path, age) in [(oldest, 30), (older, 20), (newer, 10), (current, 0)] {
+                set_modified(&target.join(path), cutoff - Duration::from_secs(age));
+            }
+            let usage = |path: &Path, dedupe_hard_links| {
+                super::super::path_usage::measure_path(
+                    path,
+                    super::super::path_usage::PathUsageOptions {
+                        dedupe_hard_links,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .usage
+                .allocated_bytes
+            };
+            let before = usage(target, true);
+            assert_eq!(
+                usage(target, false) - before,
+                3 * usage(&data, true) + usage(&pair, true)
+            );
+            let oldest_reclaimed =
+                usage(&target.join(oldest), true) - usage(&data, true) - usage(&pair, true);
+            let share = match case {
+                "fits" => before,
+                "oldest first" => before - oldest_reclaimed,
+                "links across candidates" => before - oldest_reclaimed - usage(&pair, true),
+                _ => 0,
+            };
+            let (measured, remaining) =
+                gate_pool::incremental::measure_and_trim(target, Some(cutoff), share).unwrap();
+            assert_eq!(measured, before, "{case}");
+            let remaining = remaining.unwrap();
+            assert_eq!(remaining, usage(target, true), "{case}");
+            assert_eq!(remaining <= share, share != 0, "{case}");
+            for path in [oldest, older, newer, current].into_iter().chain(protected) {
+                assert_eq!(
+                    target.join(path).exists(),
+                    !removed.contains(&path),
+                    "{case}: {path}"
+                );
+            }
+        }
     }
 
     #[cfg(unix)]

@@ -1839,8 +1839,10 @@ fn a_failed_gate_keeps_unchanged_crates_fresh() {
         };
         let mut slot = None;
         let mut run = |index, after_build, exit_code| {
+            // CI disables incremental compilation for its own builds. Enable it
+            // only in this gate's shell so the trim exercise has real rustc state.
             let script = format!(
-                "set -e\ncargo build --workspace --offline --locked --verbose\n{after_build}"
+                "set -e\nexport CARGO_INCREMENTAL=1\ncargo build --workspace --offline --locked --verbose\n{after_build}"
             );
             let report = super::super::execution::run_gate_argv(
                 &cwd,
@@ -1913,7 +1915,42 @@ fn a_failed_gate_keeps_unchanged_crates_fresh() {
             fs::read_to_string(&leaf).unwrap(),
             "pub fn leaf() -> u32 { 3 }\n"
         );
-        assert_build(&run(6, ":", 0), &packages[..3]);
+        let before_trim = run(6, ":", 0);
+        assert_build(&before_trim, &packages[..3]);
+
+        let target = before_trim.environment.cargo_target.unwrap();
+        let incremental = Path::new(&target.path).join("debug/incremental");
+        let leaf_state = fs::read_dir(&incremental)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("leaf-")
+            })
+            .expect("leaf incremental state from the real build");
+        let old = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let stale = incremental.join("old_variant-hash");
+        fs::create_dir(&stale).unwrap();
+        fs::write(stale.join("artifact"), b"old state").unwrap();
+        for path in [&stale, &leaf_state] {
+            fs::File::open(path).unwrap().set_modified(old).unwrap();
+        }
+        let mut config = homeboy_core::defaults::load_config();
+        config.retention.shared_store_max_bytes = 1;
+        homeboy_core::defaults::save_config(&config).unwrap();
+        fs::write(&leaf, "pub fn leaf() -> u32 { 4 }\n").unwrap();
+        let trimmed = run(7, "exit 44", 44);
+        assert_build(&trimmed, &["leaf", "consumer"]);
+        assert!(!stale.exists());
+        assert!(fs::metadata(leaf_state).unwrap().modified().unwrap() > old);
+        assert!(trimmed
+            .phases
+            .iter()
+            .any(|phase| phase.name == "cargo_target.measure_and_trim"));
+        let next = run(8, "cargo run --offline --locked --quiet -p consumer", 0);
+        assert_eq!(next.stdout.trim(), "4");
     });
 }
 
