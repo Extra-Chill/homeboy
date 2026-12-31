@@ -271,6 +271,71 @@ fn unpromoted_recoverable_candidate_stays_recoverable() {
     });
 }
 
+fn begin_recoverable_candidate_promotion(store: &AgentTaskLifecycleStore) -> AgentTaskRunRecord {
+    let attempt = record_promotion_in_store(
+        store,
+        COOK_ATTEMPT,
+        promotion(COOK_ATTEMPT, "verification_pending", json!([])),
+    )
+    .unwrap();
+    assert!(persisted_delivery(&attempt).is_pending());
+    assert_eq!(
+        store.read_record(COOK_ROOT).unwrap().state(),
+        RunExecutionState::Queued
+    );
+    attempt
+}
+
+#[test]
+fn a_cook_whose_promotion_process_died_returns_to_recoverable() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let store = detached_cook_with_recoverable_candidate();
+        let recipes = crate::agent_task_service::CookRecipeStore::for_lifecycle_store(&store);
+        let driver = recipes.try_acquire_cook_driver(COOK_ROOT).unwrap().unwrap();
+        let attempt = begin_recoverable_candidate_promotion(&store);
+        drop(driver);
+
+        crate::agent_task_service::reconcile_stale_active_runs(false).unwrap();
+
+        assert_cook_root_outcome(
+            &store,
+            RunExecutionState::CandidateRecoverable,
+            CookStatus::CandidateRecoverable,
+            "fail",
+            Some("candidate retained"),
+        );
+        let current = store.read_record(COOK_ATTEMPT).unwrap();
+        assert_eq!(current.revision, attempt.revision);
+        assert!(CookRunState::of(&current).allows_regate());
+    });
+}
+
+#[test]
+fn a_sweep_leaves_a_cook_alone_while_its_promotion_runs() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let store = detached_cook_with_recoverable_candidate();
+        let recipes = crate::agent_task_service::CookRecipeStore::for_lifecycle_store(&store);
+        let _driver = recipes.try_acquire_cook_driver(COOK_ROOT).unwrap().unwrap();
+        let attempt = begin_recoverable_candidate_promotion(&store);
+        let promoting = store.read_record(COOK_ROOT).unwrap();
+
+        crate::agent_task_service::reconcile_stale_active_runs(false).unwrap();
+        assert_eq!(
+            store.read_record(COOK_ATTEMPT).unwrap().revision,
+            attempt.revision
+        );
+        assert_eq!(
+            store.read_record(COOK_ROOT).unwrap().revision,
+            promoting.revision
+        );
+
+        crate::agent_task_service::reconcile_run_in_store(&store, COOK_ROOT, false).unwrap();
+        let root = store.read_record(COOK_ROOT).unwrap();
+        assert!(!root.state().is_terminal());
+        assert_eq!(root.revision, promoting.revision);
+    });
+}
+
 fn persisted_delivery(record: &AgentTaskRunRecord) -> CookDelivery {
     record.cook_delivery().delivery().expect("delivery")
 }

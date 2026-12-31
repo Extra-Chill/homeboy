@@ -36,7 +36,11 @@ cancelled root stays cancelled. Observation rows use their own stored state.
 liveness and action eligibility. Delivery receipts and terminal labels can
 explain the result but do not override the stored state on reads. Normal
 scoped reconciliation can settle a stale root from its latest attempt's
-publication receipt without rerunning gates, the agent, or publication.
+publication receipt without rerunning gates, the agent, or publication. If
+promotion stops while delivery is still pending, reconciliation leaves the
+root alone while a Cook driver holds it. Once the driver is gone, it restores
+the attempt's execution outcome and reason without changing the delivery
+checkpoint used by recovery.
 
 It also decides the state and phase of the public run resource, for Cook and
 other runs. `orchestration.rs` maps that answer to its output types.

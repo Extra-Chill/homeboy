@@ -132,9 +132,6 @@ fn converge(
         }
         return Ok(record);
     }
-    if settle_materialized_root(store, &record)? {
-        return agent_task_lifecycle::exact_record_in_store(store, run_id);
-    }
     if record.state().is_terminal() {
         // A publication receipt already settles this attempt. Do not signal
         // continuation work while reconciling the root from that receipt.
@@ -297,16 +294,34 @@ fn settle_materialized_root(store: &LifecycleStore, record: &AgentTaskRunRecord)
         })?;
         return Ok(true);
     }
-    if record.state().is_terminal()
-        || !attempt.state().is_terminal()
-        || attempt
-            .cook_delivery()
-            .delivery()
-            .is_some_and(|delivery| delivery.is_pending())
-        || super::cook_recipe::CookRecipeStore::new(store.roots().clone())
-            .cook_driver_held(&record.run_id)
-            .unwrap_or(true)
+    if record.state().is_terminal() || !attempt.state().is_terminal() {
+        return Ok(false);
+    }
+    let recipes = super::cook_recipe::CookRecipeStore::for_lifecycle_store(store);
+    if attempt
+        .cook_delivery()
+        .delivery()
+        .is_some_and(|delivery| delivery.is_pending())
     {
+        // A terminal attempt with unfinished delivery is not an unspawned
+        // run. Leave an active promotion alone, or restore the execution
+        // outcome without changing the delivery checkpoint recovery uses.
+        if !recipes.cook_driver_held(cook_id).unwrap_or(true) {
+            if let Some(_driver) = recipes.try_acquire_cook_driver(cook_id)? {
+                store.with_store_lock(|| {
+                    let attempt = store.read_record(attempt_run_id)?;
+                    agent_task_lifecycle::project_cook_root_locked(
+                        store,
+                        cook_id,
+                        &attempt,
+                        Some(attempt.state()),
+                    )
+                })?;
+            }
+        }
+        return Ok(true);
+    }
+    if recipes.cook_driver_held(cook_id).unwrap_or(true) {
         return Ok(false);
     }
     agent_task_lifecycle::settle_cook_root_in_store(store, cook_id, attempt_run_id)?;
@@ -532,8 +547,8 @@ pub fn reconcile_stale_active_runs(dry_run: bool) -> Result<AgentTaskReconcileRe
             continue;
         };
         let record = agent_task_lifecycle::exact_record_in_store(&lifecycle_store, &run.run_id)?;
-        if !dry_run {
-            settle_materialized_root(&lifecycle_store, &record)?;
+        if !dry_run && settle_materialized_root(&lifecycle_store, &record)? {
+            continue;
         }
         let liveness = pre_spawn_driver_liveness(&lifecycle_store, &record, liveness);
         let in_flight_handoff = agent_task_lifecycle::CookRunState::accepted_lab_handoff(&record)
@@ -804,7 +819,12 @@ fn reconcile_exact_run(
         &before,
         classify_liveness(&before, chrono::Utc::now(), &live_supervisors),
     );
-    let record = converge(store, run_id, before.clone(), before_liveness, dry_run)?;
+    let materialized_root_handled = !dry_run && settle_materialized_root(store, &before)?;
+    let record = if materialized_root_handled {
+        agent_task_lifecycle::exact_record_in_store(store, run_id)?
+    } else {
+        converge(store, run_id, before.clone(), before_liveness, dry_run)?
+    };
     let mut run = AgentTaskReconcileRun {
         run_id: run_id.to_string(),
         liveness: AgentTaskLiveness::Active,
@@ -828,6 +848,9 @@ fn reconcile_exact_run(
                 .map(str::to_owned);
             run.action = "reconciled";
         }
+        return Ok(run);
+    }
+    if materialized_root_handled {
         return Ok(run);
     }
     let evidence = ReconcileEvidence::gather(store, &record, &live_supervisors, chrono::Utc::now());
