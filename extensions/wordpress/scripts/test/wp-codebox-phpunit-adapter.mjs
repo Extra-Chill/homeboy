@@ -604,12 +604,11 @@ async function discoveryInputs(codeboxVersion) {
   // returns before installing or activating the recipe's plugins.
   if (compareVersions(codeboxVersion, '0.64.1') < 0
     || !/^[a-zA-Z0-9_-]+$/.test(slug)
-    || !/^\d+\.\d+(?:\.\d+)?$/.test(options.wordpressVersion || '')
-    || !/^\d+\.\d+$/.test(options.phpVersion || '')
-    || componentIsTheme || options.bootstrapMode !== 'managed'
-    || options.preloadFiles || extraPlugins.length
-    || options.mounts?.some((mount) => mount !== managedDefaultSuiteMount)
-    || options.wpConfigDefines && Object.keys(options.wpConfigDefines).length
+    || componentIsTheme
+    || options.mounts?.some((mount) => mount !== managedDefaultSuiteMount && discoveryMountOverlapsComponent(mount?.target))
+    // Additional plugins are not loaded, but can still shadow the target mount.
+    || extraPlugins.some((plugin) => plugin.loadAs !== 'mu-plugin'
+      && discoveryMountOverlapsComponent(sandboxPluginDirectory(plugin.slug)))
     || options.cwd !== componentSandboxDirectory) {
     throw new Error('PHPUnit discovery inputs are not bounded to a static component');
   }
@@ -641,7 +640,6 @@ async function discoveryInputs(codeboxVersion) {
     const xml = await readFile(source);
     configInputs.push([name, discoveryHash(xml)]);
     for (const [type, value] of discoveryXmlPaths(xml)) {
-      if (type === 'exclude') continue;
       const base = path.posix.dirname(name);
       const candidate = value.startsWith('/') ? relative(value) : base === '.' ? value : `${base}/${value}`;
       if (type === 'directory') {
@@ -655,23 +653,27 @@ async function discoveryInputs(codeboxVersion) {
   const paths = await Promise.all([...directories].sort().map(async (directory) => [
     directory, await discoveryDirectoryPaths(pluginSourceDirectory, directory),
   ]));
-  // The recipe contains the effective settings, including the sandbox runtime
-  // pins. Host paths are not discovery inputs once they have been mapped to a
-  // component-relative path. Keep the runner's overrides, not per-run Homeboy
-  // output paths, isolated HOME or TMPDIR in the key.
-  const runtimeEnvironment = Object.entries(process.env)
-    .filter(([name]) => /^(?:WP_CODEBOX_|PLAYGROUND_|NODE_OPTIONS$|NODE_PATH$|LANG$|LC_)/.test(name))
-    .sort(([a], [b]) => a.localeCompare(b));
-  if (runtimeEnvironment.some(([name, value]) => value && /^(WP_CODEBOX_(PHP_WASM_|RUNTIME_OVERLAY_)|NODE_(OPTIONS|PATH)$)/.test(name))) {
+  if (Object.entries(process.env).some(([name, value]) => value && /^(WP_CODEBOX_(PHP_WASM_|RUNTIME_OVERLAY_)|NODE_(OPTIONS|PATH)$)/.test(name))) {
     throw new Error('PHPUnit runtime has external overrides');
   }
   return {
     configs: configInputs,
     paths,
     files: [...files].sort(),
-    settings,
-    options: { ...options, extra_plugins: undefined, mounts: undefined },
-    environment: { runtimeEnvironment, phpunitTimeoutSeconds, runtimeCrashGraceSeconds },
+    // Discovery returns before WordPress and PHPUnit bootstrap. Keep the
+    // effective sandbox paths (including their original spelling in the
+    // result) and runtime version selections, not host paths or boot options.
+    options: {
+      pluginSlug: options.pluginSlug,
+      cwd: options.cwd,
+      phpunitXml: options.phpunitXml ?? null,
+      testRoot: options.testRoot,
+      wordpressVersion: options.wordpressVersion ?? null,
+      phpVersion: options.phpVersion ?? null,
+    },
+    environment: Object.entries(process.env)
+      .filter(([name]) => /^(?:LANG$|LC_)/.test(name))
+      .sort(([a], [b]) => a.localeCompare(b)),
     runner: [await discoveryRunnerIdentity(), codeboxVersion, extensionManifest.version, process.version,
       await Promise.all([
         import.meta.url,
@@ -680,6 +682,18 @@ async function discoveryInputs(codeboxVersion) {
         new URL('../lib/wp-codebox-phpunit-discovery.mjs', import.meta.url),
       ].map(async (source) => discoveryHash(await readFile(new URL(source)))))],
   };
+}
+
+function discoveryMountOverlapsComponent(value) {
+  // WP Codebox treats backslashes as separators and strips surrounding
+  // whitespace and trailing slashes from mount targets.
+  if (typeof value !== 'string') return true;
+  const target = value.trim().replaceAll('\\', '/');
+  if (!target.startsWith('/')) return true;
+  const normalized = path.posix.normalize(target).replace(/\/$/, '');
+  return normalized === componentSandboxDirectory
+    || normalized.startsWith(`${componentSandboxDirectory}/`)
+    || componentSandboxDirectory.startsWith(`${normalized}/`);
 }
 
 // Distinguish commands rebuilt in place with the same reported version.
@@ -699,7 +713,12 @@ async function discoveryRunnerIdentity() {
     } catch {
       continue;
     }
-    return [argv, resolved, discoveryHash(await readFile(resolved))];
+    // Resolve aliases in the gate's HOME and keep checkout-local commands
+    // relative to the source root so the same build can move with a checkout.
+    const checkoutRelative = path.relative(await realpath(root), resolved);
+    const install = checkoutRelative.startsWith(`..${path.sep}`) || checkoutRelative === '..' || path.isAbsolute(checkoutRelative)
+      ? resolved : checkoutRelative;
+    return [argv.length, install, discoveryHash(await readFile(resolved))];
   }
   throw new Error('cannot identify WP Codebox runner');
 }

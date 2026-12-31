@@ -14,7 +14,7 @@ foreach ($document->childNodes as $node) {
     }
 }
 $xpath = new DOMXPath($document);
-if ($xpath->evaluate('boolean(//*[@bootstrap or local-name()="extensions" or local-name()="listeners" or namespace-uri()!=""] | //processing-instruction())')) {
+if ($xpath->evaluate('boolean(//*[namespace-uri()!=""] | //processing-instruction())')) {
     exit(1);
 }
 $paths = [];

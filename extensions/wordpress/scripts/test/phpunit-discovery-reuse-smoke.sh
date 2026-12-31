@@ -7,19 +7,21 @@ trap 'rm -rf "$work"' EXIT
 export HOMEBOY_COMPONENT_PATH="$work/plugin" HOMEBOY_COMPONENT_ID=sample
 export HOMEBOY_TEST_DISCOVERY_CACHE_DIR="$work/cache"
 export HOMEBOY_WP_CODEBOX_COMMAND_JSON
-HOMEBOY_WP_CODEBOX_COMMAND_JSON=$(jq -cn --arg stub "$work/wp-codebox.cjs" '["node", $stub]')
-export HOMEBOY_SETTINGS_JSON='{"wordpress_runtime_version":"6.9.4","wordpress_runtime_php_version":"8.4"}'
+HOMEBOY_WP_CODEBOX_COMMAND_JSON=$(jq -cn --arg stub "$work/plugin/wp-codebox.cjs" '["node", $stub]')
+export HOMEBOY_SETTINGS_JSON='{"wp_codebox_phpunit_bootstrap_mode":"managed","wp_codebox_phpunit_config":"/wordpress/wp-content/plugins/sample/phpunit.sqlite.xml.dist"}'
+settings=$HOMEBOY_SETTINGS_JSON
 export FIXTURE="$work"
 mkdir -p "$work/plugin/tests" "$work/plugin/spec" "$work/cache" "$work/home-a" "$work/home-b"
-config="$work/plugin/phpunit.xml"
-printf '%s\n' '<phpunit><testsuites><testsuite name="unit"><directory>spec</directory></testsuite></testsuites></phpunit>' > "$config"
+config="$work/plugin/phpunit.sqlite.xml.dist"
+suite='<testsuites><testsuite name="unit"><directory>spec</directory></testsuite></testsuites>'
+printf '<phpunit>%s</phpunit>\n' "$suite" > "$config"
 printf '<?php // Plugin Name: Sample\n' > "$work/plugin/sample.php"
 printf '<?php\n' > "$work/plugin/spec/AlphaTest.php"
 printf '0\n' > "$work/calls"
 printf '0\n' > "$work/builds"
 printf '0.64.1\n' > "$work/version"
 
-cat > "$work/wp-codebox.cjs" <<'NODE'
+cat > "$work/plugin/wp-codebox.cjs" <<'NODE'
 const fs = require('node:fs');
 const args = process.argv.slice(2);
 const fixture = process.env.FIXTURE;
@@ -39,8 +41,8 @@ if (args[0] === '--version') {
     process.exit(7);
   }
   const options = JSON.parse(fs.readFileSync(args[args.indexOf('--recipe') + 1], 'utf8'));
-  if (!options.discoveryOnly) process.exit(97);
-  const files = fs.readdirSync(`${fixture}/plugin/spec`).sort().map((name) => `/wordpress/wp-content/plugins/sample/spec/${name}`);
+  if (!options.discoveryOnly || options.phpunitXml !== '/wordpress/wp-content/plugins/sample/phpunit.sqlite.xml.dist') process.exit(97);
+  const files = fs.readdirSync(`${options.extra_plugins[0].source}/spec`).sort().map((name) => `/wordpress/wp-content/plugins/sample/spec/${name}`);
   const stdout = JSON.stringify({ schema: 'wp-codebox/phpunit-discovery/v1', plugin_slug: 'sample', files });
   console.log(JSON.stringify({ success: true, executions: [{ command: 'wordpress.phpunit', exitCode: 0, stdout }] }));
 } else {
@@ -67,6 +69,12 @@ export HOME="$work/home-a"
 expect computed 1 '["AlphaTest.php"]'
 export HOME="$work/home-b"
 expect reused 1 '["AlphaTest.php"]'
+cp -R "$work/plugin" "$work/gate-copy"
+ln -s "$work/gate-copy/wp-codebox.cjs" "$HOME/wp-codebox.cjs"
+HOMEBOY_COMPONENT_PATH="$work/gate-copy" \
+    HOMEBOY_WP_CODEBOX_COMMAND_JSON=$(jq -cn --arg stub "$HOME/wp-codebox.cjs" '["node", $stub]') \
+    HOMEBOY_SETTINGS_JSON=$(jq -c --arg source "$work/gate-copy" '.wp_codebox_source_root = $source' <<< "$settings") \
+    expect reused 1 '["AlphaTest.php"]'
 printf '// body edit\n' >> "$work/plugin/spec/AlphaTest.php"
 expect reused 1 '["AlphaTest.php"]'
 printf '<?php\n' > "$work/plugin/spec/BetaTest.php"
@@ -98,11 +106,29 @@ rm "$work/fail"
 expect computed 9 '["GammaTest.php"]'
 expect reused 9 '["GammaTest.php"]'
 
-printf '<phpunit bootstrap="tests/bootstrap.php"/>\n' > "$config"
+printf '<phpunit bootstrap="tests/bootstrap.php">%s<extensions/><listeners/></phpunit>\n' "$suite" > "$config"
 expect computed 10 '["GammaTest.php"]'
-expect computed 11 '["GammaTest.php"]'
-printf '%s\n' '<phpunit><testsuites><testsuite name="unit"><directory>spec</directory></testsuite></testsuites></phpunit>' > "$config"
-HOMEBOY_TEST_DISCOVERY_CACHE_DIR="$work/no-such-cache" expect computed 12 '["GammaTest.php"]'
-HOMEBOY_SETTINGS_JSON='{"wordpress_runtime_version":"7.0","wordpress_runtime_php_version":"8.4"}' expect computed 13 '["GammaTest.php"]'
-HOMEBOY_SETTINGS_JSON='{"wordpress_runtime_version":"7.0","wordpress_runtime_php_version":"8.3"}' expect computed 14 '["GammaTest.php"]'
+expect reused 10 '["GammaTest.php"]'
+HOMEBOY_SETTINGS_JSON=$(jq -c --arg source "$work/plugin" '. + {
+    wp_codebox_phpunit_bootstrap_mode: "project",
+    wp_codebox_phpunit_preload_files: ["/opt/preload.php"],
+    wp_codebox_extra_plugins: [{source: $source, slug: "other"}],
+    wp_config_defines: {WP_DEBUG: true}
+}' <<< "$settings") expect reused 10 '["GammaTest.php"]'
+
+with_mount() {
+    jq -c --arg source "$work/plugin/spec" --arg target "$1" \
+        '.wp_codebox_phpunit_mounts = [{source: $source, target: $target}]' <<< "$settings"
+}
+HOMEBOY_SETTINGS_JSON=$(with_mount /wordpress/wp-content/plugins/sample-other) expect reused 10 '["GammaTest.php"]'
+HOMEBOY_SETTINGS_JSON=$(with_mount /wordpress/wp-content/plugins/sample/spec) expect computed 11 '["GammaTest.php"]'
+HOMEBOY_SETTINGS_JSON=$(with_mount /wordpress/wp-content/plugins/sample/spec) expect computed 12 '["GammaTest.php"]'
+HOMEBOY_SETTINGS_JSON=$(with_mount /wordpress/wp-content/plugins) expect computed 13 '["GammaTest.php"]'
+
+HOMEBOY_TEST_DISCOVERY_CACHE_DIR="$work/no-such-cache" expect computed 14 '["GammaTest.php"]'
+HOMEBOY_SETTINGS_JSON=$(jq -c '.wordpress_runtime_version = "7.0"' <<< "$settings")
+expect computed 15 '["GammaTest.php"]'
+expect reused 15 '["GammaTest.php"]'
+HOMEBOY_SETTINGS_JSON=$(jq -c '.wordpress_runtime_php_version = "8.3"' <<< "$HOMEBOY_SETTINGS_JSON")
+expect computed 16 '["GammaTest.php"]'
 echo 'PHPUnit discovery reuse smoke passed'
