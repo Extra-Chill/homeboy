@@ -64,17 +64,12 @@ pub(super) fn guard_replacement(path: &Path, source: &str, candidate: Option<&st
         (candidate, super::read_source_revision_at(path), recorded)
     {
         if same_extension_source(source, &recorded) {
-            refuse_downgrade(source, candidate, &installed)?;
+            if revision_precedes(source, candidate, &installed)? {
+                return Err(Error::invalid_argument("ref", format!(
+                    "Refusing to replace installed revision {installed} with older revision {candidate}; request that revision explicitly with --ref"
+                )));
+            }
         }
-    }
-    Ok(())
-}
-
-pub(super) fn refuse_downgrade(source: &str, older: &str, installed: &str) -> Result<()> {
-    if revision_precedes(source, older, installed)? {
-        return Err(Error::invalid_argument("ref", format!(
-            "Refusing to replace installed revision {installed} with older revision {older}; request that revision explicitly with --ref"
-        )));
     }
     Ok(())
 }
@@ -120,37 +115,12 @@ mod tests {
 
     #[test]
     fn legacy_release_sha_follows_the_binary_but_named_and_unreleased_pins_do_not() {
-        let repo = tempfile::tempdir().unwrap();
+        let repo = homeboy_test_support::git::repo();
         let path = repo.path();
-        run(path, &["init"]);
-        run(
-            path,
-            &[
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.com",
-                "commit",
-                "--allow-empty",
-                "-m",
-                "release",
-            ],
-        );
+        run(path, &["commit", "--allow-empty", "-m", "release"]);
         let release = git::head_sha(path).unwrap();
         run(path, &["tag", "v1.0.0"]);
-        run(
-            path,
-            &[
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.com",
-                "commit",
-                "--allow-empty",
-                "-m",
-                "development",
-            ],
-        );
+        run(path, &["commit", "--allow-empty", "-m", "development"]);
         let development = git::head_sha(path).unwrap();
         let source = format!("file://{}", path.display());
         assert!(follows_product_release(&source, None).unwrap());

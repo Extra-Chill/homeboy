@@ -121,25 +121,9 @@ pub(super) fn install_from_url(
         })?;
     }
 
-    super::sparse_clone::clone_extension(url, &temp_dir, revision, &extension_id)?;
-
-    // Capture source revision before resolve_cloned_extension may discard .git
-    // (monorepo installs extract only the subdirectory, losing git history).
-    let source_revision = git::head_sha(&temp_dir);
-
-    // Determine what was cloned and install accordingly.
-    let result = resolve_cloned_extension(&temp_dir, &extension_id, &extension_dir, url);
-
-    // Always clean up the temp clone dir (may already be renamed on success).
-    if temp_dir.exists() {
-        let _ = std::fs::remove_dir_all(&temp_dir);
-    }
-
-    let extension_id = result?;
-
-    // Write source metadata so it survives even when .git is discarded.
-    write_source_metadata(&extension_dir, url, source_revision.clone());
-    super::write_requested_source_ref(&extension_dir, revision);
+    let result = clone_into_store(&temp_dir, &extension_dir, &extension_id, url, url, revision);
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let source_revision = result?;
 
     // A successful install is ready for use. Do not report a successful install
     // if the declared setup command failed.
@@ -190,10 +174,15 @@ pub fn materialize_extension_input(
             .then(|| git::get_git_root(source))
             .transpose()?;
         let checkout_source = local_root.as_deref().unwrap_or(source);
-        super::sparse_clone::clone_extension(checkout_source, &checkout, revision, &id)?;
-        let resolved = git::head_sha(&checkout);
-        resolve_cloned_extension(&checkout, &id, &destination, source)?;
-        resolved
+        clone_into_store(
+            &checkout,
+            &destination,
+            &id,
+            source,
+            checkout_source,
+            revision,
+        )?;
+        return Ok(());
     } else {
         let local = local_source_directory(source)?;
         let local = resolve_local_extension(&local, &id)?;
@@ -215,6 +204,23 @@ pub fn materialize_extension_input(
     write_source_metadata(&destination, source, resolved);
     super::write_requested_source_ref(&destination, revision);
     Ok(())
+}
+
+fn clone_into_store(
+    checkout: &Path,
+    destination: &Path,
+    id: &str,
+    source: &str,
+    checkout_source: &str,
+    revision: Option<&str>,
+) -> Result<Option<String>> {
+    super::sparse_clone::clone_extension(checkout_source, checkout, revision, id)?;
+    // Extraction can discard Git history; preserve the resolved commit first.
+    let resolved = git::head_sha(checkout);
+    resolve_cloned_extension(checkout, id, destination, source)?;
+    write_source_metadata(destination, source, resolved.clone());
+    super::write_requested_source_ref(destination, revision);
+    Ok(resolved)
 }
 
 /// After cloning a repo to a temp dir, figure out whether it's a single-extension

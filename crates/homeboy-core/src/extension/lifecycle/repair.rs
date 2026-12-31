@@ -91,23 +91,14 @@ fn replace_from_url(
     }
     let source_revision = git::head_sha(&clone_dir);
 
-    let result = (|| {
-        if !explicit_ref {
-            super::release_revision::guard_replacement(
-                &extension_dir,
-                url,
-                source_revision.as_deref(),
-            )?;
-        }
-        replace_from_checkout(
-            &clone_dir,
-            &extension_id,
-            url,
-            revision,
-            source_revision,
-            run_setup,
-        )
-    })();
+    let result = replace_from_checkout(
+        &clone_dir,
+        &extension_id,
+        url,
+        (revision, explicit_ref),
+        source_revision,
+        run_setup,
+    );
     if clone_dir.exists() {
         let _ = std::fs::remove_dir_all(&clone_dir);
     }
@@ -120,11 +111,18 @@ fn replace_from_checkout(
     clone_dir: &Path,
     extension_id: &str,
     url: &str,
-    revision: Option<&str>,
+    (revision, explicit_ref): (Option<&str>, bool),
     source_revision: Option<String>,
     run_setup: bool,
 ) -> Result<ReplaceResult> {
     let extension_dir = paths::extension(extension_id)?;
+    if !explicit_ref {
+        super::release_revision::guard_replacement(
+            &extension_dir,
+            url,
+            source_revision.as_deref(),
+        )?;
+    }
     let extensions_dir = paths::extensions()?;
     let staged_dir = extensions_dir.join(format!(".replace-stage-tmp-{}", extension_id));
     let backup_dir = extensions_dir.join(format!(".replace-backup-tmp-{}", extension_id));
@@ -328,18 +326,11 @@ fn install_or_replace_from_checkout(
 ) -> Result<BatchInstallEntry> {
     let extension_dir = paths::extension(extension_id)?;
     if replace && path_exists_or_symlink(&extension_dir) {
-        if !explicit_ref {
-            super::release_revision::guard_replacement(
-                &extension_dir,
-                url,
-                source_revision.as_deref(),
-            )?;
-        }
         let result = replace_from_checkout(
             clone_dir,
             extension_id,
             url,
-            revision,
+            (revision, explicit_ref),
             source_revision,
             true,
         )?;
@@ -401,12 +392,19 @@ pub(super) fn replace_from_path(
         ));
     }
 
+    let source_revision =
+        super::install_sources::resolved_local_source_revision(&source, requested_revision);
+    if requested_revision.is_none() {
+        super::release_revision::guard_replacement(
+            &extension_dir,
+            &source.to_string_lossy(),
+            source_revision.as_deref(),
+        )?;
+    }
     local_files::ensure_app_dirs()?;
     install_linked_shared_assets(&source, &extension_dir)?;
 
     let old_path = installed_source_path(&extension_dir);
-    let source_revision =
-        super::install_sources::resolved_local_source_revision(&source, requested_revision);
     let staged_link = extension_dir.with_file_name(format!(".replace-link-tmp-{}", extension_id));
     clean_replace_temp(&staged_link)?;
 

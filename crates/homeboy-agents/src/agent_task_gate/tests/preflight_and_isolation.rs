@@ -400,30 +400,14 @@ fn gate_env_provisions_declared_extension_so_review_test_preflight_is_ready() {
         r#"{"id":"probe-ext","name":"Probe","version":"1.0.0"}"#,
     )
     .expect("extension manifest");
-    repo(&["add", "."]);
-    repo(&[
-        "-c",
-        "user.name=Test",
-        "-c",
-        "user.email=test@example.com",
-        "commit",
-        "-m",
-        "pinned",
-    ]);
+    homeboy_test_support::git::commit_all(&source, "pinned");
     let pinned = homeboy_core::git::head_sha(&source).unwrap();
     fs::write(
         source.join("probe-ext.json"),
         r#"{"id":"probe-ext","name":"Probe","version":"2.0.0"}"#,
     )
     .unwrap();
-    repo(&[
-        "commit",
-        "-am",
-        "newer",
-        "--author",
-        "Test <test@example.com>",
-        "--no-gpg-sign",
-    ]);
+    homeboy_test_support::git::commit_all(&source, "newer");
     let newer = homeboy_core::git::head_sha(&source).unwrap();
 
     let workspace = tempfile::tempdir().expect("workspace");
@@ -477,22 +461,24 @@ exit 2
         Some(&newer),
     )
     .unwrap();
-    let mut environment = selected_gate_environment(&gates.gate_environment, None).unwrap();
-    environment
-        .configure_linked_extensions(
-            resolve_gate_component(Some("probe-component"), workspace.path()).as_ref(),
-            workspace.path(),
-        )
-        .unwrap();
-    let private = environment
-        .isolated_home
-        .as_ref()
-        .unwrap()
-        .join(".config/homeboy/extensions/probe-ext");
-    assert!(!private.is_symlink());
     let revision = homeboy_core::extension::lifecycle::read_source_revision_at;
-    assert_eq!(revision(&private), Some(pinned));
-    assert_eq!(revision(&installed.path), Some(newer));
+    let component = resolve_gate_component(Some("probe-component"), workspace.path());
+    let mut policy = gates.gate_environment;
+    for (expected, linked) in [(&pinned, false), (&newer, true)] {
+        policy.extension_sources[0].revision = Some(expected.clone());
+        let mut environment = selected_gate_environment(&policy, None).unwrap();
+        environment
+            .configure_linked_extensions(component.as_ref(), workspace.path())
+            .unwrap();
+        let gate_install = environment
+            .isolated_home
+            .as_ref()
+            .unwrap()
+            .join(".config/homeboy/extensions/probe-ext");
+        assert_eq!(gate_install.is_symlink(), linked);
+        assert_eq!(revision(&gate_install).as_ref(), Some(expected));
+        assert_eq!(revision(&installed.path).as_ref(), Some(&newer));
+    }
 }
 
 #[cfg(unix)]

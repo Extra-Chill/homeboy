@@ -123,19 +123,16 @@ pub(super) fn update_at_release(
         return Err(Error::extension_not_found(extension_id.to_string(), vec![]));
     }
 
+    let target = release.filter(|_| {
+        source_metadata::resolve_source_url_read_only(extension_id)
+            .is_ok_and(|url| super::is_product_extension_source(&url))
+    });
     let snapshot = managed_snapshot_path(&extension_dir);
-    // Linked development installs update their checkout in place. Managed
-    // snapshots instead use the same dirtiness gate as extracted installs.
+    // Linked development installs update their checkout in place, except on
+    // release convergence: the checkout itself is an operator selection.
     if snapshot.is_none() && is_extension_linked(extension_id) {
-        if release.is_some()
-            && source_metadata::resolve_source_url_read_only(extension_id)
-                .is_ok_and(|url| super::is_product_extension_source(&url))
-        {
-            return Err(Error::new(
-                homeboy_core::error::ErrorCode::ValidationInvalidArgument,
-                format!("{OPERATOR_PIN_PREFIX} at linked development checkout"),
-                serde_json::json!({}),
-            ));
+        if target.is_some() {
+            return Err(operator_pin("linked development checkout"));
         }
         return update_linked_extension(extension_id, &extension_dir, force);
     }
@@ -157,49 +154,7 @@ pub(super) fn update_at_release(
         }
     }
 
-    if let Some(target) = release {
-        if let Ok(url) = source_metadata::resolve_source_url_read_only(extension_id) {
-            if super::is_product_extension_source(&url) {
-                let requested = read_source_requested_ref(&extension_dir);
-                if !super::release_revision::follows_product_release(&url, requested.as_deref())? {
-                    return Err(Error::new(
-                        homeboy_core::error::ErrorCode::ValidationInvalidArgument,
-                        format!(
-                            "{OPERATOR_PIN_PREFIX} at {}",
-                            requested.as_deref().unwrap_or_default()
-                        ),
-                        serde_json::json!({}),
-                    ));
-                }
-                let old = super::read_source_revision_at(&extension_dir);
-                if old.as_deref() != Some(target) {
-                    update_extracted_extension(
-                        extension_id,
-                        &extension_dir,
-                        &url,
-                        None,
-                        Some(target),
-                    )?;
-                }
-                return Ok(UpdateResult {
-                    extension_id: extension_id.to_owned(),
-                    url,
-                    path: extension_dir,
-                    linked: false,
-                    source_path: None,
-                    git_root: None,
-                    source_update: ExtensionSourceUpdate {
-                        old_source_revision: old,
-                        new_source_revision: Some(target.to_owned()),
-                        ..Default::default()
-                    },
-                    repaired_source_metadata: None,
-                });
-            }
-        }
-    }
-
-    if let Some(snapshot) = snapshot {
+    if let Some(snapshot) = snapshot.filter(|_| target.is_none()) {
         return update_managed_snapshot(extension_id, &extension_dir, &snapshot);
     }
 
@@ -207,7 +162,7 @@ pub(super) fn update_at_release(
     let source_url = source.url;
     let mut source_repair = source.repair;
 
-    if extension_dir.join(".git").exists() {
+    if target.is_none() && extension_dir.join(".git").exists() {
         let old_branch = git::current_branch(&extension_dir);
         let old_revision = git::head_sha(&extension_dir);
         let metadata = read_in_place_metadata(&extension_dir);
@@ -253,11 +208,24 @@ pub(super) fn update_at_release(
         });
     }
 
-    let old_revision = super::read_source_metadata_value(&extension_dir, "revision");
+    let old_revision = super::read_source_revision_at(&extension_dir);
     let requested_ref = read_source_requested_ref(&extension_dir);
-    let release = resolve_extension_release(extension_id, &source_url, requested_ref.as_deref())?;
+    let (requested_ref, release) = if target.is_some() {
+        if !super::release_revision::follows_product_release(&source_url, requested_ref.as_deref())?
+        {
+            return Err(operator_pin(requested_ref.as_deref().unwrap_or_default()));
+        }
+        (None, None)
+    } else {
+        let release =
+            resolve_extension_release(extension_id, &source_url, requested_ref.as_deref())?;
+        (requested_ref, release)
+    };
+    let selected = target.or_else(|| release.as_ref().map(|release| release.commit.as_str()));
     let resolved;
-    let remote_revision = if force {
+    let remote_revision = if target.is_some() {
+        target
+    } else if force {
         None
     } else if let Some(release) = &release {
         Some(release.commit.as_str())
@@ -277,10 +245,10 @@ pub(super) fn update_at_release(
             &extension_dir,
             &source_url,
             requested_ref.as_deref(),
-            release.as_ref().map(|release| release.commit.as_str()),
+            selected,
         )?;
     }
-    let new_revision = super::read_source_metadata_value(&extension_dir, "revision");
+    let new_revision = super::read_source_revision_at(&extension_dir);
 
     Ok(UpdateResult {
         extension_id: extension_id.to_string(),
@@ -297,6 +265,14 @@ pub(super) fn update_at_release(
         },
         repaired_source_metadata: source_repair,
     })
+}
+
+fn operator_pin(reference: &str) -> Error {
+    Error::new(
+        homeboy_core::error::ErrorCode::ValidationInvalidArgument,
+        format!("{OPERATOR_PIN_PREFIX} at {reference}"),
+        serde_json::json!({}),
+    )
 }
 
 /// A stable `<id>-vX.Y.Z` pin selects that extension's release line on

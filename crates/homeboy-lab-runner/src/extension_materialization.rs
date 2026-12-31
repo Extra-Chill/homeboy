@@ -1074,11 +1074,12 @@ pub(crate) fn apply_runner_extension_git_installs(
             let batch = run_materialization_command(
                 runner,
                 None,
-                guarded_runner_extension_git_install_command(
+                runner_extension_git_install_command(
                     homeboy_path,
                     source_url,
                     &ids,
                     source_revision,
+                    true,
                 ),
                 exec_runner,
             );
@@ -1093,11 +1094,12 @@ pub(crate) fn apply_runner_extension_git_installs(
             results[index] = Some(run_materialization_command(
                 runner,
                 None,
-                guarded_runner_extension_git_install_command(
+                runner_extension_git_install_command(
                     homeboy_path,
                     source_url,
                     &[installs[index].id],
                     source_revision,
+                    true,
                 ),
                 exec_runner,
             ));
@@ -1109,17 +1111,6 @@ pub(crate) fn apply_runner_extension_git_installs(
         .collect()
 }
 
-fn guarded_runner_extension_git_install_command(
-    homeboy_path: &str,
-    source_url: &str,
-    ids: &[&str],
-    revision: &str,
-) -> Vec<String> {
-    let mut command = runner_extension_git_install_command(homeboy_path, source_url, ids, revision);
-    command.push("--no-downgrade".to_string());
-    command
-}
-
 /// `extension install --replace` for one or more extensions of one source at
 /// one revision. Repeated `--id` installs them all from a single checkout.
 pub(crate) fn runner_extension_git_install_command(
@@ -1127,6 +1118,7 @@ pub(crate) fn runner_extension_git_install_command(
     source_url: &str,
     extension_ids: &[&str],
     source_revision: &str,
+    guard_downgrade: bool,
 ) -> Vec<String> {
     let mut command = vec![
         homeboy_path.to_string(),
@@ -1142,6 +1134,9 @@ pub(crate) fn runner_extension_git_install_command(
         source_revision.to_string(),
         "--replace".to_string(),
     ]);
+    if guard_downgrade {
+        command.push("--no-downgrade".to_string());
+    }
     command
 }
 

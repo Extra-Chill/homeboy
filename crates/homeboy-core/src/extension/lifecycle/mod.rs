@@ -58,9 +58,10 @@ pub use repair::{
 };
 pub use source::{
     check_update_available, check_update_available_until, is_generated_extension_metadata_path,
-    is_git_url, is_local_source, managed_snapshot_path, read_source_cleanliness,
-    read_source_cleanliness_at, read_source_revision, read_source_revision_at, read_source_url,
-    recorded_local_source, ExtensionSourceCleanliness, UpdateAvailable,
+    is_git_url, is_local_source, managed_snapshot_path, read_recorded_source_revision,
+    read_source_cleanliness, read_source_cleanliness_at, read_source_revision,
+    read_source_revision_at, read_source_url, recorded_local_source, ExtensionSourceCleanliness,
+    UpdateAvailable,
 };
 use source::{read_source_metadata_value, source_metadata_dir};
 pub use update::OPERATOR_PIN_PREFIX;

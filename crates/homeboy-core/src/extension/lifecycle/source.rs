@@ -352,6 +352,10 @@ pub(super) fn read_source_metadata_value(extension_dir: &Path, kind: &str) -> Op
     None
 }
 
+pub fn read_recorded_source_revision(extension_dir: &Path) -> Option<String> {
+    read_source_metadata_value(extension_dir, "revision")
+}
+
 pub fn read_source_url(extension_dir: &Path) -> Option<String> {
     read_source_metadata_value(extension_dir, "url")
 }

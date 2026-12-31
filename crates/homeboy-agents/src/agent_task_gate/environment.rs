@@ -211,9 +211,14 @@ impl SelectedGateEnvironment {
                 .iter()
                 .find(|source| &source.id == id);
             let host = host_extensions.join(id);
-            // Even a matching host install is mutable by another job. Keep
-            // the gate's pinned inputs private for its whole lifetime.
-            if host.is_dir() && source.is_none_or(|source| source.revision.is_none()) {
+            let revision = source.and_then(|source| source.revision.as_deref());
+            if host.is_dir()
+                && revision.is_none_or(|revision| {
+                    homeboy_core::extension::lifecycle::read_recorded_source_revision(&host)
+                        .as_deref()
+                        == Some(revision)
+                })
+            {
                 continue;
             }
             let installed = source.is_some_and(|source| {
@@ -229,6 +234,7 @@ impl SelectedGateEnvironment {
             // Do not silently fall back to the host for an unsatisfied pin.
             explicit.insert(id.clone());
             if !installed {
+                let _ = fs::remove_dir_all(destination_root.join(id));
                 self.unprovisioned_extensions.push((
                     id.clone(),
                     AgentTaskGateExtensionSource::provision_command(id, source),
@@ -261,7 +267,7 @@ impl SelectedGateEnvironment {
         self.apply(&mut command);
         use homeboy_core::engine::command;
         command::isolate_process_tree(&mut command);
-        let success = command
+        command
             .spawn()
             .ok()
             .and_then(|mut child| {
@@ -275,11 +281,7 @@ impl SelectedGateEnvironment {
                 )
                 .ok()
             })
-            .is_some_and(|result| result.output.status.success());
-        if !success {
-            let _ = fs::remove_dir_all(path);
-        }
-        success
+            .is_some_and(|result| result.output.status.success())
     }
 
     pub(super) fn configure_linked_extensions(
