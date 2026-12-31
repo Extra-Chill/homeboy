@@ -25,6 +25,7 @@ import { validateObjectSettings } from '../lib/wp-codebox-object-settings.mjs';
 import { createPhpunitSuiteResults, readPhpunitSuiteResults } from '../lib/phpunit-suite-results.mjs';
 import { discoveryCache, discoveryDirectoryPaths, discoveryPath, discoveryXmlPaths } from './phpunit-discovery-cache.mjs';
 import { parallelParts, sandboxSlots } from './phpunit-parallel-parts.mjs';
+import { phpunitTimingCache } from './phpunit-timing-cache.mjs';
 import { mergePhpunitPartArtifacts, partDiagnosis } from './phpunit-part-artifacts.mjs';
 
 const sandboxCancellation = new AbortController();
@@ -283,11 +284,14 @@ try {
     process.stdout.write('  Backend: wp-codebox\n');
     const slots = await sandboxSlots();
     let exitCode = 0;
+    // A later suite can still fail or be cancelled. Only a passing invocation
+    // can publish timing history.
+    const timingUpdates = [];
     for (const suite of sandboxSuites) {
       sandboxCancellation.signal.throwIfAborted();
       const profile = suite === activeSuite ? phpunitProfile : await resolvePhpunitProfile(settings, pluginSourceDirectory, suite.config);
       const bootstrap = suite === activeSuite ? phpunitBootstrap : resolvePhpunitBootstrap(settings, profile);
-      const result = await runSandboxSuite(suite, profile, bootstrap, slots, version).catch((error) => {
+      const result = await runSandboxSuite(suite, profile, bootstrap, slots, version, timingUpdates).catch((error) => {
         if (error.exitCode !== 124) throw error;
         process.stderr.write(`${error.message}\n`);
         return { status: 'failed', exitCode: 124 };
@@ -298,7 +302,11 @@ try {
     sandboxCancellation.signal.throwIfAborted();
     const hostExitCode = await runHostSuites(hostSuites);
     process.exitCode = suiteExitCode(exitCode, hostExitCode);
-    if (!process.exitCode) process.stdout.write('WP Codebox test run complete.\n');
+    if (!process.exitCode) {
+      for (const update of timingUpdates) await update(sandboxCancellation.signal);
+      sandboxCancellation.signal.throwIfAborted();
+      process.stdout.write('WP Codebox test run complete.\n');
+    }
   }
 } catch (error) {
   if (!sandboxCancellation.signal.aborted) {
@@ -407,14 +415,17 @@ async function discoverSuite(suite, profile, bootstrap, version) {
   }
 }
 
-async function planSuiteParts(suite, profile, bootstrap, options, slots, version) {
-  // Keep explicitly scoped invocations on their existing selection protocol.
-  // Similarly, coverage and custom PHPUnit arguments keep their serial owner.
+function hasExplicitPhpunitSelection(options) {
+  return selectedTestFile || changedTestFiles.length || options.phpunitArgs?.length || process.env.HOMEBOY_TEST_SHARD_MANIFEST;
+}
+
+async function planSuiteParts(suite, profile, bootstrap, options, slots, version, timings) {
+  // Keep scoped runs, coverage, and custom arguments on their serial owner.
   const parallel = settings.wp_codebox_phpunit_parallel ?? extensionManifest.settings.find(({ id }) => id === 'wp_codebox_phpunit_parallel').default;
   if (parallel !== true || slots < 2
     || bootstrap.mode !== 'managed' || databaseService || (options.databaseType && options.databaseType !== 'sqlite')
-    || componentIsTheme || selectedTestFile || changedTestFiles.length || options.phpunitArgs?.length
-    || process.env.HOMEBOY_TEST_SHARD_MANIFEST || process.env.HOMEBOY_COVERAGE === '1' || compareVersions(version, '0.64.1') < 0
+    || componentIsTheme || hasExplicitPhpunitSelection(options) || process.env.HOMEBOY_COVERAGE === '1'
+    || compareVersions(version, '0.64.1') < 0
     || canonicalMounts(settings.wp_codebox_phpunit_mounts).some((mount) => mount?.mode !== 'readonly' || discoveryMountOverlapsComponent(mount?.target))) return [];
   const sourcePath = (file) => {
     const normalized = path.posix.normalize(file);
@@ -427,14 +438,20 @@ async function planSuiteParts(suite, profile, bootstrap, options, slots, version
   const xml = await readFile(configPath, 'utf8').catch(() => '');
   if (!xml || /\b(?:executionOrder|stopOn\w+)\s*=|<(?:coverage|logging|extensions)\b/i.test(xml)) return [];
   const { files } = await discoverSuite(suite, profile, bootstrap, version);
-  return parallelParts(files, slots, sourcePath, path.join(path.dirname(configPath), '.phpunit.result.cache'));
+  return parallelParts(files, slots, sourcePath, timings?.read);
 }
 
-async function runSandboxSuite(suite, profile, bootstrap, slots, version) {
+async function runSandboxSuite(suite, profile, bootstrap, slots, version, timingUpdates) {
   const plan = recipeActivationPlan(bootstrap.mode);
   const options = suiteOptions(suite, profile, bootstrap, plan, false);
   const root = suiteArtifactRoot(suite);
-  const parts = await planSuiteParts(suite, profile, bootstrap, options, slots, version);
+  // A selected subset cannot replace a full suite's history.
+  const timings = hasExplicitPhpunitSelection(options) ? null : await phpunitTimingCache(
+    process.env.HOMEBOY_TEST_DISCOVERY_CACHE_DIR,
+    [componentSandboxDirectory, subpath, suite.name, profile.config, profile.cwd, profile.testRoot],
+    componentSandboxDirectory,
+  );
+  const parts = await planSuiteParts(suite, profile, bootstrap, options, slots, version, timings);
   const deadline = suiteDeadline();
   const execute = async (runOptions, artifactRoot, expectedFiles) => {
     const execution = await executeRecipe(runOptions, artifactRoot, profile, plan, deadline);
@@ -447,8 +464,12 @@ async function runSandboxSuite(suite, profile, bootstrap, slots, version) {
       : (execution.status || (['passed', 'skipped'].includes(prepared.status) ? 0 : 1));
     return { ...prepared, status: exitCode ? 'failed' : prepared.status, exitCode, termination: execution.termination };
   };
-  const publish = async (result) => {
+  const publish = async (result, sources = [result]) => {
     await parsePublishedArtifacts(await publishPhpunitArtifacts(result.directory));
+    if (timings && result.status === 'passed') {
+      const directories = sources.filter((source) => source.status === 'passed').map((source) => source.directory);
+      timingUpdates.push((signal) => timings.write(directories, signal));
+    }
     return result;
   };
   if (!parts.length) return publish(await execute(options, root));
@@ -482,7 +503,7 @@ async function runSandboxSuite(suite, profile, bootstrap, slots, version) {
   const exitCode = splitExitCode ? 124 : 0;
   const status = exitCode ? 'failed' : results.every((part) => part.status === 'skipped') ? 'skipped' : 'passed';
   await mergePhpunitPartArtifacts(root, results, status, phpunitAggregate);
-  return publish({ directory: root, status, exitCode });
+  return publish({ directory: root, status, exitCode }, results);
 }
 
 async function splitFailureIds(suite, parts) {

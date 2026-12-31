@@ -39,52 +39,40 @@ export async function sandboxSlots() {
   return Math.max(1, Math.min(cpus, Math.floor(memory / BYTES_PER_SANDBOX)));
 }
 
-export async function parallelParts(files, slots, sourcePath, durationCache) {
+export async function parallelParts(files, slots, sourcePath, readTimings) {
   const count = Math.min(MAX_PARTS, slots, Math.floor(files.length / MIN_FILES_PER_PART));
   if (count < 2) return [];
   if (new Set(files).size !== files.length) {
     throw new Error('Canonical PHPUnit selection contains duplicate files');
   }
 
-  // Read existing PHPUnit timing history, never create a new cache. Both
-  // annotations and attributes can declare dependencies. Treat any Depends
+  // Both annotations and attributes can declare dependencies. Treat any Depends
   // annotation/attribute conservatively rather than guessing its target.
-  const weights = await Promise.all(files.map(async (file) => {
+  const eligible = await Promise.all(files.map(async (file) => {
     const source = sourcePath(file);
-    if (!source) return null;
+    if (!source) return false;
     let php;
-    try { php = await readFile(source, 'utf8'); } catch { return null; }
-    if (/@depends\b|\bDepends(?:External|OnClass|OnClassUsingDeepClone|OnClassUsingShallowClone|UsingDeepClone|UsingShallowClone)?\s*\(|\bflock\s*\(/i.test(php)) return null;
-    const classNames = [...php.matchAll(/\bclass\s+(\w+)/g)].map(([, name]) => name);
-    return { classNames, namespace: php.match(/\bnamespace\s+([\w\\]+)\s*[;{]/)?.[1] };
+    try { php = await readFile(source, 'utf8'); } catch { return false; }
+    return !/@depends\b|\bDepends(?:External|OnClass|OnClassUsingDeepClone|OnClassUsingShallowClone|UsingDeepClone|UsingShallowClone)?\s*\(|\bflock\s*\(/i.test(php);
   }));
-  if (weights.includes(null)) return [];
+  if (eligible.includes(false)) return [];
 
-  let times = {};
-  try { times = JSON.parse(await readFile(durationCache, 'utf8'))?.times || {}; } catch {}
-  const secondsByClass = new Map();
-  for (const [id, seconds] of Object.entries(times)) {
-    if (!Number.isFinite(seconds) || seconds <= 0 || !id.includes('::')) continue;
-    const className = id.split('::', 1)[0];
-    secondsByClass.set(className, (secondsByClass.get(className) || 0) + seconds);
-  }
-  for (const entry of weights) {
-    entry.seconds = entry.classNames.reduce((sum, name) => sum + (secondsByClass.get(entry.namespace ? `${entry.namespace}\\${name}` : name) || 0), 0);
-  }
-  const known = weights.filter((entry) => entry.seconds > 0);
-  const estimate = known.length ? known.reduce((sum, entry) => sum + entry.seconds, 0) / known.length : 1;
-  for (const entry of weights) entry.seconds ||= estimate;
+  const times = await readTimings?.();
+  const measured = files.map((file) => times?.get(file));
+  const known = measured.filter((seconds) => seconds !== undefined);
+  const estimate = known.length ? known.reduce((sum, seconds) => sum + seconds, 0) / known.length : 1;
+  const weights = measured.map((seconds) => seconds ?? estimate);
   // Split at the boundary closest to each remaining time share, leaving
   // at least one file for each subsequent part. Slicing preserves discovery order.
-  let remaining = weights.reduce((sum, entry) => sum + entry.seconds, 0);
+  let remaining = weights.reduce((sum, seconds) => sum + seconds, 0);
   const parts = [];
   let start = 0;
   for (let left = count; left > 1; left--) {
     const target = remaining / left;
     let end = start + 1;
-    let seconds = weights[start].seconds;
-    while (end <= files.length - left && seconds + weights[end].seconds / 2 <= target) {
-      seconds += weights[end++].seconds;
+    let seconds = weights[start];
+    while (end <= files.length - left && seconds + weights[end] / 2 <= target) {
+      seconds += weights[end++];
     }
     parts.push(files.slice(start, end));
     start = end;

@@ -119,6 +119,12 @@ async function main() {
   const matched = mode === 'mismatch' && name === 'part-1' ? total - 1 : total;
   const scope = options.changedTestFiles ? `SCOPED_TEST_FILES requested=${total} matched=${matched}\n` : '';
   fs.writeFileSync(path.join(root, runtime, 'files', 'phpunit', '.pg-test-result.txt'), `PLUGIN_DETECTED data-machine.php\n${scope}`);
+  const junit = selected.map((file) => {
+    const name = path.basename(file, '.php');
+    const time = mode === 'failure' ? 2 : name === 'Case48Test' ? 100 : 1;
+    return `<testsuite name="Fixture\\${name}" file="${file}" time="${time}"><testcase name="testCase" file="${file}" time="${time}"/></testsuite>`;
+  }).join('\n');
+  fs.writeFileSync(path.join(root, runtime, 'files', 'phpunit', '.wp-codebox-junit.xml'), `<testsuites><testsuite name="SQLite">${junit}</testsuite></testsuites>`);
   fs.writeFileSync(path.join(root, 'latest-runtime.json'), JSON.stringify({ paths: { runtimeDirectory: runtime } }));
   const output = isFailure ? `There was 1 failure:\n\n1) Fixture\\Case48Test::testFailure\nFailed asserting that 1 is identical to 0\n\nFAILURES!\nTests: ${total}, Assertions: ${total}, Failures: 1.\n`
     : isError ? `There was 1 error:\n\n1) Fixture\\Case36Test::testMissingClass\nError: Class "Fixture\\TestDouble" not found\n\nERRORS!\nTests: ${total}, Assertions: ${total}, Errors: 1.\n`
@@ -171,27 +177,40 @@ no_confirmation() {
 
 export HOMEBOY_SETTINGS_JSON="$settings"
 setup opt-out serial
-run 0 env HOMEBOY_SETTINGS_JSON="$(jq -c '.wp_codebox_phpunit_parallel = false' <<< "$settings")"
+run 0 env -u HOMEBOY_TEST_DISCOVERY_CACHE_DIR HOMEBOY_SETTINGS_JSON="$(jq -c '.wp_codebox_phpunit_parallel = false' <<< "$settings")"
 serial_count
 jq -c . "$CASE_ARTIFACTS"/*.files > "$work/serial-selection"
 setup parallel pass
 run 0 env FIXTURE_CPU_QUOTA=max FIXTURE_ALLOWED_CPUS=32
 parallel_membership
+for part in "$CASE_ARTIFACTS"/part-*.files; do jq -e 'length == 12' "$part" >/dev/null; done
 no_confirmation
+shopt -s nullglob
+timing_files=("$HOMEBOY_TEST_DISCOVERY_CACHE_DIR"/phpunit-timings-*.json)
+test "${#timing_files[@]}" -eq 1
+timings=${timing_files[0]}
+jq -e '.secondsByFile | length == 48 and .["/wordpress/wp-content/plugins/data-machine/tests/Case48Test.php"] == 100' "$timings" >/dev/null
+cp "$timings" "$work/passing-timings"
 cmp "$work/opt-out/results.json" "$CASE_ARTIFACTS/results.json"
 jq -e '.total == 48 and .passed == 48 and .failed == 0 and .skipped == 0' "$HOMEBOY_TEST_RESULTS_FILE" >/dev/null
 jq -e '.summary.total == 48 and .status == "passed"' "$HOMEBOY_INVOCATION_ARTIFACT_DIR/wp-codebox-phpunit/files/test-results.json" >/dev/null
 
 setup weighted pass
-jq -n '{times: ([range(1; 49) | {key: ("Case" + (if . < 10 then "0" else "" end) + tostring + "Test::testCase"), value: (if . == 48 then 100 else 1 end)}] | from_entries)}' > "$HOMEBOY_COMPONENT_PATH/.phpunit.result.cache"
 run 0 env
 parallel_membership
 jq -e 'length == 1 and (.[0] | endswith("/Case48Test.php"))' "$CASE_ARTIFACTS/part-1.files" >/dev/null
-rm "$HOMEBOY_COMPONENT_PATH/.phpunit.result.cache"
+
+setup damaged pass
+printf '{broken\n' > "$timings"
+run 0 env
+parallel_membership
+for part in "$CASE_ARTIFACTS"/part-*.files; do jq -e 'length == 12' "$part" >/dev/null; done
+cmp "$work/passing-timings" "$timings"
 
 setup failure failure
 run 1 env
 confirmation
+cmp "$work/passing-timings" "$timings"
 jq -e '.total == 48 and .passed == 47 and ([.failures[].test_id] == ["Fixture\\Case48Test::testFailure"])' "$HOMEBOY_TEST_FAILURES_FILE" >/dev/null
 setup split-only split-only
 run 0 env
@@ -227,6 +246,8 @@ no_confirmation
 grep -q 'part=part-1 status=failed exit=124 termination=timeout' "$CASE_ARTIFACTS/log"
 grep -Fxq 'PHPUNIT_SUITE_RESULT:name=later status=passed' "$CASE_ARTIFACTS/log"
 grep -Fxq 'PHPUNIT_SUITE_RESULT:name=host status=passed' "$CASE_ARTIFACTS/log"
+timing_files=("$HOMEBOY_TEST_DISCOVERY_CACHE_DIR"/phpunit-timings-*.json)
+test "${#timing_files[@]}" -eq 1 # The later passing suite must not write after a timeout.
 
 setup shared-timeout shared-timeout
 run 124 env HOMEBOY_WORDPRESS_PHPUNIT_TIMEOUT_SECONDS=5
@@ -234,6 +255,7 @@ confirmation
 jq -e '.termination.result == "timeout"' "$HOMEBOY_INVOCATION_ARTIFACT_DIR/wp-codebox-phpunit/files/wp-codebox-timeout-diagnostics.json" >/dev/null
 
 setup cancel cancel
+rm "$timings"
 node --require "$work/job-resources.cjs" "$script_dir/wp-codebox-phpunit-adapter.mjs" > "$CASE_ARTIFACTS/log" 2>&1 &
 pid=$!
 deadline=$((SECONDS + 15))
@@ -247,10 +269,12 @@ test "$status" -eq 143
 test -f "$CASE_ARTIFACTS/overlap"
 test -z "$(find "$CASE_ARTIFACTS" -name '*.live' -print -quit)"
 no_confirmation
+test ! -e "$timings"
 
 setup one-cpu serial
 run 0 env FIXTURE_ALLOWED_CPUS=1
 serial_count
+cmp "$work/passing-timings" "$timings"
 setup quota serial
 run 0 env FIXTURE_CPU_QUOTA=100000
 serial_count
@@ -288,4 +312,5 @@ setup small serial
 find "$HOMEBOY_COMPONENT_PATH/tests" -name 'Case[0123]*Test.php' -delete
 run 0 env
 serial_count
+jq -e '.secondsByFile | length == 9 and (has("/wordpress/wp-content/plugins/data-machine/tests/Case01Test.php") | not)' "$timings" >/dev/null
 printf 'PHPUnit parallel parts smoke passed\n'
