@@ -27,7 +27,6 @@ use homeboy_runner_contract::{
     RunnerApiSubmitRequest, RunnerExecutionEnvelope, RUNNER_API_SUBMIT_REQUEST_SCHEMA,
     RUNNER_API_V1,
 };
-const VERSION: &str = homeboy_product_identity::product_version();
 
 pub mod allocator;
 pub(crate) mod artifact_download;

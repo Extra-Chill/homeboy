@@ -741,7 +741,7 @@ mod tests {
             let mut configured = configured_runner("lab");
             configured.kind = RunnerKind::Ssh;
             let descriptor = descriptor(&configured);
-            let controller = homeboy_product_identity::product_version();
+            let controller = "0.400.0";
             let controller_build = format!("{controller}+93bc3e103459");
             let other_build = format!("{controller}+0000000");
             let upgrade_to_release = format!("homeboy upgrade --version v{controller}");

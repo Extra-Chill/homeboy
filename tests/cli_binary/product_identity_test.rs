@@ -15,10 +15,7 @@ fn shipped_root_binary_reports_root_version_and_source_commit() {
 
     assert_eq!(output.status.code(), Some(0));
     let identity: Value = serde_json::from_slice(&output.stdout).expect("identity JSON");
-    assert_eq!(
-        identity["data"]["version"],
-        homeboy_product_identity::product_version()
-    );
+    assert_eq!(identity["data"]["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(identity["data"]["git_commit"].as_str(), expected_commit);
     assert_eq!(identity["data"]["git_dirty"].as_bool(), expected_dirty);
     let expected_binary = homeboy_bin().to_string_lossy().into_owned();

@@ -1,5 +1,3 @@
-pub(crate) const VERSION: &str = homeboy_product_identity::product_version();
-
 /// The one GitHub release source. It answers both "what is the newest
 /// release" and "which release ships an asset for the running target", which
 /// `releases/latest` cannot (#11750).

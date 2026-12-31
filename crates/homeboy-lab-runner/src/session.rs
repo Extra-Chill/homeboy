@@ -1315,17 +1315,6 @@ mod status_serialization_tests {
         }
     }
 
-    fn minor_skewed_version() -> String {
-        let controller = homeboy_product_identity::product_version();
-        let mut parts = controller.split('.');
-        let major = parts.next().expect("major");
-        let minor = parts
-            .next()
-            .and_then(|part| part.parse::<u64>().ok())
-            .expect("minor");
-        format!("{major}.{}.0", minor.wrapping_add(1))
-    }
-
     #[test]
     fn status_serialization_uses_captured_fields_and_omits_unknown_counts() {
         let report = RunnerStatusReport {
@@ -1469,7 +1458,11 @@ mod status_serialization_tests {
         let mut report = base_report();
         report.active_job_state = RunnerActiveJobState::Available;
         report.daemon_freshness = Some(fresh_daemon_freshness());
-        report.session = Some(session_reporting_version(&minor_skewed_version()));
+        let controller = semver::Version::parse(homeboy_product_identity::product_version())
+            .expect("controller version is semver");
+        let daemon = semver::Version::new(controller.major, controller.minor + 1, 0);
+        report.session = Some(session_reporting_version(&daemon.to_string()));
+        assert!(report.version_skew().unwrap().is_skewed());
 
         let summary = report.admission_summary();
 
@@ -1579,7 +1572,10 @@ mod status_serialization_tests {
         let args: Vec<_> = commands[0].split_whitespace().collect();
         let target = args.windows(2).find(|args| args[0] == "--ref").unwrap()[1];
         assert!(crate::homeboy_refresh::release_version(target).is_ok());
-        assert_eq!(target, crate::homeboy_refresh::controller_refresh_ref());
+        assert_eq!(
+            target,
+            format!("v{}", homeboy_product_identity::product_version())
+        );
     }
 
     #[test]

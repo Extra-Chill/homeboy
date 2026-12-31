@@ -125,26 +125,18 @@ fn reliability_rate_rise_at_boundary_is_detected() {
 }
 #[test]
 fn current_previous_choose_newest_eligible_scoped_version() {
+    let current = homeboy_product_identity::product_version();
     let (_dir, store) = store();
     cohort(&store, "0.2.0", 10, 20_000, 0);
     cohort(&store, "0.3.0", 9, 20_000, 0);
     cohort(&store, "0.1.0", 10, 20_000, 0);
-    cohort(
-        &store,
-        homeboy_product_identity::product_version(),
-        10,
-        30_000,
-        0,
-    );
+    cohort(&store, current, 10, 30_000, 0);
     let mut q = query();
     q.baseline_version = Some("previous".into());
     q.candidate_version = Some("current".into());
     let comparison = phase_hotspots(&store, &q).unwrap().comparison.unwrap();
     assert_eq!(comparison.baseline_version.as_deref(), Some("0.2.0"));
-    assert_eq!(
-        comparison.candidate_version.as_deref(),
-        Some(homeboy_product_identity::product_version())
-    );
+    assert_eq!(comparison.candidate_version.as_deref(), Some(current));
     assert_eq!(comparison.verdict, CohortStatus::Regressed);
     q.component = Some("other-component".into());
     let comparison = phase_hotspots(&store, &q).unwrap().comparison.unwrap();

@@ -83,7 +83,7 @@ where
         ("GET", "/version") => HttpResponse {
             status_code: 200,
             body: json!({
-                "version": VERSION,
+                "version": homeboy_product_identity::product_version(),
                 "build_identity": build_identity::current(),
                 "lab_contract_version": homeboy_lab_contract::LAB_CONTRACT_VERSION,
                 "lab_handoff_capabilities": homeboy_lab_contract::required_lab_handoff_capabilities(),
@@ -454,7 +454,7 @@ fn health_response(job_store: &JobStore) -> HttpResponse {
         body: json!({
             "status": "ok",
             "pid": std::process::id(),
-            "version": VERSION,
+            "version": homeboy_product_identity::product_version(),
             "build_identity": build_identity::current(),
             "lease": lease,
             "freshness": freshness,
