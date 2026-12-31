@@ -188,15 +188,14 @@ impl SelectedGateEnvironment {
         }
     }
 
-    /// Install declared extensions this gate host lacks from the controller's
-    /// recorded source and revision, through the ordinary extension install
-    /// path. Ids that cannot be provisioned are remembered so a failed probe
-    /// names them with the command that provisions them (#17769).
-    pub(super) fn provision_missing_extensions(
+    /// Materialize recorded revisions in the gate's own store, before linking
+    /// any host fallback extensions or shared assets.
+    fn provision_gate_extensions(
         &mut self,
         host_extensions: &Path,
+        destination_root: &Path,
         ids: &std::collections::BTreeSet<String>,
-        explicit: &std::collections::BTreeSet<String>,
+        explicit: &mut std::collections::BTreeSet<String>,
     ) {
         for id in ids {
             if explicit.contains(id)
@@ -204,7 +203,6 @@ impl SelectedGateEnvironment {
                 || id.contains(['/', '\\'])
                 || id == "."
                 || id == ".."
-                || host_extensions.join(id).is_dir()
             {
                 continue;
             }
@@ -212,14 +210,24 @@ impl SelectedGateEnvironment {
                 .extension_sources
                 .iter()
                 .find(|source| &source.id == id);
+            let host = host_extensions.join(id);
+            // Even a matching host install is mutable by another job. Keep
+            // the gate's pinned inputs private for its whole lifetime.
+            if host.is_dir() && source.is_none_or(|source| source.revision.is_none()) {
+                continue;
+            }
             let installed = source.is_some_and(|source| {
-                homeboy_core::extension::lifecycle::install_with_revision(
+                homeboy_core::extension::lifecycle::materialize_extension_input(
+                    destination_root,
+                    id,
                     &source.source,
-                    Some(id),
                     source.revision.as_deref(),
                 )
                 .is_ok()
             });
+            let installed = installed && self.setup_private_extension(destination_root, id);
+            // Do not silently fall back to the host for an unsatisfied pin.
+            explicit.insert(id.clone());
             if !installed {
                 self.unprovisioned_extensions.push((
                     id.clone(),
@@ -227,6 +235,51 @@ impl SelectedGateEnvironment {
                 ));
             }
         }
+    }
+
+    fn setup_private_extension(&self, extensions: &Path, id: &str) -> bool {
+        let path = extensions.join(id);
+        let Ok(manifest) = homeboy_core::extension::catalog::load_extension_from_dir(&path) else {
+            return false;
+        };
+        if self._lookup_root.is_some()
+            || manifest
+                .runtime()
+                .is_none_or(|runtime| runtime.setup_command.is_none())
+        {
+            return true;
+        }
+        let Ok(binary) = std::env::current_exe() else {
+            return false;
+        };
+        let mut command = Command::new(binary);
+        command
+            .args(["extension", "setup", id, "--placement", "local"])
+            .current_dir(&path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        self.apply(&mut command);
+        use homeboy_core::engine::command;
+        command::isolate_process_tree(&mut command);
+        let success = command
+            .spawn()
+            .ok()
+            .and_then(|mut child| {
+                command::wait_with_bounded_output_supervised(
+                    &mut child,
+                    16 * 1024,
+                    Duration::from_secs(300),
+                    Duration::from_secs(300),
+                    || false,
+                    |_, _| Ok(()),
+                )
+                .ok()
+            })
+            .is_some_and(|result| result.output.status.success());
+        if !success {
+            let _ = fs::remove_dir_all(path);
+        }
+        success
     }
 
     pub(super) fn configure_linked_extensions(
@@ -241,14 +294,14 @@ impl SelectedGateEnvironment {
         let Ok(host_extensions) = homeboy_core::paths::extensions() else {
             return Ok(());
         };
-        let explicit: std::collections::BTreeSet<String> = self
+        let mut explicit: std::collections::BTreeSet<String> = self
             .report
             .extension_inputs
             .iter()
             .map(|input| input.id.clone())
             .collect();
-        self.provision_missing_extensions(&host_extensions, &ids, &explicit);
         let destination_root = home.join(".config/homeboy/extensions");
+        self.provision_gate_extensions(&host_extensions, &destination_root, &ids, &mut explicit);
         let report = link_runner_extensions(&host_extensions, &destination_root, &ids, &explicit)?;
         let host_home = std::env::var_os("HOME").map(PathBuf::from);
         for linked in report {

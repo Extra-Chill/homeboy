@@ -378,6 +378,7 @@ pub fn upgrade_configured_runners(
     expected_controller_identity: Option<&str>,
     runner_targets: &[String],
     extension_updates: &[ExtensionUpgradeEntry],
+    refresh_release_extensions: bool,
     promotion_lease: Option<&homeboy_core::runtime_promotion::RuntimePromotionLease>,
 ) -> Result<(Vec<RunnerUpgradeEntry>, Vec<RunnerUpgradeEntry>)> {
     let runners = if runner_targets.is_empty() {
@@ -411,6 +412,7 @@ pub fn upgrade_configured_runners(
             let (updated, skipped) = upgrade_runners(
                 &runners,
                 extension_updates,
+                refresh_release_extensions,
                 exec_upgrade_command,
                 runner::status,
                 expected_controller_identity,
@@ -448,6 +450,7 @@ pub(crate) fn runner_upgrade_targets(runner_targets: &[String]) -> Result<Vec<Ru
 pub(crate) fn upgrade_runners(
     runners: &[Runner],
     extension_updates: &[ExtensionUpgradeEntry],
+    refresh_release_extensions: bool,
     mut exec: impl FnMut(&str, RunnerExecOptions) -> Result<(runner::RunnerExecOutput, i32)>,
     status: impl Fn(&str) -> Result<RunnerStatusReport>,
     expected_controller_identity: Option<&str>,
@@ -478,6 +481,7 @@ pub(crate) fn upgrade_runners(
         let entry = upgrade_runner_with_executor(
             runner,
             extension_updates,
+            refresh_release_extensions,
             &target,
             &mut exec,
             &status,
@@ -607,6 +611,7 @@ fn configured_homeboy_path(runner: &Runner) -> String {
 pub fn upgrade_runner_with_executor(
     runner: &Runner,
     extension_updates: &[ExtensionUpgradeEntry],
+    refresh_release_extensions: bool,
     target: &BuildIdentity,
     exec: &mut impl FnMut(&str, RunnerExecOptions) -> Result<(runner::RunnerExecOutput, i32)>,
     status: &impl Fn(&str) -> Result<RunnerStatusReport>,
@@ -680,9 +685,32 @@ pub fn upgrade_runner_with_executor(
         }
     };
 
-    let (extensions_synced, extensions_skipped, extensions_failed) = if upgraded {
+    let converge_release =
+        refresh_release_extensions && homeboy_product_identity::is_release_build();
+    let (extensions_synced, extensions_skipped, extensions_failed) = if upgraded || converge_release
+    {
         progress::begin_step(&runner.id, progress::ConvergenceStep::ExtensionSync);
-        sync_runner_extensions(runner, &homeboy_path, extension_updates, exec)
+        if converge_release {
+            let external: Vec<_> = extension_updates
+                .iter()
+                .filter(|entry| {
+                    !entry.source_url.as_deref().is_some_and(
+                        homeboy_core::extension::lifecycle::is_product_extension_source,
+                    )
+                })
+                .cloned()
+                .collect();
+            let (mut synced, mut skipped, mut failed) =
+                sync_runner_extensions(runner, &homeboy_path, &external, exec);
+            let (release_synced, release_skipped, release_failed) =
+                refresh_runner_release_extensions(runner, &homeboy_path, exec);
+            synced.extend(release_synced);
+            skipped.extend(release_skipped);
+            failed.extend(release_failed);
+            (synced, skipped, failed)
+        } else {
+            sync_runner_extensions(runner, &homeboy_path, extension_updates, exec)
+        }
     } else {
         (Vec::new(), Vec::new(), Vec::new())
     };
@@ -764,6 +792,7 @@ mod upgrade_runner_tests {
         upgrade_runner_with_executor(
             &runner,
             &[],
+            false,
             &target(),
             &mut no_exec,
             &runner_status,
@@ -802,6 +831,7 @@ mod upgrade_runner_tests {
                 Some(INSTALLED),
                 &[local.id.clone(), "local".to_string()],
                 &[],
+                false,
                 None,
             )
             .expect("upgrade local runner");
@@ -864,6 +894,7 @@ mod upgrade_runner_tests {
         let entry = upgrade_runner_with_executor(
             &runner,
             &updates,
+            false,
             &target(),
             &mut no_exec,
             &runner_status,

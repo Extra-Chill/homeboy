@@ -128,6 +128,8 @@ enum ExtensionCommand {
         /// Replace an existing extension install/link
         #[arg(long)]
         replace: bool,
+        #[arg(long, hide = true, requires = "id")]
+        no_downgrade: bool,
     },
     /// Refresh an extension from its recorded source or an explicit source
     ///
@@ -189,6 +191,10 @@ enum ExtensionCommand {
         /// Force update even with uncommitted changes
         #[arg(long)]
         force: bool,
+        #[arg(long, hide = true, requires = "all")]
+        for_release: bool,
+        #[arg(long, hide = true, requires = "for_release")]
+        product_only: bool,
     },
     /// Converge installed extensions without replacing the controller binary
     Converge,
@@ -296,12 +302,16 @@ fn run_extension_command(command: ExtensionCommand) -> CmdResult<ExtensionOutput
             id,
             revision,
             replace,
-        } if id.len() > 1 => install_extensions(&source, &id, revision.as_deref(), replace),
+            no_downgrade,
+        } if id.len() > 1 || no_downgrade => {
+            install_extensions(&source, &id, revision.as_deref(), replace, no_downgrade)
+        }
         ExtensionCommand::Install {
             source,
             id,
             revision,
             replace,
+            ..
         } => install_extension(&source, id.into_iter().next(), revision, replace),
         ExtensionCommand::Refresh {
             source,
@@ -328,7 +338,14 @@ fn run_extension_command(command: ExtensionCommand) -> CmdResult<ExtensionOutput
             extension_id,
             all,
             force,
-        } => update_extension(extension_id.as_deref(), all, force),
+            for_release,
+            product_only,
+        } => update_extension(
+            extension_id.as_deref(),
+            all,
+            force,
+            for_release.then_some(product_only),
+        ),
         ExtensionCommand::Converge => converge_extensions(),
         ExtensionCommand::Uninstall { extension_id } => uninstall_extension(&extension_id),
         ExtensionCommand::Action {
@@ -1178,7 +1195,13 @@ fn installed_extension_diff(summary: ExtensionInventoryEntry) -> InstalledExtens
     let (source_url, source_path) = if summary.path.is_empty() {
         (None, None)
     } else {
-        (read_source_url(path), recorded_local_source(path))
+        (
+            read_source_url(path).or_else(|| {
+                extension::lifecycle::source_metadata::resolve_source_url_read_only(&summary.id)
+                    .ok()
+            }),
+            recorded_local_source(path),
+        )
     };
     let linked = summary.linked && !snapshot;
     let checkout_head_revision = if linked || (!snapshot && source_path.is_none()) {
@@ -1193,6 +1216,16 @@ fn installed_extension_diff(summary: ExtensionInventoryEntry) -> InstalledExtens
         checkout_head_revision.as_deref(),
         snapshot,
     );
+    let status = if source_url
+        .as_deref()
+        .zip(summary.source_revision.as_deref())
+        .is_some_and(|(source, revision)| {
+            homeboy_core::extension::lifecycle::installed_precedes_running_release(source, revision)
+        }) {
+        "outdated".to_string()
+    } else {
+        status
+    };
     let next_command = installed_extension_diff_next_command(
         &summary,
         &status,
@@ -1293,6 +1326,7 @@ fn installed_extension_diff_next_command(
         "snapshot" | "stale" if refresh_from_source => {
             format!("homeboy extension refresh {}", shell_arg(&summary.id))
         }
+        "outdated" => "homeboy upgrade".to_string(),
         "current" => format!("homeboy extension show {}", shell_arg(&summary.id)),
         "stale" => format!("homeboy extension update {}", shell_arg(&summary.id)),
         "unready" => format!("homeboy extension setup {}", shell_arg(&summary.id)),
@@ -1520,20 +1554,24 @@ fn install_extensions(
     ids: &[String],
     revision: Option<&str>,
     replace: bool,
+    no_downgrade: bool,
 ) -> CmdResult<ExtensionOutput> {
-    let extensions = homeboy_core::extension::lifecycle::install_many_with_revision(
-        source, ids, revision, replace,
-    )?
-    .into_iter()
-    .map(|entry| ExtensionBatchInstallEntry {
-        extension_id: entry.extension_id,
-        path: entry.path.to_string_lossy().to_string(),
-        manifest_path: entry.manifest_path.to_string_lossy().to_string(),
-        replaced: entry.replaced,
-        linked: entry.linked,
-        source_revision: entry.source_revision,
-    })
-    .collect();
+    let install = if no_downgrade {
+        extension::lifecycle::install_many_guarded
+    } else {
+        extension::lifecycle::install_many_with_revision
+    };
+    let extensions = install(source, ids, revision, replace)?
+        .into_iter()
+        .map(|entry| ExtensionBatchInstallEntry {
+            extension_id: entry.extension_id,
+            path: entry.path.to_string_lossy().to_string(),
+            manifest_path: entry.manifest_path.to_string_lossy().to_string(),
+            replaced: entry.replaced,
+            linked: entry.linked,
+            source_revision: entry.source_revision,
+        })
+        .collect();
     Ok((
         ExtensionOutput::InstallBatch {
             source: source.to_string(),
@@ -1654,9 +1692,10 @@ fn update_extension(
     extension_id: Option<&str>,
     all: bool,
     force: bool,
+    for_release: Option<bool>,
 ) -> CmdResult<ExtensionOutput> {
     if all {
-        return update_all_extensions(force);
+        return update_all_extensions(force, for_release);
     }
 
     let extension_id = extension_id.ok_or_else(|| {
@@ -1699,8 +1738,12 @@ fn update_extension(
     ))
 }
 
-fn update_all_extensions(force: bool) -> CmdResult<ExtensionOutput> {
-    let result = extension::lifecycle::update_all(force, |_, _, _| Ok(()))?;
+fn update_all_extensions(force: bool, for_release: Option<bool>) -> CmdResult<ExtensionOutput> {
+    let result = if let Some(product_only) = for_release {
+        extension::lifecycle::update_all_for_release(force, product_only, |_, _, _| Ok(()))
+    } else {
+        extension::lifecycle::update_all(force, |_, _, _| Ok(()))
+    }?;
 
     Ok((
         ExtensionOutput::UpdateAll {
@@ -1987,7 +2030,7 @@ mod tests {
     fn extension_update_all_reports_skip_details_even_when_empty() {
         with_isolated_home(|home| {
             let output = || {
-                let (output, code) = update_extension(None, true, false).unwrap();
+                let (output, code) = update_extension(None, true, false, None).unwrap();
                 assert_eq!(code, 0);
                 serde_json::to_value(output).unwrap()
             };

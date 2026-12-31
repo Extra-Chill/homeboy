@@ -655,6 +655,23 @@ pub fn update_to_remote_default_branch(git_root: &Path) -> Result<()> {
             remaining_timeout(deadline)?,
         )?;
         if let Some(local_branch) = local_branch {
+            let old = git_stdout_until(
+                git_root,
+                &["rev-parse", "HEAD"],
+                "read installed HEAD",
+                deadline,
+            )?;
+            let target = git_stdout_until(
+                git_root,
+                &["rev-parse", "FETCH_HEAD"],
+                "read fetched HEAD",
+                deadline,
+            )?;
+            if old != target && super::is_ancestor(&git_root.to_string_lossy(), &target, &old)? {
+                // Already ahead of the fetched branch. Keep HEAD instead of
+                // switching to an older branch or detaching at FETCH_HEAD.
+                return Ok(());
+            }
             if run_git_with_env_timeout(
                 git_root,
                 &["switch", &local_branch],

@@ -47,11 +47,14 @@ mod sparse_clone;
 #[cfg(test)]
 mod sparse_clone_tests;
 
-pub use maintenance::update_all;
+pub use install_sources::materialize_extension_input;
+pub use maintenance::{update_all, update_all_for_release};
+mod release_revision;
 pub use refresh::{refresh, refresh_with_setup, RefreshResult};
+pub use release_revision::{installed_precedes_running_release, is_product_extension_source};
 pub use repair::{
-    install_many_with_revision, relink, replace, replace_with_revision, BatchInstallEntry,
-    ReplaceResult,
+    install_many_guarded, install_many_with_revision, relink, replace, replace_with_revision,
+    BatchInstallEntry, ReplaceResult,
 };
 pub use source::{
     check_update_available, check_update_available_until, is_generated_extension_metadata_path,
@@ -60,6 +63,7 @@ pub use source::{
     recorded_local_source, ExtensionSourceCleanliness, UpdateAvailable,
 };
 use source::{read_source_metadata_value, source_metadata_dir};
+pub use update::OPERATOR_PIN_PREFIX;
 
 pub fn slugify_id(value: &str) -> Result<String> {
     identifier::slugify_id(value, "extension_id")

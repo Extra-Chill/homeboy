@@ -888,7 +888,7 @@ pub(crate) fn materialize_runner_extension_with_exec(
                 git_ref.clone(),
             ];
             if exists {
-                command.push("--replace".to_string());
+                command.extend(["--replace".to_string(), "--no-downgrade".to_string()]);
             }
             run_materialization_command(runner, env.as_ref(), command, exec_runner)?;
             Ok(remote_git_provenance(
@@ -1074,7 +1074,7 @@ pub(crate) fn apply_runner_extension_git_installs(
             let batch = run_materialization_command(
                 runner,
                 None,
-                runner_extension_git_install_command(
+                guarded_runner_extension_git_install_command(
                     homeboy_path,
                     source_url,
                     &ids,
@@ -1093,7 +1093,7 @@ pub(crate) fn apply_runner_extension_git_installs(
             results[index] = Some(run_materialization_command(
                 runner,
                 None,
-                runner_extension_git_install_command(
+                guarded_runner_extension_git_install_command(
                     homeboy_path,
                     source_url,
                     &[installs[index].id],
@@ -1107,6 +1107,17 @@ pub(crate) fn apply_runner_extension_git_installs(
         .into_iter()
         .map(|result| result.expect("every install belongs to one group"))
         .collect()
+}
+
+fn guarded_runner_extension_git_install_command(
+    homeboy_path: &str,
+    source_url: &str,
+    ids: &[&str],
+    revision: &str,
+) -> Vec<String> {
+    let mut command = runner_extension_git_install_command(homeboy_path, source_url, ids, revision);
+    command.push("--no-downgrade".to_string());
+    command
 }
 
 /// `extension install --replace` for one or more extensions of one source at
@@ -1559,7 +1570,7 @@ mod tests {
                 "https://example.test/extensions.git"
             ]
         );
-        assert!(commands[1].contains(&"--replace".to_string()));
+        assert!(commands[1].ends_with(&["--replace".to_string(), "--no-downgrade".to_string()]));
         assert_eq!(
             provenance.materialization_source.as_ref().unwrap()["kind"],
             "remote_git"

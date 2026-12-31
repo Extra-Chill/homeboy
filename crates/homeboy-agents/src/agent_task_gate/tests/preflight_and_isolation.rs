@@ -391,11 +391,40 @@ fn gate_env_provisions_declared_extension_so_review_test_preflight_is_ready() {
     let controller_source = tempfile::tempdir().expect("controller extension source");
     let source = controller_source.path().join("probe-ext");
     fs::create_dir_all(&source).expect("extension source");
+    let repo = |args: &[&str]| homeboy_test_support::git::run(&source, args);
+    repo(&["init"]);
+    repo(&["config", "user.name", "Test"]);
+    repo(&["config", "user.email", "test@example.com"]);
     fs::write(
         source.join("probe-ext.json"),
         r#"{"id":"probe-ext","name":"Probe","version":"1.0.0"}"#,
     )
     .expect("extension manifest");
+    repo(&["add", "."]);
+    repo(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-m",
+        "pinned",
+    ]);
+    let pinned = homeboy_core::git::head_sha(&source).unwrap();
+    fs::write(
+        source.join("probe-ext.json"),
+        r#"{"id":"probe-ext","name":"Probe","version":"2.0.0"}"#,
+    )
+    .unwrap();
+    repo(&[
+        "commit",
+        "-am",
+        "newer",
+        "--author",
+        "Test <test@example.com>",
+        "--no-gpg-sign",
+    ]);
+    let newer = homeboy_core::git::head_sha(&source).unwrap();
 
     let workspace = tempfile::tempdir().expect("workspace");
     homeboy_test_support::git::run(workspace.path(), &["init"]);
@@ -426,8 +455,8 @@ exit 2
             admitted_component_id: Some("probe-component".to_string()),
             extension_sources: vec![AgentTaskGateExtensionSource {
                 id: "probe-ext".to_string(),
-                source: source.display().to_string(),
-                revision: None,
+                source: format!("file://{}", source.display()),
+                revision: Some(pinned.clone()),
             }],
             ..AgentTaskGateEnvironmentPolicy::default()
         },
@@ -435,10 +464,35 @@ exit 2
     };
     preflight_verify_gate_options(workspace.path(), &gates)
         .expect("the gate environment provisions the declared extension");
-    assert!(host_home
-        .path()
-        .join(".config/homeboy/extensions/probe-ext/probe-ext.json")
-        .is_file());
+    assert!(
+        !host_home
+            .path()
+            .join(".config/homeboy/extensions/probe-ext")
+            .exists(),
+        "gate preflight must not install the pin on the host"
+    );
+    let installed = homeboy_core::extension::lifecycle::install_with_revision(
+        &format!("file://{}", source.display()),
+        Some("probe-ext"),
+        Some(&newer),
+    )
+    .unwrap();
+    let mut environment = selected_gate_environment(&gates.gate_environment, None).unwrap();
+    environment
+        .configure_linked_extensions(
+            resolve_gate_component(Some("probe-component"), workspace.path()).as_ref(),
+            workspace.path(),
+        )
+        .unwrap();
+    let private = environment
+        .isolated_home
+        .as_ref()
+        .unwrap()
+        .join(".config/homeboy/extensions/probe-ext");
+    assert!(!private.is_symlink());
+    let revision = homeboy_core::extension::lifecycle::read_source_revision_at;
+    assert_eq!(revision(&private), Some(pinned));
+    assert_eq!(revision(&installed.path), Some(newer));
 }
 
 #[cfg(unix)]

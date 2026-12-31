@@ -20,17 +20,20 @@ pub struct SourceMetadataResolution {
 /// This is suitable for reporting and remote materialization paths where merely
 /// inspecting installed extensions must not modify local state.
 pub fn resolve_source_url_read_only(extension_id: &str) -> Result<String> {
-    let extension_dir = paths::extension(extension_id)?;
+    resolve_source_url_at(extension_id, &paths::extension(extension_id)?)
+}
 
-    manifest_source_url(extension_id, &extension_dir)?
-        .or_else(|| read_source_url(&extension_dir).and_then(normalize_source_url))
+pub(super) fn resolve_source_url_at(extension_id: &str, extension_dir: &Path) -> Result<String> {
+    manifest_source_url(extension_id, extension_dir)?
+        .or_else(|| read_source_url(extension_dir).and_then(normalize_source_url))
         .or_else(|| {
-            is_extension_linked(extension_id)
-                .then(|| git::remote_origin_url(&extension_dir))
+            extension_dir
+                .is_symlink()
+                .then(|| git::remote_origin_url(extension_dir))
                 .flatten()
                 .and_then(normalize_source_url)
         })
-        .ok_or_else(|| missing_source_url_error(extension_id, &extension_dir))
+        .ok_or_else(|| missing_source_url_error(extension_id, extension_dir))
 }
 
 pub fn resolve_source_url(extension_id: &str) -> Result<SourceMetadataResolution> {
@@ -39,7 +42,9 @@ pub fn resolve_source_url(extension_id: &str) -> Result<SourceMetadataResolution
     let manifest_source_url = manifest_source_url(extension_id, &extension_dir)?;
 
     if let Some(source_url) = manifest_source_url {
-        let repair = if metadata_url.as_deref() != Some(source_url.as_str()) {
+        // A manifest can redirect updates to a different repository. Preserve
+        // the recorded origin of the installed revision until replacement.
+        let repair = if metadata_url.is_none() {
             write_source_metadata(
                 &extension_dir,
                 &source_url,

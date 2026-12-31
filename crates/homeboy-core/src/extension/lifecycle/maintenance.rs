@@ -1,7 +1,7 @@
 use homeboy_core::error::Result;
 use std::collections::HashMap;
 
-use super::{update, update_linked_group, UpdateResult};
+use super::{update_linked_group, UpdateResult};
 use homeboy_core::extension::catalog::{available_extension_ids, load_extension};
 use homeboy_extension_contract::update_output::{
     SourceMetadataRepairEntry, UpdateAllResult, UpdateEntry, UpdateSkippedEntry,
@@ -14,9 +14,33 @@ use homeboy_extension_contract::update_output::{
 /// Extension update errors remain best-effort skips.
 pub fn update_all(
     force: bool,
+    progress: impl FnMut(&str, usize, usize) -> Result<()>,
+) -> Result<UpdateAllResult> {
+    update_all_at_release(force, None, false, progress)
+}
+
+pub fn update_all_for_release(
+    force: bool,
+    product_only: bool,
+    progress: impl FnMut(&str, usize, usize) -> Result<()>,
+) -> Result<UpdateAllResult> {
+    let revision = super::release_revision::running_release_revision();
+    update_all_at_release(force, revision.as_deref(), product_only, progress)
+}
+
+fn update_all_at_release(
+    force: bool,
+    release: Option<&str>,
+    product_only: bool,
     mut progress: impl FnMut(&str, usize, usize) -> Result<()>,
 ) -> Result<UpdateAllResult> {
-    let extension_ids = available_extension_ids();
+    let mut extension_ids = available_extension_ids();
+    if product_only {
+        extension_ids.retain(|id| {
+            super::source_metadata::resolve_source_url_read_only(id)
+                .is_ok_and(|url| super::is_product_extension_source(&url))
+        });
+    }
     let mut updated = Vec::new();
     let mut skipped = Vec::new();
     let mut skipped_details = Vec::new();
@@ -35,7 +59,11 @@ pub fn update_all(
         };
         if homeboy_core::extension::catalog::is_extension_linked_in_root(config_root, id) {
             let path = homeboy_core::paths::extension_in_root(config_root, id);
-            if super::source::managed_snapshot_path(&path).is_some() {
+            if super::source::managed_snapshot_path(&path).is_some()
+                || (release.is_some()
+                    && super::source_metadata::resolve_source_url_read_only(id)
+                        .is_ok_and(|url| super::is_product_extension_source(&url)))
+            {
                 continue;
             }
             if let Ok(source) = std::fs::canonicalize(path) {
@@ -109,7 +137,12 @@ pub fn update_all(
                                 let id = &ids[0];
                                 vec![(
                                     id.clone(),
-                                    update(id, force, revisions.get(id).map(|r| r.as_deref())),
+                                    super::update::update_at_release(
+                                        id,
+                                        force,
+                                        revisions.get(id).map(|r| r.as_deref()),
+                                        release,
+                                    ),
                                 )]
                             };
                             (before, results)
