@@ -3706,36 +3706,95 @@ fn settle_cook_root_locked(
     lifecycle_store: &AgentTaskLifecycleStore,
     cook_id: &str,
     attempt: &AgentTaskRunRecord,
-    mut outcome: RunExecutionState,
+    outcome: RunExecutionState,
 ) -> Result<RunExecutionState> {
     // Settle the attempt even if its Cook has already advanced. The ledger
     // only returns findings that still name this exact attempt.
     crate::agent_task_feedback::CookFeedbackStore::new(lifecycle_store.data_root())
         .settle_attempt(cook_id, attempt)?;
-    if lifecycle_store
-        .read_cook_index(cook_id)
-        .is_ok_and(|index| index.latest_run_id != attempt.run_id)
-    {
-        return Ok(RunExecutionState::Unknown);
+    project_cook_root_locked(lifecycle_store, cook_id, attempt, Some(outcome))
+}
+
+/// Project the latest attempt onto the root, without running any Cook work.
+/// A delivery write has no provider outcome to fall back to.
+pub(crate) fn project_cook_root_locked(
+    lifecycle_store: &AgentTaskLifecycleStore,
+    cook_id: &str,
+    attempt: &AgentTaskRunRecord,
+    provider_outcome: Option<RunExecutionState>,
+) -> Result<RunExecutionState> {
+    use RunExecutionState as State;
+    if cook_id == attempt.run_id {
+        return Ok(provider_outcome.unwrap_or(State::Unknown));
     }
-    if super::lifecycle_store::has_outcome(outcome)
-        && cook_id != attempt.run_id
-        && lifecycle_store.record_exists(cook_id)?
+    let index = lifecycle_store.read_cook_index(cook_id).ok();
+    if index.as_ref().is_some_and(|index| {
+        index.latest_run_id != attempt.run_id || index.cancellation_fence.is_some()
+    }) || attempt.state() == State::Cancelled && provider_outcome.is_none()
     {
+        return Ok(State::Unknown);
+    }
+    if !lifecycle_store.record_exists(cook_id)? {
+        return Ok(provider_outcome.unwrap_or(State::Unknown));
+    }
+    let delivery = attempt.cook_delivery().delivery();
+    if provider_outcome.is_none()
+        && delivery
+            .as_ref()
+            .is_some_and(|delivery| delivery.is_pending())
+    {
+        // Keep the root live, not the attempt: the latter still owns the
+        // execution outcome and the checkpoint needed for recovery.
         lifecycle_store.mutate_record(cook_id, |root| {
-            if !root.state().can_transition_to(outcome) {
-                outcome = root.state();
-            }
-            outcome = super::cook_run_state::admitted_state(root, outcome);
-            if root.state() == outcome {
+            if !matches!(root.state(), State::CandidateRecoverable | State::Failed) {
                 return false;
             }
             root.updated_at = attempt.updated_at.clone();
-            set_run_state(root, outcome);
+            set_run_state(root, State::Queued);
+            root.lifecycle.execution.finished_at = None;
             true
         })?;
+        return Ok(State::Unknown);
     }
-    Ok(outcome)
+    let terminal_delivery = delivery
+        .as_ref()
+        .and_then(|delivery| delivery.terminal_cook_outcome(attempt.cook_delivery().outcome()));
+    let Some(outcome) = terminal_delivery
+        .as_ref()
+        .map(|(state, _)| *state)
+        .or(provider_outcome)
+    else {
+        return Ok(State::Unknown);
+    };
+    if !super::lifecycle_store::has_outcome(outcome) {
+        return Ok(outcome);
+    }
+    let result = terminal_delivery
+        .map(|(_, result)| result)
+        .or_else(|| attempt.cook_delivery().outcome().cloned());
+    let mut settled = outcome;
+    lifecycle_store.transition_when(cook_id, |root, write| {
+        if root.state() == State::Cancelled || !root.state().can_transition_to(outcome) {
+            settled = root.state();
+            return None;
+        }
+        settled = super::cook_run_state::admitted_state(root, outcome);
+        let mut prepared = Box::new(root.clone());
+        let changed = prepared
+            .cook_delivery_mut(write)
+            .write_outcome(result.clone());
+        if settled != root.state() {
+            prepared.updated_at = attempt.updated_at.clone();
+            set_run_state(&mut prepared, settled);
+            Some(AgentTaskTransition::CommitRecord { prepared })
+        } else {
+            changed.then_some(AgentTaskTransition::Advance {
+                kind: AgentTaskAdvance::CookDelivery,
+                prepared,
+            })
+        }
+    })?;
+    Ok(settled)
 }
 
 pub fn record_provider_execution_terminal_in_store(

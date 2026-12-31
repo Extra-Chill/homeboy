@@ -25,15 +25,18 @@ classifying separately. When you add a recovery path, add it to
 ## Durable Cook state
 
 A Cook root's stored execution state is its outcome. Transferring custody to
-an attempt does not complete the root. A terminal Cook exit commits the outcome,
-and a report from an older attempt cannot settle the root after a successor is
-registered. Agent-task observation rows map their own stored state to a status;
-they do not consult the Cook index or attempt metadata to override it.
+an attempt does not complete the root. When a retained candidate enters
+promotion, the root stays nonterminal until delivery settles or the Cook
+reports another terminal outcome. Publication passes the Cook; a rejected
+candidate or stopped delivery fails it without discarding the attempt's
+recovery evidence. A superseded attempt cannot settle the root, and a
+cancelled root stays cancelled. Observation rows use their own stored state.
 
 `CookRunState::of(record)` uses the stored state and adds continuation phase,
 liveness and action eligibility. Delivery receipts and terminal labels can
-explain the result but do not replace the stored state. Existing rows are not
-backfilled.
+explain the result but do not override the stored state on reads. Normal
+scoped reconciliation can settle a stale root from its latest attempt's
+publication receipt without rerunning gates, the agent, or publication.
 
 It also decides the state and phase of the public run resource, for Cook and
 other runs. `orchestration.rs` maps that answer to its output types.

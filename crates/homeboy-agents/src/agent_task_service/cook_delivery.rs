@@ -365,6 +365,17 @@ impl CookDeliveryRecord {
         self.delivery = delivery.cloned();
         self.artifacts = artifacts.clone();
         self.write_outcome(outcome);
+        if let Some((_, settled)) =
+            delivery.and_then(|delivery| delivery.terminal_cook_outcome(self.outcome.as_ref()))
+        {
+            if let Some(outcome) = self
+                .outcome
+                .as_mut()
+                .filter(|outcome| outcome.status == settled.status)
+            {
+                outcome.stop_reason = settled.stop_reason;
+            }
+        }
     }
 
     /// Record `outcome` (or clear it with `None`), leaving the delivery facts
@@ -945,8 +956,54 @@ impl CookDelivery {
         }
     }
 
-    /// The candidate reached its destination but has not been verified:
-    /// gates are pending or could not execute.
+    /// Delivery settles the Cook independently of the attempt's execution:
+    /// a rejected attempt can still retain its candidate for recovery.
+    pub(crate) fn terminal_cook_outcome(
+        &self,
+        recorded: Option<&CookOutcome>,
+    ) -> Option<(RunExecutionState, CookOutcome)> {
+        let reported = self.lifecycle().cook_status;
+        let (state, status) = match self.state {
+            CookDeliveryState::Published => (RunExecutionState::Succeeded, reported?),
+            CookDeliveryState::Blocked => (
+                RunExecutionState::Failed,
+                reported.or_else(|| {
+                    self.blocker_code()
+                        .map(CookDeliveryBlockerCode::cook_status)
+                })?,
+            ),
+            _ => return None,
+        };
+        let stop_reason = (state == RunExecutionState::Failed)
+            .then(|| {
+                recorded
+                    .filter(|outcome| outcome.status == Some(status))
+                    .and_then(|outcome| outcome.stop_reason.clone())
+                    .or_else(|| {
+                        self.blocker
+                            .as_ref()
+                            .map(|blocker| homeboy_core::redaction::redact_string(&blocker.message))
+                    })
+            })
+            .flatten();
+        Some((
+            state,
+            CookOutcome {
+                status: Some(status),
+                exit_code: Some(i32::from(state == RunExecutionState::Failed)),
+                stop_reason,
+                agent_blocked_next_action: None,
+            },
+        ))
+    }
+
+    pub(crate) fn is_pending(&self) -> bool {
+        matches!(
+            self.state,
+            CookDeliveryState::Applied | CookDeliveryState::Verified
+        )
+    }
+
     pub(crate) fn is_no_change(&self) -> bool {
         self.state == CookDeliveryState::NoChange
     }

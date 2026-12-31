@@ -133,9 +133,18 @@ fn converge(
         return Ok(record);
     }
     if settle_materialized_root(store, &record)? {
-        record = agent_task_lifecycle::exact_record_in_store(store, run_id)?;
+        return agent_task_lifecycle::exact_record_in_store(store, run_id);
     }
     if record.state().is_terminal() {
+        // A publication receipt already settles this attempt. Do not signal
+        // continuation work while reconciling the root from that receipt.
+        if record
+            .cook_delivery()
+            .delivery()
+            .is_some_and(|delivery| delivery.published())
+        {
+            return Ok(record);
+        }
         return rooted_status(store, run_id, true);
     }
     if !liveness.is_reconcilable() {
@@ -262,43 +271,48 @@ impl ReconcileEvidence {
 /// stayed `materializing` forever. Settle from the latest attempt, and only
 /// once no driver is still deciding whether to retry.
 fn settle_materialized_root(store: &LifecycleStore, record: &AgentTaskRunRecord) -> Result<bool> {
-    if record.state().is_terminal() {
+    if record.state() == RunExecutionState::Cancelled {
         return Ok(false);
     }
-    let Some(handoff_attempt) = record
-        .detached_handoff()
-        .and_then(agent_task_lifecycle::DetachedHandoff::child_attempt_run_id)
-    else {
+    let cook_id = &record.run_id;
+    let indexed = store.read_cook_index(cook_id).ok();
+    let attempt_run_id = indexed
+        .as_ref()
+        .map(|index| index.latest_run_id.as_str())
+        .or_else(|| record.detached_handoff()?.child_attempt_run_id());
+    let Some(attempt_run_id) = attempt_run_id.filter(|id| *id != cook_id) else {
         return Ok(false);
     };
-    let attempt_run_id = materialized_root_settling_attempt(store, &record.run_id, handoff_attempt);
-    let attempt_terminal = store
-        .read_record(&attempt_run_id)
-        .is_ok_and(|attempt| attempt.state().is_terminal());
-    if !attempt_terminal
+    let Ok(attempt) = store.read_record(attempt_run_id) else {
+        return Ok(false);
+    };
+    if attempt
+        .cook_delivery()
+        .delivery()
+        .is_some_and(|delivery| delivery.published())
+    {
+        store.with_store_lock(|| {
+            let attempt = store.read_record(attempt_run_id)?;
+            agent_task_lifecycle::project_cook_root_locked(store, cook_id, &attempt, None)
+        })?;
+        return Ok(true);
+    }
+    if record.state().is_terminal()
+        || !attempt.state().is_terminal()
+        || attempt
+            .cook_delivery()
+            .delivery()
+            .is_some_and(|delivery| delivery.is_pending())
         || super::cook_recipe::CookRecipeStore::new(store.roots().clone())
             .cook_driver_held(&record.run_id)
             .unwrap_or(true)
     {
         return Ok(false);
     }
-    agent_task_lifecycle::settle_cook_root_in_store(store, &record.run_id, &attempt_run_id)?;
+    agent_task_lifecycle::settle_cook_root_in_store(store, cook_id, attempt_run_id)?;
     Ok(store
         .read_record(&record.run_id)
         .is_ok_and(|root| root.state().is_terminal()))
-}
-
-/// The attempt a materialized root settles from: the Cook index's latest
-/// attempt when one is published, otherwise the attempt its handoff names.
-fn materialized_root_settling_attempt(
-    store: &LifecycleStore,
-    cook_id: &str,
-    handoff_attempt: &str,
-) -> String {
-    store
-        .read_cook_index(cook_id)
-        .map(|index| index.latest_run_id)
-        .unwrap_or_else(|_| handoff_attempt.to_string())
 }
 
 /// A queued or pre-spawn attempt has no runner pid by design. While a
@@ -803,7 +817,7 @@ fn reconcile_exact_run(
         error: None,
     };
     if record.state().is_terminal() {
-        if !dry_run && !before.state().is_terminal() {
+        if !dry_run && before.state() != record.state() {
             run.liveness = before_liveness;
             run.source = "local".to_string();
             run.stale_reason = record
