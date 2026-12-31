@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [4.6.0] - 2026-12-31
+
+### Added
+- apply formatting fixes instead of failing the attempt
+
 ## [4.5.5] - 2026-12-31
 
 ### Changed
