@@ -576,6 +576,14 @@ to run fixers and skip validation. Core keeps only in-scope edits, runs the
 extension's `scripts.format` hook on changed files, and re-runs diagnostics
 to verify the result.
 
+Cook can instead apply the new findings from a failed generated lint gate in
+its disposable candidate checkout. An extension opts a finding tool into this
+path with `lint.recorded_fix_steps`, a map from tool name to runner step. The
+step receives `HOMEBOY_FIX_ONLY=1`, `HOMEBOY_RECORDED_FIX=1`, and one exact
+`HOMEBOY_LINT_FILE`. It must run only the scoped fixer, without compiling or
+running diagnostics. Cook discards fixes that touch other files and reruns all
+gates before accepting the formatted candidate.
+
 ### `homeboy review build`
 
 Invokes `build.extension_script`. Sidecar contracts are different (build

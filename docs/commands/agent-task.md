@@ -1200,6 +1200,14 @@ Use `--gate-execution-policy declared-order` to keep the caller's order and stop
 at the first failure, or `--gate-execution-policy continue-all` to keep that
 order and run every gate. If Cook adds an inferred lint gate, it goes ahead of
 the caller's gates under every policy.
+
+If Cook's generated scoped lint gate reports only new, fixable findings, Cook
+tries the same lint scope once with `--fix`, without spending an agent attempt.
+It accepts a formatting commit only after every gate passes on the new tree.
+The commit and PR evidence list the files Homeboy formatted. If the fixer fails,
+makes no changes, or verification stays red, Cook keeps the original candidate
+and findings. User-declared gates are never invoked with `--fix` by Cook.
+
 Promotion reports gate results as `deterministic_gates[]` using
 `homeboy/agent-task-gate-report/v3`. Failed visible gates set promotion
 `status: "gate_failed"`, exit nonzero, and include

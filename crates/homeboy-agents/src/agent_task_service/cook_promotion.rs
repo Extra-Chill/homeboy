@@ -4222,6 +4222,16 @@ fn cook_review_dossier_with_stores_and_review_form(
         .cloned()
         .map(AgentTaskReviewEvidence::for_reviewers)
         .collect();
+    if let Some(files) = promotion.provenance["lint_formatting_files"].as_array() {
+        let files = files.iter().filter_map(Value::as_str).collect::<Vec<_>>();
+        evidence.push(AgentTaskReviewEvidence::new(
+            format!(
+                "Homeboy applied formatting before re-running the gates: {}.",
+                files.join(", ")
+            ),
+            None,
+        ));
+    }
     if let Some(candidate) = promotion
         .candidate
         .as_ref()

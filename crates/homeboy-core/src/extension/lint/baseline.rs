@@ -172,7 +172,7 @@ impl Fingerprintable for LintFingerprint<'_> {
     }
 }
 
-pub(super) fn finding_fingerprint(finding: &HomeboyFinding) -> &str {
+pub fn finding_fingerprint(finding: &HomeboyFinding) -> &str {
     finding.fingerprint.as_deref().unwrap_or(&finding.message)
 }
 

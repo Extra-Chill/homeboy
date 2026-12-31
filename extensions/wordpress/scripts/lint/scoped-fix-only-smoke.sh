@@ -97,4 +97,33 @@ if grep -Fq "touched by reserved fixer" "$UNRELATED_FILE"; then
     exit 1
 fi
 
+# Recorded findings must use PHPCBF alone, even when custom fixers are installed.
+cp "$EXTENSION_DIR/scripts/lint/php-fixers/reserved-param-fixer.php" \
+    "$EXTENSION_DIR/scripts/lint/php-fixers/yoda-fixer.php"
+cp "$TARGET_FILE" "$TMPDIR/expected.php"
+printf '\n// formatted\n' >> "$TMPDIR/expected.php"
+cat > "$EXTENSION_DIR/vendor/bin/phpcbf" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+for arg in "$@"; do
+    case "$arg" in
+        *.php) [[ "$arg" == "$HOMEBOY_COMPONENT_PATH/inc/Changed.php" ]] || exit 2 ;;
+    esac
+done
+printf '\n// formatted\n' >> "$HOMEBOY_COMPONENT_PATH/inc/Changed.php"
+exit 1
+SH
+chmod +x "$EXTENSION_DIR/vendor/bin/phpcbf"
+HOMEBOY_EXTENSION_PATH="$EXTENSION_DIR" \
+HOMEBOY_COMPONENT_PATH="$COMPONENT_DIR" \
+HOMEBOY_COMPONENT_ID=component \
+HOMEBOY_COMPONENT_TEXT_DOMAIN=scoped-fix-fixture \
+HOMEBOY_FIX_ONLY=1 \
+HOMEBOY_RECORDED_FIX=1 \
+HOMEBOY_STEP=phpcs \
+HOMEBOY_LINT_FILE=inc/Changed.php \
+    "$RUNNER" > "$OUTPUT_FILE" 2>&1 || { cat "$OUTPUT_FILE" >&2; exit 1; }
+cmp "$TARGET_FILE" "$TMPDIR/expected.php"
+! grep -q 'Verifying PHP syntax after auto-fix' "$OUTPUT_FILE"
+
 echo "scoped fix-only smoke passed"
