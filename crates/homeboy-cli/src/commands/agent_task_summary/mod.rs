@@ -1181,6 +1181,14 @@ fn render_cook_preview_summary(payload: &Value) -> Option<String> {
             "Gate coverage: caller gates skip component default gate(s): {skipped}"
         ));
     }
+    if let Some(skipped) = resolved
+        .pointer("/gates/skipped_tests")
+        .and_then(Value::as_array)
+    {
+        for reason in skipped.iter().filter_map(Value::as_str) {
+            lines.push(format!("Gate coverage: {reason}"));
+        }
+    }
     if let Some(limit) = resolved
         .pointer("/gates/timeout_seconds")
         .and_then(Value::as_u64)

@@ -142,9 +142,9 @@ fn finish_cook_preview(
         repository.as_ref().map(|repo| &repo.component),
     );
     record_preview_phase(&mut progress, "destination_resolution");
-    let (mut args, mut provision) =
+    let (mut args, mut provision, skipped_tests) =
         with_preview_heartbeat(&mut progress, "destination_resolution", || {
-            let args = resolve_cook_destination_with_component_lint_gate(
+            let (args, skipped_tests) = resolve_cook_destination_with_component_gates(
                 args,
                 repository.as_ref(),
                 retained_gate_contract,
@@ -155,7 +155,7 @@ fn finish_cook_preview(
                 true,
                 preflight.as_ref(),
             )?;
-            Ok::<_, homeboy::core::Error>((args, provision))
+            Ok::<_, homeboy::core::Error>((args, provision, skipped_tests))
         })?;
     let mut gates = cook_requested_gates(&args);
     gates.select_extension_inputs()?;
@@ -225,6 +225,7 @@ fn finish_cook_preview(
             &args,
             placement,
             &skipped_default_gates,
+            &skipped_tests,
             missing_gate_warning.as_deref(),
         );
         resolved["workspace"] = provision;
@@ -368,6 +369,7 @@ fn finish_cook_preview(
         &args,
         placement,
         &skipped_default_gates,
+        &skipped_tests,
         missing_gate_warning.as_deref(),
     );
     resolved["base_preparation"] = provision["base_preparation"].clone();
@@ -952,6 +954,7 @@ pub(super) fn cook_preview_resolved_request(
     args: &AgentTaskCookArgs,
     placement: Value,
     skipped_component_default_gates: &[String],
+    skipped_tests: &[String],
     missing_gate_warning: Option<&str>,
 ) -> Value {
     let gate_entries = cook_preview_gate_entries(args);
@@ -998,6 +1001,7 @@ pub(super) fn cook_preview_resolved_request(
             // Component defaults the caller's gates replace without covering
             // (#20443). Cook still runs only the caller's gates.
             "skipped_component_defaults": skipped_component_default_gates,
+            "skipped_tests": skipped_tests,
         },
         "publication": {
             "finalize": !args.no_finalize,

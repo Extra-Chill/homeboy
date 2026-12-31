@@ -236,6 +236,7 @@ fn lint_gates_run_before_other_gates_by_default() {
         &args,
         serde_json::Value::Null,
         &[],
+        &[],
         None,
     );
     let entries = preview["gates"]["entries"].as_array().unwrap();
@@ -1623,6 +1624,102 @@ fn component_test_gate_uses_declared_default_verify_gates() {
     let inferred = &args.gates.verify[1];
     assert!(inferred.contains("review test homeboy-rust --path plugins/homeboy-rust"));
     assert!(!inferred.contains("crates since"), "{inferred}");
+}
+
+fn test_gate_covering_component(path: &std::path::Path) -> homeboy::core::component::Component {
+    serde_json::from_value(serde_json::json!({
+        "id": "root",
+        "local_path": path,
+        "default_verify_gates": ["echo package-tests", "echo other-checks"],
+        "default_verify_gates_cover": ["package", "not-in-checkout"]
+    }))
+    .unwrap()
+}
+
+#[test]
+fn a_covered_sibling_gets_no_second_test_gate() {
+    let (dir, mut components, base) = test_gate_monorepo(&["package"]);
+    let mut root = test_gate_covering_component(dir.path());
+    components.push(root.clone());
+    let caller = parse_cook(&[
+        "homeboy",
+        "agent-task",
+        "cook",
+        "--verify",
+        "echo package-tests",
+        "--private-verify",
+        "echo other-checks",
+    ]);
+    let mut defaults = parse_cook(&["homeboy", "agent-task", "cook"]);
+    super::apply_component_default_verify_gates(&mut defaults, Some(&root)).unwrap();
+    for mut args in [caller, defaults] {
+        let verify = args.gates.verify.clone();
+        let private = args.gates.private_verify.clone();
+        let skipped =
+            super::apply_component_test_gate_for_siblings(&mut args, &components).unwrap();
+        assert_eq!(args.gates.verify, verify);
+        assert_eq!(args.gates.private_verify, private);
+        assert_eq!(skipped.len(), 1, "missing ids do not count as skipped");
+    }
+
+    // The root's defaults may instead run in the inferred changed-component gate.
+    root.scripts = components[0].scripts.clone();
+    components[1] = root;
+    let mut args = parse_cook(&["homeboy", "agent-task", "cook", "--verify", "echo caller"]);
+    super::apply_component_test_gate_for_siblings(&mut args, &components).unwrap();
+    assert_eq!(args.gates.verify.len(), 2);
+    let inferred = args.gates.verify[1].replace("__HOMEBOY_COOK_BASE_SHA__", &base);
+    assert!(run_recorded_gate(dir.path(), &inferred).stdout.is_empty());
+    std::fs::write(dir.path().join("plugins/package/homeboy.json"), "{ }\n").unwrap();
+    let output = run_recorded_gate(dir.path(), &inferred);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"package-tests\nother-checks\n");
+}
+
+#[test]
+fn a_covered_sibling_keeps_its_test_gate_without_the_covering_gate() {
+    let (dir, mut components, _) = test_gate_monorepo(&["package"]);
+    components.push(test_gate_covering_component(dir.path()));
+    // The root does not declare test support, so its missing default is not inferred.
+    let mut args = parse_cook(&[
+        "homeboy",
+        "agent-task",
+        "cook",
+        "--verify",
+        "echo package-tests",
+    ]);
+    let skipped = super::apply_component_test_gate_for_siblings(&mut args, &components).unwrap();
+    assert!(skipped.is_empty());
+    assert_eq!(args.gates.verify.len(), 2);
+    assert!(args.gates.verify[1].contains("review test package --path plugins/package"));
+    assert!(!args.gates.verify[1].contains("echo other-checks"));
+}
+
+#[test]
+fn a_component_cannot_cover_one_outside_its_directory() {
+    let (dir, mut components, _) = test_gate_monorepo(&["package", "package-parent"]);
+    let parent = test_gate_covering_component(&dir.path().join("plugins/package-parent"));
+    components[1] = parent.clone();
+    let mut args = parse_cook(&["homeboy", "agent-task", "cook"]);
+    super::apply_component_default_verify_gates(&mut args, Some(&parent)).unwrap();
+    let skipped = super::apply_component_test_gate_for_siblings(&mut args, &components).unwrap();
+    assert!(skipped.is_empty());
+    assert_eq!(args.gates.verify.len(), 3);
+    assert!(args.gates.verify[2].contains("review test package --path plugins/package"));
+}
+
+#[test]
+fn an_undeclared_sibling_keeps_its_test_gate() {
+    let (dir, mut components, _) = test_gate_monorepo(&["package", "other"]);
+    let root = test_gate_covering_component(dir.path());
+    components.push(root.clone());
+    let mut args = parse_cook(&["homeboy", "agent-task", "cook"]);
+    super::apply_component_default_verify_gates(&mut args, Some(&root)).unwrap();
+    let skipped = super::apply_component_test_gate_for_siblings(&mut args, &components).unwrap();
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(args.gates.verify.len(), 3);
+    assert!(args.gates.verify[2].contains("review test other --path plugins/other"));
+    assert!(!args.gates.verify[2].contains("review test package "));
 }
 
 #[test]

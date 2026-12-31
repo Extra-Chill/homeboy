@@ -449,8 +449,8 @@ pub(crate) fn run_cook(
             )?;
         }
     }
-    let args = timer.time("cook.startup.destination_resolution", || {
-        resolve_cook_destination_with_component_lint_gate(
+    let (args, _) = timer.time("cook.startup.destination_resolution", || {
+        resolve_cook_destination_with_component_gates(
             args,
             repository.as_ref(),
             retained_gate_contract,

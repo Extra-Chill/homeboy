@@ -1501,17 +1501,30 @@ fn cook_preview_names_component_default_gates_the_caller_gates_skip() {
     crate::test_support::with_isolated_home(|_| {
         let (repository, workspace) = linked_preview_workspace();
         let _capacity = declare_preview_fixture_capacity(repository.path());
-        homeboy::core::component::write_standalone_component_config(
-            &homeboy::core::component::Component {
-                id: "fixture-defaults".into(),
-                local_path: repository.path().join("primary").display().to_string(),
-                default_verify_gates: vec!["echo lint".to_string(), "echo knip".to_string()],
-                ..Default::default()
-            },
+        let primary = repository.path().join("primary");
+        std::fs::write(
+            primary.join("homeboy.json"),
+            json!({
+                "id": "fixture-defaults",
+                "default_verify_gates": ["echo lint", "echo knip"],
+                "default_verify_gates_cover": ["fixture-package"]
+            })
+            .to_string(),
         )
-        .expect("register component with default gates");
-        let preview = |verify: &str| {
-            let args = cook(&[
+        .unwrap();
+        let package = primary.join("package");
+        std::fs::create_dir(&package).unwrap();
+        for component in [
+            json!({"id": "fixture-defaults", "local_path": primary}),
+            json!({"id": "fixture-package", "local_path": package, "scripts": {"test": ["true"]}}),
+        ] {
+            homeboy::core::component::write_standalone_component_config(
+                &serde_json::from_value(component).unwrap(),
+            )
+            .unwrap();
+        }
+        let preview = |verify: &[&str]| {
+            let mut argv = vec![
                 "homeboy",
                 "agent-task",
                 "cook",
@@ -1527,16 +1540,16 @@ fn cook_preview_names_component_default_gates_the_caller_gates_skip() {
                 "--to-worktree",
                 workspace.to_str().expect("UTF-8 workspace"),
                 "--no-finalize",
-                "--no-component-test-gate",
-                "--verify",
-                verify,
-            ]);
-            let (preview, exit_code) = preview_cook(args, None).expect("compile preview");
+            ];
+            for gate in verify {
+                argv.extend(["--verify", *gate]);
+            }
+            let (preview, exit_code) = preview_cook(cook(&argv), None).expect("compile preview");
             assert_eq!(exit_code, 0, "{preview}");
             preview
         };
 
-        let partial = preview("echo lint");
+        let partial = preview(&["echo lint"]);
         assert_eq!(
             partial["resolved"]["gates"]["skipped_component_defaults"],
             json!(["echo knip"]),
@@ -1553,11 +1566,17 @@ fn cook_preview_names_component_default_gates_the_caller_gates_skip() {
             "{summary}"
         );
 
-        let covered = preview("echo lint && echo knip");
-        assert_eq!(
-            covered["resolved"]["gates"]["skipped_component_defaults"],
-            json!([]),
-            "{covered}"
-        );
+        let covered = preview(&["echo lint", "echo knip"]);
+        let gates = &covered["resolved"]["gates"];
+        assert_eq!(gates["skipped_component_defaults"], json!([]), "{covered}");
+        assert_eq!(gates["public"], 2, "{covered}");
+        let reason = "skipping inferred tests for `fixture-package`: covered by `fixture-defaults` default verification gates";
+        assert_eq!(gates["skipped_tests"], json!([reason]), "{covered}");
+        let summary = crate::commands::agent_task_summary::render_agent_task_summary(
+            crate::commands::agent_task_summary::AgentTaskSummaryKind::Cook,
+            &covered,
+        )
+        .expect("preview summary");
+        assert!(summary.contains(reason), "{summary}");
     });
 }
