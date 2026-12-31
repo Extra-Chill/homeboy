@@ -807,24 +807,7 @@ fn admit_cook_spine(
             &options.identity.cook_id,
             &options.identity.initial_run_id,
             "gate_toolchain_preflight",
-            || {
-                // Retries and attempts of this Cook reuse a passing Lab
-                // preflight instead of re-queueing it (#20123).
-                let evidence = lifecycle_store
-                    .open_observation_initialized()
-                    .ok()
-                    .map(|store| {
-                        (
-                            store.database_path().to_path_buf(),
-                            options.identity.initial_run_id.clone(),
-                        )
-                    });
-                let _reuse = crate::agent_task_gate::preflight_reuse::enter_cook_scope(
-                    &options.identity.cook_id,
-                    evidence,
-                );
-                Ok(options.gates.preflight(gate_workspace))
-            },
+            || Ok(options.gates.preflight(gate_workspace)),
         )?
     };
     drop(gate_identities);

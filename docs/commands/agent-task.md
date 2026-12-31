@@ -499,8 +499,7 @@ instance and prints its id first, so a caller timeout never loses the submission
 
 - **`preflight`** runs `homeboy agent-task batch-preflight`: the gate preflight
   a single Cook runs at admission, once for the batch and on the children's Lab
-  runner. A passing Lab readiness check is reused for 30 minutes within the
-  instance. It does not execute the shared verification gates. Those gates run
+  runner. It does not execute the shared verification gates. Those gates run
   on each child's candidate.
 - **`prepare`** runs `homeboy agent-task batch-prepare`. It resolves the base
   branch and its commit once, names each child's branch

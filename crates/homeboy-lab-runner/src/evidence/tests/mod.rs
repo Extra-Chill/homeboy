@@ -292,14 +292,10 @@ fn mirror_terminal_metadata_defaults_missing_controller_mime() {
         let run = store
             .start_run(homeboy_core::observation::NewRunRecordBuilder::new("agent-task").build())
             .expect("run");
-        let path = home.path().join("preflight-reuse");
+        let path = home.path().join("diagnostic");
         fs::write(&path, b"{}").expect("artifact bytes");
         let artifact = store
-            .record_artifact(
-                &run.id,
-                homeboy_agents::agent_task_gate::preflight_reuse::PREFLIGHT_REUSE_ARTIFACT,
-                &path,
-            )
+            .record_artifact(&run.id, "lab-gate-diagnostic", &path)
             .expect("legacy controller artifact");
         assert_eq!(artifact.mime, None);
 

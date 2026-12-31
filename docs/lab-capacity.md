@@ -205,11 +205,11 @@ count against any of these. They keep the memory pressure check. At most two
 readiness jobs hold a child at once; others wait with
 `pending_admission_reason: readiness_slot`.
 
-Within one Cook, a passing Lab preflight for the same runner, toolchain
-requirements, package artifacts, and gate environment (including the
-environment features it requires) is reused for 30 minutes across admission
-retries and attempts. No new Lab job is submitted. Each reuse is recorded on
-the Cook's run as an `agent_task_gate_preflight_reuse` artifact (Refs #20123).
+When a preflight only needs to resolve bare executable names on the runner's
+unmodified gate PATH, the controller first asks the admitted daemon to confirm
+all the names without staging a workspace or submitting a job. If it cannot
+confirm every name, the readiness job still supplies the verdict and diagnostics.
+Command probes and preflights with declared gate inputs still use the readiness lane.
 
 ## Controller execution steps
 

@@ -736,9 +736,7 @@ pub(super) fn batch_prepare(args: AgentTaskBatchPrepareArgs) -> CmdResult<Value>
 }
 
 /// `agent-task batch-preflight`: the batch's gate preflight, run once as the
-/// workflow's `preflight` step. It is the single-Cook admission preflight; its
-/// passing Lab readiness checks are reused for this instance (#20123), so a
-/// resumed or retried step does not queue them again.
+/// workflow's `preflight` step, using the single-Cook admission preflight.
 pub(super) fn batch_preflight(args: AgentTaskBatchPreflightArgs) -> CmdResult<Value> {
     let (_, component) = super::run::cook_repository_names_for_selection(&args.repo)?;
     let workspace =
@@ -757,10 +755,6 @@ pub(super) fn batch_preflight(args: AgentTaskBatchPreflightArgs) -> CmdResult<Va
     let mut gates: homeboy::agents::agent_task_gate::VerifyGateOptions = visible.into();
     repro.apply_to(&mut gates);
     gates.gate_environment.lab_runner = args.lab_runner.clone();
-    let instance = std::env::var(homeboy::core::daemon::workflow_job::WORKFLOW_INSTANCE_ENV).ok();
-    let _reuse = instance.as_deref().map(|instance| {
-        homeboy::agents::agent_task_gate::preflight_reuse::enter_cook_scope(instance, None)
-    });
     super::run::preflight_resolved_cook_gates(&mut gates, Path::new(&workspace))?;
     Ok((
         json!({

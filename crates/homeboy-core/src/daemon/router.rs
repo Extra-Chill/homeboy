@@ -167,6 +167,15 @@ where
         ("POST", "/health") | ("POST", "/version") | ("POST", "/config/paths") => {
             method_not_allowed()
         }
+        ("POST", super::gate_tool_lookup::PATH)
+            if broker_auth.loopback_bind || broker_auth.trusted_local =>
+        {
+            endpoint(
+                "runner.gate_tools.resolve",
+                400,
+                super::gate_tool_lookup::resolve(body),
+            )
+        }
         ("POST", "/exec") => endpoint(
             "jobs.exec",
             400,

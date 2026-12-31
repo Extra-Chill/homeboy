@@ -842,6 +842,12 @@ pub trait LabGateTransport: Send + Sync {
         Ok(GateRunnerCapabilities::default())
     }
 
+    /// Confirm every requested executable without staging a gate. No answer
+    /// from the runner is authoritative except a complete confirmation.
+    fn confirm_gate_tools(&self, _request: &LabGateRequest, _names: &[&str]) -> bool {
+        false
+    }
+
     /// Give the runner transport a chance to reconnect before re-observation.
     fn on_admission_wait(&self, _runner_id: &str, _error: &Error) {}
 
@@ -1891,9 +1897,14 @@ pub(super) fn preflight(
         timeout_seconds: timeout.as_secs().max(1),
         no_progress_timeout_seconds: timeout.as_secs().max(1),
     };
-    // A Cook retrying admission reuses the readiness it already proved (#20123).
-    if super::preflight_reuse::reuse(&request)? {
-        return Ok(());
+    if let Some(names) = gate_tool_lookup_names(&request) {
+        let confirmed = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+            .time_ok("admit.gate_toolchains.lab_path_lookup", || {
+                active_transport().confirm_gate_tools(&request, &names)
+            });
+        if confirmed {
+            return Ok(());
+        }
     }
     // Anything the transport returns before a receipt exists never judged
     // readiness: type it as the transport's non-execution, exactly as a gate
@@ -1941,8 +1952,30 @@ pub(super) fn preflight(
             serde_json::json!({"gate_disposition":"unavailable", "stage":"readiness", "artifact_ref":receipt.artifact_ref, "diagnostic":diagnostic}),
         ));
     }
-    super::preflight_reuse::record_pass(&request);
     Ok(())
+}
+
+fn gate_tool_lookup_names(request: &LabGateRequest) -> Option<Vec<&str>> {
+    let environment = &request.environment;
+    if !request.package_artifacts.is_empty()
+        || !environment.extension_inputs.is_empty()
+        || !environment.extension_sources.is_empty()
+        || !environment.named_extensions.is_empty()
+        || !environment.data_inputs.is_empty()
+        || environment.requirements != AgentTaskGateRequirements::default()
+        || environment.mode != AgentTaskGateEnvironmentMode::Inherit
+        || gate_declares(environment, "PATH")
+        // Preserve mappings can themselves require runner-side validation.
+        || !environment.preserve.is_empty()
+    {
+        return None;
+    }
+    let names = request
+        .toolchains
+        .iter()
+        .map(|tool| tool.resolve_only.then_some(tool.command.as_str()))
+        .collect::<Option<Vec<_>>>()?;
+    homeboy_core::daemon::gate_tool_lookup::valid_names(&names).then_some(names)
 }
 
 /// Called by the admitted runner command while its verified execution context
@@ -1988,32 +2021,6 @@ pub fn execute_with_context(
     context: &homeboy_core::runner_job_execution_context::RunnerJobExecutionContext,
 ) -> Result<LabGateReceipt> {
     execute_with_context_and_resources(request, cwd, context, None, LAB_GATE_SETUP_LIMIT, false)
-}
-
-/// `PATH` for a Lab gate that does not declare one: the Homeboy runtime's
-/// directory first, then the runner user's installed tools.
-///
-/// Installed tools (npm, node, composer, ...) are not credentials. Gate
-/// isolation privatizes `HOME`/XDG config and cache, not tool discovery, so
-/// the tool `PATH` resolves against the runner's real home (read here, before
-/// the gate's `HOME` is isolated) and the runner process `PATH`. A minimal
-/// system `PATH` made every Node/Composer gate exit 127 on the candidate and
-/// the baseline alike (#15766).
-fn lab_gate_path(runtime_id: &str) -> String {
-    let runtime = Path::new(runtime_id);
-    let runtime_parent = runtime.is_absolute().then(|| runtime.parent()).flatten();
-    let home = homeboy_core::paths::home_root().ok();
-    let existing_path = std::env::var_os("PATH");
-    let tools = homeboy_engine_primitives::command_path::runner_tool_path(
-        home.as_deref(),
-        existing_path.as_deref(),
-    )
-    .map(|path| path.to_string_lossy().into_owned())
-    .unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".to_string());
-    match runtime_parent {
-        Some(parent) => format!("{}:{tools}", parent.display()),
-        None => tools,
-    }
 }
 
 /// Whether the gate declares `name` itself, as a variable or a preserve mapping.
@@ -2150,10 +2157,11 @@ fn execute_with_context_and_resources(
     // gates receive declared variables/preserve mappings even when the
     // historical local gate policy inherits the controller environment.
     environment.mode = AgentTaskGateEnvironmentMode::Replace;
-    if !environment.variables.contains_key("PATH") && !environment.preserve.contains_key("PATH") {
-        environment
-            .variables
-            .insert("PATH".to_string(), lab_gate_path(context.runtime_id()));
+    if !gate_declares(&environment, "PATH") {
+        environment.variables.insert(
+            "PATH".to_string(),
+            homeboy_core::daemon::gate_tool_lookup::lab_gate_path(Path::new(context.runtime_id())),
+        );
     }
     // Isolated HOME/XDG hides the runner's installed browsers, and Replace
     // mode drops its PLAYWRIGHT_BROWSERS_PATH. Like PATH above, map the
@@ -3097,15 +3105,9 @@ mod tests {
                 },
                 ..Default::default()
             };
-            {
-                // An admission retry in the same Cook reuses the combined pass.
-                let _cook = super::super::preflight_reuse::enter_cook_scope("combined-cook", None);
-                for _ in 0..2 {
-                    gates
-                        .preflight(root.path())
-                        .expect("combined readiness receipt");
-                }
-            }
+            gates
+                .preflight(root.path())
+                .expect("combined readiness receipt");
             let calls = calls.lock().unwrap();
             assert_eq!(calls.len(), 1);
             let probes = &calls[0];
@@ -3328,124 +3330,6 @@ mod tests {
             }
             .preflight(primary.path())
             .expect("the primary checkout's untracked entries cannot refuse admission");
-        });
-    }
-
-    #[test]
-    fn cook_preflight_reuse_avoids_a_new_lab_job_on_admission_retry() {
-        // #20123: one Cook re-admitting with an unchanged requirement set must
-        // not queue another readiness job behind full gates on the Lab.
-        struct ReadyRunner {
-            previous: Arc<dyn LabGateTransport>,
-            ready_jobs: Arc<std::sync::atomic::AtomicUsize>,
-        }
-        impl LabGateTransport for ReadyRunner {
-            fn gate_runner_capabilities(&self, runner_id: &str) -> Result<GateRunnerCapabilities> {
-                if runner_id != "reuse-runner" {
-                    return self.previous.gate_runner_capabilities(runner_id);
-                }
-                Ok(GateRunnerCapabilities {
-                    version: Some("0.519.6".to_string()),
-                    optional: homeboy_lab_contract::runner_optional_capabilities(),
-                })
-            }
-
-            fn execute(
-                &self,
-                cwd: &Path,
-                request: &LabGateRequest,
-                supervision: Option<&GateSupervision>,
-            ) -> Result<LabGateReceipt> {
-                if request.runner_id != "reuse-runner" {
-                    return self.previous.execute(cwd, request, supervision);
-                }
-                assert!(request.preflight_only);
-                self.ready_jobs
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                execute_with_context(request.clone(), cwd, &runner_context(&request.runner_id))
-            }
-        }
-        use std::sync::atomic::Ordering::SeqCst;
-        homeboy_core::test_support::with_isolated_home(|home| {
-            let ready_jobs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            register_lab_gate_transport(Arc::new(ReadyRunner {
-                previous: active_transport(),
-                ready_jobs: ready_jobs.clone(),
-            }));
-            let observation = homeboy_core::observation::ObservationStore::open_initialized_at(
-                home.path().join("cook-observations.db"),
-            )
-            .unwrap();
-            let run = observation
-                .start_run(
-                    homeboy_core::observation::NewRunRecordBuilder::new("agent-task").build(),
-                )
-                .unwrap();
-            let checkout = tempfile::tempdir().unwrap();
-            repository(checkout.path());
-            let source = tempfile::tempdir().unwrap();
-            fs::write(source.path().join("target"), "extension content").unwrap();
-            let mut gates = VerifyGateOptions {
-                gate_environment: AgentTaskGateEnvironmentPolicy {
-                    isolate_home: true,
-                    hydrate_dependencies: false,
-                    hydrate_rust_cache: false,
-                    lab_runner: Some("reuse-runner".into()),
-                    extension_inputs: vec![AgentTaskGateExtensionInput {
-                        id: "fixture".into(),
-                        source: source.path().display().to_string(),
-                        identity: None,
-                        sealed_manifest: None,
-                    }],
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let cook = |cook_id: &str| {
-                super::super::preflight_reuse::enter_cook_scope(
-                    cook_id,
-                    Some((observation.database_path().to_path_buf(), run.id.clone())),
-                )
-            };
-
-            {
-                let _cook = cook("cook-a");
-                gates.preflight(checkout.path()).unwrap();
-                assert_eq!(ready_jobs.load(SeqCst), 1);
-                // The admission retry: same runner and requirement set.
-                gates.preflight(checkout.path()).unwrap();
-                assert_eq!(ready_jobs.load(SeqCst), 1, "no new Lab job is submitted");
-            }
-            let artifacts = observation.list_artifacts(&run.id).unwrap();
-            assert_eq!(artifacts.len(), 1);
-            assert_eq!(
-                artifacts[0].kind,
-                super::super::preflight_reuse::PREFLIGHT_REUSE_ARTIFACT
-            );
-            assert_eq!(artifacts[0].mime.as_deref(), Some("application/json"));
-            let evidence = &artifacts[0].metadata_json;
-            assert_eq!(evidence["cook_id"], "cook-a");
-            assert_eq!(evidence["runner_id"], "reuse-runner");
-            assert_eq!(evidence["lab_job_submitted"], false);
-
-            // Another Cook, or a changed requirement set, preflights afresh.
-            {
-                let _cook = cook("cook-b");
-                gates.preflight(checkout.path()).unwrap();
-            }
-            assert_eq!(ready_jobs.load(SeqCst), 2);
-            gates
-                .gate_environment
-                .variables
-                .insert("GATE_FLAVOR".into(), "changed".into());
-            {
-                let _cook = cook("cook-a");
-                gates.preflight(checkout.path()).unwrap();
-            }
-            assert_eq!(ready_jobs.load(SeqCst), 3);
-            // Outside a Cook nothing is reused.
-            gates.preflight(checkout.path()).unwrap();
-            assert_eq!(ready_jobs.load(SeqCst), 4);
         });
     }
 

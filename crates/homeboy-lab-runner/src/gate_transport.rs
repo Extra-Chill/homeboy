@@ -93,6 +93,30 @@ impl LabGateTransport for NativeLabGateTransport {
         let status = crate::connection::persisted_status(runner_id)?;
         Ok(observe_gate_runner_capabilities(status.session.as_ref()))
     }
+    fn confirm_gate_tools(&self, request: &LabGateRequest, names: &[&str]) -> bool {
+        // An admission refusal must go through the existing execution path, which
+        // owns public diagnostics and substrate waits. It cannot confirm readiness.
+        let Ok((runner, snapshot, _)) = admit_gate_runner(request, None) else {
+            return false;
+        };
+        // The daemon can only attest to its default PATH, not a runner config
+        // overlay or a differently named runtime that the exec driver won't replace.
+        if (runner.kind == crate::RunnerKind::Local && !crate::host_runner::is_host(&runner))
+            || ["PATH", "HOME"]
+                .iter()
+                .any(|key| runner.env.contains_key(*key) || runner.secret_env.contains_key(*key))
+            || runner.settings.homeboy_path.as_deref().is_none_or(|path| {
+                Path::new(path).file_name() != Some(std::ffi::OsStr::new("homeboy"))
+            })
+        {
+            return false;
+        }
+        snapshot
+            .status
+            .session
+            .as_ref()
+            .is_some_and(|session| confirm_daemon_gate_tools(session, names))
+    }
     fn build_skew(&self, runner_id: &str) -> Result<Option<RunnerBuildSkew>> {
         let controller = crate::controller_identity::compatibility_controller_identity().version;
         Ok(crate::connection::read_session(runner_id)?
@@ -1211,13 +1235,36 @@ fn require_resolve_only_capability(
     .with_retryable(true))
 }
 
-fn execute_owned(
-    cwd: &Path,
+fn confirm_daemon_gate_tools(session: &crate::RunnerSession, names: &[&str]) -> bool {
+    let Ok(data) = crate::execution::daemon_api_post_json_for_session_with_timeout(
+        session,
+        homeboy_core::daemon::gate_tool_lookup::PATH,
+        &serde_json::json!({"names": names}),
+        None,
+        crate::readonly_probe::DEFAULT_READONLY_PROBE_TIMEOUT,
+    ) else {
+        return false;
+    };
+    crate::execution::canonical_daemon_body(&data, "resolve gate tools")
+        .ok()
+        .and_then(|body| body.get("resolved"))
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|resolved| {
+            resolved
+                .iter()
+                .map(serde_json::Value::as_str)
+                .eq(names.iter().copied().map(Some))
+        })
+}
+
+fn admit_gate_runner(
     request: &LabGateRequest,
     supervision: Option<&GateSupervision>,
-    run_id: &str,
-    mut setup: Option<&mut workspace_reuse::AttemptSetup>,
-) -> Result<LabGateReceipt> {
+) -> Result<(
+    crate::Runner,
+    crate::RunnerAdmissionSnapshot,
+    Option<GateRunnerCapabilities>,
+)> {
     if gate_stop_requested(supervision)
         || supervision.is_some_and(|policy| policy.replaces_lab_runner(&request.runner_id))
     {
@@ -1250,6 +1297,18 @@ fn execute_owned(
         }
         advertised = Some(capabilities);
     }
+    Ok((runner, snapshot, advertised))
+}
+
+fn execute_owned(
+    cwd: &Path,
+    request: &LabGateRequest,
+    supervision: Option<&GateSupervision>,
+    run_id: &str,
+    mut setup: Option<&mut workspace_reuse::AttemptSetup>,
+) -> Result<LabGateReceipt> {
+    let (runner, snapshot, advertised) = admit_gate_runner(request, supervision)?;
+    let status = &snapshot.status;
     let base =
         crate::WorkspaceControl::before(Some(std::time::Instant::now() + LAB_GATE_SETUP_LIMIT))
             .with_no_progress_timeout(LAB_GATE_SETUP_NO_PROGRESS_LIMIT);
@@ -2548,6 +2607,9 @@ mod secret_env_tests {
         });
     }
 }
+
+#[cfg(all(test, unix))]
+mod tool_lookup_tests;
 
 #[cfg(test)]
 mod resolve_only_capability_tests {
