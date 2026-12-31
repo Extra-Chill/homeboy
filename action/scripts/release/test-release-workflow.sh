@@ -388,4 +388,10 @@ RUNNER_TEMP="${DISPATCH_TMP}" GITHUB_OUTPUT="${DISPATCH_TMP}/output" DRY_RUN=fal
   python3 "${ROOT_DIR}/scripts/release/run-monorepo-releases.py" released >/dev/null
 expect "$(sed -n 's/^released-count=//p' "${DISPATCH_TMP}/output")" 0 "a missing aggregate file yields nothing to dispatch"
 
+# The selector is used by the monorepo's release workflow, not the standalone Action.
+DRIVER_TEST="${ROOT_DIR}/../.github/select-release-driver.test.sh"
+if [ -f "${DRIVER_TEST}" ]; then
+  bash "${DRIVER_TEST}"
+fi
+
 printf 'All release workflow checks passed.\n'

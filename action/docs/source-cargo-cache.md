@@ -16,12 +16,13 @@ still cannot warm *other* PRs; that needs the default-branch seeding below.
 Inspection of the consumer's default-branch workflows via GitHub's contents
 API found these differences:
 
-- `.github/workflows/release.yml`, `gate-build`: Ubuntu 22.04, Rust 1.95.0,
-  release profile, canonical resolver pinned at
+- `.github/workflows/release-control-binary.yml` (called for fresh releases and
+  recovery): Ubuntu 22.04, Rust 1.95.0, release profile, canonical resolver pinned at
   `8194050639aeb51728460051884f183aa74eade5`.
 - `.github/workflows/ci.yml`: PR-only (plus workflow dispatch), source `.`,
   default release profile and stable Rust through reusable CI on ubuntu-latest.
-- Release planning separately uses the **dev** profile, intentionally isolated.
+- Release planning and quality gates normally use one pinned published driver;
+  their source fallback uses the **dev** profile in a separate target directory.
 
 The release and PR build steps do not declare differing `CARGO_PROFILE_*` or
 `CARGO_TARGET_*` overrides. Runner `ImageOS` alone partitions the release and

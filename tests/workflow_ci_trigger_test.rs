@@ -122,6 +122,47 @@ fn gate_action_revision<'a>(workflow: &'a Value, job: &str) -> &'a str {
 }
 
 #[test]
+fn release_gates_use_check_driver_version_without_waiting_for_source_build() {
+    let workflow = release_workflow();
+    let jobs = &workflow["jobs"];
+    assert_eq!(
+        jobs["check"]["outputs"]["driver-version"].as_str(),
+        Some("${{ steps.driver-version.outputs.resolved-version }}")
+    );
+    for (job, version) in [
+        (
+            "check",
+            "${{ steps.driver-version.outputs.resolved-version }}",
+        ),
+        ("gate-lint", "${{ needs.check.outputs.driver-version }}"),
+        ("gate-test", "${{ needs.check.outputs.driver-version }}"),
+    ] {
+        let driver = jobs[job]["steps"]
+            .as_sequence()
+            .expect("driver job has steps")
+            .iter()
+            .find(|step| step["id"].as_str() == Some("driver"))
+            .expect("driver job selects a binary");
+        assert_eq!(driver["env"]["HOMEBOY_VERSION"].as_str(), Some(version));
+        assert_eq!(
+            driver["env"]["FORCE_SOURCE"].as_str(),
+            Some("${{ inputs.use-source }}")
+        );
+        let action = gate_action_step(&workflow, job);
+        assert_eq!(
+            action["with"]["binary-path"].as_str(),
+            Some("${{ steps.driver.outputs.binary-path }}")
+        );
+        if job != "check" {
+            assert_eq!(jobs[job]["needs"].as_str(), Some("check"));
+            assert!(action["continue-on-error"].is_null());
+            let condition = jobs["prepare"]["if"].as_str().expect("push has a gate");
+            assert!(condition.contains(&format!("needs.{job}.result == 'success'")));
+        }
+    }
+}
+
+#[test]
 fn release_test_gate_requires_full_suite_without_a_push_base() {
     let workflow = release_workflow();
     let inputs = &gate_action_step(&workflow, "gate-test")["with"];
