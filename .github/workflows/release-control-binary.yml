@@ -11,6 +11,14 @@ jobs:
     # This binary is executed by the ubuntu-22.04 publication jobs. Build on
     # the oldest consumer runtime so recovery finalizers cannot require a newer GLIBC.
     runs-on: ubuntu-22.04
+    # Only the internal release CLI uses dev. Match release's assertion and
+    # overflow behavior; omit debug info and incremental state from the cache.
+    # The cache resolver reads these same overrides when keying the build.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: 'false'
+      CARGO_PROFILE_DEV_OVERFLOW_CHECKS: 'false'
+      CARGO_PROFILE_DEV_INCREMENTAL: 'false'
     steps:
       - uses: actions/checkout@v6
         with:
@@ -32,7 +40,7 @@ jobs:
         id: cargo-cache
         env:
           SOURCE_PATH: .
-          SOURCE_BUILD_PROFILE: release
+          SOURCE_BUILD_PROFILE: dev
         run: bash .homeboy-action/scripts/setup/resolve-source-cargo-cache.sh
 
       - name: Cache cargo
@@ -45,12 +53,12 @@ jobs:
       - name: Build homeboy
         env:
           CARGO_TARGET_DIR: ${{ steps.cargo-cache.outputs.target-path }}
-        run: cargo build --release --locked
+        run: cargo build --locked --profile dev
 
       - name: Upload binary
         uses: actions/upload-artifact@v7
         with:
           name: homeboy-binary
-          path: ${{ steps.cargo-cache.outputs.target-path }}/release/homeboy
+          path: ${{ steps.cargo-cache.outputs.target-path }}/debug/homeboy
           retention-days: 1
 
