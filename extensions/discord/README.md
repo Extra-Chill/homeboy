@@ -36,16 +36,16 @@ bridge.
 
 | Variable | Meaning |
 | --- | --- |
-| `HOMEBOY_SESSION_THREAD_ID` | Discord thread that owns the invoking session. |
+| `HOMEBOY_SESSION_THREAD_ID` | Thread that owns the invoking session. |
 | `HOMEBOY_SESSION_SEND_COMMAND` | Optional. Command that delivers a prompt into that session as a real turn. Split on whitespace and run without a shell as `<command...> --thread <thread-id> --prompt <text>`. |
 | `HOMEBOY_SESSION_SEND_URL` | Optional, instead of the command. HTTP(S) endpoint that does the same. |
 | `HOMEBOY_SESSION_SEND_TOKEN` / `HOMEBOY_SESSION_SEND_TOKEN_FILE` | Bearer token for the HTTP sender, inline or read from a file. |
 
-The extension validates `HOMEBOY_SESSION_THREAD_ID` and derives
+For a Discord snowflake in `HOMEBOY_SESSION_THREAD_ID`, the extension derives
 `discord:v1:thread:<thread-id>` without notification flags. Homeboy persists the
 opaque route with the run, so concurrent detached runs deliver independently.
-Missing session context preserves route-less behavior; invalid context fails
-closed.
+Missing session context or an ID of the form `<platform>:<rest>` naming another
+platform leaves the run without a route. Invalid context fails closed.
 
 ### Session delivery
 

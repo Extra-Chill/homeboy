@@ -20,7 +20,7 @@ if (process.exitCode === undefined && !isValidRequest(request)) {
 
 if (process.exitCode === undefined) {
   const { threadId } = sessionThread(process.env);
-  if (!threadId) {
+  if (!threadId || /^(?!discord:)[a-z][a-z0-9-]*:.+$/.test(threadId)) {
     emit({ schema: responseSchema, status: 'unmatched' });
   } else if (!/^\d{17,20}$/.test(threadId)) {
     fail('Invalid Discord thread attribution');

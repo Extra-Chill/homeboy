@@ -4,9 +4,9 @@
 // A chat bridge that runs agent sessions describes the session that invoked
 // Homeboy through a bridge-neutral environment contract:
 //
-//   HOMEBOY_SESSION_THREAD_ID        Discord thread that owns this session.
-//                                    The route resolver turns it into the
-//                                    run's route.
+//   HOMEBOY_SESSION_THREAD_ID        Thread that owns this session.
+//                                    The route resolver turns Discord thread
+//                                    IDs into run routes.
 //   HOMEBOY_SESSION_SEND_COMMAND     Command that delivers a prompt into a
 //                                    session thread as a real turn. Invoked without a
 //                                    shell as `<command...> --thread <id>
