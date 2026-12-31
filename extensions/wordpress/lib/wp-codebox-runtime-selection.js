@@ -78,20 +78,7 @@ function preflightWpCodeboxRuntime(options = {}) {
     return failure(selection, requiredVersion, '', `wp_codebox_${selection.selected.source}_binary_missing`, 'homeboy extension setup wordpress');
   }
   const invocation = wpCodeboxCommand(selection.selected.path);
-  const probe = preflightWpCodeboxVersion(invocation.command, invocation.args, selection, requiredVersion, options);
-  if (probe.failure) { return probe.failure; }
-  const { version } = probe;
-	const descriptorProbe = probeWpCodeboxRuntimeDescriptorResult(selection.selected.path, options);
-	if (descriptorProbe.reason) {
-		return failure(selection, requiredVersion, version, descriptorProbe.reason, 'homeboy extension setup wordpress');
-	}
-	if (!browserPreviewContractAvailable(descriptorProbe.descriptor)) {
-    return failure(selection, requiredVersion, version, 'wp_codebox_browser_preview_capability_missing', 'homeboy extension setup wordpress');
-  }
-  if (selection.selected.source === 'managed' && !managedIdentityMatches(selection.selected.path, options)) {
-    return failure(selection, requiredVersion, version, 'wp_codebox_managed_source_identity_invalid', 'homeboy extension setup wordpress');
-  }
-  return { ready: true, required_version: requiredVersion, selected: { ...selection.selected, version }, candidates: selection.candidates, remediation: '' };
+  return preflightSelectedWpCodebox(invocation.command, invocation.args, selection, requiredVersion, options);
 }
 
 // Consumers that received an already-resolved argv must validate that exact
@@ -101,26 +88,37 @@ function preflightWpCodeboxCommand(command, options = {}) {
   const [binary, ...args] = Array.isArray(command) ? command : [];
   const managed = managedCommandBinary(binary, args, options);
   const selected = { path: managed || binary || '', source: managed ? 'managed' : 'resolved-command', available: Boolean(binary) };
+  const selection = { selected, candidates: {} };
   if (!binary) {
-    return failure({ selected, candidates: {} }, requiredVersion, '', 'wp_codebox_not_found', 'homeboy extension setup wordpress');
+    return failure(selection, requiredVersion, '', 'wp_codebox_not_found', 'homeboy extension setup wordpress');
   }
   if (managed && managedCacheUpdateInProgress(managedInstallDir(options), options)) {
-    return failure({ selected, candidates: {} }, requiredVersion, '', 'wp_codebox_managed_updating', 'retry after the managed WP Codebox cache update completes');
+    return failure(selection, requiredVersion, '', 'wp_codebox_managed_updating', 'retry after the managed WP Codebox cache update completes');
   }
-  const probe = preflightWpCodeboxVersion(binary, args, { selected, candidates: {} }, requiredVersion, options);
+  return preflightSelectedWpCodebox(binary, args, selection, requiredVersion, options);
+}
+
+function preflightSelectedWpCodebox(binary, args, selection, requiredVersion, options) {
+  const probe = preflightWpCodeboxVersion(binary, args, selection, requiredVersion, options);
   if (probe.failure) { return probe.failure; }
   const { version } = probe;
-	const descriptorProbe = probeWpCodeboxRuntimeDescriptorResult(binary, options, args);
-	if (descriptorProbe.reason) {
-		return failure({ selected, candidates: {} }, requiredVersion, version, descriptorProbe.reason, 'homeboy extension setup wordpress');
-	}
-	if (!browserPreviewContractAvailable(descriptorProbe.descriptor)) {
-    return failure({ selected, candidates: {} }, requiredVersion, version, 'wp_codebox_browser_preview_capability_missing', 'homeboy extension setup wordpress');
+  const { selected, candidates } = selection;
+  const setup = 'homeboy extension setup wordpress';
+  if (selected.source === 'managed') {
+    // Managed setup checks the descriptor before recording the capability.
+    if (!managedIdentityMatches(selected.path, options)) {
+      return failure(selection, requiredVersion, version, 'wp_codebox_managed_source_identity_invalid', setup);
+    }
+  } else {
+    const { descriptor, reason } = probeWpCodeboxRuntimeDescriptorResult(binary, options, args);
+    if (reason) {
+      return failure(selection, requiredVersion, version, reason, setup);
+    }
+    if (!browserPreviewContractAvailable(descriptor)) {
+      return failure(selection, requiredVersion, version, 'wp_codebox_browser_preview_capability_missing', setup);
+    }
   }
-  if (managed && !managedIdentityMatches(managed, options)) {
-    return failure({ selected, candidates: {} }, requiredVersion, version, 'wp_codebox_managed_source_identity_invalid', 'homeboy extension setup wordpress');
-  }
-  return { ready: true, required_version: requiredVersion, selected: { ...selected, version }, candidates: {}, remediation: '' };
+  return { ready: true, required_version: requiredVersion, selected: { ...selected, version }, candidates, remediation: '' };
 }
 
 function preflightWpCodeboxVersion(binary, args, selection, requiredVersion, options) {
