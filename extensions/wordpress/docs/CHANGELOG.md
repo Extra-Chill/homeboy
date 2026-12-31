@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [4.5.4] - 2026-12-31
+
+### Fixed
+- run PHPUnit in one sandbox unless a project opts in
+
 ## [4.5.3] - 2026-12-31
 
 ### Changed
