@@ -20,6 +20,18 @@ set -eu
 [ "$HOMEBOY_LINT_BASE" = "$FIXTURE_BASE" ]
 if [ "${10-}" = --fix ]; then
   [ "$(git rev-parse HEAD)" = "$HOMEBOY_GATE_DIFF_HEAD" ]
+  [ "${11-}" = --recorded-findings ]
+  python3 - "${12-}" <<'PY'
+import json, sys
+findings = json.loads(sys.argv[1])
+assert len(findings) == 1
+finding = findings[0]
+assert finding['file'] == 'dirty' and finding['fixable']
+# Model the extension's recorded fixer registrations.
+if finding['tool'] != 'rustfmt':
+    sys.exit(1)
+assert finding['rule'] == 'formatting'
+PY
   echo fix >> "$TRACE"
   [ "$MODE" != noop ] || exit 0
   printf 'formatted\n' > dirty
@@ -27,14 +39,27 @@ if [ "${10-}" = --fix ]; then
   exit 0
 fi
 printf 'lint:%s\n' "$(command cat dirty)" >> "$TRACE"
-if grep -qx formatted dirty && [ "$MODE" != still_red ]; then exit 0; fi
 if [ "$MODE" = unreadable ]; then exit 1; fi
 new='[{"fingerprint":"fmt"}]'
 [ "$MODE" != mixed ] || new='[{"fingerprint":"fmt"},{"fingerprint":"old"}]'
+tool=rustfmt
+[ "$MODE" != clippy ] || tool=clippy
+old_file=provider
+[ "$MODE" != baseline ] || old_file=dirty
+passed=false
+code=1
+format_finding='{"tool":"'"$tool"'","rule":"formatting","file":"dirty","message":"format dirty","fixable":true,"fingerprint":"fmt"},'
+if grep -qx formatted dirty && [ "$MODE" != still_red ]; then
+  [ "$MODE" = baseline ] || exit 0
+  format_finding=''
+  new='[]'
+  passed=true
+  code=0
+fi
 printf 'Checking formatting...\n'
-printf '{"schema":"homeboy/command-result/v3","command":"review","operation":"lint","data":{"passed":false,"exit_code":1,"component":"fixture","baseline_comparison":{"new_items":%s},"findings":[{"tool":"rustfmt","file":"dirty","message":"format dirty","fixable":true,"fingerprint":"fmt"},{"tool":"clippy","file":"provider","message":"nonfixable finding","fixable":false,"fingerprint":"old"}]}}\n' "$new"
+printf '{"schema":"homeboy/command-result/v3","command":"review","operation":"lint","data":{"passed":%s,"exit_code":%s,"component":"fixture","baseline_comparison":{"new_items":%s},"findings":[%s{"tool":"clippy","file":"%s","message":"nonfixable finding","fixable":false,"fingerprint":"old"}]}}\n' "$passed" "$code" "$new" "$format_finding" "$old_file"
 printf 'homeboy-gate-verdict final\n' >&2
-exit 1
+exit "$code"
 "#,
             0o755,
         ).unwrap();
@@ -132,6 +157,34 @@ fn mixed_lint_findings_still_go_to_the_agent() {
             assert!(!trace.iter().any(|line| line == "fix"));
         });
     }
+}
+
+#[test]
+fn accepted_baseline_findings_do_not_block_the_formatting_fix() {
+    with_lint_fixture("baseline", true, |_, _, report, trace| {
+        assert_eq!(
+            report.status,
+            AgentTaskPromotionStatus::Applied,
+            "{trace:?}"
+        );
+        assert_eq!(report.provenance["lint_formatting_files"], json!(["dirty"]));
+        assert!(report.deterministic_gates[1]
+            .stdout
+            .contains("nonfixable finding"));
+    });
+}
+
+#[test]
+fn clippy_findings_go_to_the_agent() {
+    with_lint_fixture("clippy", true, |_, original, report, trace| {
+        assert_eq!(
+            report.status,
+            AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
+        );
+        assert_eq!(report.candidate, Some(original));
+        assert!(report.deterministic_gates[1].stdout.contains("clippy"));
+        assert!(!trace.iter().any(|line| line == "fix"));
+    });
 }
 
 #[test]

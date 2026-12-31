@@ -8,8 +8,9 @@ use homeboy::core::observation::{
 };
 use homeboy::core::validation_progress::validation_progress_metadata;
 use homeboy_core::extension::lint::{
-    report, run_lint_fix, run_main_lint_workflow, run_self_check_lint_workflow_with_progress,
-    LintCommandOutput, LintFixRequest, LintRunWorkflowArgs,
+    apply_recorded_lint_findings, report, run_lint_fix, run_main_lint_workflow,
+    run_self_check_lint_workflow_with_progress, LintCommandOutput, LintFixRequest,
+    LintRunWorkflowArgs,
 };
 use homeboy_extension_contract::ExtensionCapability;
 
@@ -77,6 +78,10 @@ pub struct LintArgs {
     #[arg(long)]
     pub fix: bool,
 
+    /// Apply Cook's recorded lint findings in a disposable checkout.
+    #[arg(long, hide = true, requires = "fix")]
+    pub recorded_findings: Option<String>,
+
     /// Override dirty-tree and foreign live worktree-holder write protection
     #[arg(long)]
     pub force: bool,
@@ -116,6 +121,7 @@ impl LintArgs {
             sniff_filters: LintSniffArgs::default(),
             category: None,
             fix: false,
+            recorded_findings: None,
             force: false,
             setting_args: SettingArgs::default(),
             baseline_args: BaselineArgs::default(),
@@ -124,6 +130,12 @@ impl LintArgs {
     }
 
     pub(crate) fn lab_contract(&self) -> Option<LabCommandContract> {
+        if self.recorded_findings.is_some() {
+            return Some(LabCommandContract::local_only(
+                LINT_LAB_LABEL,
+                "recorded fixes edit a disposable candidate checkout",
+            ));
+        }
         if self.baseline_args.ratchet {
             return Some(LabCommandContract::local_only(
                 LINT_LAB_LABEL,
@@ -542,7 +554,7 @@ fn run_fix(
         resolved => resolved.map(|changes| changes.lintable_paths()),
     };
 
-    let run = run_lint_fix(LintFixRequest {
+    let request = LintFixRequest {
         component: ctx.component.clone(),
         root: ctx.source_path.clone(),
         settings,
@@ -554,7 +566,20 @@ fn run_fix(
         category: args.category.clone(),
         changed_since: args.changed.changed_since().map(str::to_string),
         force: args.force,
-    })?;
+    };
+    let run = if let Some(recorded) = args.recorded_findings {
+        let findings: Vec<_> = serde_json::from_str(&recorded).map_err(|error| {
+            homeboy::core::Error::validation_invalid_argument(
+                "recorded-findings",
+                error.to_string(),
+                None,
+                None,
+            )
+        })?;
+        apply_recorded_lint_findings(&request, &findings)?
+    } else {
+        run_lint_fix(request)?
+    };
 
     Ok(report::from_lint_fix(component_label, run))
 }

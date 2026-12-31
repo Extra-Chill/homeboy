@@ -414,6 +414,7 @@
   },
   "lint": {
     "extension_script": "scripts/lint/lint-runner.sh",
+    "recorded_fix_steps": { "phpcs": "phpcs" },
     "changed_file_routes": [
       {
         "extensions": ["php"],

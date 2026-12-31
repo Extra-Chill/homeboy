@@ -75,13 +75,7 @@ struct FixApplied {
 }
 
 pub fn run_lint_fix(request: LintFixRequest) -> homeboy_core::Result<LintFixRun> {
-    homeboy_core::worktree::enforce_write_ownership(
-        &request.root,
-        std::env::var(homeboy_core::observation::ACTIVE_RUN_ID_ENV)
-            .ok()
-            .as_deref(),
-        request.force,
-    )?;
+    enforce_write_ownership(&request.root, request.force)?;
     ensure_clean_enough_for_write(&request)?;
 
     let changed_since_files = match (&request.selected_files, request.changed_since.as_deref()) {
@@ -126,6 +120,17 @@ pub fn run_lint_fix(request: LintFixRequest) -> homeboy_core::Result<LintFixRun>
         warnings: outcome.warnings,
         fix_summary: summarize_fix_results(&outcome.fix_results),
     })
+}
+
+pub(super) fn enforce_write_ownership(root: &Path, force: bool) -> homeboy_core::Result<()> {
+    homeboy_core::worktree::enforce_write_ownership(
+        root,
+        std::env::var(homeboy_core::observation::ACTIVE_RUN_ID_ENV)
+            .ok()
+            .as_deref(),
+        force,
+    )?;
+    Ok(())
 }
 
 struct FixOutcome {
@@ -277,7 +282,7 @@ fn fix_lint_findings(
         after_dirty,
         &release_owned,
     )?;
-    reject_unsafe_lint_autofix_changes(root, &scope_outcome.changed_files)?;
+    reject_unsafe_lint_autofix_changes(root, &scope_outcome.changed_files, None)?;
 
     // Phase 4: verify.
     let phase = "post-fix verification";
@@ -340,7 +345,7 @@ fn ensure_clean_enough_for_write(request: &LintFixRequest) -> homeboy_core::Resu
     ))
 }
 
-fn remaining_budget(started: Instant, phase: &str) -> homeboy_core::Result<Duration> {
+pub(super) fn remaining_budget(started: Instant, phase: &str) -> homeboy_core::Result<Duration> {
     LINT_FIX_LIFECYCLE_TIMEOUT
         .checked_sub(started.elapsed())
         .filter(|remaining| !remaining.is_zero())
@@ -360,14 +365,14 @@ fn remaining_budget(started: Instant, phase: &str) -> homeboy_core::Result<Durat
         })
 }
 
-fn run_fix_phase(
+pub(super) fn run_fix_phase(
     progress: &mut ValidationProgressRecorder<'_>,
     index: usize,
     phase: &str,
     runner: ExtensionRunner,
     run_dir: &RunDir,
     timeout: Duration,
-) -> homeboy_core::Result<()> {
+) -> homeboy_core::Result<i32> {
     progress.start(index)?;
     let output = match runner.timeout(Some(timeout)).run() {
         Ok(output) => output,
@@ -392,7 +397,7 @@ fn run_fix_phase(
             ]),
         ));
     }
-    Ok(())
+    Ok(output.exit_code)
 }
 
 fn reject_remaining_findings(findings: &[HomeboyFinding]) -> homeboy_core::Result<()> {

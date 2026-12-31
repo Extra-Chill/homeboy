@@ -96,7 +96,8 @@
     }
   ],
   "lint": {
-    "extension_script": "scripts/lint-runner.sh"
+    "extension_script": "scripts/lint-runner.sh",
+    "recorded_fix_steps": { "rustfmt": "fmt" }
   },
   "test": {
     "extension_script": "scripts/test-runner.sh",

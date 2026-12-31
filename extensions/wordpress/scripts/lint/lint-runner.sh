@@ -458,7 +458,7 @@ fi
 
 # Fix-only mode: run custom fixers, then phpcbf, then exit before validation.
 # Sent by `homeboy review lint --fix` — the engine validates separately.
-if [[ "${HOMEBOY_FIX_ONLY:-}" == "1" ]]; then
+if [[ "${HOMEBOY_FIX_ONLY:-}" == 1 && "${HOMEBOY_RECORDED_FIX:-}" != 1 ]]; then
     # Fixer confidence tiers:
     #   safe       — Mechanical token rewrite, no semantic ambiguity. Always correct.
     #   guarded    — Safe with guardrails (cross-file lookup, contract detection, syntax validation).
@@ -556,6 +556,13 @@ if [[ "${HOMEBOY_FIX_ONLY:-}" == "1" ]]; then
         run_fixer "reserved-param" "$RESERVED_PARAM_FIXER" "$PLUGIN_PATH"
     fi
 
+fi
+
+if [[ "${HOMEBOY_FIX_ONLY:-}" == 1 ]]; then
+    if [[ "${HOMEBOY_RECORDED_FIX:-}" == 1 ]]; then
+        [[ "${HOMEBOY_STEP:-}" == phpcs && -n "${HOMEBOY_LINT_FILE:-}" ]] || exit 1
+    fi
+
     # Run phpcbf for remaining auto-fixable issues
     if [ -f "$PHPCBF_BIN" ]; then
         echo "Running auto-fix (phpcbf)..."
@@ -616,6 +623,15 @@ if [[ "${HOMEBOY_FIX_ONLY:-}" == "1" ]]; then
         echo ""
     else
         echo "Warning: phpcbf not found, skipping auto-fix"
+    fi
+
+    if [[ "${HOMEBOY_RECORDED_FIX:-}" == 1 ]]; then
+        # The Cook reruns its differential gates; do not run more fixers or
+        # diagnose again here. PHPCBF uses 1 for a successful edit.
+        case "${PHPCBF_EXIT:-missing}" in
+            0|1) exit 0 ;;
+            *) exit 1 ;;
+        esac
     fi
 
     # Run phpcs:ignore fixer LAST — adds ignore comments for known false positives

@@ -109,6 +109,92 @@ fn init_routed_lint_repo(root: &Path) {
 }
 
 #[test]
+fn recorded_rustfmt_findings_run_only_the_formatter() {
+    homeboy_core::test_support::with_isolated_home(|home| {
+        let extensions = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extensions");
+        let extension_root = home.path().join(".config/homeboy/extensions");
+        fs::create_dir_all(&extension_root).unwrap();
+        std::os::unix::fs::symlink(extensions.join("rust"), extension_root.join("rust")).unwrap();
+        let root = home.path().join("project");
+        init_routed_lint_repo(&root);
+        let base = git::run_git_trimmed(&root, &["rev-parse", "HEAD"]).unwrap();
+        fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+        fs::write(root.join("src/lib.rs"), "fn example( ) {}\n").unwrap();
+        run_git(&root, &["add", "."]);
+        run_git(&root, &["commit", "-m", "candidate"]);
+        let bin = home.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        homeboy_test_support::write_executable(
+            bin.join("cargo"),
+            r#"#!/bin/sh
+set -eu
+cd "$HOMEBOY_COMPONENT_PATH"
+echo "$1" >> runner.log
+[ "$1 $2 $4 $5 $6" = 'fmt --manifest-path -- --config skip_children=true' ]
+grep -F "$HOMEBOY_COMPONENT_PATH/src/lib.rs" "$3"
+printf 'fn example() {}\n' > src/lib.rs
+if [ -f runner.log.spill ]; then printf 'out of scope\n' > src/example.fixture; fi
+"#,
+            0o755,
+        )
+        .unwrap();
+        let old_path = std::env::var_os("PATH").unwrap();
+        std::env::set_var(
+            "PATH",
+            std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&old_path)))
+                .unwrap(),
+        );
+        let finding: HomeboyFinding = serde_json::from_value(serde_json::json!({
+            "tool": "rustfmt", "file": "src/lib.rs", "rule": "formatting",
+            "message": "needs formatting", "fixable": true,
+        }))
+        .unwrap();
+        let request = LintFixRequest {
+            changed_since: Some(base),
+            ..request(routed_component(&root, "rust"), &root)
+        };
+        let run =
+            super::super::apply_recorded_lint_findings(&request, std::slice::from_ref(&finding));
+        let unsupported = super::super::apply_recorded_lint_findings;
+        run_git(&root, &["checkout", "--", "src/lib.rs"]);
+        let clippy = unsupported(
+            &request,
+            &[HomeboyFinding {
+                tool: "clippy".into(),
+                ..finding.clone()
+            }],
+        );
+        assert!(clippy
+            .unwrap_err()
+            .message
+            .contains("No recorded lint fixer for clippy"));
+        assert_eq!(
+            fs::read_to_string(root.join("runner.log")).unwrap(),
+            "fmt\n"
+        );
+        assert_eq!(run.unwrap().changed_files, ["src/lib.rs"]);
+        // The second formatter invocation edits a file not named in the report.
+        fs::write(root.join("runner.log.spill"), "").unwrap();
+        run_git(&root, &["add", "runner.log.spill"]);
+        run_git(&root, &["commit", "-m", "enable fixture spill"]);
+        let out_of_scope = unsupported(&request, &[finding]);
+        std::env::set_var("PATH", old_path);
+        assert!(out_of_scope
+            .unwrap_err()
+            .message
+            .contains("outside the findings"));
+        assert_eq!(
+            fs::read_to_string(root.join("runner.log")).unwrap(),
+            "fmt\nfmt\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("src/lib.rs")).unwrap(),
+            "fn example() {}\n"
+        );
+    });
+}
+
+#[test]
 fn routes_glob_scoped_finding_to_declared_fixer() {
     homeboy_core::test_support::with_isolated_home(|home| {
         let root = tmp_dir("glob-routed-fix");

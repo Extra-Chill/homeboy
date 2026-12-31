@@ -288,6 +288,11 @@ pub struct LintConfig {
     /// selectors instead of passing every changed file through one invocation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changed_file_routes: Vec<LintChangedFileRoute>,
+
+    /// Finding tool to fix-only step. Each step must accept an exact
+    /// HOMEBOY_LINT_FILE and run without compiling or rerunning diagnostics.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub recorded_fix_steps: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

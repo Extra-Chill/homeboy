@@ -1989,6 +1989,7 @@ fn build_lint_args(args: &ReviewArgs, review_context: &ReviewExecutionContext) -
         sniff_filters: Default::default(),
         category: None,
         fix: false,
+        recorded_findings: None,
         force: false,
         extension_override: args.extension_override.clone(),
         setting_args: Default::default(),

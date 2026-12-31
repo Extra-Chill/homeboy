@@ -140,7 +140,7 @@ fn is_changed_component_lint(program: &str) -> bool {
 /// Select just the invocation that emitted the failing report. A generated
 /// chain stops at the first failure; running fixers on its other components
 /// would widen the scope beyond that verdict.
-pub(crate) fn component_lint_fixer(program: &str, component: &str) -> Option<String> {
+pub(crate) fn component_lint_invocation<'a>(program: &'a str, component: &str) -> Option<&'a str> {
     let invocations = if plain_lint_is_scoped(program) == Some(true) {
         vec![program]
     } else {
@@ -153,10 +153,7 @@ pub(crate) fn component_lint_fixer(program: &str, component: &str) -> Option<Str
         })
     });
     let invocation = matching.next()?;
-    matching
-        .next()
-        .is_none()
-        .then(|| format!("{invocation} --fix"))
+    matching.next().is_none().then_some(invocation)
 }
 
 fn guarded_lint_invocations(program: &str) -> Option<Vec<&str>> {

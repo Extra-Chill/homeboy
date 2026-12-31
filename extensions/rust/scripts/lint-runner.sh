@@ -14,7 +14,8 @@ set -euo pipefail
 #   HOMEBOY_SUMMARY_MODE    — if "1", show compact output
 #   HOMEBOY_CHANGED_SINCE   — git ref to scope fmt check to changed files only
 #   HOMEBOY_LINT_GLOB       — file glob (currently unused for Rust — cargo operates on crates)
-#   HOMEBOY_LINT_FILE       — single file (currently unused for Rust)
+#   HOMEBOY_LINT_FILE       — exact file in recorded fix mode
+#   HOMEBOY_RECORDED_FIX    — run only the selected file's formatter
 #   HOMEBOY_ERRORS_ONLY     — if "1", treat warnings as errors with `-D warnings`
 #   HOMEBOY_CLIPPY_ALL      — if "1", opt into `-W clippy::all` warning expansion
 #   HOMEBOY_STEP            — comma-separated steps to run (fmt, clippy)
@@ -191,6 +192,23 @@ if [ ! -f "${PROJECT_PATH}/Cargo.toml" ]; then
     echo "Error: No Cargo.toml found at ${PROJECT_PATH}"
     echo "Not a Rust project — cannot run lint."
     exit 1
+fi
+
+if [ "${HOMEBOY_RECORDED_FIX:-}" = "1" ]; then
+    # cargo fmt has no file selector. Give it a disposable, dependency-free
+    # manifest that names exactly this file, using the scoped check's edition.
+    file="${HOMEBOY_COMPONENT_PATH}/${HOMEBOY_LINT_FILE:?Expected a recorded lint file}"
+    [[ "${HOMEBOY_FIX_ONLY:-}" = 1 && "${HOMEBOY_STEP:-}" = fmt && "$file" = *.rs && -f "$file" ]] || exit 1
+    homeboy_runner_harness_temp_dir fmt_manifest
+    python3 - "$file" > "$fmt_manifest/Cargo.toml" <<'PY'
+import json
+import sys
+
+print('[package]\nname = "homeboy-recorded-fmt"\nversion = "0.0.0"\nedition = "2021"')
+print('[lib]\npath = ' + json.dumps(sys.argv[1], ensure_ascii=False))
+PY
+    cargo fmt --manifest-path "$fmt_manifest/Cargo.toml" -- --config skip_children=true
+    exit 0
 fi
 
 echo "Running Rust lint checks..."

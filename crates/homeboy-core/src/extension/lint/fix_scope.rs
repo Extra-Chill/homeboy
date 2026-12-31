@@ -181,18 +181,22 @@ pub(super) fn constrain_lint_fix_changes(
 pub(super) fn reject_unsafe_lint_autofix_changes(
     root: &Path,
     changed_files: &[String],
+    base: Option<&str>,
 ) -> homeboy_core::Result<()> {
     if changed_files.is_empty() {
         return Ok(());
     }
 
-    let diff = lint_autofix_diff(root, changed_files)?;
+    let diff = lint_autofix_diff(root, changed_files, base)?;
     let violations = unsafe_signature_changes(&diff);
     if violations.is_empty() {
         return Ok(());
     }
 
-    git::discard_worktree_changes(&root.to_string_lossy(), changed_files)?;
+    // The recorded-fix caller discards the entire speculative checkout.
+    if base.is_none() {
+        git::discard_worktree_changes(&root.to_string_lossy(), changed_files)?;
+    }
 
     Err(Error::validation_invalid_argument(
         "fix",
@@ -208,8 +212,14 @@ pub(super) fn reject_unsafe_lint_autofix_changes(
     ))
 }
 
-fn lint_autofix_diff(root: &Path, changed_files: &[String]) -> homeboy_core::Result<String> {
-    let mut args = vec!["diff", "--unified=0", "--"];
+fn lint_autofix_diff(
+    root: &Path,
+    changed_files: &[String],
+    base: Option<&str>,
+) -> homeboy_core::Result<String> {
+    let mut args = vec!["--literal-pathspecs", "diff", "--unified=0"];
+    args.extend(base);
+    args.push("--");
     args.extend(changed_files.iter().map(String::as_str));
     let output = git::run_git_output(root, &args, "git diff")?;
 
@@ -306,22 +316,21 @@ pub(super) fn lint_finding_scope_files(
         let Some(file) = finding.location.file.as_deref() else {
             continue;
         };
-        let path = Path::new(file);
-        let path = if path.is_absolute() {
-            let Ok(path) = path.strip_prefix(root) else {
-                continue;
-            };
-            path
-        } else {
-            path
-        };
-        if let Some(normalized) =
-            normalize_repo_path(&path.to_string_lossy(), RepoPathPolicy::Strict)
-        {
+        if let Some(normalized) = normalize_finding_file(root, file) {
             files.insert(normalized);
         }
     }
     files.into_iter().collect()
+}
+
+pub(super) fn normalize_finding_file(root: &Path, file: &str) -> Option<String> {
+    let path = Path::new(file);
+    let path = if path.is_absolute() {
+        path.strip_prefix(root).ok()?
+    } else {
+        path
+    };
+    normalize_repo_path(path.to_str()?, RepoPathPolicy::Strict)
 }
 
 pub(super) fn lint_scope_glob(root_str: &str, files: &[String]) -> Option<String> {
@@ -567,7 +576,7 @@ diff --git a/src/lib.php b/src/lib.php
         .unwrap();
 
         let changed_files = vec!["src/command.php".to_string()];
-        let error = reject_unsafe_lint_autofix_changes(&root, &changed_files)
+        let error = reject_unsafe_lint_autofix_changes(&root, &changed_files, None)
             .expect_err("signature edits should be rejected");
 
         assert!(error.message.contains("Unsafe lint autofix reverted"));

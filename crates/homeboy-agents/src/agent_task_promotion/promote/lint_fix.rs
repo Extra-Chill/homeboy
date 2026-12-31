@@ -4,6 +4,9 @@
 use super::*;
 use crate::agent_task::AgentTaskCandidate;
 use crate::agent_task_gate::{lint_scope, verdict};
+use homeboy_core::extension::lint::finding_fingerprint;
+use homeboy_core::finding::HomeboyFinding;
+use std::collections::HashSet;
 
 pub(super) struct FormattedCandidate {
     pub(super) candidate: AgentTaskCandidate,
@@ -37,14 +40,19 @@ pub(super) fn fix_and_verify(
     if promotion_cancellation()() {
         return Ok(None);
     }
-    let Some(command) = fixable_component(gate).and_then(|component| {
-        let [_, _, program] = gate.command.as_slice() else {
-            return None;
-        };
-        lint_scope::component_lint_fixer(program, &component)
-    }) else {
+    let Some((component, findings)) = recorded_findings(gate) else {
         return Ok(None);
     };
+    let [_, _, program] = gate.command.as_slice() else {
+        return Ok(None);
+    };
+    let Some(invocation) = lint_scope::component_lint_invocation(program, &component) else {
+        return Ok(None);
+    };
+    let command = format!(
+        "{invocation} --fix --recorded-findings {}",
+        homeboy_engine_primitives::shell::quote_args(&[serde_json::to_string(&findings)?])
+    );
     let root = homeboy_core::git::repo_root(root).unwrap_or_else(|| root.to_path_buf());
     let formatted = format_candidate(options, &root, original, &command, store);
     let Ok(Some((candidate, files))) = formatted else {
@@ -186,7 +194,7 @@ fn format_candidate(
 
 /// Require complete lint evidence. The bounded agent feedback digest is not
 /// an eligibility signal: it can omit a non-fixable finding.
-fn fixable_component(gate: &AgentTaskGateReport) -> Option<String> {
+fn recorded_findings(gate: &AgentTaskGateReport) -> Option<(String, Vec<HomeboyFinding>)> {
     if gate.capture.stdout.truncated || gate.exit_code != 1 {
         return None;
     }
@@ -217,37 +225,32 @@ fn fixable_component(gate: &AgentTaskGateReport) -> Option<String> {
     });
     let envelope = failed?;
     let lint = &envelope["data"];
-    let findings = lint["findings"].as_array()?;
-    let fixable = |finding: &Value| {
-        finding["fixable"] == true
-            && finding["message"]
-                .as_str()
-                .is_some_and(|m| !m.trim().is_empty())
-    };
-    let all_fixable = if let Some(comparison) = lint.get("baseline_comparison") {
-        let new = comparison["new_items"].as_array()?;
-        let mut by_fingerprint = std::collections::HashMap::new();
-        for finding in findings {
-            let fingerprint = finding["fingerprint"]
-                .as_str()
-                .or_else(|| finding["message"].as_str())?;
-            by_fingerprint
-                .entry(fingerprint)
-                .and_modify(|all| *all &= fixable(finding))
-                .or_insert_with(|| fixable(finding));
+    let mut findings: Vec<HomeboyFinding> =
+        serde_json::from_value(lint["findings"].clone()).ok()?;
+    if let Some(comparison) = lint.get("baseline_comparison") {
+        let new: HashSet<_> = comparison["new_items"]
+            .as_array()?
+            .iter()
+            .map(|item| item["fingerprint"].as_str())
+            .collect::<Option<_>>()?;
+        findings.retain(|finding| new.contains(finding_fingerprint(finding)));
+        if findings
+            .iter()
+            .map(finding_fingerprint)
+            .collect::<HashSet<_>>()
+            != new
+        {
+            return None;
         }
-        !new.is_empty()
-            && new.iter().all(|item| {
-                item["fingerprint"]
-                    .as_str()
-                    .and_then(|key| by_fingerprint.get(key))
-                    == Some(&true)
-            })
-    } else {
-        !findings.is_empty() && findings.iter().all(fixable)
-    };
-    if !all_fixable {
+    }
+    if findings.is_empty()
+        || findings.iter().any(|finding| {
+            finding.fix.fixable != Some(true)
+                || finding.message.trim().is_empty()
+                || finding.location.file.as_deref().is_none_or(str::is_empty)
+        })
+    {
         return None;
     }
-    Some(lint["component"].as_str()?.to_owned())
+    Some((lint["component"].as_str()?.to_owned(), findings))
 }
