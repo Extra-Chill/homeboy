@@ -47,6 +47,7 @@ pub use job_ownership::{DaemonJobOwnership, OrphanedDaemonJob};
 pub mod lifecycle_plan;
 
 mod controller_supervisor;
+pub mod gate_tool_lookup;
 mod lifetime;
 mod login_session;
 pub mod orchestration;
