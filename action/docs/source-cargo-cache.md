@@ -13,29 +13,32 @@ still cannot warm *other* PRs; that needs the default-branch seeding below.
 
 ## Consumer follow-up: Extra-Chill/homeboy
 
-Inspection of the consumer's default-branch workflows via GitHub's contents
-API found these differences:
+The consumer workflows use different source build configurations:
 
 - `.github/workflows/release-control-binary.yml` (called for fresh releases and
-  recovery): Ubuntu 22.04, Rust 1.95.0, release profile, canonical resolver pinned at
-  `8194050639aeb51728460051884f183aa74eade5`.
+  recovery): Ubuntu 22.04, Rust 1.95.0, dev profile for the internal control
+  binary only, canonical resolver pinned at
+  `8194050639aeb51728460051884f183aa74eade5`. The resolver keys on the
+  profile and the build's overrides: no debug info or incremental state, and
+  debug assertions and overflow checks off to match release behavior. The
+  uploaded executable comes from the target's `debug/` directory; published
+  platform binaries are built separately.
 - `.github/workflows/ci.yml`: PR-only (plus workflow dispatch), source `.`,
   default release profile and stable Rust through reusable CI on ubuntu-latest.
 - Release planning and quality gates normally use one pinned published driver;
   their source fallback uses the **dev** profile in a separate target directory.
 
-The release and PR build steps do not declare differing `CARGO_PROFILE_*` or
-`CARGO_TARGET_*` overrides. Runner `ImageOS` alone partitions the release and
-PR caches; compiler differences can partition them too. Do not remove the
-image/compiler boundary merely to force a hit: older release consumers require
-the Ubuntu 22.04 GLIBC baseline.
+The control build and PR CI use separate cache keys and restore prefixes.
+Runner `ImageOS`, compiler, profile and profile overrides are compatibility
+boundaries. Do not remove the image/compiler boundary merely to force a hit:
+older release consumers require the Ubuntu 22.04 GLIBC baseline.
 
 To seed shared PR-compatible caches without changing the release ABI, add a
 push trigger for the default branch to the consumer CI workflow so its binary
 preparation runs with the same inputs, runner and toolchain as PR CI. Update
 its action/workflow pins to this change. Alternatively run the existing CI
 workflow_dispatch on the default branch to seed a compatible entry. Keep the
-release gate's older-runtime build separate. This repository cannot change
+release control binary's older-runtime build separate. This repository cannot change
 those consumer workflow files or their pinned action revisions.
 
 This is a partial fix: the restore fallback and redundant-save skip are
