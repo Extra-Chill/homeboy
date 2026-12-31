@@ -357,13 +357,17 @@ pub(crate) fn build_exec_env(
     // stale or partly synced copy falls back to the extension's source tree
     // when reachable (#18426).
     if let Ok(config_root) = homeboy_core::paths::homeboy() {
-        let resolution =
-            super::shared_lib::resolve_shared_lib_dir(&config_root, extension_path.map(Path::new));
-        if let Some(shared_lib_dir) = resolution.export_dir() {
-            env.push((
-                exec_context::SHARED_LIB_DIR.to_string(),
-                shared_lib_dir.to_string_lossy().to_string(),
-            ));
+        match super::shared_lib::resolve_shared_lib_dir(&config_root, extension_path.map(Path::new))
+        {
+            Ok(resolution) => {
+                if let Some(shared_lib_dir) = resolution.export_dir() {
+                    env.push((
+                        exec_context::SHARED_LIB_DIR.to_string(),
+                        shared_lib_dir.to_string_lossy().to_string(),
+                    ));
+                }
+            }
+            Err(error) => eprintln!("Cannot resolve shared runner library: {error}"),
         }
     }
 

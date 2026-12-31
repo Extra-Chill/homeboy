@@ -170,7 +170,9 @@ fn materialize_lab_job_extension_overlay_snapshots(
         })?;
         let mut asset_sources = Vec::new();
         for (asset_path, asset_source) in
-            homeboy_core::extension::lifecycle::shared_assets_for_extension_source(&resolved_source)
+            homeboy_core::extension::lifecycle::shared_assets_for_extension_source(
+                &resolved_source,
+            )?
         {
             if asset_source.is_dir() {
                 let asset_hash = extension_source_content_hash(&asset_source)?;

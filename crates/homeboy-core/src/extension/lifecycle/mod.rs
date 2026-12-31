@@ -995,7 +995,7 @@ exec '{}' "$@"
                 .exists());
             assert!(installed.path.join(".homeboy-extension-root.json").exists());
             assert_eq!(
-                shared_assets_for_extension_source(&installed.path),
+                shared_assets_for_extension_source(&installed.path).unwrap(),
                 vec![(
                     "scripts/lib".to_string(),
                     home.join(".config/homeboy/extensions/scripts/lib")
@@ -1040,7 +1040,7 @@ exec '{}' "$@"
                 fs::write(target.join("ambient-sentinel"), "ambient unchanged").unwrap();
             }
             super::resolve_cloned_extension(&source, "rust", &extension, "fixture-source").unwrap();
-            let actual = shared_assets_for_extension_source(&extension);
+            let actual = shared_assets_for_extension_source(&extension).unwrap();
             assert_eq!(actual.len(), shared.len());
             for path in shared {
                 let target = external.join("extensions").join(path);

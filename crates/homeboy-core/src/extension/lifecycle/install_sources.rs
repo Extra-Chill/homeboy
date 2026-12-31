@@ -45,7 +45,7 @@ pub fn shared_assets_for_root(source_root: &Path) -> Vec<String> {
     shared_assets_for_manifest(&source_root.join(ROOT_MANIFEST))
 }
 
-pub fn shared_assets_for_extension_source(source: &Path) -> Vec<(String, PathBuf)> {
+pub fn shared_assets_for_extension_source(source: &Path) -> Result<Vec<(String, PathBuf)>> {
     if let Some(source_root) = source.parent() {
         let declared = shared_assets_for_root(source_root);
         if !declared.is_empty() {
@@ -53,7 +53,7 @@ pub fn shared_assets_for_extension_source(source: &Path) -> Vec<(String, PathBuf
                 .into_iter()
                 .map(|path| {
                     let source = source_root.join(&path);
-                    (path, source)
+                    Ok((path, source))
                 })
                 .collect();
         }
@@ -65,17 +65,16 @@ pub fn shared_assets_for_extension_source(source: &Path) -> Vec<(String, PathBuf
             .into_iter()
             .map(|path| {
                 let asset_source = source.join(&path);
-                (path, asset_source)
+                Ok((path, asset_source))
             })
             .collect();
     }
 
     shared_assets_for_manifest(&source.join(INSTALLED_ROOT_MANIFEST))
         .into_iter()
-        .filter_map(|path| {
-            installed_shared_asset_target(source, &path)
-                .ok()
-                .map(|asset_source| (path, asset_source))
+        .map(|path| {
+            let asset_source = installed_shared_asset_target(source, &path)?;
+            Ok((path, asset_source))
         })
         .collect()
 }
@@ -467,7 +466,7 @@ fn validate_shared_asset_owner(
         if id == extension_id || id.starts_with('.') {
             continue;
         }
-        if shared_assets_for_extension_source(&entry.path())
+        if shared_assets_for_extension_source(&entry.path())?
             .iter()
             .any(|(asset, _)| asset == shared_dir)
             && super::source_metadata::resolve_source_url_at(&id, &entry.path())
