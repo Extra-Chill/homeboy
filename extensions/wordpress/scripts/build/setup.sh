@@ -54,6 +54,7 @@ install_wp_codebox() {
         local bin_path="$1"
         local script_dir
         local selection_module
+        local release_proof_mode="${2:-refresh}"
         local result
 
         # Setup runs before Homeboy installs this extension beside the shared
@@ -66,18 +67,22 @@ install_wp_codebox() {
             echo "WordPress setup runtime selection helper missing at ${selection_module}" >&2
             return 1
         fi
-        result="$(node - "${selection_module}" "${bin_path}" <<'NODE'
+        result="$(node - "${selection_module}" "${bin_path}" "${release_proof_mode}" <<'NODE'
 const { formatWpCodeboxPreflightFailure, preflightWpCodeboxCommand } = require(process.argv[2]);
-const result = preflightWpCodeboxCommand([process.argv[3]]);
+const result = preflightWpCodeboxCommand([process.argv[3]], { releaseProofMode: process.argv[4] });
 if (!result.ready) {
   process.stdout.write(`${formatWpCodeboxPreflightFailure(result)}\n`);
   process.exit(1);
 }
+if (result.releaseProof) process.stdout.write(JSON.stringify(result.releaseProof));
 NODE
 )" || {
             [ -n "${result}" ] && printf '%s\n' "${result}" >&2
             return 1
         }
+        if [ "$#" -gt 1 ]; then
+            printf '%s' "${result}"
+        fi
     }
 
     probe_wp_codebox_native_runtime() {
@@ -217,6 +222,8 @@ NODE
     record_managed_release_identity() {
         local bin_path="$1"
         local authority_digest="$2"
+        local capability_proof="${3:-}"
+        local observed_version
         local result_file
         local identity_file
         local identity_tmp
@@ -228,8 +235,18 @@ NODE
             rm -f "${result_file}"
             return 1
         fi
-        if [ -n "${expected_release_version}" ] && [ "$(jq -r '.observed.version' "${result_file}")" != "${expected_release_version}" ]; then
+        observed_version="$(jq -r '.observed.version' "${result_file}")"
+        if [ -n "${expected_release_version}" ] && [ "${observed_version}" != "${expected_release_version}" ]; then
             echo "WP Codebox release does not match expected version ${expected_release_version}" >&2
+            rm -f "${result_file}"
+            return 1
+        fi
+        if [ -z "${capability_proof}" ] && ! capability_proof="$(preflight_wp_codebox_version "${bin_path}" refresh)"; then
+            rm -f "${result_file}"
+            return 1
+        fi
+        if [ -z "${capability_proof}" ] || [ "$(jq -r '.version' <<< "${capability_proof}")" != "${observed_version}" ]; then
+            echo "WP Codebox release provenance does not match the descriptor-checked CLI version" >&2
             rm -f "${result_file}"
             return 1
         fi
@@ -241,9 +258,9 @@ NODE
         if ! jq -n \
             --arg schema "homeboy-wordpress/wp-codebox-managed-release/v1" \
             --arg authority_sha256 "${authority_digest}" \
-            --arg version "$(jq -r '.observed.version' "${result_file}")" \
             --arg dist_sha256 "$(jq -r '.observed.dist_sha256' "${result_file}")" \
-            '{schema:$schema,authority_sha256:$authority_sha256,version:$version,dist_sha256:$dist_sha256}' > "${identity_tmp}" \
+            --argjson proof "${capability_proof}" \
+            '$proof + {schema:$schema,authority_sha256:$authority_sha256,dist_sha256:$dist_sha256}' > "${identity_tmp}" \
             || ! node -e 'require("node:fs").renameSync(process.argv[1], process.argv[2])' -- "${identity_tmp}" "${identity_file}"; then
             rm -f "${identity_tmp}" "${result_file}"
             return 1
@@ -444,7 +461,7 @@ NODE
 
     local install_mode install_root bin_dir bin_path platform arch artifact_name download_url artifact_path extract_dir source ref repo_dir
     local source_authority_label expected_release_version="" expected_release_dist="" expected_source_ref="" expected_source_commit=""
-    local release_authority_digest identity_file managed_candidate detected_bin
+    local release_authority_digest identity_file managed_candidate detected_bin release_proof
     install_mode="${HOMEBOY_WP_CODEBOX_INSTALL_MODE:-release}"
     install_root="${HOMEBOY_WP_CODEBOX_INSTALL_DIR:-${HOME}/.cache/homeboy/wp-codebox}"
     bin_dir="${HOME}/.local/bin"
@@ -518,7 +535,7 @@ NODE
         fi
     else
         managed_candidate="${install_root}/release/wp-codebox-cli/bin/wp-codebox"
-        if [ -x "${managed_candidate}" ] && wp_codebox_candidate_is_fresh "${managed_candidate}" managed release "${source_authority_label}" "${expected_release_version}" "${expected_release_dist}" "" "" "reinstall the managed release artifact" && resolve_core_module_from_known_locations && probe_wp_codebox_runtime "${managed_candidate}" && preflight_wp_codebox_version "${managed_candidate}" && probe_wp_codebox_native_runtime "${install_root}/release/wp-codebox-cli"; then
+        if [ -x "${managed_candidate}" ] && wp_codebox_candidate_is_fresh "${managed_candidate}" managed release "${source_authority_label}" "${expected_release_version}" "${expected_release_dist}" "" "" "reinstall the managed release artifact" && resolve_core_module_from_known_locations && probe_wp_codebox_runtime "${managed_candidate}" && probe_wp_codebox_native_runtime "${install_root}/release/wp-codebox-cli" && release_proof="$(preflight_wp_codebox_version "${managed_candidate}" reuse)" && { [ -z "${release_proof}" ] || record_managed_release_identity "${managed_candidate}" "${release_authority_digest}" "${release_proof}"; }; then
             persist_managed_wp_codebox_selection "${managed_candidate}"
             echo "WP Codebox managed release is already current: ${managed_candidate}"
             return 0
@@ -553,6 +570,10 @@ NODE
 
         if command -v curl >/dev/null 2>&1 && curl -fsIL "${download_url}" >/dev/null 2>&1 && download_wp_codebox_release_artifact "${download_url}" "${artifact_path}"; then
             release_artifact_downloaded=1
+            # The previous artifact's capability proof must not survive replacement.
+            if [ -f "${identity_file}" ] || [ -L "${identity_file}" ]; then
+                rm -f "${identity_file}"
+            fi
             rm -rf "${extract_dir}"
             mkdir -p "${extract_dir}"
             tar -xzf "${artifact_path}" -C "${extract_dir}"
@@ -572,8 +593,9 @@ EOF
             write_github_env "PATH" "${bin_dir}:${PATH}"
 
             echo "WP Codebox installed: ${bin_path}"
-            if record_managed_release_identity "${extract_dir}/wp-codebox-cli/bin/wp-codebox" "${release_authority_digest}" && resolve_core_module_from_known_locations && probe_wp_codebox_runtime "${bin_path}" && preflight_wp_codebox_version "${bin_path}" && probe_wp_codebox_native_runtime "${extract_dir}/wp-codebox-cli"; then
-                persist_managed_wp_codebox_selection "${extract_dir}/wp-codebox-cli/bin/wp-codebox"
+            managed_candidate="${extract_dir}/wp-codebox-cli/bin/wp-codebox"
+            if resolve_core_module_from_known_locations && probe_wp_codebox_runtime "${managed_candidate}" && probe_wp_codebox_native_runtime "${extract_dir}/wp-codebox-cli" && record_managed_release_identity "${managed_candidate}" "${release_authority_digest}"; then
+                persist_managed_wp_codebox_selection "${managed_candidate}"
                 return 0
             fi
 

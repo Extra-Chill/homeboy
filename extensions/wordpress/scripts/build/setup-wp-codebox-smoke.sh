@@ -53,6 +53,13 @@ if [ "${1:-}" = "--version" ]; then
     exit 0
 fi
 if [ "${1:-}" = "runtime" ] && [ "${2:-}" = "descriptor" ] && [ "${3:-}" = "--json" ]; then
+    if [ -n "${FAKE_RELEASE_DESCRIPTOR_LOG:-}" ]; then
+        printf '%s\n' "$0" >> "${FAKE_RELEASE_DESCRIPTOR_LOG}"
+    fi
+    if [ "${FAKE_RELEASE_CAPABILITY_MISSING:-}" = 1 ]; then
+        printf '%s\n' '{"schema":"wp-codebox/runtime-descriptor/v1"}'
+        exit 0
+    fi
     printf '%s\n' '{"schema":"wp-codebox/runtime-descriptor/v1","readiness":{"status":"available","browserRuntime":{"status":"ready"}},"contractManifest":{"schemas":{"runtimeBoundary":{"browserContainedSiteOpen":"wp-codebox/browser-contained-site-open/v1"}}}}'
     exit 0
 fi
@@ -214,7 +221,7 @@ npm_setup() (
     HOMEBOY_WP_CODEBOX_DOWNLOAD_URL="https://example.test/wp-codebox-cli-linux-x64.tar.gz" \
     bash "${ROOT_DIR}/scripts/build/setup.sh" > "$1"
 )
-npm_setup "${TMPDIR}/setup.out"
+FAKE_RELEASE_DESCRIPTOR_LOG="${TMPDIR}/fresh-descriptors" npm_setup "${TMPDIR}/setup.out"
 
 if ! grep -q 'WordPress extension setup complete.' "${TMPDIR}/setup.out"; then
     echo "Expected copied-generation setup to complete without a preinstalled WordPress sibling" >&2
@@ -243,6 +250,18 @@ if [ "$("${wp_codebox_bin}")" != "wp-codebox release stub" ]; then
     echo "Expected wp-codebox wrapper to execute release artifact CLI" >&2
     exit 1
 fi
+
+release_identity="${HOME_DIR}/.cache/homeboy/wp-codebox/managed-release-identity.json"
+release_cli_hash="$(shasum -a 256 "${wp_codebox_bin}" | awk '{print $1}')"
+assert_release_capability_proof() {
+    jq -e --arg hash "${release_cli_hash}" '
+        .version == "0.21.0" and .dist_sha256 == "release-dist" and
+        .cli_sha256 == $hash and
+        .required_capabilities == ["wp-codebox/browser-contained-site-open/v1"]
+    ' "${release_identity}" >/dev/null
+}
+assert_release_capability_proof
+[ "$(wc -l < "${TMPDIR}/fresh-descriptors")" -eq 1 ]
 
 for setup_case in matching changed-lock missing-tree failed-install retry; do
     case "${setup_case}" in
@@ -340,12 +359,19 @@ SH
 chmod +x "${GLOBAL_BIN}/wp-codebox"
 
 (
+    jq 'del(.cli_sha256, .required_capabilities)' "${release_identity}" > "${release_identity}.old"
+    mv "${release_identity}.old" "${release_identity}"
     cd "${EXTENSION_DIR}"
-    HOME="${HOME_DIR}" \
-    PATH="${GLOBAL_BIN}:${FAKE_BIN}:${NODE_BIN_DIR}:/usr/bin:/bin:/usr/sbin:/sbin" \
-    GITHUB_ENV="${CURRENT_GITHUB_ENV_FILE}" \
-    HOMEBOY_WP_CODEBOX_DOWNLOAD_URL="https://example.test/wp-codebox-cli-linux-x64.tar.gz" \
+    export HOME="${HOME_DIR}"
+    export PATH="${GLOBAL_BIN}:${FAKE_BIN}:${NODE_BIN_DIR}:/usr/bin:/bin:/usr/sbin:/sbin"
+    export GITHUB_ENV="${CURRENT_GITHUB_ENV_FILE}"
+    export HOMEBOY_WP_CODEBOX_DOWNLOAD_URL="https://example.test/wp-codebox-cli-linux-x64.tar.gz"
+    export FAKE_RELEASE_DESCRIPTOR_LOG="${TMPDIR}/warm-descriptors"
     bash "${ROOT_DIR}/scripts/build/setup.sh" > "${TMPDIR}/current-setup.out"
+    assert_release_capability_proof
+    bash "${ROOT_DIR}/scripts/build/setup.sh" > "${TMPDIR}/current-reuse.out"
+    grep -q 'WP Codebox managed release is already current' "${TMPDIR}/current-reuse.out"
+    [ "$(wc -l < "${FAKE_RELEASE_DESCRIPTOR_LOG}")" -eq 1 ]
 )
 
 current_wp_codebox_bin="$(grep '^HOMEBOY_WP_CODEBOX_BIN=' "${CURRENT_GITHUB_ENV_FILE}" | tail -n 1 | cut -d= -f2-)"
@@ -485,6 +511,25 @@ if ! grep -q 'provenance_identity_incomplete' "${TMPDIR}/missing-version-setup.o
     cat "${TMPDIR}/missing-version-setup.out" >&2
     exit 1
 fi
+
+# A release missing the browser capability cannot write a capability proof.
+# Seed a matching proof without an installed CLI to exercise replacement too.
+NO_CAPABILITY_INSTALL="${TMPDIR}/no-capability-install"
+mkdir -p "${NO_CAPABILITY_INSTALL}"
+cp "${release_identity}" "${NO_CAPABILITY_INSTALL}/managed-release-identity.json"
+(
+    cd "${EXTENSION_DIR}"
+    HOME="${TMPDIR}/no-capability-home" \
+    PATH="${FAKE_BIN}:${NODE_BIN_DIR}:/usr/bin:/bin:/usr/sbin:/sbin" \
+    GITHUB_ENV="${TMPDIR}/no-capability-github-env" \
+    HOMEBOY_WP_CODEBOX_INSTALL_DIR="${NO_CAPABILITY_INSTALL}" \
+    HOMEBOY_WP_CODEBOX_DOWNLOAD_URL="https://example.test/wp-codebox-cli-linux-x64.tar.gz" \
+    FAKE_RELEASE_CAPABILITY_MISSING=1 \
+    bash "${ROOT_DIR}/scripts/build/setup.sh" > "${TMPDIR}/no-capability-setup.out" 2>&1
+)
+grep -q 'wp_codebox_browser_preview_capability_missing' "${TMPDIR}/no-capability-setup.out"
+grep -qx "HOMEBOY_WP_CODEBOX_BIN=${NO_CAPABILITY_INSTALL}/source/packages/cli/dist/index.js" "${TMPDIR}/no-capability-github-env"
+[ ! -e "${NO_CAPABILITY_INSTALL}/managed-release-identity.json" ]
 
 # A configured source that cannot meet the manifest minimum must fail during
 # setup with the same operator repair command used by the test adapter.
