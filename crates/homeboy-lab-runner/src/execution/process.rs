@@ -1226,20 +1226,6 @@ mod tests {
         }
     }
 
-    /// A build identity one release away from this runner's build.
-    fn adjacent_build(older: bool) -> String {
-        let (major, minor, patch) = homeboy_core::build_identity::build_version(
-            &homeboy_core::build_identity::current().display,
-        )
-        .expect("runner build has a version");
-        let (minor, patch) = match (older, patch) {
-            (true, 0) => (minor.saturating_sub(1), 9),
-            (true, patch) => (minor, patch - 1),
-            (false, patch) => (minor, patch + 1),
-        };
-        format!("homeboy {major}.{minor}.{patch}+0123abcd")
-    }
-
     fn stage_for_child_build(child_build: &str, root: &Path) -> Result<HashMap<String, String>> {
         let payload = json_payload(GUTENBERG_LAB_OFFLOAD_BYTES);
         let env = HashMap::from([
@@ -1263,11 +1249,13 @@ mod tests {
 
     #[test]
     fn runner_stages_references_for_a_child_one_release_older_or_newer() {
-        for older in [true, false] {
+        let runner = semver::Version::parse(homeboy_product_identity::product_version())
+            .expect("runner version is semver");
+        for patch in [runner.patch - 1, runner.patch + 1] {
+            let child_build = format!("homeboy {}.{}.{patch}+0123abcd", runner.major, runner.minor);
             let root = tempfile::tempdir().expect("run artifact root");
-            let child_build = adjacent_build(older);
             let env = stage_for_child_build(&child_build, root.path()).unwrap_or_else(|error| {
-                panic!("child {child_build} (older={older}) must not fail on skew: {error:?}")
+                panic!("child {child_build} must not fail on skew: {error:?}")
             });
             let reference = &env[homeboy_core::observation::LAB_OFFLOAD_METADATA_ENV];
             assert!(reference.len() <= PROVENANCE_ENV_INLINE_MAX_BYTES);

@@ -54,11 +54,9 @@ pub(super) fn token_source() -> String {
     authentication().source.to_owned()
 }
 
-use super::constants::VERSION;
-
 pub(super) fn fetch(url: &str, timeout: Duration) -> Result<Response> {
     let client = Client::builder()
-        .user_agent(format!("homeboy/{VERSION}"))
+        .user_agent(format!("homeboy/{}", super::current_version()))
         .timeout(timeout)
         .build()
         .map_err(|e| Error::internal_io(e.to_string(), Some("create HTTP client".into())))?;

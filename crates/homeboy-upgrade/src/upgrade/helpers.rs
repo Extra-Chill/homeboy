@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use super::constants::VERSION;
 use super::execution::{
     active_binary_path, bounded_upgrade_cause, command_output_with_timeout, execute_upgrade,
     installed_target_build_identity, installed_target_build_identity_from_disk,
@@ -31,7 +30,7 @@ use super::validation::{check_for_updates, installable_check, selects_an_install
 pub(super) const CONTROLLER_UPGRADE_PROMOTION_WAIT_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 
 pub fn current_version() -> &'static str {
-    VERSION
+    homeboy_product_identity::product_version()
 }
 
 pub fn current_build_version() -> String {

@@ -3899,11 +3899,9 @@ mod adopted_child_reaping_tests {
             intermediate,
             "reap intermediate"
         );
-        // Establish the post-exec descendant before root exit triggers cleanup.
-        wait_for_recorded_pid(
-            Path::new(&pid_file),
-            Instant::now() + Duration::from_secs(1),
-        );
+        // Keep the root alive until the test records the daemon's identity.
+        // Otherwise cleanup can reap the daemon between the PID and /proc reads.
+        assert_eq!(std::io::stdin().read(&mut [0]).expect("test handshake"), 0);
     }
 
     #[test]
@@ -4021,6 +4019,7 @@ mod adopted_child_reaping_tests {
             ])
             .env("HOMEBOY_ADOPTED_DAEMON_TARGET", &target)
             .env("HOMEBOY_ADOPTED_DAEMON_PID_FILE", &pid_file)
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
@@ -4035,6 +4034,7 @@ mod adopted_child_reaping_tests {
             pid: daemon_pid,
             starttime_ticks: daemon_ticks,
         };
+        drop(child.stdin.take().expect("fixture stdin"));
 
         let supervised = wait_with_bounded_output_supervised_guarded(
             &mut child,

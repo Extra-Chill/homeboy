@@ -1184,7 +1184,7 @@ jobs:
       # version. That is cosmetic. `release --head` takes its version from the
       # checked-out tree (`read_component_version` -> `read_target` -> the file
       # on disk) and its tag from `git tags_pointing_at_commit` at HEAD; the
-      # compile-time `HOMEBOY_PRODUCT_VERSION` is never consulted. The only
+      # running binary's version is never consulted. The only
       # `build_identity::current()` calls in `homeboy-release` are in
       # `containment.rs`, backing the `release contains` / `release gap`
       # subcommands, which return before `run_execute` and cannot be reached

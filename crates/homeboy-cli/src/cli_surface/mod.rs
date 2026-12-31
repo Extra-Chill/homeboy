@@ -15,7 +15,6 @@ pub use argument_provenance::{
     CompiledCommand, TrackerCookArgumentAdapter,
 };
 
-const VERSION: &str = homeboy_product_identity::product_version();
 const DEFAULT_COMMAND_SURFACE_DEPTH: usize = 8;
 
 // Placement lives in the below-core `homeboy-lab-contract` crate so both
@@ -26,7 +25,7 @@ pub use homeboy_lab_contract::Placement;
 
 #[derive(Parser)]
 #[command(name = "homeboy")]
-#[command(version = VERSION)]
+#[command(version = homeboy_product_identity::product_version())]
 #[command(about = "Headless automation for agentic software engineering workflows")]
 pub struct Cli {
     /// Write structured JSON output to a file path (in addition to stdout).

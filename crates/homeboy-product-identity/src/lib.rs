@@ -20,10 +20,15 @@ struct BuildProvenance {
 static BUILD_PROVENANCE: OnceLock<BuildProvenance> = OnceLock::new();
 
 /// Install the executable's compiled provenance before doing any other work.
-/// Panics if called twice or after an identity or release-status read.
-pub fn initialize_build_provenance(commit: Option<&str>, dirty: Option<&str>, release_tag: bool) {
+/// Panics if called twice or after a version, identity, or release-status read.
+pub fn initialize_build_provenance(
+    version: &str,
+    commit: Option<&str>,
+    dirty: Option<&str>,
+    release_tag: bool,
+) {
     let provenance = BuildProvenance {
-        identity: identity_from_parts(product_version(), commit, dirty),
+        identity: identity_from_parts(version, commit, dirty),
         release_build: release_tag && dirty == Some("false"),
     };
     assert!(
@@ -36,7 +41,7 @@ fn build_provenance() -> &'static BuildProvenance {
     // Library-only callers have no executable provenance. Freeze that answer
     // on the first read so a late initializer cannot change it mid-process.
     BUILD_PROVENANCE.get_or_init(|| BuildProvenance {
-        identity: identity_from_parts(product_version(), None, None),
+        identity: identity_from_parts("0.999.999999999", None, None),
         release_build: false,
     })
 }
@@ -50,8 +55,11 @@ pub fn is_release_build() -> bool {
     build_provenance().release_build
 }
 
-pub const fn product_version() -> &'static str {
-    env!("HOMEBOY_PRODUCT_VERSION")
+/// The executable's product version, or the reserved synthetic version
+/// `0.999.999999999` for library-only callers. It is newer than the release
+/// fixtures and has no semver suffix so release-tag validation can use it.
+pub fn product_version() -> &'static str {
+    &build_provenance().identity.version
 }
 
 fn identity_from_parts(version: &str, commit: Option<&str>, dirty: Option<&str>) -> BuildIdentity {
@@ -117,18 +125,39 @@ impl ProductIdentity {
 mod tests {
     use super::*;
     use std::fs;
+    use std::path::Path;
     use std::process::{Command, Output};
 
     #[test]
     fn a_new_commit_keeps_the_identity_crate_fresh() {
+        assert_identity_crate_stays_fresh(|root| commit(root, "no source change"));
+    }
+
+    #[test]
+    fn a_new_release_keeps_the_identity_crate_fresh() {
+        assert_identity_crate_stays_fresh(|root| {
+            let path = root.join("Cargo.toml");
+            let manifest = fs::read_to_string(&path).expect("read scratch workspace manifest");
+            fs::write(path, manifest.replace("1.2.3", "1.2.4"))
+                .expect("bump scratch root package version");
+        });
+    }
+
+    fn assert_identity_crate_stays_fresh(change: impl FnOnce(&Path)) {
         let workspace = tempfile::tempdir().expect("create scratch workspace");
         let root = workspace.path();
         let member = root.join("crates/homeboy-product-identity");
         fs::create_dir_all(member.join("src")).expect("create member source directory");
         let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        for file in ["Cargo.toml", "build.rs", "src/lib.rs"] {
-            fs::copy(source.join(file), member.join(file)).expect("copy identity crate file");
+        for entry in fs::read_dir(&source).expect("list identity crate files") {
+            let entry = entry.expect("read identity crate entry");
+            if entry.file_type().expect("read entry type").is_file() {
+                fs::copy(entry.path(), member.join(entry.file_name()))
+                    .expect("copy identity crate file");
+            }
         }
+        fs::copy(source.join("src/lib.rs"), member.join("src/lib.rs"))
+            .expect("copy identity crate source");
         fs::write(
             root.join("Cargo.toml"),
             r#"[package]
@@ -152,19 +181,6 @@ members = ["crates/homeboy-product-identity"]
         };
         git(&["init", "--quiet"]);
         git(&["add", "."]);
-        let commit = |message: &str| {
-            git(&[
-                "-c",
-                "user.name=Homeboy Test",
-                "-c",
-                "user.email=homeboy@example.test",
-                "commit",
-                "--no-gpg-sign",
-                "--allow-empty",
-                "-m",
-                message,
-            ]);
-        };
         let build = || {
             checked_output(
                 Command::new(env!("CARGO"))
@@ -183,9 +199,9 @@ members = ["crates/homeboy-product-identity"]
             )
         };
 
-        commit("initial crate");
+        commit(root, "initial crate");
         build();
-        commit("no source change");
+        change(root);
         let output = build();
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
@@ -194,6 +210,20 @@ members = ["crates/homeboy-product-identity"]
                 .starts_with("Fresh homeboy-product-identity v")),
             "expected Cargo to report the identity crate as fresh:\n{stderr}"
         );
+    }
+
+    fn commit(root: &Path, message: &str) {
+        checked_output(Command::new("git").current_dir(root).args([
+            "-c",
+            "user.name=Homeboy Test",
+            "-c",
+            "user.email=homeboy@example.test",
+            "commit",
+            "--no-gpg-sign",
+            "--allow-empty",
+            "-m",
+            message,
+        ]));
     }
 
     fn checked_output(command: &mut Command) -> Output {
@@ -215,6 +245,20 @@ members = ["crates/homeboy-product-identity"]
         assert_eq!(
             identity_from_parts("0.286.8", None, None).display,
             "homeboy 0.286.8"
+        );
+    }
+
+    #[test]
+    fn reading_the_version_prevents_late_initialization() {
+        // Read the version before any other provenance accessor can freeze it.
+        assert_eq!(product_version(), "0.999.999999999");
+        let panic = std::panic::catch_unwind(|| {
+            initialize_build_provenance("1.2.3", None, None, false);
+        })
+        .expect_err("initialization after a version read must panic");
+        assert_eq!(
+            panic.downcast_ref::<&str>().copied(),
+            Some("build provenance has already been initialized or read")
         );
         assert_eq!(
             build_identity(),
