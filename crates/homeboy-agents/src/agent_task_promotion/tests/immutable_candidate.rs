@@ -1,4 +1,5 @@
 //! Fresh promotion must use Git objects, never patch evidence.
+mod lint_formatting;
 use super::super::promote::{
     promote_with_provider_and_checkpoint_in_observation_store, CandidateDestinationBaseMismatch,
     CandidateTreeMismatch,

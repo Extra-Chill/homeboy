@@ -345,7 +345,7 @@ thread_local! {
     static SUPPRESS_FAILURE_RERUN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-pub(super) fn without_failure_rerun<T>(run: impl FnOnce() -> T) -> T {
+pub(crate) fn without_failure_rerun<T>(run: impl FnOnce() -> T) -> T {
     struct Restore(bool);
     impl Drop for Restore {
         fn drop(&mut self) {

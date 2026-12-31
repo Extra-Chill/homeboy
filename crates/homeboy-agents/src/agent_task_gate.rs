@@ -2394,7 +2394,7 @@ mod shell_failure;
 use execution::*;
 pub(crate) use execution::{
     cached_gate, run_gate_command_with_policy_and_runtime_tmpdir_and_environment,
-    run_gate_command_with_timeout, with_caller_regating_unavailable,
+    run_gate_command_with_timeout, with_caller_regating_unavailable, without_failure_rerun,
 };
 pub use execution::{
     component_lint_base, run_declared_test_with_supervision, run_gate_command_with_supervision,
@@ -2435,7 +2435,7 @@ use failure_evidence::*;
 pub(crate) use failure_evidence::{
     environment_repair_command, gate_environment_error, gate_failure_evidence,
     gate_materialization_block, gate_missing_executable, gate_transport_diagnostic,
-    homeboy_gate_setup_failure, text_tail,
+    homeboy_gate_setup_failure, text_tail, visit_lint_stdout_objects,
 };
 
 mod projections;

@@ -430,39 +430,54 @@ pub(crate) fn backfill_lint_findings(evidence: &mut AgentTaskGateFailureEvidence
     evidence.failed_tests = findings;
 }
 
+/// Read only whole JSON objects, allowing producer progress text between them.
+/// The visitor may descend into a parsed object when looking for fragments.
+pub(crate) fn visit_lint_stdout_objects(
+    mut stdout: &str,
+    mut visit: impl FnMut(serde_json::Value) -> std::ops::ControlFlow<(), bool>,
+) {
+    while let Some(start) = stdout.find('{') {
+        stdout = &stdout[start..];
+        let mut stream =
+            serde_json::Deserializer::from_str(stdout).into_iter::<serde_json::Value>();
+        let skip = match stream.next() {
+            Some(Ok(value)) => match visit(value) {
+                std::ops::ControlFlow::Continue(true) => stream.byte_offset(),
+                std::ops::ControlFlow::Continue(false) => 1,
+                std::ops::ControlFlow::Break(()) => break,
+            },
+            _ => 1,
+        };
+        stdout = &stdout[skip..];
+    }
+}
+
 /// Finding objects (`tool` + `message`) still whole inside a stdout whose
 /// head the gate capture cut, so the envelope no longer parses.
 fn tail_capped_findings(stdout: &str) -> Vec<serde_json::Value> {
+    use std::ops::ControlFlow::{Break, Continue};
+
     let mut found = Vec::new();
-    let mut index = 0;
-    while let Some(offset) = stdout[index..].find('{') {
-        let start = index + offset;
-        let mut stream =
-            serde_json::Deserializer::from_str(&stdout[start..]).into_iter::<serde_json::Value>();
-        match stream.next() {
-            Some(Ok(value)) => {
-                index = start + stream.byte_offset().max(1);
-                let mut nested = Vec::new();
-                if value.get("findings").is_some() {
-                    collect_failed_lint_findings(&value, 0, &mut nested);
-                    found.extend(nested.into_iter().cloned());
-                } else if value.get("tool").is_some_and(serde_json::Value::is_string)
-                    && value
-                        .get("message")
-                        .is_some_and(serde_json::Value::is_string)
-                {
-                    found.push(value);
-                } else {
-                    // Descend: the object may hold findings deeper inside.
-                    index = start + 1;
-                }
-            }
-            _ => index = start + 1,
+    visit_lint_stdout_objects(stdout, |value| {
+        if value.get("findings").is_some() {
+            let mut nested = Vec::new();
+            collect_failed_lint_findings(&value, 0, &mut nested);
+            found.extend(nested.into_iter().cloned());
+        } else if value.get("tool").is_some_and(serde_json::Value::is_string)
+            && value
+                .get("message")
+                .is_some_and(serde_json::Value::is_string)
+        {
+            found.push(value);
+        } else {
+            return Continue(false);
         }
         if found.len() >= 64 {
-            break;
+            Break(())
+        } else {
+            Continue(true)
         }
-    }
+    });
     found
 }
 

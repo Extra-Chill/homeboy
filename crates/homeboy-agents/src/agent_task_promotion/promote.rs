@@ -61,6 +61,7 @@ use super::types::{
 };
 
 mod gate_run;
+mod lint_fix;
 
 use gate_run::PromotionGateRun;
 
@@ -1037,18 +1038,7 @@ fn promote_candidate(
         &path,
         &["rev-parse", &format!("{}^{{tree}}", commit.base_sha)],
     )?;
-    let changed_files: Vec<String> = run_git_trimmed(
-        &path,
-        &[
-            "diff",
-            "--name-only",
-            &commit.base_sha,
-            &commit.candidate_sha,
-        ],
-    )?
-    .lines()
-    .map(str::to_string)
-    .collect();
+    let mut changed_files = candidate_changed_files(&path, commit)?;
     let pre_apply_verified_base = Some(AgentTaskPromotionVerifiedBase {
         base: options
             .base_ref
@@ -1116,6 +1106,32 @@ fn promote_candidate(
         (PromotionGateRun::without_gates(options.dry_run), None)
     };
     let (gates, verified_base) = verified_base;
+    let formatted = match applied_worktree_path.as_deref() {
+        Some(path) => lint_fix::fix_and_verify(options, path, commit, &gates, observation_store)?,
+        None => None,
+    };
+    let (commit, gates, candidate, gate_feedback_baseline, formatting) =
+        if let Some(formatted) = formatted {
+            changed_files = formatted.changed_files;
+            (
+                formatted.candidate,
+                formatted.gates,
+                Some(formatted.fingerprint),
+                None,
+                Some(formatted.files),
+            )
+        } else {
+            // Gate feedback retains the original pre-gate identity.
+            let candidate = post_apply
+                .as_ref()
+                .and_then(|report| report.provenance.get("candidate").cloned())
+                .and_then(|value| serde_json::from_value(value).ok());
+            let baseline = match &post_apply {
+                Some(report) => report.recorded_gate_feedback_baseline()?.cloned(),
+                None => None,
+            };
+            (commit.clone(), gates, candidate, baseline, None)
+        };
     let operator_notification =
         promotion_notification_with_gate_summary(gates.status, &target, &gates.deterministic_gates);
     let mut operator_notification = operator_notification;
@@ -1124,15 +1140,6 @@ fn promote_candidate(
         gates.status,
         options.source_run_id.as_deref(),
     );
-    // Gates can create incidental files. Feedback retains the pre-gate identity.
-    let candidate: Option<super::AgentTaskPromotionCandidate> = post_apply
-        .as_ref()
-        .and_then(|report| report.provenance.get("candidate").cloned())
-        .and_then(|value| serde_json::from_value(value).ok());
-    let gate_feedback_baseline = match &post_apply {
-        Some(report) => report.recorded_gate_feedback_baseline()?.cloned(),
-        None => None,
-    };
     Ok(AgentTaskPromotionReport {
         candidate_ref: None,
         schema: AGENT_TASK_PROMOTION_REPORT_SCHEMA.to_string(),
@@ -1140,7 +1147,7 @@ fn promote_candidate(
         source: promotion_source(source_kind, outcome, options),
         to_worktree: options.to_worktree.clone(),
         target,
-        candidate: outcome.candidate.clone(),
+        candidate: Some(commit.clone()),
         changed_files,
         command_evidence,
         deterministic_gates: gates.deterministic_gates,
@@ -1151,6 +1158,7 @@ fn promote_candidate(
         provenance: json!({
             "source_schema": outcome.schema,
             "candidate_commit": commit,
+            "lint_formatting_files": formatting,
             "safety_baseline": {"head": commit.base_sha, "tree": base_tree},
             "destination_head_alignment": destination_head_alignment,
             "destination_residue": destination_residue,
@@ -1165,6 +1173,24 @@ fn promote_candidate(
         }),
         operator_notification,
     })
+}
+
+fn candidate_changed_files(
+    path: &Path,
+    candidate: &crate::agent_task::AgentTaskCandidate,
+) -> Result<Vec<String>> {
+    Ok(run_git_trimmed(
+        path,
+        &[
+            "diff",
+            "--name-only",
+            &candidate.base_sha,
+            &candidate.candidate_sha,
+        ],
+    )?
+    .lines()
+    .map(str::to_owned)
+    .collect())
 }
 
 /// Supersede a destination head that a newer candidate replaces: the exact

@@ -83,7 +83,7 @@ pub fn is_lint_gate(program: &str) -> bool {
 // quote_args. No expansion, globbing, comments, or shell control syntax.
 const LITERAL_WORD: &str = r"(?:[a-zA-Z0-9_./:@%,+=-]+|'[^'\n]*'|\\')+";
 
-fn plain_lint_is_scoped(program: &str) -> Option<bool> {
+fn plain_lint_scope(program: &str) -> Option<(bool, &str)> {
     static WORD: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(&format!("^{LITERAL_WORD}")).unwrap());
     let mut rest = program;
@@ -119,16 +119,47 @@ fn plain_lint_is_scoped(program: &str) -> Option<bool> {
     if component.starts_with('-') {
         return None;
     }
-    Some(
+    Some((
         scoped_base
             || tokens.iter().any(|token| {
                 let flag = token.split('=').next().unwrap_or(token);
                 flag == "--" || SCOPE_FLAGS.contains(&flag)
             }),
-    )
+        component,
+    ))
+}
+
+fn plain_lint_is_scoped(program: &str) -> Option<bool> {
+    plain_lint_scope(program).map(|(scoped, _)| scoped)
 }
 
 fn is_changed_component_lint(program: &str) -> bool {
+    guarded_lint_invocations(program).is_some()
+}
+
+/// Select just the invocation that emitted the failing report. A generated
+/// chain stops at the first failure; running fixers on its other components
+/// would widen the scope beyond that verdict.
+pub(crate) fn component_lint_fixer(program: &str, component: &str) -> Option<String> {
+    let invocations = if plain_lint_is_scoped(program) == Some(true) {
+        vec![program]
+    } else {
+        guarded_lint_invocations(program)?
+    };
+    let mut matching = invocations.into_iter().filter(|invocation| {
+        plain_lint_scope(invocation).is_some_and(|(_, token)| {
+            token == component
+                || token == homeboy_engine_primitives::shell::quote_args(&[component.to_string()])
+        })
+    });
+    let invocation = matching.next()?;
+    matching
+        .next()
+        .is_none()
+        .then(|| format!("{invocation} --fix"))
+}
+
+fn guarded_lint_invocations(program: &str) -> Option<Vec<&str>> {
     // Match the guard emitted by changed_path_guarded_gate, not arbitrary
     // compound shell. The literal-word grammar keeps separators inside quoted
     // values from being mistaken for control syntax.
@@ -137,27 +168,20 @@ fn is_changed_component_lint(program: &str) -> bool {
             r#"^if git --no-optional-locks diff --quiet --no-renames {LITERAL_WORD} -- {LITERAL_WORD}; then :; else changed=\$\?; if \[ "\$changed" -gt 1 \]; then exit "\$changed"; fi; (?P<lint>{LITERAL_WORD}(?: {LITERAL_WORD})*) \|\| exit \$\?; fi"#
         )).unwrap()
     });
-    let Some(mut rest) = program
-        .strip_prefix("( ")
-        .and_then(|s| s.strip_suffix(" )"))
-    else {
-        return false;
-    };
+    let mut rest = program.strip_prefix("( ")?.strip_suffix(" )")?;
+    let mut invocations = Vec::new();
     loop {
-        let Some(guard) = GUARD.captures(rest) else {
-            return false;
-        };
-        if plain_lint_is_scoped(&guard["lint"]) != Some(true) {
-            return false;
+        let guard = GUARD.captures(rest)?;
+        let lint = guard.name("lint")?.as_str();
+        if plain_lint_is_scoped(lint) != Some(true) {
+            return None;
         }
-        rest = &rest[guard.get(0).unwrap().end()..];
+        invocations.push(lint);
+        rest = &rest[guard.get(0)?.end()..];
         if rest.is_empty() {
-            return true;
+            return Some(invocations);
         }
-        let Some(next) = rest.strip_prefix("; ") else {
-            return false;
-        };
-        rest = next;
+        rest = rest.strip_prefix("; ")?;
     }
 }
 
