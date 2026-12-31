@@ -391,7 +391,7 @@ async function discoverSuite(suite, profile, bootstrap, version) {
 async function planSuiteParts(suite, profile, bootstrap, options, slots, version) {
   // Keep explicitly scoped invocations on their existing selection protocol.
   // Similarly, coverage and custom PHPUnit arguments keep their serial owner.
-  if (slots < 2 || settings.wp_codebox_phpunit_parallel === false
+  if (settings.wp_codebox_phpunit_parallel !== true || slots < 2
     || bootstrap.mode !== 'managed' || databaseService || (options.databaseType && options.databaseType !== 'sqlite')
     || componentIsTheme || selectedTestFile || changedTestFiles.length || options.phpunitArgs?.length
     || process.env.HOMEBOY_TEST_SHARD_MANIFEST || process.env.HOMEBOY_COVERAGE === '1' || compareVersions(version, '0.64.1') < 0
