@@ -1254,10 +1254,14 @@ default. Set `wp_codebox_phpunit_parallel: false` to run in one sandbox from
 the start.
 
 The adapter splits the canonical PHPUnit file list into at most four contiguous
-ranges. It balances ranges using existing PHPUnit result-cache timings when
-available, otherwise by file count. The part count is limited by the suite size
-(one slot per eight files), available memory (1 GiB per sandbox), and the job's
-CPU affinity and cgroup quota, not the Lab's measured gate weight.
+ranges. Passing full-suite sandbox runs, split or serial, record per-file
+seconds from PHPUnit's JUnit report in Homeboy's shared discovery cache directory
+when available. The next split estimates unrecorded files at the mean of the
+recorded files in the selection and splits by count if no timings are usable.
+Timing history does not change test selection or verdicts. The part count is
+limited by the suite size (one slot per eight files), available memory (1 GiB
+per sandbox), and the job's CPU affinity and cgroup quota, not the Lab's measured
+gate weight.
 
 A passing split run publishes its combined result. If any part fails or can't
 start, the full suite runs once in one sandbox and only that result counts.
