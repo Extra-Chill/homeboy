@@ -5,6 +5,11 @@ import path from 'node:path';
 export const HARNESS_PHPUNIT_MAJOR = 9; // The WordPress harness locks PHPUnit to 9.6.
 
 const unversionedConfigs = ['phpunit.xml', 'phpunit.xml.dist'];
+const versionedConfig = /^phpunit\.([1-9][0-9]*)\.xml(?:\.dist)?$/;
+
+export function isPhpunitConfigName(name) {
+  return unversionedConfigs.includes(name) || versionedConfig.test(name);
+}
 
 function isFile(directory, name) {
   try { return statSync(path.join(directory, name)).isFile(); } catch { return false; }
@@ -22,7 +27,7 @@ export function discoverPhpunitConfig(directory, maximumMajor = Infinity) {
   let selected = '';
   let selectedMajor = 0;
   for (const name of names) {
-    const match = /^phpunit\.([1-9][0-9]*)\.xml(?:\.dist)?$/.exec(name);
+    const match = versionedConfig.exec(name);
     if (!match) {
       continue;
     }

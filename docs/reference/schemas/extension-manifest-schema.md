@@ -537,6 +537,14 @@ Extensions can declare generic producer invocations for the times when Homeboy n
 
 Declare kinds under `workloads.<kind>`. See [workload](../../commands/workload.md) for manifest and result contracts.
 
+## Test Inventory Discovery Cache
+
+`test.inventory.shared_discovery_cache` (boolean, default `false`) opts the
+extension into a leased, host-local runtime cache. Homeboy passes its directory
+as `HOMEBOY_TEST_DISCOVERY_CACHE_DIR` when available, including inside a private
+runner home. The extension owns cache keys and entries and must work without the
+directory. This does not change inventory or runner fingerprints.
+
 ## Test Drift Configuration
 
 Changed-test selection uses the canonical `test.drift` contract.

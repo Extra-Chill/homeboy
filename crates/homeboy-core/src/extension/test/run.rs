@@ -71,6 +71,29 @@ const NO_TESTS_APPLICABLE_NONCE_ENV: &str = "HOMEBOY_NO_TESTS_APPLICABLE_NONCE";
 const NO_TESTS_APPLICABLE_EXTENSION_ENV: &str = "HOMEBOY_NO_TESTS_APPLICABLE_EXTENSION_ID";
 const NO_TESTS_APPLICABLE_STEP: &str = "test";
 const TEST_INVENTORY_ONLY_ENV: &str = "HOMEBOY_TEST_INVENTORY_ONLY";
+const DISCOVERY_CACHE_DIR_ENV: &str = "HOMEBOY_TEST_DISCOVERY_CACHE_DIR";
+
+#[cfg(unix)]
+fn acquire_discovery_cache(
+    extension: &str,
+    component: &str,
+) -> Option<crate::engine::temp::SharedRuntimeCache> {
+    use crate::engine::temp::SharedRuntimeCache;
+
+    let id = homeboy_engine_primitives::content_hash::sha256_hex(
+        format!("{extension}\0{component}").as_bytes(),
+    );
+    let name = format!("test-discovery-{id}");
+    // Isolated gates already carry the host runtime cache root even though
+    // HOME and the data directory point into gate scratch space.
+    match std::env::var_os(crate::deps::DEPENDENCY_DOWNLOAD_CACHE_ROOT_ENV) {
+        Some(root) if Path::new(&root).is_absolute() => {
+            SharedRuntimeCache::acquire_in_root(Path::new(&root), &name).ok()
+        }
+        Some(_) => None,
+        None => SharedRuntimeCache::acquire(&name).ok(),
+    }
+}
 const TEST_INVENTORY_FILE_ENV: &str = "HOMEBOY_TEST_INVENTORY_FILE";
 const TEST_SHARD_MANIFEST_ENV: &str = "HOMEBOY_TEST_SHARD_MANIFEST";
 const TEST_INVENTORY_SCHEMA: &str = "homeboy/test-inventory/v1";
@@ -1615,13 +1638,23 @@ fn run_main_test_workflow_inner(
     let no_tests_nonce = uuid::Uuid::new_v4().to_string();
     let write_results_helper = write_test_results_helper(run_dir)?;
     let (suite_timeout_env, suite_timeout_value) = args.test_execution_plan.suite_timeout_env();
-    let inventory_profile = test_context.as_ref().and_then(|_| {
-        InventoryProfile::resolve(
-            test_config
-                .as_ref()
-                .and_then(|test| test.inventory.as_ref()),
-        )
-    });
+    let inventory_config = test_config
+        .as_ref()
+        .and_then(|test| test.inventory.as_ref());
+    let inventory_profile = test_context
+        .as_ref()
+        .and_then(|_| InventoryProfile::resolve(inventory_config));
+    #[cfg(unix)]
+    let discovery_cache = test_context
+        .as_ref()
+        .zip(inventory_config)
+        .filter(|(_, config)| config.shared_discovery_cache)
+        .and_then(|(context, _)| acquire_discovery_cache(&context.extension_id, &component.id));
+    #[cfg(unix)]
+    let discovery_cache_dir = discovery_cache
+        .as_ref()
+        .and_then(|cache| cache.path().to_str())
+        .unwrap_or_default();
 
     #[cfg(unix)]
     let inventory_binding = if inventory_mode {
@@ -1712,6 +1745,7 @@ fn run_main_test_workflow_inner(
                         let output = producer
                             .env(suite_timeout_env, &suite_timeout_value)
                             .env(TEST_INVENTORY_ONLY_ENV, "1")
+                            .env(DISCOVERY_CACHE_DIR_ENV, discovery_cache_dir)
                             .env(
                                 TEST_INVENTORY_FILE_ENV,
                                 binding.child_path.to_string_lossy().as_ref(),
@@ -1818,17 +1852,19 @@ fn run_main_test_workflow_inner(
     // The child receives a fixed descriptor-bound output path; CI input cannot
     // select it. Non-Unix inventory mode deliberately receives no producer path.
     #[cfg(unix)]
-    let runner = runner.env_if(
-        inventory_mode,
-        TEST_INVENTORY_FILE_ENV,
-        inventory_binding
-            .as_ref()
-            .ok()
-            .and_then(Option::as_ref)
-            .map(|binding| binding.child_path.to_string_lossy())
-            .as_deref()
-            .unwrap_or_default(),
-    );
+    let runner = runner
+        .env(DISCOVERY_CACHE_DIR_ENV, discovery_cache_dir)
+        .env_if(
+            inventory_mode,
+            TEST_INVENTORY_FILE_ENV,
+            inventory_binding
+                .as_ref()
+                .ok()
+                .and_then(Option::as_ref)
+                .map(|binding| binding.child_path.to_string_lossy())
+                .as_deref()
+                .unwrap_or_default(),
+        );
     // In summary mode, capture the child's stdout/stderr into run evidence
     // instead of tee-ing the full compiler/test stream to the terminal. The
     // output is still persisted to artifacts below and a bounded failure tail
@@ -4456,6 +4492,11 @@ mod tests {
     #[test]
     fn inventory_mode_publishes_valid_producer_output_for_an_empty_changed_scope() {
         homeboy_core::test_support::with_isolated_home(|home| {
+            let host_cache_root = tempfile::tempdir().expect("host runtime cache root");
+            let _host_cache = homeboy_core::test_support::EnvVarGuard::set(
+                crate::deps::DEPENDENCY_DOWNLOAD_CACHE_ROOT_ENV,
+                host_cache_root.path(),
+            );
             let source = tempfile::tempdir().expect("source workspace");
             std::fs::write(
                 source.path().join("Cargo.toml"),
@@ -4471,7 +4512,17 @@ mod tests {
             std::fs::create_dir_all(&extension_dir).expect("extension directory");
             std::fs::write(
                 extension_dir.join("inventory-valid-fixture.json"),
-                r#"{"name":"Inventory valid fixture","version":"1.0.0","test":{"extension_script":"test.py"}}"#,
+                r#"{"name":"Inventory valid fixture","version":"1.0.0","test":{
+                    "extension_script":"test.py",
+                    "inventory":{
+                        "shared_discovery_cache":true,
+                        "root_markers":["Cargo.toml"],
+                        "fingerprint_names":["Cargo.toml","Cargo.lock"],
+                        "fingerprint_extensions":["rs"],
+                        "fingerprint_skip_dirs":[".git","target"],
+                        "runners":[{"id":"cargo","version_command":["cargo","--version"]}]
+                    }
+                }}"#,
             )
             .expect("extension manifest");
             let script = extension_dir.join("test.py");
@@ -4488,6 +4539,9 @@ assert os.environ["HOMEBOY_TEST_INVENTORY_ONLY"] == "1"
 assert "SCOPE_MODE" not in os.environ
 assert "HOMEBOY_CHANGED_SINCE" not in os.environ
 assert "HOMEBOY_CHANGED_TEST_FILES" not in os.environ
+cache = Path(os.environ["HOMEBOY_TEST_DISCOVERY_CACHE_DIR"])
+assert cache.is_dir() and not cache.is_relative_to(Path.home())
+(cache / 'producer-used-cache').touch()
 root = Path(os.environ["HOMEBOY_COMPONENT_PATH"]).resolve()
 files = sorted(
     path for path in root.rglob("*")
@@ -4548,6 +4602,10 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
 
             let result = run_main_test_workflow(&component, source.path(), args, &run_dir)
                 .expect("valid producer output");
+            assert!(std::fs::read_dir(host_cache_root.path())
+                .unwrap()
+                .flatten()
+                .any(|entry| entry.path().join("producer-used-cache").is_file()));
             let published = source.path().join(TEST_INVENTORY_PUBLIC_FILE);
 
             assert_eq!(result.status, "passed");
@@ -6006,6 +6064,7 @@ mod inventory_profile_tests {
 
     fn wordpress_config() -> TestInventoryConfig {
         TestInventoryConfig {
+            shared_discovery_cache: false,
             root_markers: vec!["composer.json".to_string()],
             fingerprint_names: vec!["composer.json".to_string(), "composer.lock".to_string()],
             fingerprint_extensions: vec!["php".to_string()],
