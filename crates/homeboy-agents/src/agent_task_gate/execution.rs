@@ -1072,7 +1072,7 @@ pub(super) fn run_gate_argv_local(
     // leader exit; this is the belt-and-suspenders reap for every remaining
     // return path (including the ones below that can still error out before
     // the report is built).
-    let _ = containment.reap_after_exit();
+    let reaped = containment.reap_after_exit().is_ok();
     let executed = spawned.elapsed();
     let host_pressure_end = telemetry::host_pressure();
     if execution.baseline_timeout_diagnostic
@@ -1179,8 +1179,9 @@ pub(super) fn run_gate_argv_local(
             }
         });
     selected_environment.report.host_pressure_end = Some(host_pressure_end);
-    selected_environment.finish_cargo_target(
+    let cargo_target_phase = selected_environment.finish_cargo_target(
         termination == AgentTaskGateTermination::Completed && cleanup_warning.is_none(),
+        reaped && cleanup_warning.is_none(),
     )?;
     let bench_compare = homeboy_core::extension::workload::corpus::is_cook_gate_command(command)
         .then(|| {
@@ -1268,6 +1269,7 @@ pub(super) fn run_gate_argv_local(
         }
         report.phases = collector.finish();
     }
+    report.phases.extend(cargo_target_phase);
     if let (Some(timeout), Some(evidence)) = (&report.timeout, &mut report.failure_evidence) {
         let diagnosis = timeout.diagnosis();
         evidence.summary.push_str(&format!("; {diagnosis}"));

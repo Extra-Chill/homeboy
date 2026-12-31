@@ -582,6 +582,11 @@ impl SelectedGateEnvironment {
         let seed_ms = seed_started.elapsed().as_millis();
         let acquire_ms = acquire_started.elapsed().as_millis();
         let bytes_before = target.size_bytes().ok();
+        // An empty pooled output directory can still occupy filesystem blocks.
+        let empty = bytes_before == Some(0)
+            || (target.resolution() == "pooled"
+                && fs::read_dir(target.target_dir())
+                    .is_ok_and(|mut entries| entries.next().is_none()));
         let identity = target.store_identity();
         self.values.insert(
             "CARGO_TARGET_DIR".to_string(),
@@ -597,8 +602,7 @@ impl SelectedGateEnvironment {
             resolution: target.resolution().to_string(),
             owner: target.evidence().owner,
             identity,
-            state: bytes_before
-                .map(|bytes| if bytes == 0 { "empty" } else { "reused" }.to_string()),
+            state: bytes_before.map(|_| if empty { "empty" } else { "reused" }.to_string()),
             bytes_before,
             bytes_after: None,
         });
@@ -606,18 +610,31 @@ impl SelectedGateEnvironment {
         Ok(())
     }
 
-    pub(super) fn finish_cargo_target(&mut self, completed: bool) -> Result<()> {
+    pub(super) fn finish_cargo_target(
+        &mut self,
+        completed: bool,
+        child_tree_reaped: bool,
+    ) -> Result<Option<super::phases::AgentTaskGatePhase>> {
         let (Some(target), Some(evidence)) =
             (&mut self._cargo_target, &mut self.report.cargo_target)
         else {
-            return Ok(());
+            return Ok(None);
         };
-        evidence.bytes_after = target.size_bytes().ok();
+        let started = Instant::now();
+        evidence.bytes_after = target.measure_finished_gate(child_tree_reaped);
+        let phase = (target.resolution() == "pooled" && child_tree_reaped).then(|| {
+            super::phases::AgentTaskGatePhase {
+                name: "cargo_target.measure_and_trim".into(),
+                elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                read_at: Some(chrono::Utc::now()),
+            }
+        });
         evidence.growth_bytes = evidence
             .bytes_after
             .zip(evidence.bytes_before)
             .map(|(after, before)| after.saturating_sub(before));
-        target.finish_gate_sources(completed)
+        target.finish_gate_sources(completed)?;
+        Ok(phase)
     }
 }
 

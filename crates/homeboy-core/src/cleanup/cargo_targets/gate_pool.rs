@@ -1,5 +1,6 @@
 use super::*;
 
+pub(super) mod incremental;
 mod source_checkout;
 mod source_stamps;
 pub(super) use source_checkout::SourceCheckout;
