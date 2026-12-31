@@ -2,6 +2,11 @@
 
 All notable changes to the **wordpress** extension will be documented in this file.
 
+## [4.5.2] - 2026-12-31
+
+### Changed
+- trust the managed WP Codebox build record instead of a 16 s probe
+
 ## [4.5.1] - 2026-12-31
 
 ### Changed
