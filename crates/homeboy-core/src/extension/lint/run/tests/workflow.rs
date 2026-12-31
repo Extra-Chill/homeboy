@@ -727,7 +727,7 @@ fn changed_since_comparison_hydrates_extension_dependencies_in_isolated_home() {
 
         crate::extension::component_script::register_component_script_runner();
         let runner = tempfile::tempdir().unwrap();
-        let cache = runner.path().join("dependency-download-cache");
+        let cache = runner.path().join("runtime/tmp");
         let _cache_root = EnvVarGuard::set(crate::deps::DEPENDENCY_DOWNLOAD_CACHE_ROOT_ENV, &cache);
         let _cache_override = EnvVarGuard::unset("FIXTURE_DOWNLOAD_CACHE");
         let _tmp = EnvVarGuard::set("TMPDIR", home.path());
@@ -811,9 +811,11 @@ esac
         std::fs::write(root.join("composer.lock"), "different\n").unwrap();
         run();
         assert_eq!(
-            std::fs::read_to_string(cache.join("fixture/install-home"))
-                .unwrap()
-                .trim(),
+            std::fs::read_to_string(
+                cache.join("cache-dependency-download-66697874757265/install-home")
+            )
+            .unwrap()
+            .trim(),
             home.path().to_str().unwrap()
         );
     });

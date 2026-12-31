@@ -14,19 +14,23 @@ impl SharedRuntimeCache {
     /// Concurrent users hold shared leases; runtime-temp cleanup uses an
     /// exclusive lease before deleting an entry under its age and byte policy.
     pub fn acquire(name: &str) -> Result<Self> {
+        Self::acquire_in_root(&runtime_root()?, name)
+    }
+
+    pub(crate) fn acquire_in_root(root: &Path, name: &str) -> Result<Self> {
         if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
             return Err(Error::invalid_argument(
                 "cache",
                 "invalid runtime cache name",
             ));
         }
-        let root = runtime_root()?;
+        fs::create_dir_all(root).map_err(lease_error)?;
         let name = format!("cache-{name}");
         let path = root.join(&name);
         for _ in 0..3 {
             if !path.exists() {
                 match managed_run_temp_dir_in_root(
-                    &root,
+                    root,
                     &name,
                     &name,
                     Some(PRODUCER),
@@ -98,6 +102,65 @@ pub(super) fn inspect(root: &Path, path: &Path) -> Result<Option<CacheEntry>> {
     }))
 }
 
+fn idle_limit_seconds(sweep: &RuntimeSweep<'_>) -> u64 {
+    if sweep.options.older_than_days == 0 {
+        0
+    } else {
+        sweep.output.managed_older_than_days.saturating_mul(86_400)
+    }
+}
+
+// Remove after v0.576.0. Older versions wrote this tree without leases or a
+// last-use record. Only reclaim it; never open it for new hydration.
+pub(super) fn reclaim_legacy_download_cache(sweep: &mut RuntimeSweep<'_>) -> Result<bool> {
+    use crate::cleanup::path_usage::{measure_path, PathUsageOptions};
+
+    if paths::hermetic_runtime_root().is_some() {
+        return Ok(false);
+    }
+    let name = "dependency-download-cache";
+    if sweep
+        .options
+        .prefix
+        .is_some_and(|prefix| !name.starts_with(prefix))
+    {
+        return Ok(false);
+    }
+    let parent = paths::homeboy_data()?.join("controller-state");
+    let path = parent.join(name);
+    // Only consider the real, private directory older versions created.
+    if !parent.symlink_metadata().is_ok_and(|meta| meta.is_dir()) || open_lease(&path).is_err() {
+        return Ok(false);
+    }
+    let cutoff = SystemTime::now()
+        .checked_sub(Duration::from_secs(idle_limit_seconds(sweep)))
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    let usage = measure_path(&path, PathUsageOptions::default())?.usage;
+    let Some(modified) = usage.newest_modified.filter(|modified| *modified <= cutoff) else {
+        return Ok(false);
+    };
+    if sweep.page_spent() {
+        return Ok(true);
+    }
+    let mut row = skip_row(&path);
+    row.age_seconds = modified.elapsed().ok().map(|age| age.as_secs());
+    row.size_bytes = usage.logical_bytes;
+    row.allocated_bytes = usage.allocated_bytes;
+    row.reason = "legacy dependency download cache exceeded idle age retention".into();
+    let mut legacy = RuntimeSweep {
+        root: &parent,
+        cutoff,
+        options: sweep.options,
+        lock: sweep.lock,
+        remover: sweep.remover,
+        output: sweep.output,
+    };
+    let outcome = legacy.reclaim(&path, name, None, &mut row)?;
+    legacy.output.totals.inspected_count += 1;
+    legacy.output.rows.push(row);
+    Ok(matches!(outcome, Visit::Pause))
+}
+
 pub(super) fn sweep(
     sweep: &mut RuntimeSweep<'_>,
     mut caches: Vec<CacheEntry>,
@@ -112,11 +175,7 @@ pub(super) fn sweep(
     let limit = crate::defaults::load_config()
         .retention
         .shared_store_max_bytes;
-    let age_limit = if sweep.options.older_than_days == 0 {
-        0
-    } else {
-        sweep.output.managed_older_than_days.saturating_mul(86_400)
-    };
+    let age_limit = idle_limit_seconds(sweep);
     let now = SystemTime::now();
     caches.sort_by(|left, right| {
         left.last_used

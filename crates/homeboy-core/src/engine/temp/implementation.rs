@@ -1699,6 +1699,8 @@ fn cleanup_runtime_tmp_root(
         false
     } else {
         shared_cache::sweep(&mut sweep, caches, &mut cursor.cache_after)?
+            || (scope == RootSweepScope::All
+                && shared_cache::reclaim_legacy_download_cache(&mut sweep)?)
     };
     #[cfg(not(unix))]
     let caches_pending = false;

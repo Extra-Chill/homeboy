@@ -50,7 +50,7 @@ pub fn hydrate(
     let (component, path) = resolve_component_path(component_id, path_override)?;
     // Same actionable "no provider" error as `deps install`.
     provider::resolve_dependency_providers(&component, &path)?;
-    let outcomes = hydrate_declared_dependencies_with_component(
+    let (outcomes, _leases) = hydrate_declared_dependencies_with_component(
         &component,
         &path,
         "component_deps_hydrate",

@@ -46,13 +46,20 @@ names to literal settings. All names must be valid environment-variable names.
 The manager ID must be a single directory name containing ASCII letters, digits,
 dots, hyphens, or underscores, and cannot be `.` or `..`.
 
-During dependency hydration with gate HOME or XDG isolation enabled, Homeboy
-sets the directory variables to `<homeboy data>/controller-state/dependency-download-cache/<id>`
-and applies the fixed settings for the selected provider.
-The runner creates private, runner-owned directories, rejects symlink roots and
-directories writable by others, and reuses the same directory across gates.
-Package managers remain responsible for concurrent cache access. HOME remains
-isolated; this mapping does not expose credentials or the operator's home cache.
+On Unix, during dependency hydration with gate HOME or XDG isolation enabled,
+Homeboy sets the directory variables to the provider's shared runtime cache and
+applies the fixed settings. Each provider gets one private, runner-owned store
+under the runner's runtime-temp root. Homeboy rejects symlink cache roots and
+stores. Hydration holds a lease while the provider uses the store, and a Lab gate
+that receives the mapping keeps the lease until its command finishes. Package
+managers remain responsible for concurrent cache access. HOME remains isolated;
+this mapping does not expose credentials or the operator's home cache.
+
+The `runtime-tmp` cleanup category expires idle stores and evicts the least
+recently used stores first when shared runtime caches exceed
+`retention.shared_store_max_bytes`. It skips stores with active leases. The old
+`controller-state/dependency-download-cache` tree is no longer used or migrated;
+cleanup can reclaim it after its newest modification passes the same idle limit.
 
 An explicit `--gate-env` or `--gate-env-from` value wins for each declared variable.
 Gate-setup outcomes record the effective mapping in `download_cache`, including
@@ -65,9 +72,10 @@ mapping modifies the controller's process environment.
 Extension dependency scripts can return `download_cache` in their
 `install-command` response using the same declaration. With `use_adapter_layout`,
 a plan that does not declare its own `download_cache` inherits it from the
-matching adapter. An isolated gate passes its runner-owned download-cache root
-separately from its isolated Homeboy data root, so changed-since lint baseline
-hydration can use the same cache if it needs to install. WordPress maps its
+matching adapter. An isolated gate passes the runner's shared cache root as
+`HOMEBOY_DEPENDENCY_DOWNLOAD_CACHE_ROOT`, separately from its isolated Homeboy
+data root. Nested hydration, including changed-since lint baseline hydration,
+uses the same provider stores. WordPress maps its
 declared directory to separate Composer and npm stores and respects explicit
 tool cache settings.
 

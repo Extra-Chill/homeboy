@@ -2892,14 +2892,14 @@ fn run_promotion_gates_inner(
                         )
                     });
                     if let Some(gate_hydration) = gate_hydration {
-                        gate_hydration.finish(setup.as_ref().is_ok_and(|setup| {
+                        gate_hydration.finish(setup.as_ref().is_ok_and(|(setup, _)| {
                             setup.iter().all(|outcome| {
                                 outcome.status
                                     != homeboy_core::deps::DependencyHydrationStatus::Failed
                             })
                         }));
                     }
-                    let setup = setup?;
+                    let (setup, _leases) = setup?;
                     setup_attempts.extend(setup.iter().cloned());
                     if let Some(failed) = setup.iter().find(|outcome| {
                         outcome.status == homeboy_core::deps::DependencyHydrationStatus::Failed
