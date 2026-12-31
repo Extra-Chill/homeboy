@@ -20762,12 +20762,15 @@ fn repro_passing_on_base_cancels_the_running_agent() {
             report.value.terminal_failure_classification.as_deref(),
             Some("repro_passes_on_base")
         );
-        assert!(report
-            .value
-            .stop_reason
-            .as_deref()
-            .unwrap()
-            .contains("so it does not reproduce the issue"));
+        let reason = report.value.stop_reason.as_deref().unwrap();
+        assert!(
+            reason.contains("so it does not reproduce the issue"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("Cook stopped and cancelled any in-flight agent attempt."),
+            "{reason}"
+        );
         assert!(report.value.finalization.is_none());
         assert!(persisted_promotion_for_attempt(&run_id).unwrap().is_none());
         assert_eq!(
@@ -20915,6 +20918,11 @@ fi
             if passes_on_base {
                 assert_eq!(report.value.status, CookStatus::ReproPassesOnBase);
                 assert_eq!(report.exit_code, 1);
+                let reason = report.value.stop_reason.as_deref().unwrap();
+                assert!(
+                    reason.contains("Cook stopped and cancelled any in-flight agent attempt."),
+                    "{reason}"
+                );
                 assert!(promotion.is_none());
             } else {
                 assert!(promotion.is_some(), "{report:#?}");

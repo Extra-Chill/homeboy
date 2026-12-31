@@ -568,7 +568,7 @@ pub(crate) fn recorded_repro_base_evidence(
 /// The operator-facing stop reason, including the next action.
 pub(crate) fn repro_passes_on_base_stop_reason(evidence: &CookReproBaseEvidence) -> String {
     format!(
-        "repro gate passed on base `{}` before dispatch, so it does not reproduce the issue: {}. Next action: change --repro/--repro-file to a command that fails on this base and passes once the issue is fixed, then start Cook again",
+        "repro gate passed on base `{}`, so it does not reproduce the issue: {}. Cook stopped and cancelled any in-flight agent attempt. Next action: change --repro/--repro-file to a command that fails on this base and passes once the issue is fixed, then start Cook again",
         evidence.base_sha,
         evidence
             .passing_on_base()
@@ -767,6 +767,39 @@ mod tests {
             );
             assert_eq!(error.details["exit_code"], 128);
         });
+    }
+
+    #[test]
+    fn repro_passing_on_base_names_no_dispatch_order() {
+        let command = "exit 0";
+        let gate = serde_json::from_value(serde_json::json!({
+            "id": "gate-1",
+            "status": "succeeded",
+            "command": ["sh", "-c", command],
+            "exit_code": 0,
+        }))
+        .expect("base gate report");
+        let evidence = CookReproBaseEvidence {
+            schema: COOK_REPRO_BASE_SCHEMA.to_owned(),
+            base_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            results: vec![repro_base_result(command, gate).expect("passing base repro")],
+        };
+
+        let reason = repro_passes_on_base_stop_reason(&evidence);
+        assert!(!reason.contains("dispatch"), "{reason}");
+        assert!(
+            reason.contains(&format!("passed on base `{}`", evidence.base_sha)),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("does not reproduce the issue: `exit 0`"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("Cook stopped and cancelled any in-flight agent attempt."),
+            "{reason}"
+        );
+        assert!(reason.ends_with("Next action: change --repro/--repro-file to a command that fails on this base and passes once the issue is fixed, then start Cook again"), "{reason}");
     }
 
     #[test]
