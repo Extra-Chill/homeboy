@@ -14,7 +14,7 @@ const threadTwoId = '423456789012345678';
 
 await testMatchedRoute();
 await testDeprecatedAliasStillMatches();
-await testMissingContextIsUnmatched();
+await testMissingOrOtherPlatformContextIsUnmatched();
 await testInvalidRequestsFailClosed();
 await testInvalidContextFailsClosedWithoutDisclosure();
 await testConcurrentInvocationsDoNotCrossRoutes();
@@ -43,13 +43,19 @@ async function testDeprecatedAliasStillMatches() {
   assert.equal(JSON.parse(both.stdout).route, `discord:v1:thread:${threadTwoId}`);
 }
 
-async function testMissingContextIsUnmatched() {
-  const result = await resolve({ DISCORD_THREAD_ID: threadOneId });
-  assert.equal(result.code, 0);
-  assert.deepEqual(JSON.parse(result.stdout), {
-    schema: 'homeboy/notification-route-resolver/v1',
-    status: 'unmatched',
-  });
+async function testMissingOrOtherPlatformContextIsUnmatched() {
+  for (const env of [
+    { DISCORD_THREAD_ID: threadOneId },
+    { HOMEBOY_SESSION_THREAD_ID: 'wordpress:example:52ae036f-809a-4df1-9dc9-82c0cc7fd012' },
+  ]) {
+    const result = await resolve(env);
+    assert.equal(result.code, 0);
+    assert.equal(result.stderr, '');
+    assert.deepEqual(JSON.parse(result.stdout), {
+      schema: 'homeboy/notification-route-resolver/v1',
+      status: 'unmatched',
+    });
+  }
 }
 
 async function testInvalidRequestsFailClosed() {
