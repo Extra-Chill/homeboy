@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.579.5] - 2027-01-01
+
+### Fixed
+- never replace an installed extension with an older one on upgrade
+
 ## [0.579.4] - 2027-01-01
 
 ### Fixed
