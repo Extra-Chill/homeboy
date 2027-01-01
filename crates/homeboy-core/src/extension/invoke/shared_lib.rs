@@ -70,24 +70,27 @@ fn same_location(left: &Path, right: &Path) -> bool {
 
 /// The extension's canonical `scripts/lib` source tree, when its source root is
 /// reachable and distinct from the active copy.
-fn canonical_source_dir(extension_path: Option<&Path>, active: &Path) -> Option<PathBuf> {
-    let extension_path = extension_path?;
+fn canonical_source_dir(extension_path: Option<&Path>, active: &Path) -> Result<Option<PathBuf>> {
+    let Some(extension_path) = extension_path else {
+        return Ok(None);
+    };
     let mut candidates = vec![extension_path.to_path_buf()];
     if let Ok(resolved) = std::fs::canonicalize(extension_path) {
         if resolved != extension_path {
             candidates.push(resolved);
         }
     }
-    candidates.into_iter().find_map(|candidate| {
-        crate::extension::lifecycle::shared_assets_for_extension_source(&candidate)
-            .into_iter()
-            .find(|(asset, source)| {
-                asset.trim_matches('/') == SHARED_LIB_ASSET
-                    && source.is_dir()
-                    && !same_location(source, active)
-            })
-            .map(|(_, source)| source)
-    })
+    for candidate in candidates {
+        let assets = crate::extension::lifecycle::shared_assets_for_extension_source(&candidate)?;
+        if let Some((_, source)) = assets.into_iter().find(|(asset, source)| {
+            asset.trim_matches('/') == SHARED_LIB_ASSET
+                && source.is_dir()
+                && !same_location(source, active)
+        }) {
+            return Ok(Some(source));
+        }
+    }
+    Ok(None)
 }
 
 /// Resolve the shared runner library for an extension, validating the active
@@ -95,18 +98,18 @@ fn canonical_source_dir(extension_path: Option<&Path>, active: &Path) -> Option<
 pub(crate) fn resolve_shared_lib_dir(
     config_root: &Path,
     extension_path: Option<&Path>,
-) -> SharedLibResolution {
+) -> Result<SharedLibResolution> {
     let active = active_shared_lib_dir(config_root);
-    let canonical = canonical_source_dir(extension_path, &active);
+    let canonical = canonical_source_dir(extension_path, &active)?;
 
     if !active.is_dir() {
-        return match canonical {
+        return Ok(match canonical {
             Some(dir) => SharedLibResolution::Ready {
                 dir,
                 fallback_from: None,
             },
             None => SharedLibResolution::Absent,
-        };
+        });
     }
 
     let expected = match &canonical {
@@ -116,27 +119,27 @@ pub(crate) fn resolve_shared_lib_dir(
     let Some(expected) = expected else {
         // Installed copy without an integrity manifest and no reachable source:
         // nothing to validate against.
-        return SharedLibResolution::Ready {
+        return Ok(SharedLibResolution::Ready {
             dir: active,
             fallback_from: None,
-        };
+        });
     };
 
     let drift = shared_asset_integrity::drift(&expected, &active);
     if drift.is_clean() {
-        return SharedLibResolution::Ready {
+        return Ok(SharedLibResolution::Ready {
             dir: active,
             fallback_from: None,
-        };
+        });
     }
 
-    match canonical {
+    Ok(match canonical {
         Some(dir) => SharedLibResolution::Ready {
             dir,
             fallback_from: Some((active, drift)),
         },
         None => SharedLibResolution::Broken { dir: active, drift },
-    }
+    })
 }
 
 /// Remediation command that re-materializes an extension's shared assets.
@@ -154,7 +157,7 @@ pub(crate) fn ensure_shared_lib_ready(extension_id: &str, extension_path: &Path)
     let Ok(config_root) = homeboy_core::paths::homeboy() else {
         return Ok(());
     };
-    match resolve_shared_lib_dir(&config_root, Some(extension_path)) {
+    match resolve_shared_lib_dir(&config_root, Some(extension_path))? {
         SharedLibResolution::Broken { dir, drift } => Err(broken_error(extension_id, &dir, &drift)),
         _ => Ok(()),
     }
@@ -223,7 +226,7 @@ mod tests {
         write_lib(&active, COMPLETE);
 
         assert_eq!(
-            resolve_shared_lib_dir(config.path(), Some(&extension)),
+            resolve_shared_lib_dir(config.path(), Some(&extension)).unwrap(),
             SharedLibResolution::Ready {
                 dir: active,
                 fallback_from: None
@@ -239,7 +242,7 @@ mod tests {
         let active = active_shared_lib_dir(config.path());
         write_lib(&active, &[("test-result-adapters.sh", "old adapters\n")]);
 
-        let resolution = resolve_shared_lib_dir(config.path(), Some(&extension));
+        let resolution = resolve_shared_lib_dir(config.path(), Some(&extension)).unwrap();
         assert_eq!(
             resolution,
             SharedLibResolution::Ready {
@@ -262,7 +265,7 @@ mod tests {
         let extension = source_root(source.path(), COMPLETE);
 
         assert_eq!(
-            resolve_shared_lib_dir(config.path(), Some(&extension)),
+            resolve_shared_lib_dir(config.path(), Some(&extension)).unwrap(),
             SharedLibResolution::Ready {
                 dir: source.path().join("scripts/lib"),
                 fallback_from: None
@@ -279,7 +282,7 @@ mod tests {
         fs::remove_file(active.join("runner-harness.sh")).unwrap();
         let snapshot = tempfile::tempdir().unwrap();
 
-        let resolution = resolve_shared_lib_dir(config.path(), Some(snapshot.path()));
+        let resolution = resolve_shared_lib_dir(config.path(), Some(snapshot.path())).unwrap();
         let SharedLibResolution::Broken { dir, drift } = &resolution else {
             panic!("expected broken resolution, got {resolution:?}");
         };
@@ -311,7 +314,7 @@ mod tests {
             }
 
             assert_eq!(
-                resolve_shared_lib_dir(config.path(), None),
+                resolve_shared_lib_dir(config.path(), None).unwrap(),
                 SharedLibResolution::Ready {
                     dir: active,
                     fallback_from: None
@@ -321,7 +324,7 @@ mod tests {
 
         let config = tempfile::tempdir().unwrap();
         assert_eq!(
-            resolve_shared_lib_dir(config.path(), None),
+            resolve_shared_lib_dir(config.path(), None).unwrap(),
             SharedLibResolution::Absent
         );
     }

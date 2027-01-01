@@ -20,6 +20,8 @@ use super::{source_metadata, UpdateResult};
 use crate::extension::catalog::{is_extension_linked, load_extension};
 use homeboy_extension_contract::update_output::ExtensionSourceUpdate;
 
+pub const OPERATOR_PIN_PREFIX: &str = "Kept operator-pinned extension";
+
 pub const LINKED_SOURCE_DIVERGENCE_PREFIX: &str =
     "Linked extension source repository differs from declared source";
 
@@ -107,15 +109,31 @@ pub fn update(
     force: bool,
     remote_revision: Option<Option<&str>>,
 ) -> Result<UpdateResult> {
+    update_at_release(extension_id, force, remote_revision, None)
+}
+
+pub(super) fn update_at_release(
+    extension_id: &str,
+    force: bool,
+    remote_revision: Option<Option<&str>>,
+    release: Option<&str>,
+) -> Result<UpdateResult> {
     let extension_dir = paths::extension(extension_id)?;
     if !extension_dir.exists() {
         return Err(Error::extension_not_found(extension_id.to_string(), vec![]));
     }
 
+    let target = release.filter(|_| {
+        source_metadata::resolve_source_url_read_only(extension_id)
+            .is_ok_and(|url| super::is_product_extension_source(&url))
+    });
     let snapshot = managed_snapshot_path(&extension_dir);
-    // Linked development installs update their checkout in place. Managed
-    // snapshots instead use the same dirtiness gate as extracted installs.
+    // Linked development installs update their checkout in place, except on
+    // release convergence: the checkout itself is an operator selection.
     if snapshot.is_none() && is_extension_linked(extension_id) {
+        if target.is_some() {
+            return Err(operator_pin("linked development checkout"));
+        }
         return update_linked_extension(extension_id, &extension_dir, force);
     }
 
@@ -136,7 +154,7 @@ pub fn update(
         }
     }
 
-    if let Some(snapshot) = snapshot {
+    if let Some(snapshot) = snapshot.filter(|_| target.is_none()) {
         return update_managed_snapshot(extension_id, &extension_dir, &snapshot);
     }
 
@@ -144,7 +162,7 @@ pub fn update(
     let source_url = source.url;
     let mut source_repair = source.repair;
 
-    if extension_dir.join(".git").exists() {
+    if target.is_none() && extension_dir.join(".git").exists() {
         let old_branch = git::current_branch(&extension_dir);
         let old_revision = git::head_sha(&extension_dir);
         let metadata = read_in_place_metadata(&extension_dir);
@@ -190,11 +208,24 @@ pub fn update(
         });
     }
 
-    let old_revision = super::read_source_metadata_value(&extension_dir, "revision");
+    let old_revision = super::read_source_revision_at(&extension_dir);
     let requested_ref = read_source_requested_ref(&extension_dir);
-    let release = resolve_extension_release(extension_id, &source_url, requested_ref.as_deref())?;
+    let (requested_ref, release) = if target.is_some() {
+        if !super::release_revision::follows_product_release(&source_url, requested_ref.as_deref())?
+        {
+            return Err(operator_pin(requested_ref.as_deref().unwrap_or_default()));
+        }
+        (None, None)
+    } else {
+        let release =
+            resolve_extension_release(extension_id, &source_url, requested_ref.as_deref())?;
+        (requested_ref, release)
+    };
+    let selected = target.or_else(|| release.as_ref().map(|release| release.commit.as_str()));
     let resolved;
-    let remote_revision = if force {
+    let remote_revision = if target.is_some() {
+        target
+    } else if force {
         None
     } else if let Some(release) = &release {
         Some(release.commit.as_str())
@@ -214,10 +245,10 @@ pub fn update(
             &extension_dir,
             &source_url,
             requested_ref.as_deref(),
-            release.as_ref().map(|release| release.commit.as_str()),
+            selected,
         )?;
     }
-    let new_revision = super::read_source_metadata_value(&extension_dir, "revision");
+    let new_revision = super::read_source_revision_at(&extension_dir);
 
     Ok(UpdateResult {
         extension_id: extension_id.to_string(),
@@ -234,6 +265,14 @@ pub fn update(
         },
         repaired_source_metadata: source_repair,
     })
+}
+
+fn operator_pin(reference: &str) -> Error {
+    Error::new(
+        homeboy_core::error::ErrorCode::ValidationInvalidArgument,
+        format!("{OPERATOR_PIN_PREFIX} at {reference}"),
+        serde_json::json!({}),
+    )
 }
 
 /// A stable `<id>-vX.Y.Z` pin selects that extension's release line on
@@ -489,6 +528,14 @@ fn update_extracted_extension(
         return Err(err);
     }
     let source_revision = git::head_sha(&clone_dir);
+    if let Err(error) = super::release_revision::guard_replacement(
+        extension_dir,
+        source_url,
+        source_revision.as_deref(),
+    ) {
+        let _ = std::fs::remove_dir_all(&clone_dir);
+        return Err(error);
+    }
 
     let result = resolve_cloned_extension(&clone_dir, extension_id, &staged_dir, source_url);
     if clone_dir.exists() {
@@ -879,6 +926,52 @@ mod transaction_tests {
             git::remote_revision("/nonexistent/homeboy-remote", None),
             None
         );
+    }
+
+    #[test]
+    fn extracted_update_refuses_old_branch_but_explicit_refresh_can_restore_it() {
+        crate::test_support::with_isolated_home(|_| {
+            let repo = tempdir().unwrap();
+            let git_run = |args: &[&str]| homeboy_test_support::git::run(repo.path(), args);
+            git_run(&["init"]);
+            git_run(&["config", "user.name", "Test"]);
+            git_run(&["config", "user.email", "test@example.com"]);
+            let extension = repo.path().join("fixture");
+            std::fs::create_dir(&extension).unwrap();
+            let manifest = extension.join("fixture.json");
+            std::fs::write(&manifest, r#"{"name":"Fixture","version":"1.0.0"}"#).unwrap();
+            homeboy_test_support::git::commit_all(repo.path(), "old");
+            let older = git::head_sha(repo.path()).unwrap();
+            git_run(&["branch", "moving"]);
+            std::fs::write(&manifest, r#"{"name":"Fixture","version":"2.0.0"}"#).unwrap();
+            homeboy_test_support::git::commit_all(repo.path(), "new");
+            let newer = git::head_sha(repo.path()).unwrap();
+            let url = format!("file://{}", repo.path().display());
+            git_run(&["branch", "-f", "moving", &newer]);
+            super::super::install_with_revision(&url, Some("fixture"), Some("moving")).unwrap();
+            git_run(&["branch", "-f", "moving", &older]);
+
+            let err =
+                update("fixture", true, None).expect_err("automatic update must not downgrade");
+            assert!(
+                err.attributed_message().contains("older revision"),
+                "{err:?}"
+            );
+            let installed = paths::extension("fixture").unwrap();
+            assert_eq!(
+                super::super::read_source_revision_at(&installed),
+                Some(newer)
+            );
+            assert_eq!(
+                read_source_requested_ref(&installed).as_deref(),
+                Some("moving")
+            );
+            super::super::refresh("fixture", None, Some(&older)).unwrap();
+            assert_eq!(
+                super::super::read_source_revision_at(&installed),
+                Some(older)
+            );
+        });
     }
 
     #[test]

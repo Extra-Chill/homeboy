@@ -98,6 +98,102 @@ pub fn sync_runner_extensions(
     (synced, skipped, failed)
 }
 
+/// Let the runner converge its own product installs and honor its own pins.
+pub(super) fn refresh_runner_release_extensions(
+    runner: &Runner,
+    homeboy_path: &str,
+    exec: &mut impl FnMut(&str, RunnerExecOptions) -> Result<(runner::RunnerExecOutput, i32)>,
+) -> (
+    Vec<RunnerExtensionSyncEntry>,
+    Vec<RunnerExtensionSyncEntry>,
+    Vec<RunnerExtensionSyncEntry>,
+) {
+    use homeboy_extension_contract::update_output::{UpdateEntry, UpdateSkippedEntry};
+
+    progress::begin_item("installed release extensions".to_string());
+    let options = RunnerExecOptions::raw_command(
+        [
+            homeboy_path,
+            "extension",
+            "update",
+            "--all",
+            "--placement",
+            "local",
+            "--for-release",
+            "--product-only",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+    )
+    .for_setup_step("extension-materialization");
+    #[derive(serde::Deserialize)]
+    struct Response {
+        data: ExtensionPhase,
+    }
+    #[derive(serde::Deserialize)]
+    struct ExtensionPhase {
+        updated: Vec<UpdateEntry>,
+        skipped_details: Vec<UpdateSkippedEntry>,
+    }
+    let result = exec(&runner.id, convergence_admission(options)).and_then(|(output, code)| {
+        if code != 0 {
+            return Err(homeboy_core::Error::invalid_argument(
+                "extension",
+                output.stderr,
+            ));
+        }
+        serde_json::from_str::<Response>(&output.stdout)
+            .map(|response| response.data)
+            .map_err(|error| homeboy_core::Error::internal_json(error.to_string(), None))
+    });
+    let not_synced = |extension_id, reason| RunnerExtensionSyncEntry {
+        extension_id,
+        source_revision: String::new(),
+        synced: false,
+        detail: Some(reason),
+        recovery_commands: Vec::new(),
+    };
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => {
+            return (
+                vec![],
+                vec![],
+                vec![not_synced(
+                    "release extensions".into(),
+                    error.attributed_message(),
+                )],
+            )
+        }
+    };
+    let (skipped, failed) = result
+        .skipped_details
+        .into_iter()
+        .partition::<Vec<_>, _>(|entry| {
+            entry
+                .reason
+                .starts_with(homeboy_core::extension::lifecycle::OPERATOR_PIN_PREFIX)
+        });
+    let map_skipped = |entries: Vec<UpdateSkippedEntry>| {
+        entries
+            .into_iter()
+            .map(|entry| not_synced(entry.extension_id, entry.reason))
+            .collect()
+    };
+    let synced = result
+        .updated
+        .into_iter()
+        .map(|entry| RunnerExtensionSyncEntry {
+            extension_id: entry.extension_id,
+            source_revision: entry.source_update.new_source_revision.unwrap_or_default(),
+            synced: true,
+            detail: entry.source_update.update_note,
+            recovery_commands: Vec::new(),
+        })
+        .collect();
+    (synced, map_skipped(skipped), map_skipped(failed))
+}
+
 /// Name the runner job extension sync is waiting on: the inventory probe or
 /// the extensions one install job replaces.
 fn sync_progress_item(command: &[String]) -> String {
@@ -212,6 +308,7 @@ fn failed_entry(
                 target.source_url,
                 &[target.id],
                 target.source_revision,
+                false,
             ),
         ),
     }

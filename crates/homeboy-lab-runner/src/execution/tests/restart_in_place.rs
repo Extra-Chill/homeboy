@@ -612,9 +612,14 @@ fn upgrade_under_gate_load_converges_without_cancelling_the_gate() {
     crate::test_support::with_isolated_home(|home| {
         let fixture = connected_runner_with_re_adoptable_job(home, true, NEW_PID);
         let (promoted, promoted_log) = seed_release_upgrade(home, &fixture);
-        let (updated, skipped) =
-            crate::upgrade_runners::upgrade_configured_runners(Some(NEW_IDENTITY), &[], &[], None)
-                .expect("default runner convergence");
+        let (updated, skipped) = crate::upgrade_runners::upgrade_configured_runners(
+            Some(NEW_IDENTITY),
+            &[],
+            &[],
+            false,
+            None,
+        )
+        .expect("default runner convergence");
         assert!(skipped.is_empty(), "{skipped:?}");
         assert_eq!(updated.len(), 1);
         assert_eq!(updated[0].new_version.as_deref(), Some(NEW_VERSION));
@@ -664,9 +669,14 @@ fn upgrade_defers_the_restart_while_a_job_would_not_be_re_adopted() {
     crate::test_support::with_isolated_home(|home| {
         let fixture = connected_runner_with_re_adoptable_job(home, false, NEW_PID);
         let (promoted, promoted_log) = seed_release_upgrade(home, &fixture);
-        let (updated, skipped) =
-            crate::upgrade_runners::upgrade_configured_runners(Some(NEW_IDENTITY), &[], &[], None)
-                .expect("default runner convergence");
+        let (updated, skipped) = crate::upgrade_runners::upgrade_configured_runners(
+            Some(NEW_IDENTITY),
+            &[],
+            &[],
+            false,
+            None,
+        )
+        .expect("default runner convergence");
         assert!(updated.is_empty(), "{updated:?}");
         let [pending] = skipped.as_slice() else {
             panic!("one pending runner expected: {skipped:?}")

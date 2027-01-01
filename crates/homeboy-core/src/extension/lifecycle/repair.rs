@@ -35,7 +35,7 @@ pub fn replace_with_revision(
     id_override: Option<&str>,
     revision: Option<&str>,
 ) -> Result<ReplaceResult> {
-    replace_with_setup(source, id_override, revision, true)
+    replace_with_setup(source, id_override, revision, true, revision.is_some())
 }
 
 pub(super) fn replace_with_setup(
@@ -43,9 +43,10 @@ pub(super) fn replace_with_setup(
     id_override: Option<&str>,
     revision: Option<&str>,
     run_setup: bool,
+    explicit_ref: bool,
 ) -> Result<ReplaceResult> {
     if is_git_url(source) {
-        replace_from_url(source, id_override, revision, run_setup)
+        replace_from_url(source, id_override, revision, run_setup, explicit_ref)
     } else {
         replace_from_path(source, id_override, false, revision, None, run_setup)
     }
@@ -60,6 +61,7 @@ fn replace_from_url(
     id_override: Option<&str>,
     revision: Option<&str>,
     run_setup: bool,
+    explicit_ref: bool,
 ) -> Result<ReplaceResult> {
     let extension_id = match id_override {
         Some(id) => slugify_id(id)?,
@@ -93,7 +95,7 @@ fn replace_from_url(
         &clone_dir,
         &extension_id,
         url,
-        revision,
+        (revision, explicit_ref),
         source_revision,
         run_setup,
     );
@@ -109,11 +111,18 @@ fn replace_from_checkout(
     clone_dir: &Path,
     extension_id: &str,
     url: &str,
-    revision: Option<&str>,
+    (revision, explicit_ref): (Option<&str>, bool),
     source_revision: Option<String>,
     run_setup: bool,
 ) -> Result<ReplaceResult> {
     let extension_dir = paths::extension(extension_id)?;
+    if !explicit_ref {
+        super::release_revision::guard_replacement(
+            &extension_dir,
+            url,
+            source_revision.as_deref(),
+        )?;
+    }
     let extensions_dir = paths::extensions()?;
     let staged_dir = extensions_dir.join(format!(".replace-stage-tmp-{}", extension_id));
     let backup_dir = extensions_dir.join(format!(".replace-backup-tmp-{}", extension_id));
@@ -181,6 +190,26 @@ pub fn install_many_with_revision(
     revision: Option<&str>,
     replace: bool,
 ) -> Result<Vec<BatchInstallEntry>> {
+    install_many(source, extension_ids, revision, replace, revision.is_some())
+}
+
+/// Automated installs select a revision without authorizing a downgrade.
+pub fn install_many_guarded(
+    source: &str,
+    extension_ids: &[String],
+    revision: Option<&str>,
+    replace: bool,
+) -> Result<Vec<BatchInstallEntry>> {
+    install_many(source, extension_ids, revision, replace, false)
+}
+
+fn install_many(
+    source: &str,
+    extension_ids: &[String],
+    revision: Option<&str>,
+    replace: bool,
+    explicit_ref: bool,
+) -> Result<Vec<BatchInstallEntry>> {
     let mut ids: Vec<String> = Vec::with_capacity(extension_ids.len());
     for id in extension_ids {
         let id = slugify_id(id)?;
@@ -199,7 +228,7 @@ pub fn install_many_with_revision(
     if !is_git_url(source) || ids.len() == 1 {
         return ids
             .iter()
-            .map(|id| install_or_replace_one(source, id, revision, replace))
+            .map(|id| install_or_replace_one(source, id, revision, replace, explicit_ref))
             .collect();
     }
 
@@ -245,7 +274,7 @@ pub fn install_many_with_revision(
                 source,
                 revision,
                 source_revision.clone(),
-                replace,
+                (replace, explicit_ref),
             )
         })
         .collect();
@@ -258,9 +287,10 @@ fn install_or_replace_one(
     extension_id: &str,
     revision: Option<&str>,
     replace: bool,
+    explicit_ref: bool,
 ) -> Result<BatchInstallEntry> {
     if replace {
-        match replace_with_revision(source, Some(extension_id), revision) {
+        match replace_with_setup(source, Some(extension_id), revision, true, explicit_ref) {
             Ok(result) => {
                 return Ok(BatchInstallEntry {
                     extension_id: result.extension_id,
@@ -292,7 +322,7 @@ fn install_or_replace_from_checkout(
     url: &str,
     revision: Option<&str>,
     source_revision: Option<String>,
-    replace: bool,
+    (replace, explicit_ref): (bool, bool),
 ) -> Result<BatchInstallEntry> {
     let extension_dir = paths::extension(extension_id)?;
     if replace && path_exists_or_symlink(&extension_dir) {
@@ -300,7 +330,7 @@ fn install_or_replace_from_checkout(
             clone_dir,
             extension_id,
             url,
-            revision,
+            (revision, explicit_ref),
             source_revision,
             true,
         )?;
@@ -362,12 +392,19 @@ pub(super) fn replace_from_path(
         ));
     }
 
+    let source_revision =
+        super::install_sources::resolved_local_source_revision(&source, requested_revision);
+    if requested_revision.is_none() {
+        super::release_revision::guard_replacement(
+            &extension_dir,
+            &source.to_string_lossy(),
+            source_revision.as_deref(),
+        )?;
+    }
     local_files::ensure_app_dirs()?;
     install_linked_shared_assets(&source, &extension_dir)?;
 
     let old_path = installed_source_path(&extension_dir);
-    let source_revision =
-        super::install_sources::resolved_local_source_revision(&source, requested_revision);
     let staged_link = extension_dir.with_file_name(format!(".replace-link-tmp-{}", extension_id));
     clean_replace_temp(&staged_link)?;
 

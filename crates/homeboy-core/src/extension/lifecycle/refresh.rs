@@ -61,6 +61,7 @@ pub fn refresh_with_setup(
     } else {
         (source.to_owned(), None)
     };
+    let explicit_ref = revision.is_some();
     let revision = revision.or(saved_ref.as_deref());
     let install = |source: &str, rev: Option<&str>, setup_replay: Option<&[String]>| {
         if installed {
@@ -68,7 +69,7 @@ pub fn refresh_with_setup(
                 Some(_) => {
                     replace_from_path(source, Some(&id), false, rev, setup_replay, run_setup)
                 }
-                None => replace_with_setup(source, Some(&id), rev, run_setup),
+                None => replace_with_setup(source, Some(&id), rev, run_setup, explicit_ref),
             }?;
             Ok(InstallResult {
                 extension_id: replaced.extension_id,
@@ -90,8 +91,17 @@ pub fn refresh_with_setup(
     {
         install(&source, revision, None)
     } else {
-        local_source_directory(&source)
-            .and_then(|origin| refresh_snapshot(&origin, &id, revision, install))
+        local_source_directory(&source).and_then(|origin| {
+            if installed && !explicit_ref {
+                let candidate = resolved_local_source_revision(&origin, revision);
+                super::release_revision::guard_replacement(
+                    &extension_dir,
+                    &origin.to_string_lossy(),
+                    candidate.as_deref(),
+                )?;
+            }
+            refresh_snapshot(&origin, &id, revision, install)
+        })
     }
     .map_err(|err| {
         if by_id {

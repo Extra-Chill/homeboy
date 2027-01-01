@@ -54,6 +54,7 @@ fn runner_extension_sync_installs_only_changed_or_unknown_revisions() {
             "--ref",
             full_sha,
             "--replace",
+            "--no-downgrade",
         ]]
     );
 }

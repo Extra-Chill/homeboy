@@ -96,12 +96,14 @@ impl RunnerUpgradeProvider for RunnerUpgrade {
         expected_controller_identity: Option<&str>,
         runner_targets: &[String],
         extension_updates: &[ExtensionUpgradeEntry],
+        refresh_release_extensions: bool,
         promotion_lease: Option<&homeboy_core::runtime_promotion::RuntimePromotionLease>,
     ) -> Result<(Vec<RunnerUpgradeEntry>, Vec<RunnerUpgradeEntry>)> {
         upgrade_configured_runners(
             expected_controller_identity,
             runner_targets,
             extension_updates,
+            refresh_release_extensions,
             promotion_lease,
         )
     }

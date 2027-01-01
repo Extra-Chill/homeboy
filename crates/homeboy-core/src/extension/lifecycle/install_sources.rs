@@ -45,7 +45,7 @@ pub fn shared_assets_for_root(source_root: &Path) -> Vec<String> {
     shared_assets_for_manifest(&source_root.join(ROOT_MANIFEST))
 }
 
-pub fn shared_assets_for_extension_source(source: &Path) -> Vec<(String, PathBuf)> {
+pub fn shared_assets_for_extension_source(source: &Path) -> Result<Vec<(String, PathBuf)>> {
     if let Some(source_root) = source.parent() {
         let declared = shared_assets_for_root(source_root);
         if !declared.is_empty() {
@@ -53,7 +53,7 @@ pub fn shared_assets_for_extension_source(source: &Path) -> Vec<(String, PathBuf
                 .into_iter()
                 .map(|path| {
                     let source = source_root.join(&path);
-                    (path, source)
+                    Ok((path, source))
                 })
                 .collect();
         }
@@ -65,17 +65,16 @@ pub fn shared_assets_for_extension_source(source: &Path) -> Vec<(String, PathBuf
             .into_iter()
             .map(|path| {
                 let asset_source = source.join(&path);
-                (path, asset_source)
+                Ok((path, asset_source))
             })
             .collect();
     }
 
     shared_assets_for_manifest(&source.join(INSTALLED_ROOT_MANIFEST))
         .into_iter()
-        .filter_map(|path| {
-            installed_shared_asset_target(source, &path)
-                .ok()
-                .map(|asset_source| (path, asset_source))
+        .map(|path| {
+            let asset_source = installed_shared_asset_target(source, &path)?;
+            Ok((path, asset_source))
         })
         .collect()
 }
@@ -121,25 +120,9 @@ pub(super) fn install_from_url(
         })?;
     }
 
-    super::sparse_clone::clone_extension(url, &temp_dir, revision, &extension_id)?;
-
-    // Capture source revision before resolve_cloned_extension may discard .git
-    // (monorepo installs extract only the subdirectory, losing git history).
-    let source_revision = git::head_sha(&temp_dir);
-
-    // Determine what was cloned and install accordingly.
-    let result = resolve_cloned_extension(&temp_dir, &extension_id, &extension_dir, url);
-
-    // Always clean up the temp clone dir (may already be renamed on success).
-    if temp_dir.exists() {
-        let _ = std::fs::remove_dir_all(&temp_dir);
-    }
-
-    let extension_id = result?;
-
-    // Write source metadata so it survives even when .git is discarded.
-    write_source_metadata(&extension_dir, url, source_revision.clone());
-    super::write_requested_source_ref(&extension_dir, revision);
+    let result = clone_into_store(&temp_dir, &extension_dir, &extension_id, url, url, revision);
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let source_revision = result?;
 
     // A successful install is ready for use. Do not report a successful install
     // if the declared setup command failed.
@@ -159,6 +142,84 @@ pub(super) fn install_from_url(
         manifest_path,
         source_revision,
     })
+}
+
+/// Materialize a checkout input into a private extension store, without touching
+/// the ambient installation or running setup there.
+pub fn materialize_extension_input(
+    extensions: &Path,
+    id: &str,
+    source: &str,
+    revision: Option<&str>,
+) -> Result<()> {
+    let id = slugify_id(id)?;
+    let destination = extensions.join(&id);
+    let io_error = |error: std::io::Error| {
+        Error::internal_io(error.to_string(), Some("materialize gate extension".into()))
+    };
+    std::fs::create_dir_all(extensions).map_err(io_error)?;
+    if std::fs::symlink_metadata(&destination).is_ok() {
+        return Err(Error::invalid_argument(
+            "extension",
+            "gate extension destination already exists",
+        ));
+    }
+    let resolved = if super::is_git_url(source) || revision.is_some() {
+        let scratch = tempfile::tempdir_in(extensions).map_err(io_error)?;
+        let checkout = scratch.path().join("checkout");
+        // A linked extension can record a subdirectory of a local monorepo.
+        // Fetch the pin from its Git root, not from the extension subdirectory.
+        let local_root = (!super::is_git_url(source))
+            .then(|| git::get_git_root(source))
+            .transpose()?;
+        let checkout_source = local_root.as_deref().unwrap_or(source);
+        clone_into_store(
+            &checkout,
+            &destination,
+            &id,
+            source,
+            checkout_source,
+            revision,
+        )?;
+        return Ok(());
+    } else {
+        let local = local_source_directory(source)?;
+        let local = resolve_local_extension(&local, &id)?;
+        load_extension_at(&id, &local)?;
+        if let Some(root) = extension_parent_root(local.parent().unwrap_or(&local), &id) {
+            install_shared_assets_from_root(
+                &root,
+                &destination,
+                SharedAssetMode::Copy,
+                Some((&id, source)),
+            )?;
+            copy_dir_recursive(&local, &destination)?;
+            persist_installed_root_manifest(&root, &destination)?;
+        } else {
+            copy_dir_recursive(&local, &destination)?;
+        }
+        git::head_sha(&local)
+    };
+    write_source_metadata(&destination, source, resolved);
+    super::write_requested_source_ref(&destination, revision);
+    Ok(())
+}
+
+fn clone_into_store(
+    checkout: &Path,
+    destination: &Path,
+    id: &str,
+    source: &str,
+    checkout_source: &str,
+    revision: Option<&str>,
+) -> Result<Option<String>> {
+    super::sparse_clone::clone_extension(checkout_source, checkout, revision, id)?;
+    // Extraction can discard Git history; preserve the resolved commit first.
+    let resolved = git::head_sha(checkout);
+    resolve_cloned_extension(checkout, id, destination, source)?;
+    write_source_metadata(destination, source, resolved.clone());
+    super::write_requested_source_ref(destination, revision);
+    Ok(resolved)
 }
 
 /// After cloning a repo to a temp dir, figure out whether it's a single-extension
@@ -279,7 +340,15 @@ fn install_shared_assets_from_root(
         for shared_dir in &shared_assets {
             if source_root.join(shared_dir).is_dir() {
                 let target = installed_shared_asset_target(extension_dir, shared_dir)?;
-                validate_shared_asset_owner(&target, shared_dir, extension_id, url)?;
+                validate_shared_asset_owner(
+                    extension_dir
+                        .parent()
+                        .expect("extension directory has a parent"),
+                    &target,
+                    shared_dir,
+                    extension_id,
+                    url,
+                )?;
             }
         }
     }
@@ -370,6 +439,7 @@ pub(super) fn same_extension_source(left: &str, right: &str) -> bool {
 
 /// Refuse to displace a source still used by another installed consumer.
 fn validate_shared_asset_owner(
+    extensions_dir: &Path,
     target: &Path,
     shared_dir: &str,
     extension_id: &str,
@@ -383,7 +453,7 @@ fn validate_shared_asset_owner(
     }
 
     let mut conflicts = Vec::new();
-    for entry in std::fs::read_dir(paths::extensions()?).map_err(|error| {
+    for entry in std::fs::read_dir(extensions_dir).map_err(|error| {
         Error::internal_io(
             error.to_string(),
             Some("check shared asset consumers".into()),
@@ -396,10 +466,10 @@ fn validate_shared_asset_owner(
         if id == extension_id || id.starts_with('.') {
             continue;
         }
-        if shared_assets_for_extension_source(&entry.path())
+        if shared_assets_for_extension_source(&entry.path())?
             .iter()
             .any(|(asset, _)| asset == shared_dir)
-            && super::source_metadata::resolve_source_url_read_only(&id)
+            && super::source_metadata::resolve_source_url_at(&id, &entry.path())
                 .is_ok_and(|source| same_extension_source(&source, &recorded))
         {
             conflicts.push(id);
@@ -446,7 +516,24 @@ fn installed_shared_asset_target(extension_dir: &Path, shared_dir: &str) -> Resu
             Some("resolve installed shared extension asset".to_string()),
         )
     })?;
-    Ok(shared_asset_target(extensions_dir, shared_dir))
+    let mut target = extensions_dir.to_path_buf();
+    let mut parts = Path::new(shared_dir).components().peekable();
+    while let Some(part) = parts.next() {
+        let std::path::Component::Normal(part) = part else {
+            return Err(Error::invalid_argument(
+                "shared_assets.path",
+                "expected a relative path without traversal",
+            ));
+        };
+        target.push(part);
+        if parts.peek().is_some() && target.is_symlink() {
+            return Err(Error::invalid_argument(
+                "shared_assets.path",
+                "shared asset parent cannot be a symlink",
+            ));
+        }
+    }
+    Ok(target)
 }
 
 pub fn isolated_shared_asset_target(config_root: &Path, asset_path: &str) -> Result<PathBuf> {

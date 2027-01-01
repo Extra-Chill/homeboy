@@ -146,7 +146,7 @@ pub fn run_upgrade_with_operation(
                 "--runner-only refreshes runners without promoting the controller, so there is no controller release to pin",
             ));
         }
-        return run_targeted_runner_upgrade(method_override, runner_targets);
+        return run_targeted_runner_upgrade(method_override, runner_targets, skip_extensions);
     }
 
     if let Some(warning) = std::env::var_os("PATH")
@@ -277,6 +277,7 @@ fn complete_without_controller_replacement(
                         completion.build_identity.as_deref(),
                         runner_targets,
                         &extensions_updated,
+                        !skip_extensions,
                         None,
                     )
                 })
@@ -875,6 +876,7 @@ fn run_controller_upgrade_with_operation(
                             new_build_identity.as_deref(),
                             runner_targets,
                             &extensions_updated,
+                            skip_extensions,
                         )
                     })?
                 }
@@ -1544,6 +1546,7 @@ fn no_installable_release_error(selection: &InstallableSelection, target: Option
 fn run_targeted_runner_upgrade(
     method_override: Option<InstallMethod>,
     runner_targets: &[String],
+    skip_extensions: bool,
 ) -> Result<UpgradeResult> {
     let previous_version = current_version().to_string();
     let previous_build_identity = build_identity::current().display;
@@ -1557,11 +1560,17 @@ fn run_targeted_runner_upgrade(
         )
         .with_hint("Use a released controller to upgrade runners; use runner dev-sync for unreleased builds."));
     }
+    let extensions = if skip_extensions {
+        Vec::new()
+    } else {
+        installed_extension_catalog()
+    };
     let (runners_updated, runners_skipped) = super::with_runner_upgrade(|provider| {
         provider.upgrade_configured_runners(
             Some(&previous_build_identity),
             runner_targets,
-            &installed_extension_catalog(),
+            &extensions,
+            !skip_extensions,
             None,
         )
     })?;
@@ -1684,11 +1693,12 @@ fn upgrade_configured_runners_as_installed_controller(
     installed_identity: Option<&str>,
     runner_targets: &[String],
     extension_updates: &[ExtensionUpgradeEntry],
+    skip_extensions: bool,
 ) -> Result<(Vec<RunnerUpgradeEntry>, Vec<RunnerUpgradeEntry>)> {
     if installed_controller_differs(installed_identity) {
         match active_binary_path()
             .map_err(|error| error.message)
-            .and_then(|binary| installed_controller_runner_phase(&binary, runner_targets))
+            .and_then(|binary| installed_controller_runner_phase(&binary, runner_targets, skip_extensions))
         {
             Ok(entries) => return Ok(entries),
             Err(reason) => homeboy_core::log_status!(
@@ -1698,13 +1708,20 @@ fn upgrade_configured_runners_as_installed_controller(
         }
     }
     super::with_runner_upgrade(|p| {
-        p.upgrade_configured_runners(installed_identity, runner_targets, extension_updates, None)
+        p.upgrade_configured_runners(
+            installed_identity,
+            runner_targets,
+            extension_updates,
+            !skip_extensions,
+            None,
+        )
     })
 }
 
 fn installed_controller_runner_phase(
     binary: &Path,
     runner_targets: &[String],
+    skip_extensions: bool,
 ) -> std::result::Result<(Vec<RunnerUpgradeEntry>, Vec<RunnerUpgradeEntry>), String> {
     #[derive(serde::Deserialize)]
     struct RunnerPhase {
@@ -1716,6 +1733,9 @@ fn installed_controller_runner_phase(
     }
     let mut command = Command::new(binary);
     command.args(["upgrade", "--runner-only"]);
+    if skip_extensions {
+        command.arg("--skip-extensions");
+    }
     for runner in runner_targets {
         command.args(["--upgrade-runner", runner]);
     }
@@ -1828,7 +1848,9 @@ fn extension_component_status(
 ) -> UpgradeComponentStatus {
     let blocking = skipped
         .iter()
-        .filter(|skip| !is_dirty_linked_skip(skip))
+        .filter(|skip| {
+            !is_dirty_linked_skip(skip) && !skip.reason.starts_with(lifecycle::OPERATOR_PIN_PREFIX)
+        })
         .collect::<Vec<_>>();
     let dirty = skipped
         .iter()
@@ -1855,8 +1877,9 @@ fn extension_component_status(
     } else if skipped.is_empty() {
         format!("{} updated, {} skipped", updated.len(), skipped.len())
     } else {
-        let mut detail = blocking
+        let mut detail = skipped
             .iter()
+            .filter(|skip| !is_dirty_linked_skip(skip))
             .map(|skip| format!("{}: {}", skip.extension_id, skip.reason))
             .collect::<Vec<_>>();
         if !dirty.is_empty() {
@@ -2607,7 +2630,14 @@ fn installed_controller_extension_phase(
     }
 
     let mut command = Command::new(binary);
-    command.args(["extension", "update", "--all", "--placement", "local"]);
+    command.args([
+        "extension",
+        "update",
+        "--all",
+        "--placement",
+        "local",
+        "--for-release",
+    ]);
     installed_controller_phase_result(command, "extension-phase", |data| {
         let ExtensionPhase::UpdateAll {
             updated,
@@ -2657,7 +2687,7 @@ fn refresh_installed_extensions(
                     ),
                 }
             }
-            let result = lifecycle::update_all(false, |id, current, total| {
+            let progress = |id: &str, current, total| {
                 if let Some(error) = progress_failure
                     .lock()
                     .expect("extension progress failure")
@@ -2669,7 +2699,12 @@ fn refresh_installed_extensions(
                 report_extension_progress(operation_id, id, current, total, Duration::ZERO)?;
                 *active = Some((id.to_owned(), current, total, std::time::Instant::now()));
                 Ok(())
-            })?;
+            };
+            let result = if installed_controller_differs(installed_identity) {
+                lifecycle::update_all(false, progress)
+            } else {
+                lifecycle::update_all_for_release(false, false, progress)
+            }?;
             Ok((result.updated, result.skipped_details))
         },
     );
@@ -2712,7 +2747,9 @@ fn extension_upgrade_skip(entry: UpdateSkippedEntry) -> ExtensionUpgradeSkip {
         ""
     };
     ExtensionUpgradeSkip {
-        recovery_commands: if entry
+        recovery_commands: if entry.reason.starts_with(lifecycle::OPERATOR_PIN_PREFIX) {
+            Vec::new()
+        } else if entry
             .reason
             .starts_with(lifecycle::LINKED_SOURCE_DIVERGENCE_PREFIX)
         {
@@ -3254,6 +3291,7 @@ mod runner_source_upgrade_tests {
                 _: Option<&str>,
                 targets: &[String],
                 _: &[ExtensionUpgradeEntry],
+                _: bool,
                 _: Option<&homeboy_core::runtime_promotion::RuntimePromotionLease>,
             ) -> Result<(Vec<RunnerUpgradeEntry>, Vec<RunnerUpgradeEntry>)> {
                 assert!(
@@ -3772,6 +3810,7 @@ mod runner_source_upgrade_tests {
                 _: Option<&str>,
                 _: &[String],
                 _: &[ExtensionUpgradeEntry],
+                _: bool,
                 _: Option<&homeboy_core::runtime_promotion::RuntimePromotionLease>,
             ) -> Result<(Vec<RunnerUpgradeEntry>, Vec<RunnerUpgradeEntry>)> {
                 assert!(self.0.is_none(), "unexpected runner convergence");
@@ -5051,6 +5090,7 @@ mod convergence_tests {
                 _: Option<&str>,
                 _: &[String],
                 _: &[ExtensionUpgradeEntry],
+                _: bool,
                 _: Option<&homeboy_core::runtime_promotion::RuntimePromotionLease>,
             ) -> Result<(Vec<RunnerUpgradeEntry>, Vec<RunnerUpgradeEntry>)> {
                 Ok((vec![], vec![]))
@@ -5641,7 +5681,7 @@ mod installed_controller_phase_tests {
             for exit in [0, 1] {
                 write_executable(
                     &binary,
-                    &format!("#!/bin/sh\n[ \"$#\" = 5 ] && [ \"$*\" = 'extension update --all --placement local' ] || exit 2\nprintf '%s\\n' '{result}'\nexit {exit}\n"),
+                    &format!("#!/bin/sh\n[ \"$#\" = 6 ] && [ \"$*\" = 'extension update --all --placement local --for-release' ] || exit 2\nprintf '%s\\n' '{result}'\nexit {exit}\n"),
                     0o755,
                 )
                 .unwrap();
@@ -5766,7 +5806,7 @@ case "$*" in
   '--version') echo 'homeboy 99.0.0' ;;
   '--observation-schema-version') echo '{schema}' ;;
   'self identity') echo '{{"version":"99.0.0"}}' ;;
-  'extension update --all --placement local')
+  'extension update --all --placement local --for-release')
     cp '{}' '{}'
     printf '%s\n' '{payload}' ;;
   'upgrade --runner-only') echo '{{"data":{{"outcome":"runner_only"}}}}' ;;
@@ -5859,7 +5899,7 @@ esac
             )
             .unwrap();
 
-            let result = installed_controller_runner_phase(&binary, &["lab".to_string()]);
+            let result = installed_controller_runner_phase(&binary, &["lab".to_string()], false);
 
             assert_eq!(
                 std::fs::read_to_string(&args_file).unwrap().trim(),

@@ -634,6 +634,7 @@ mod tests {
                 _: Option<&str>,
                 _: &[String],
                 _: &[ExtensionUpgradeEntry],
+                _: bool,
                 _: Option<&homeboy_core::runtime_promotion::RuntimePromotionLease>,
             ) -> homeboy_core::Result<(Vec<RunnerUpgradeEntry>, Vec<RunnerUpgradeEntry>)>
             {

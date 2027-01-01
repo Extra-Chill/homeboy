@@ -49,6 +49,7 @@ pub trait RunnerUpgradeProvider: Send + Sync {
         expected_controller_identity: Option<&str>,
         runner_targets: &[String],
         extension_updates: &[ExtensionUpgradeEntry],
+        refresh_release_extensions: bool,
         promotion_lease: Option<&homeboy_core::runtime_promotion::RuntimePromotionLease>,
     ) -> Result<(Vec<RunnerUpgradeEntry>, Vec<RunnerUpgradeEntry>)>;
 
@@ -100,6 +101,7 @@ impl RunnerUpgradeProvider for NoopRunnerUpgradeProvider {
         _expected_controller_identity: Option<&str>,
         _runner_targets: &[String],
         _extension_updates: &[ExtensionUpgradeEntry],
+        _refresh_release_extensions: bool,
         _promotion_lease: Option<&homeboy_core::runtime_promotion::RuntimePromotionLease>,
     ) -> Result<(Vec<RunnerUpgradeEntry>, Vec<RunnerUpgradeEntry>)> {
         Ok((Vec::new(), Vec::new()))

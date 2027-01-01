@@ -170,7 +170,9 @@ fn materialize_lab_job_extension_overlay_snapshots(
         })?;
         let mut asset_sources = Vec::new();
         for (asset_path, asset_source) in
-            homeboy_core::extension::lifecycle::shared_assets_for_extension_source(&resolved_source)
+            homeboy_core::extension::lifecycle::shared_assets_for_extension_source(
+                &resolved_source,
+            )?
         {
             if asset_source.is_dir() {
                 let asset_hash = extension_source_content_hash(&asset_source)?;
@@ -888,7 +890,7 @@ pub(crate) fn materialize_runner_extension_with_exec(
                 git_ref.clone(),
             ];
             if exists {
-                command.push("--replace".to_string());
+                command.extend(["--replace".to_string(), "--no-downgrade".to_string()]);
             }
             run_materialization_command(runner, env.as_ref(), command, exec_runner)?;
             Ok(remote_git_provenance(
@@ -1079,6 +1081,7 @@ pub(crate) fn apply_runner_extension_git_installs(
                     source_url,
                     &ids,
                     source_revision,
+                    true,
                 ),
                 exec_runner,
             );
@@ -1098,6 +1101,7 @@ pub(crate) fn apply_runner_extension_git_installs(
                     source_url,
                     &[installs[index].id],
                     source_revision,
+                    true,
                 ),
                 exec_runner,
             ));
@@ -1116,6 +1120,7 @@ pub(crate) fn runner_extension_git_install_command(
     source_url: &str,
     extension_ids: &[&str],
     source_revision: &str,
+    guard_downgrade: bool,
 ) -> Vec<String> {
     let mut command = vec![
         homeboy_path.to_string(),
@@ -1131,6 +1136,9 @@ pub(crate) fn runner_extension_git_install_command(
         source_revision.to_string(),
         "--replace".to_string(),
     ]);
+    if guard_downgrade {
+        command.push("--no-downgrade".to_string());
+    }
     command
 }
 
@@ -1559,7 +1567,7 @@ mod tests {
                 "https://example.test/extensions.git"
             ]
         );
-        assert!(commands[1].contains(&"--replace".to_string()));
+        assert!(commands[1].ends_with(&["--replace".to_string(), "--no-downgrade".to_string()]));
         assert_eq!(
             provenance.materialization_source.as_ref().unwrap()["kind"],
             "remote_git"

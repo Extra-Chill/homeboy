@@ -668,7 +668,7 @@ pub(super) fn inspect_extension_inputs(
         has_relative_symlinks |= has_links;
         let mut shared_assets = Vec::new();
         for (path, asset_source) in
-            homeboy_core::extension::lifecycle::shared_assets_for_extension_source(source)
+            homeboy_core::extension::lifecycle::shared_assets_for_extension_source(source)?
         {
             let target = homeboy_core::extension::lifecycle::isolated_shared_asset_target(
                 &home.join(".config/homeboy"),

@@ -47,19 +47,24 @@ mod sparse_clone;
 #[cfg(test)]
 mod sparse_clone_tests;
 
-pub use maintenance::update_all;
+pub use install_sources::materialize_extension_input;
+pub use maintenance::{update_all, update_all_for_release};
+mod release_revision;
 pub use refresh::{refresh, refresh_with_setup, RefreshResult};
+pub use release_revision::{installed_precedes_running_release, is_product_extension_source};
 pub use repair::{
-    install_many_with_revision, relink, replace, replace_with_revision, BatchInstallEntry,
-    ReplaceResult,
+    install_many_guarded, install_many_with_revision, relink, replace, replace_with_revision,
+    BatchInstallEntry, ReplaceResult,
 };
 pub use source::{
     check_update_available, check_update_available_until, is_generated_extension_metadata_path,
-    is_git_url, is_local_source, managed_snapshot_path, read_source_cleanliness,
-    read_source_cleanliness_at, read_source_revision, read_source_revision_at, read_source_url,
-    recorded_local_source, ExtensionSourceCleanliness, UpdateAvailable,
+    is_git_url, is_local_source, managed_snapshot_path, read_recorded_source_revision,
+    read_source_cleanliness, read_source_cleanliness_at, read_source_revision,
+    read_source_revision_at, read_source_url, recorded_local_source, ExtensionSourceCleanliness,
+    UpdateAvailable,
 };
 use source::{read_source_metadata_value, source_metadata_dir};
+pub use update::OPERATOR_PIN_PREFIX;
 
 pub fn slugify_id(value: &str) -> Result<String> {
     identifier::slugify_id(value, "extension_id")
@@ -990,7 +995,7 @@ exec '{}' "$@"
                 .exists());
             assert!(installed.path.join(".homeboy-extension-root.json").exists());
             assert_eq!(
-                shared_assets_for_extension_source(&installed.path),
+                shared_assets_for_extension_source(&installed.path).unwrap(),
                 vec![(
                     "scripts/lib".to_string(),
                     home.join(".config/homeboy/extensions/scripts/lib")
@@ -1035,7 +1040,7 @@ exec '{}' "$@"
                 fs::write(target.join("ambient-sentinel"), "ambient unchanged").unwrap();
             }
             super::resolve_cloned_extension(&source, "rust", &extension, "fixture-source").unwrap();
-            let actual = shared_assets_for_extension_source(&extension);
+            let actual = shared_assets_for_extension_source(&extension).unwrap();
             assert_eq!(actual.len(), shared.len());
             for path in shared {
                 let target = external.join("extensions").join(path);
