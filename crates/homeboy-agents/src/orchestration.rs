@@ -4611,10 +4611,11 @@ fn project_summary_fields(
                 code: Some("runner.lab_transport_failure".into()),
                 message: failure.message.clone(),
                 reason: failure.next_action.as_deref().map(|connect| {
-                    format!(
-                        "{connect} && homeboy agent-task recover {} --regate",
-                        homeboy_core::error::posix_quote_arg(&record.run_id)
-                    )
+                    let (regate, external) =
+                        crate::agent_task_service::CookRecoveryStep::candidate_regate_actions(
+                            &record.run_id,
+                        );
+                    regate.map_or(external, |command| format!("{connect} && {command}"))
                 }),
                 details: None,
                 state: Some("blocked".into()),

@@ -3350,13 +3350,15 @@ fn decide_cook_attempt(
                 gate.classification
                     == crate::agent_task_gate::AgentTaskGateFailureClassification::Environment
             });
+            let (regate, external) = super::CookRecoveryStep::candidate_regate_actions(&cook_id);
+            let next = regate.unwrap_or(external);
             let (status, stop_reason) = if blocked {
                 (
                     CookStatus::BlockedEnvironment,
                     cook_stop_reason(
                         "Cook paused for an environment repair and kept the candidate",
                         &feedback.quality.summary,
-                        &format!("After repairing the gate environment, run `homeboy agent-task recover {cook_id} --regate`"),
+                        &format!("Next: `{next}`"),
                     ),
                 )
             } else {
@@ -3369,7 +3371,7 @@ fn decide_cook_attempt(
                                 "gate `{}` hit an environment failure: {}",
                                 failure.gate_id, failure.summary
                             ),
-                            &format!("After fixing the environment, run `homeboy agent-task recover {cook_id} --regate`, or run `homeboy agent-task recover {cook_id} --candidate-ref HEAD` from the local candidate worktree"),
+                            &format!("Next: `{next}`, or run `homeboy agent-task recover {cook_id} --candidate-ref HEAD` from the local candidate worktree"),
                         ),
                         None => gate_environment_unavailable_stop_reason(&promotion, &cook_id),
                     },

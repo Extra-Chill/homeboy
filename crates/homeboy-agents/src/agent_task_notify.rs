@@ -627,12 +627,13 @@ pub(crate) fn terminal_payload(
                     .unwrap_or("runner transport unavailable"),
             );
             if let Some(connect) = failure["next_action"].as_str() {
+                let (regate, external) =
+                    crate::agent_task_service::CookRecoveryStep::candidate_regate_actions(
+                        &report.cook_id,
+                    );
                 payload = payload.with_fact(
                     "Next",
-                    format!(
-                        "{connect} && homeboy agent-task recover {} --regate",
-                        homeboy_core::error::posix_quote_arg(&report.cook_id)
-                    ),
+                    regate.map_or(external, |command| format!("{connect} && {command}")),
                 );
             }
         }

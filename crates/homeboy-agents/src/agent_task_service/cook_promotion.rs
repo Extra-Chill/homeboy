@@ -1788,12 +1788,11 @@ fn regate_candidate_gates_owned(
     // A finished one is offered to the gates below: a gate whose request its
     // receipt is bound to adopts that verdict instead of running again (#18727).
     let adoptable_gate_jobs = reconcile_admitted_replacement_gate_jobs(lifecycle_store, run_id)?;
-    let recovering_interrupted_execution =
-        match replacement_gate_execution_owner_live(&lifecycle_store.read_record(run_id)?) {
-            Some(true) => return Err(live_replacement_gate_execution_error(run_id)),
-            Some(false) => true,
-            None => false,
-        };
+    let record = lifecycle_store.read_record(run_id)?;
+    if replacement_gate_execution_owner_live(&record) == Some(true) {
+        return Err(live_replacement_gate_execution_error(run_id));
+    }
+    let recovering_interrupted_execution = replacement_gate_rerun_needs_reason(&record);
     let rerun_refusal = (recovering_interrupted_execution
         && interrupted_rerun_authorization.is_none())
     .then(|| {
@@ -1802,9 +1801,8 @@ fn regate_candidate_gates_owned(
             "rerunning interrupted gate execution requires --reason",
             run_id,
         );
-        error.details["next_command"] = Value::String(format!(
-            "homeboy agent-task recover {run_id} --regate --reason '<TEXT>'"
-        ));
+        let (regate, external) = super::CookRecoveryStep::candidate_regate_actions(run_id);
+        error.details["next_command"] = Value::String(regate.unwrap_or(external));
         error
     });
     if let Some(error) = rerun_refusal
@@ -2223,6 +2221,19 @@ pub(crate) fn replacement_gate_execution_owner_live(
         || (execution.jobs.is_empty() && record.run_owner(ReplacementGate).is_some())
         || live)
         .then_some(live)
+}
+
+/// Running an interrupted gate again needs consent. A finished Lab receipt
+/// may still be adopted without rerunning it. Read the same admission evidence
+/// as reconciliation so a hint can account for a daemon start not yet fenced.
+pub(super) fn replacement_gate_rerun_needs_reason(
+    record: &agent_task_lifecycle::AgentTaskRunRecord,
+) -> bool {
+    match replacement_gate_execution_owner_live(record) {
+        Some(live) => !live,
+        None => dead_owner_admitted_gate_jobs(record)
+            .is_some_and(|jobs| !jobs.is_empty() && !jobs.iter().any(AdmittedGateJob::running)),
+    }
 }
 
 fn owns_replacement_gate(record: &agent_task_lifecycle::AgentTaskRunRecord) -> bool {
@@ -3326,10 +3337,9 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
                     .as_str()
                     .unwrap_or_default();
                 let command = if failed_draft_candidate(promotion) {
-                    format!(
-                        "homeboy agent-task recover {} --regate",
-                        homeboy_core::error::posix_quote_arg(run_id)
-                    )
+                    let (regate, external) =
+                        super::CookRecoveryStep::candidate_regate_actions(run_id);
+                    regate.unwrap_or(external)
                 } else {
                     super::cook_recovery::incomplete_review_recovery_command(run_id)
                 };

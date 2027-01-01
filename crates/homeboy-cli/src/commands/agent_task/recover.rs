@@ -470,11 +470,9 @@ fn regate_placement(
                     ),
                     Some(id.to_string()),
                     {
-                        let (regate, external) = alternatives();
-                        // Lab readiness just failed, so do not suggest the same placement.
-                        Some(vec![regate
-                            .filter(|command| command.ends_with("--placement local"))
-                            .unwrap_or(external)])
+                        // Lab readiness just failed; external proof does not need a runner.
+                        let (_, external) = alternatives();
+                        Some(vec![external])
                     },
                 )),
             }
