@@ -469,11 +469,9 @@ fn regate_placement(
                         readiness.reasons.join(", ")
                     ),
                     Some(id.to_string()),
-                    {
-                        // Lab readiness just failed; external proof does not need a runner.
-                        let (_, external) = alternatives();
-                        Some(vec![external])
-                    },
+                    Some(vec![
+                        agent_task_service::CookRecoveryStep::unavailable_lab_regate_action(id),
+                    ]),
                 )),
             }
         }
@@ -1206,7 +1204,32 @@ mod tests {
                 runner_id: "lab-1".to_string()
             })
         );
-        assert!(super::regate_placement(Placement::Lab, "cook-1", readiness(None)).is_err());
+        crate::test_support::with_isolated_home(|home| {
+            let policy = home.path().join("policy.json");
+            let _policy = crate::test_support::EnvVarGuard::set(
+                crate::core::placement_policy::HOST_POLICY_PATH_ENV,
+                policy.to_str().unwrap(),
+            );
+            for (local, expected) in [
+                ("allowed", "--placement local"),
+                ("denied", "--promotion @FILE --reason '<TEXT>'"),
+            ] {
+                std::fs::write(
+                    &policy,
+                    serde_json::json!({ "placement": { "local": local } }).to_string(),
+                )
+                .unwrap();
+                let error =
+                    super::regate_placement(Placement::Lab, "cook-1", readiness(None)).unwrap_err();
+                assert_eq!(
+                    error.details["tried"],
+                    serde_json::json!([format!(
+                        "homeboy agent-task recover cook-1 --regate {expected}"
+                    )]),
+                    "local placement {local}: {error:?}"
+                );
+            }
+        });
         assert!(super::regate_placement(Placement::LabOrLocal, "cook-1", readiness(None)).is_err());
     }
 }

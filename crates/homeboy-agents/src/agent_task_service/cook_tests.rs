@@ -15353,7 +15353,9 @@ fn missing_playwright_browser_blocks_cook_without_another_agent_attempt() {
         let reason = result.value.stop_reason.as_deref().unwrap_or_default();
         assert!(reason.contains("npx playwright install"), "{reason}");
         assert!(
-            reason.contains(&format!("homeboy agent-task recover {cook_id} --regate")),
+            reason.contains(&format!(
+                "After repairing the gate environment, run `homeboy agent-task recover {cook_id} --regate"
+            )),
             "{reason}"
         );
         let record = store.read_record(&run_id).unwrap();

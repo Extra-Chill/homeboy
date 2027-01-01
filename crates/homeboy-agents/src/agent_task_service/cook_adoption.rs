@@ -742,7 +742,10 @@ pub fn adopt_cook_candidate(
             (CookStatus::BlockedEnvironment, {
                 let (regate, external) = super::CookRecoveryStep::candidate_regate_actions(cook_id);
                 let next = regate.unwrap_or(external);
-                format!("{}. Next: `{next}`.", feedback.quality.summary)
+                format!(
+                    "{}. After repairing the gate environment, run `{next}`.",
+                    feedback.quality.summary
+                )
             })
         } else if feedback.status
             == AgentTaskCookLoopStatus::Gate(GateVerdict::GateEnvironmentUnavailable)

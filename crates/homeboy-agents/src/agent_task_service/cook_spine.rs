@@ -3358,7 +3358,7 @@ fn decide_cook_attempt(
                     cook_stop_reason(
                         "Cook paused for an environment repair and kept the candidate",
                         &feedback.quality.summary,
-                        &format!("Next: `{next}`"),
+                        &format!("After repairing the gate environment, run `{next}`"),
                     ),
                 )
             } else {
@@ -3371,7 +3371,7 @@ fn decide_cook_attempt(
                                 "gate `{}` hit an environment failure: {}",
                                 failure.gate_id, failure.summary
                             ),
-                            &format!("Next: `{next}`, or run `homeboy agent-task recover {cook_id} --candidate-ref HEAD` from the local candidate worktree"),
+                            &format!("After fixing the environment, run `{next}`, or run `homeboy agent-task recover {cook_id} --candidate-ref HEAD` from the local candidate worktree"),
                         ),
                         None => gate_environment_unavailable_stop_reason(&promotion, &cook_id),
                     },

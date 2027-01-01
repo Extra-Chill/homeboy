@@ -121,10 +121,6 @@ impl CookRecoveryStep {
     /// A policy-allowed gate rerun, if possible, and the external proof alternative.
     pub fn candidate_regate_actions(id: &str) -> (Option<String>, String) {
         let recipe = regate_recipe(id).ok().flatten();
-        let run_id = recipe
-            .as_ref()
-            .and_then(|recipe| regate_candidate_run_id(recipe, id))
-            .unwrap_or(id);
         let placement = recipe.as_ref().and_then(|recipe| {
             gate_placement_from_recipe(recipe, &CookRegateInputs::default()).ok()
         });
@@ -137,17 +133,25 @@ impl CookRecoveryStep {
                 .then_some(" --placement lab"),
             None => None,
         };
-        let base = candidate_regate_command(id);
         let regate = placement_flag.map(|placement| {
-            let reason = agent_task_lifecycle::exact_record(run_id).is_ok_and(|record| {
-                super::cook_promotion::replacement_gate_rerun_needs_reason(&record)
-            });
-            format!("{base}{placement}{}", regate_reason_flag(reason))
+            let reason = candidate_regate_needs_reason(id, recipe.as_ref());
+            format!(
+                "{}{placement}{}",
+                candidate_regate_command(id),
+                regate_reason_flag(reason)
+            )
         });
-        (
-            regate,
-            format!("{base} --promotion @FILE{}", regate_reason_flag(true)),
-        )
+        (regate, external_gate_proof_command(id))
+    }
+
+    /// When the explicitly requested Lab is unavailable, suggest a deliberate
+    /// move to the controller if allowed, or external proof otherwise.
+    pub fn unavailable_lab_regate_action(id: &str) -> String {
+        explicit_local_regate_action(id, || {
+            let recipe = regate_recipe(id).ok().flatten();
+            candidate_regate_needs_reason(id, recipe.as_ref())
+        })
+        .unwrap_or_else(|| external_gate_proof_command(id))
     }
 
     /// Every operator action for this step, primary first. Only a dependency
@@ -1312,6 +1316,37 @@ fn regate_candidate_run_id<'a>(
         }
         .then_some(run_id.as_str())
     })
+}
+
+fn candidate_regate_needs_reason(
+    id: &str,
+    recipe: Option<&super::cook_recipe::AgentTaskCookRecipe>,
+) -> bool {
+    let run_id = recipe
+        .and_then(|recipe| regate_candidate_run_id(recipe, id))
+        .unwrap_or(id);
+    agent_task_lifecycle::exact_record(run_id)
+        .is_ok_and(|record| super::cook_promotion::replacement_gate_rerun_needs_reason(&record))
+}
+
+fn explicit_local_regate_action(id: &str, needs_reason: impl FnOnce() -> bool) -> Option<String> {
+    homeboy_core::placement_policy::local_denial()
+        .is_none()
+        .then(|| {
+            format!(
+                "{} --placement local{}",
+                candidate_regate_command(id),
+                regate_reason_flag(needs_reason())
+            )
+        })
+}
+
+fn external_gate_proof_command(id: &str) -> String {
+    format!(
+        "{} --promotion @FILE{}",
+        candidate_regate_command(id),
+        regate_reason_flag(true)
+    )
 }
 
 fn candidate_regate_command(id: &str) -> String {
@@ -2504,14 +2539,12 @@ fn refuse_regate_over_live_gate(run_id: &str, cook_id: &str) -> Result<()> {
     );
     // A gate still queued on the Lab started nothing: the operator may move
     // it instead of waiting (#20563).
-    let replace = agent_task_lifecycle::queued_lab_gate(&record)
-        .filter(|_| homeboy_core::placement_policy::local_denial().is_none())
-        .map(|queued| {
-            (
-                queued,
-                format!("{} --placement local", candidate_regate_command(cook_id)),
-            )
-        });
+    let replace = agent_task_lifecycle::queued_lab_gate(&record).and_then(|queued| {
+        explicit_local_regate_action(cook_id, || {
+            super::cook_promotion::replacement_gate_rerun_needs_reason(&record)
+        })
+        .map(|command| (queued, command))
+    });
     let message = match &replace {
         Some((queued, command)) => format!(
             "the candidate's gate on attempt `{run_id}` is queued on the Lab (job `{}` waiting for {}); a regate would start a second gate run. Move the queued gate with `{command}`, or watch it with `{watch}`",
