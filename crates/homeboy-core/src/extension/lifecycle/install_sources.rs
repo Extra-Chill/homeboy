@@ -73,7 +73,7 @@ pub fn shared_assets_for_extension_source(source: &Path) -> Result<Vec<(String, 
     shared_assets_for_manifest(&source.join(INSTALLED_ROOT_MANIFEST))
         .into_iter()
         .map(|path| {
-            let asset_source = installed_shared_asset_target(source, &path)?;
+            let asset_source = declared_shared_asset_path(source, &path)?;
             Ok((path, asset_source))
         })
         .collect()
@@ -509,29 +509,41 @@ fn persist_installed_root_manifest(source_root: &Path, extension_dir: &Path) -> 
     Ok(())
 }
 
-fn installed_shared_asset_target(extension_dir: &Path, shared_dir: &str) -> Result<PathBuf> {
+/// Where an installed extension reads a shared asset. A gate's private store
+/// links the host's shared directories, so a symlinked parent is valid here.
+fn declared_shared_asset_path(extension_dir: &Path, shared_dir: &str) -> Result<PathBuf> {
     let extensions_dir = extension_dir.parent().ok_or_else(|| {
         Error::internal_io(
             "installed extension has no parent directory",
             Some("resolve installed shared extension asset".to_string()),
         )
     })?;
-    let mut target = extensions_dir.to_path_buf();
-    let mut parts = Path::new(shared_dir).components().peekable();
-    while let Some(part) = parts.next() {
-        let std::path::Component::Normal(part) = part else {
-            return Err(Error::invalid_argument(
-                "shared_assets.path",
-                "expected a relative path without traversal",
-            ));
-        };
-        target.push(part);
-        if parts.peek().is_some() && target.is_symlink() {
-            return Err(Error::invalid_argument(
-                "shared_assets.path",
-                "shared asset parent cannot be a symlink",
-            ));
-        }
+    if Path::new(shared_dir)
+        .components()
+        .any(|part| !matches!(part, std::path::Component::Normal(_)))
+    {
+        return Err(Error::invalid_argument(
+            "shared_assets.path",
+            "expected a relative path without traversal",
+        ));
+    }
+    Ok(extensions_dir.join(shared_dir))
+}
+
+/// Where an install writes a shared asset. Writing through a symlinked parent
+/// would change the store the link points to.
+fn installed_shared_asset_target(extension_dir: &Path, shared_dir: &str) -> Result<PathBuf> {
+    let target = declared_shared_asset_path(extension_dir, shared_dir)?;
+    let linked_parent = target
+        .ancestors()
+        .skip(1)
+        .take(Path::new(shared_dir).components().count().saturating_sub(1))
+        .any(Path::is_symlink);
+    if linked_parent {
+        return Err(Error::invalid_argument(
+            "shared_assets.path",
+            "shared asset parent cannot be a symlink",
+        ));
     }
     Ok(target)
 }
