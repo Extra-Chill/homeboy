@@ -322,15 +322,152 @@ pub(crate) fn resolve_cook_destination_with_component_gates(
     retained_gate_contract: bool,
 ) -> homeboy::core::Result<(AgentTaskCookArgs, Vec<String>)> {
     let mut args = resolve_cook_destination(args, repository)?;
-    let skipped_tests = apply_component_gates(
-        &mut args,
-        retained_gate_contract,
-        repository.map(|repo| &repo.component),
-    )?;
-    for skipped in &skipped_tests {
-        eprintln!("cook: {skipped}");
+    let contract = prepare_cook_gate_contract(&mut args, repository, false)?;
+    let skipped = contract.apply(&mut args, retained_gate_contract)?;
+    Ok((args, skipped.tests))
+}
+
+pub(super) struct CookGateContract {
+    pub preparation: Option<agent_task_service::CookBasePreparation>,
+    pub sources: BTreeMap<String, Value>,
+    selected_id: Option<String>,
+    components: Vec<homeboy::core::component::Component>,
+    committed: std::collections::BTreeSet<String>,
+}
+
+pub(super) struct SkippedCookGates {
+    pub defaults: Vec<String>,
+    pub tests: Vec<String>,
+}
+
+impl CookGateContract {
+    pub(super) fn infers_publication_gate(&self, args: &AgentTaskCookArgs) -> bool {
+        let [component] = self.components.as_slice() else {
+            return false;
+        };
+        !super::run_test_gate::single_component_test_gates(args, component).is_empty()
     }
-    Ok((args, skipped_tests))
+
+    pub(super) fn apply(
+        &self,
+        args: &mut AgentTaskCookArgs,
+        retained: bool,
+    ) -> homeboy::core::Result<SkippedCookGates> {
+        let selected = self
+            .components
+            .iter()
+            .find(|component| Some(&component.id) == self.selected_id.as_ref());
+        let defaults = caller_skipped_component_default_gates(args, selected);
+        if let Some(warning) = caller_skipped_component_default_gates_warning(&defaults) {
+            eprintln!("{warning}");
+        }
+        args.gates.component_gate_timeout_seconds =
+            selected.and_then(|c| c.agent_task.gate_timeout_seconds);
+        apply_component_default_verify_gates(args, selected)?;
+        let tests = apply_resolved_component_gates(
+            args,
+            retained,
+            selected,
+            &self.components,
+            &self.committed,
+        )?;
+        for skipped in &tests {
+            eprintln!("cook: {skipped}");
+        }
+        let mut gates: homeboy::agents::agent_task_gate::VerifyGateOptions =
+            args.gates.clone().into();
+        args.repro.apply_to(&mut gates);
+        gates.select_extension_inputs()?;
+        args.gates.gate_extension_inputs = gates.gate_environment.extension_inputs;
+        Ok(SkippedCookGates { defaults, tests })
+    }
+}
+
+pub(super) fn prepare_cook_gate_contract(
+    args: &mut AgentTaskCookArgs,
+    repository: Option<&ResolvedCookRepository>,
+    classify_topology: bool,
+) -> homeboy::core::Result<CookGateContract> {
+    let mut contract = CookGateContract {
+        preparation: None,
+        sources: BTreeMap::new(),
+        selected_id: None,
+        components: Vec::new(),
+        committed: Default::default(),
+    };
+    if let Some(repo) = repository {
+        contract.selected_id = Some(repo.component.id.clone());
+        contract.components = lint_components_in_checkout(
+            &repo.component,
+            homeboy::core::component::inventory::registered_base()?,
+        );
+    }
+    let destination = args
+        .dispatch
+        .cwd
+        .as_deref()
+        .or(args.to_worktree.as_deref())
+        .map(cook_workspace_path)
+        .transpose()?
+        .flatten();
+    let Some((target, base)) = destination
+        .as_deref()
+        .or_else(|| repository.map(|repo| repo.source_checkout.as_path()))
+        .zip(args.base.as_deref())
+    else {
+        return Ok(contract);
+    };
+    let pr_head = args.head.as_deref().filter(|_| {
+        args.issue_resolution
+            .as_ref()
+            .is_some_and(agent_task_service::is_cook_pr_rework)
+    });
+    let use_workspace_head =
+        args.dispatch.cwd.is_some() && pr_head.is_none() && args.prepared_base_sha.is_none();
+    let preparation = agent_task_service::prepare_cook_workspace_base(
+        agent_task_service::CookBaseRequest {
+            target,
+            base,
+            task_url: args.dispatch.task_url.as_deref(),
+            pr_head,
+            materialized: destination.is_some(),
+            classify_topology,
+            prepared_sha: args.prepared_base_sha.as_deref(),
+            use_workspace_head,
+        },
+        |graph, sha| {
+            for component in &mut contract.components {
+                let cwd = component_gate_cwd(component)?;
+                let path = Path::new(&component.local_path).join("homeboy.json");
+                let relative = if cwd == "." {
+                    Path::new("")
+                } else {
+                    Path::new(&cwd)
+                };
+                let source = sha.and_then(|sha| {
+                    homeboy::core::component::component_at_commit(component, graph, relative, sha)
+                        .map(|resolved| (sha, resolved))
+                });
+                if let Some((sha, resolved)) = source {
+                    contract.committed.insert(component.id.clone());
+                    contract.sources.insert(
+                        component.id.clone(),
+                        json!({"commit": sha, "path": relative.join("homeboy.json")}),
+                    );
+                    *component = resolved;
+                } else {
+                    contract.sources.insert(
+                        component.id.clone(),
+                        json!({"path": path, "source": "registration"}),
+                    );
+                }
+            }
+            Ok(())
+        },
+    )?;
+    args.prepared_base_sha.clone_from(&preparation.base_sha);
+    contract.preparation = Some(preparation);
+    Ok(contract)
 }
 
 /// A registered primary checkout can attest the source, never the mutation

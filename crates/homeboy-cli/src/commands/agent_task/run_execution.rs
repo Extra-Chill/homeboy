@@ -74,7 +74,6 @@ pub(super) fn prepare_cook_request_for_placement(
         args,
         component.map(|component| component.id.as_str()),
     )?;
-    apply_component_default_verify_gates(args, component)?;
     // Queued Lab admission also prepares here, before it persists a replay.
     let mut gates: homeboy::agents::agent_task_gate::VerifyGateOptions = args.gates.clone().into();
     args.repro.apply_to(&mut gates);
@@ -165,6 +164,22 @@ fn validate_cook_inputs(
         preflight_pull_request_branch_claim(args, repository.as_ref())?;
     }
     super::run_base_admission::validate_explicit_cook_base(args, repository.as_ref())?;
+    if !args.preview && cook_needs_publication_gate(args) {
+        let inferred = if repository.is_some() && !args.gates.no_component_test_gate {
+            let mut resolved = resolve_cook_destination(args.clone(), repository.as_ref())?;
+            super::run_destination::prepare_cook_gate_contract(
+                &mut resolved,
+                repository.as_ref(),
+                false,
+            )?
+            .infers_publication_gate(&resolved)
+        } else {
+            false
+        };
+        if !inferred {
+            return Err(missing_cook_verify_gate_error());
+        }
+    }
     Ok(repository)
 }
 
@@ -206,10 +221,7 @@ fn validate_cook_reviewer_visible_gates(args: &AgentTaskCookArgs) -> homeboy::co
 
 /// Whether a finalizing Cook is missing a declared or inferable publication gate.
 pub(super) fn cook_needs_publication_gate(args: &AgentTaskCookArgs) -> bool {
-    !args.gates.has_deterministic_gate()
-        && !args.repro.is_declared()
-        && !args.no_finalize
-        && !super::run_test_gate::cook_infers_test_gate(args)
+    !args.gates.has_deterministic_gate() && !args.repro.is_declared() && !args.no_finalize
 }
 
 fn validate_cook_request(
@@ -304,9 +316,6 @@ fn validate_cook_request(
         &dispatch.tasks,
         dispatch.core.tasks_json.as_deref(),
     )?;
-    if !args.preview && cook_needs_publication_gate(args) {
-        return Err(missing_cook_verify_gate_error());
-    }
     validate_cook_reviewer_visible_gates(args)?;
     // Resolve against the same filtered rotation policy that compilation uses,
     // while Cook is still in its no-side-effect validation phase.
@@ -416,14 +425,6 @@ pub(crate) fn run_cook(
         snapshot_cook_prompt(&mut args)?;
         prepare_cook_request(&mut args, provenance)
     })?;
-    if let Some(warning) =
-        caller_skipped_component_default_gates_warning(&caller_skipped_component_default_gates(
-            &args,
-            repository.as_ref().map(|repo| &repo.component),
-        ))
-    {
-        eprintln!("{warning}");
-    }
     if let agent_task_service::TaskCookAdmissionDecision::AlreadyRunning(existing) =
         timer.time("cook.startup.task_admission", || {
             let decision = admit_task_cook_slice(&mut args)?;

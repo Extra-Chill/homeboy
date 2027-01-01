@@ -184,6 +184,21 @@ fn existing_pr_cook_resolution_uses_canonical_refs_for_preview_and_update() {
             r#"{"id":"fixture","scripts":{"lint":["echo lint"]}}"#,
         )
         .expect("portable lint declaration");
+        git(&["add", "homeboy.json"]);
+        git(&["commit", "-qm", "declare lint at the PR base"]);
+        git(&["branch", "-f", "release", "HEAD"]);
+        let origin = root.path().join("origin.git");
+        git(&["init", "--bare", "-q", origin.to_str().unwrap()]);
+        git(&["push", "-q", origin.to_str().unwrap(), "release"]);
+        let _rewrite = homeboy::core::test_support::EnvVarGuard::set("GIT_CONFIG_COUNT", "1");
+        let _key = homeboy::core::test_support::EnvVarGuard::set(
+            "GIT_CONFIG_KEY_0",
+            format!("url.{}.insteadOf", origin.display()),
+        );
+        let _value = homeboy::core::test_support::EnvVarGuard::set(
+            "GIT_CONFIG_VALUE_0",
+            "https://github.com/example/repo.git",
+        );
         register_component(
             "fixture",
             &repository,

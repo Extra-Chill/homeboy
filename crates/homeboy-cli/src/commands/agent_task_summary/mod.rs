@@ -1167,6 +1167,20 @@ fn render_cook_preview_summary(payload: &Value) -> Option<String> {
     {
         lines.push(format!("Warning: {warning}"));
     }
+    if let Some(sources) = resolved
+        .pointer("/gates/component_sources")
+        .and_then(Value::as_object)
+    {
+        for (component, source) in sources {
+            if let Some(path) = source["path"].as_str() {
+                let origin = match source["commit"].as_str() {
+                    Some(commit) => format!("{commit}:{path}"),
+                    None => format!("registration for {path}"),
+                };
+                lines.push(format!("Gate contract ({component}): {origin}"));
+            }
+        }
+    }
     if let Some(skipped) = resolved
         .pointer("/gates/skipped_component_defaults")
         .and_then(Value::as_array)

@@ -8846,9 +8846,10 @@ fn run_plan_rejects_component_worktree_without_branch() {
 
 /// Build cook args toggling whether a `--verify` gate and `--no-finalize` are
 /// present, so the gate-requirement validation (#7608) can be exercised both
-/// ways. The run id is fixed; callers rely only on the early gate check.
+/// ways. These worktrees have no remote mapping, so name the local repo
+/// explicitly to reach gate validation after repository admission.
 fn gate_requirement_cook_args(
-    source: &std::path::Path,
+    worktree: &std::path::Path,
     with_verify: bool,
     no_finalize: bool,
 ) -> AgentTaskCookArgs {
@@ -8858,10 +8859,12 @@ fn gate_requirement_cook_args(
         "cook".to_string(),
         "--prompt".to_string(),
         "read-only exploration".to_string(),
+        "--repo".to_string(),
+        worktree.display().to_string(),
         "--cwd".to_string(),
-        source.display().to_string(),
+        worktree.display().to_string(),
         "--to-worktree".to_string(),
-        source.display().to_string(),
+        worktree.display().to_string(),
         "--backend".to_string(),
         "fixture".to_string(),
         "--run-id".to_string(),
@@ -8957,7 +8960,7 @@ fn cook_without_gate_and_finalizing_reports_actionable_gate_error() {
             validate_cook_admission(&mut gate_requirement_cook_args(&target, false, false), None)
                 .expect_err("finalizing cook without a gate is rejected");
 
-        assert_eq!(error.details["field"], "verify");
+        assert_eq!(error.details["field"], "verify", "{error}");
         assert!(
             error.message.contains("--verify") || error.message.contains("--private-verify"),
             "error should name the verify flag: {}",

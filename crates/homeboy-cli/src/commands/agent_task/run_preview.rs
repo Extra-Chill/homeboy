@@ -137,29 +137,18 @@ fn finish_cook_preview(
     local_admission: Option<ResourceAdmissionDecision>,
 ) -> homeboy::core::Result<CookLaunch> {
     let (retained_gate_contract, missing_gate_warning) = gate_policy;
-    let skipped_default_gates = caller_skipped_component_default_gates(
-        &args,
-        repository.as_ref().map(|repo| &repo.component),
-    );
     record_preview_phase(&mut progress, "destination_resolution");
-    let (mut args, mut provision, skipped_tests) =
+    let (mut args, mut provision) =
         with_preview_heartbeat(&mut progress, "destination_resolution", || {
-            let (args, skipped_tests) = resolve_cook_destination_with_component_gates(
-                args,
-                repository.as_ref(),
-                retained_gate_contract,
-            )?;
+            let args = resolve_cook_destination(args, repository.as_ref())?;
             let provision = super::run_destination::provision_cook_destination_for_placement(
                 &args,
                 repository.as_ref(),
                 true,
                 preflight.as_ref(),
             )?;
-            Ok::<_, homeboy::core::Error>((args, provision, skipped_tests))
+            Ok::<_, homeboy::core::Error>((args, provision))
         })?;
-    let mut gates = cook_requested_gates(&args);
-    gates.select_extension_inputs()?;
-    args.gates.gate_extension_inputs = gates.gate_environment.extension_inputs.clone();
     project_preview_dirty_admission(&mut provision);
     let capacity_path = provision.get("path").and_then(Value::as_str).or_else(|| {
         args.repository_identity
@@ -171,39 +160,40 @@ fn finish_cook_preview(
         homeboy::core::cleanup::reconstructable_artifact_capacity_preview(Path::new(path))
     });
     let staging_component = preview_staging_component(&args, &provision)?;
-    let base_preparation = if let (Some(path), Some(base)) = (
-        provision
-            .get("path")
-            .and_then(Value::as_str)
-            .filter(|path| Path::new(path).is_dir()),
-        args.base.as_deref(),
-    ) {
+    if provision
+        .get("path")
+        .and_then(Value::as_str)
+        .is_some_and(|path| Path::new(path).is_dir())
+    {
         record_preview_phase(&mut progress, "base_preparation");
-        let preparation = with_preview_heartbeat(&mut progress, "base_preparation", || {
-            homeboy::agents::agent_task_service::prepare_cook_workspace_base(
-                Path::new(path),
-                base,
-                args.dispatch.task_url.as_deref(),
-                args.head.as_deref().filter(|_| {
-                    args.issue_resolution
-                        .as_ref()
-                        .is_some_and(agent_task_service::is_cook_pr_rework)
-                }),
-            )
-        })?;
-        args.prepared_base_sha = preparation.base_sha.clone();
-        serde_json::to_value(preparation)
-            .map_err(|error| homeboy::core::Error::internal_json(error.to_string(), None))?
-    } else {
-        serde_json::json!({
-            "schema": "homeboy/cook-base-preparation/v1",
-            "declared_base": args.base,
-            "base_sha": null,
-            "provenance": "workspace_unmaterialized",
-            "remote_freshness": "deferred",
-            "topology": null,
+    }
+    let contract = with_preview_heartbeat(&mut progress, "base_preparation", || {
+        super::run_destination::prepare_cook_gate_contract(&mut args, repository.as_ref(), true)
+    })?;
+    let missing_gate_warning =
+        missing_gate_warning.filter(|_| !contract.infers_publication_gate(&args));
+    let skipped = contract.apply(&mut args, retained_gate_contract)?;
+    let skipped_default_gates = skipped.defaults;
+    let skipped_tests = skipped.tests;
+    let mut gates = cook_requested_gates(&args);
+    let base_preparation = contract
+        .preparation
+        .as_ref()
+        .map(|preparation| {
+            serde_json::to_value(preparation)
+                .map_err(|error| homeboy::core::Error::internal_json(error.to_string(), None))
         })
-    };
+        .transpose()?
+        .unwrap_or_else(|| {
+            json!({
+                "schema": "homeboy/cook-base-preparation/v1",
+                "declared_base": args.base,
+                "base_sha": null,
+                "provenance": "workspace_unmaterialized",
+                "remote_freshness": "deferred",
+                "topology": null,
+            })
+        });
     provision["base_preparation"] = base_preparation;
     let replay = cook_preview_replay_argv(&args);
     if provision["details"]["worktree_provider_lookup"] == "timed_out" {
@@ -228,6 +218,7 @@ fn finish_cook_preview(
             &skipped_tests,
             missing_gate_warning.as_deref(),
         );
+        resolved["gates"]["component_sources"] = json!(contract.sources);
         resolved["workspace"] = provision;
         return Ok(CookLaunch::Blocked(cook_preview_result(
             resolved,
@@ -372,6 +363,7 @@ fn finish_cook_preview(
         &skipped_tests,
         missing_gate_warning.as_deref(),
     );
+    resolved["gates"]["component_sources"] = json!(contract.sources);
     resolved["base_preparation"] = provision["base_preparation"].clone();
     if args.preview {
         resolved["dependency_setup"] =

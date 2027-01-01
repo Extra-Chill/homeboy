@@ -3671,9 +3671,20 @@ fn pr_rework_pins_the_preview_merge_base_and_keeps_the_pr_head() {
         // to use the advertised tip, and must not update the caller's refs.
         git(&["update-ref", "refs/remotes/origin/main", &head]);
         let url = "https://github.com/example/repo/pull/42";
-        let preview =
-            prepare_cook_workspace_base(&destination, "main", Some(url), Some("candidate"))
-                .expect("preview PR rework");
+        let preview = prepare_cook_workspace_base(
+            CookBaseRequest {
+                target: &destination,
+                base: "main",
+                task_url: Some(url),
+                pr_head: Some("candidate"),
+                materialized: true,
+                classify_topology: true,
+                prepared_sha: None,
+                use_workspace_head: false,
+            },
+            |_, _| Ok(()),
+        )
+        .expect("preview PR rework");
         assert_eq!(preview.base_sha.as_deref(), Some(fork.as_str()));
         assert!(preview.topology.is_none(), "no snapshot at the base");
         assert_eq!(git(&["rev-parse", "origin/main"]), head);
