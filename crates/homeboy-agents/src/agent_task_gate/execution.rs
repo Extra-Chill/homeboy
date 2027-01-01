@@ -902,6 +902,32 @@ pub(super) fn run_gate_argv_local(
         cwd,
         std::slice::from_ref(&command_vec),
     )?;
+    if let Some(error) = selected_environment.pinned_extension_error() {
+        let message = error.message;
+        let evidence = AgentTaskGateFailureEvidence {
+            classification: AgentTaskGateFailureClassification::Environment,
+            summary: message.clone(),
+            command: command.to_string(),
+            exit_code: 2,
+            stdout_tail: String::new(),
+            stderr_tail: message.clone(),
+            failed_tests: Vec::new(),
+            agent_feedback: "Preserve the candidate and re-gate after provisioning the extension."
+                .into(),
+            diagnostics: Vec::new(),
+        };
+        return Ok(AgentTaskGateReport::new(
+            format!("gate-{index}"),
+            command_vec,
+            2,
+            "",
+            message,
+            Some(evidence),
+            visibility,
+            reveal_policy,
+            selected_environment.report.clone(),
+        ));
+    }
     let materialized = execution.materialized_workspace.and_then(|root| {
         let relative = cwd.strip_prefix(root).ok()?;
         // Do not move a checkout if its gate subdirectory is a symlink.

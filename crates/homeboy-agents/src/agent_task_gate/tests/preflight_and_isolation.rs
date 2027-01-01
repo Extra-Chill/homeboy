@@ -482,6 +482,172 @@ exit 2
 }
 
 #[cfg(unix)]
+struct PinnedGateFixture {
+    _home: HomeGuard,
+    repo: tempfile::TempDir,
+    workspace: tempfile::TempDir,
+    bin: tempfile::TempDir,
+    policy: AgentTaskGateEnvironmentPolicy,
+}
+
+#[cfg(unix)]
+impl PinnedGateFixture {
+    fn new(command: &str, timeout: u64) -> Self {
+        let home = HomeGuard::new();
+        let repo = tempfile::tempdir().unwrap();
+        let extensions = repo.path().join("extensions");
+        let extension = extensions.join("pin-ext");
+        fs::create_dir_all(&extension).unwrap();
+        fs::create_dir_all(extensions.join("shared/lib")).unwrap();
+        homeboy_test_support::write_executable(
+            extensions.join("shared/lib/helper"),
+            "original",
+            0o755,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("helper", extensions.join("shared/lib/helper-link")).unwrap();
+        fs::write(
+            extensions.join("homeboy-extension-root.json"),
+            r#"{"shared_assets":["shared/lib"]}"#,
+        )
+        .unwrap();
+        fs::write(extension.join("pin-ext.json"), json!({
+            "id": "pin-ext", "name": "Pin", "version": "1.0.0",
+            "executable": {"runtime": {"setup_command": command, "setup_timeout_seconds": timeout}}
+        }).to_string()).unwrap();
+        homeboy_test_support::git::run(repo.path(), &["init"]);
+        homeboy_test_support::git::run(repo.path(), &["config", "user.name", "Test"]);
+        homeboy_test_support::git::run(repo.path(), &["config", "user.email", "test@example.com"]);
+        homeboy_test_support::git::commit_all(repo.path(), "pin");
+        let workspace = tempfile::tempdir().unwrap();
+        let policy = AgentTaskGateEnvironmentPolicy {
+            isolate_home: true,
+            isolate_xdg: true,
+            named_extensions: vec!["pin-ext".into(), "missing-sibling".into()],
+            extension_sources: vec![AgentTaskGateExtensionSource {
+                id: "pin-ext".into(),
+                source: format!("file://{}", repo.path().display()),
+                revision: homeboy_core::git::head_sha(repo.path()),
+            }],
+            ..Default::default()
+        };
+        let bin = homeboy_core::test_support::exec_capable_tempdir();
+        homeboy_test_support::write_executable(
+            bin.path().join("setup"),
+            format!("#!/bin/sh\n{command}\n"),
+            0o755,
+        )
+        .unwrap();
+        Self {
+            _home: home,
+            repo,
+            workspace,
+            bin,
+            policy,
+        }
+    }
+
+    fn run(&self, command: &str) -> AgentTaskGateReport {
+        struct ResetSetupBinary;
+        impl Drop for ResetSetupBinary {
+            fn drop(&mut self) {
+                TEST_SETUP_BINARY.set(None);
+            }
+        }
+        TEST_SETUP_BINARY.set(Some(self.bin.path().join("setup")));
+        let _reset = ResetSetupBinary;
+        run_gate_command_with_policy_and_runtime_tmpdir_and_environment(
+            self.workspace.path(),
+            1,
+            command,
+            AgentTaskGateVisibility::Visible,
+            AgentTaskGateRevealPolicy::FullEvidence,
+            None,
+            &self.policy,
+            &[],
+        )
+        .unwrap()
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_pin_reuses_host_only_when_source_content_matches() {
+    let fixture = PinnedGateFixture::new("touch setup-ran", 5);
+    let source = &fixture.policy.extension_sources[0];
+    fs::write(fixture.repo.path().join("unrelated.txt"), "new commit").unwrap();
+    homeboy_test_support::git::commit_all(fixture.repo.path(), "unrelated change");
+    let host_root = homeboy_core::paths::extensions().unwrap();
+    let host_revision = homeboy_core::git::head_sha(fixture.repo.path());
+    assert_ne!(host_revision, source.revision);
+    homeboy_core::extension::lifecycle::materialize_extension_input(
+        &host_root,
+        &source.id,
+        &source.source,
+        host_revision.as_deref(),
+    )
+    .unwrap();
+    let host = host_root.join("pin-ext");
+    fs::create_dir(host.join("vendor")).unwrap();
+    fs::write(host.join("vendor/dependency"), "generated").unwrap();
+    fs::write(host.join(".composer-install.lock"), "").unwrap();
+
+    let report = fixture.run(r#"test -L "$HOME/.config/homeboy/extensions/pin-ext" && test -L "$HOME/.config/homeboy/extensions/shared" && test ! -e "$HOME/.config/homeboy/extensions/pin-ext/setup-ran""#);
+    assert_eq!(report.status, AgentTaskGateStatus::Succeeded, "{report:?}");
+    assert!(!host.join("setup-ran").exists());
+
+    // Even a mode-only shared-asset difference needs the private pin and setup.
+    use std::os::unix::fs::PermissionsExt;
+    let host_asset = host_root.join("shared/lib/helper");
+    fs::set_permissions(&host_asset, fs::Permissions::from_mode(0o644)).unwrap();
+    let report = fixture.run(r#"cd "$HOME/.config/homeboy/extensions" && test ! -L pin-ext && test ! -L shared && test -f pin-ext/setup-ran && test -x shared/lib/helper && test -L shared/lib/helper-link"#);
+    assert_eq!(report.status, AgentTaskGateStatus::Succeeded, "{report:?}");
+    assert!(!host.join("setup-ran").exists());
+    assert_eq!(
+        fs::metadata(host_asset).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_pin_setup_failure_stops_before_gate_command() {
+    let fixture = PinnedGateFixture::new("echo setup-broke >&2; exit 23", 5);
+    let report = fixture.run("touch gate-started");
+    assert!(
+        !fixture.workspace.path().join("gate-started").exists(),
+        "{report:?}"
+    );
+    assert!(report.environment_unavailable(), "{report:?}");
+    let diagnostic = report.failure_evidence.unwrap().summary;
+    for expected in [
+        "pin-ext",
+        "exit code 23",
+        "setup-broke",
+        "homeboy extension install",
+    ] {
+        assert!(diagnostic.contains(expected), "{diagnostic}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_pin_setup_honors_manifest_timeout() {
+    let fixture = PinnedGateFixture::new("sleep 30 & wait", 1);
+    let report = fixture.run("touch gate-started");
+    assert!(
+        !fixture.workspace.path().join("gate-started").exists(),
+        "{report:?}"
+    );
+    assert!(report.environment_unavailable(), "{report:?}");
+    let diagnostic = report.failure_evidence.unwrap().summary;
+    assert!(
+        diagnostic.contains("pin-ext") && diagnostic.contains("setup timed out after 1 s"),
+        "{diagnostic}"
+    );
+}
+
+#[cfg(unix)]
 #[test]
 fn toolchain_preflight_runs_in_owned_scratch() {
     let _home = HomeGuard::new();
