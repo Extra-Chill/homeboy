@@ -20366,6 +20366,126 @@ impl AgentTaskExecutorAdapter for TestDeltaCandidate {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn a_cook_asks_git_where_its_checkout_is_only_once_per_operation() {
+    homeboy_core::test_support::with_isolated_home(|home| {
+        let (repository, mut options, _) = repro_cook_fixture("cook-fixed-git-reads", "exit 1");
+        options.gates.repro.clear();
+        options.provider_transport.attempt_dispatcher = None;
+        options.gates.hydrate_dependencies = false;
+        options.retry_policy.max_attempts = 1;
+        let gate_runs = home.path().join("gate-runs");
+        options
+            .gates
+            .gate_environment
+            .variables
+            .insert("GATE_RUNS".into(), gate_runs.display().to_string());
+        options.gates.verify =
+            vec!["echo ran >> \"$GATE_RUNS\"; grep -qx candidate tracked.txt".into()];
+
+        let real_git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|path| path.join("git"))
+            .find(|path| path.is_file())
+            .expect("real Git executable");
+        let bin = home.path().join("count-git");
+        std::fs::create_dir(&bin).unwrap();
+        let log = home.path().join("git-calls");
+        homeboy_test_support::write_executable(
+            &bin.join("git"),
+            "#!/bin/sh\nprintf '%s\\t%s\\n' \"$PWD\" \"$*\" >> \"$COOK_GIT_LOG\"\nexec \"$COOK_REAL_GIT\" \"$@\"\n",
+            0o755,
+        )
+        .unwrap();
+        use homeboy_core::test_support::EnvVarGuard;
+        let _log = EnvVarGuard::set("COOK_GIT_LOG", log.to_str().unwrap());
+        let _git = EnvVarGuard::set("COOK_REAL_GIT", real_git.to_str().unwrap());
+        let _path = EnvVarGuard::set(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+        );
+        let report = run_cook(CookContext::new(
+            options,
+            Arc::new(TestDeltaCandidate("candidate\n")),
+        ))
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(gate_runs).unwrap(),
+            "ran\n",
+            "{report:#?}"
+        );
+        let calls = std::fs::read_to_string(log).unwrap();
+        let mut checkout = std::collections::BTreeMap::new();
+        let mut objects = std::collections::BTreeMap::new();
+        let oid =
+            |arg: &str| matches!(arg.len(), 40 | 64) && arg.bytes().all(|b| b.is_ascii_hexdigit());
+        for line in calls.lines() {
+            let (cwd, command) = line.split_once('\t').unwrap();
+            if !std::path::Path::new(cwd).starts_with(repository.path()) {
+                continue;
+            }
+            let args: Vec<_> = command.split_whitespace().collect();
+            match args.as_slice() {
+                ["rev-parse", "--absolute-git-dir" | "--show-toplevel" | "--is-inside-work-tree"]
+                | ["rev-parse", "--path-format=absolute", "--git-path", "index"]
+                | ["rev-parse", "--git-path", "index"] => {
+                    *checkout.entry(line).or_insert(0) += 1;
+                }
+                ["merge-base", "--is-ancestor", a, b]
+                | ["merge-base", "--is-ancestor", "--", a, b]
+                    if oid(a) && oid(b) =>
+                {
+                    *objects.entry(line).or_insert(0) += 1;
+                }
+                ["rev-parse", .., last]
+                    if last
+                        .strip_suffix("^{tree}")
+                        .or_else(|| last.strip_suffix("^{commit}"))
+                        .is_some_and(oid) =>
+                {
+                    *objects.entry(line).or_insert(0) += 1;
+                }
+                _ => {}
+            }
+        }
+        assert!(!checkout.is_empty() && !objects.is_empty());
+        // The trace includes admission, the scheduler worker, promotion and
+        // terminal reporting; each can independently need the pinned base.
+        assert!(checkout.values().all(|&n| n <= 3), "{checkout:#?}");
+        assert!(objects.values().all(|&n| n <= 4), "{objects:#?}");
+    });
+}
+
+#[test]
+fn a_recreated_worktree_gets_fresh_answers() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let (first, _, _) = repro_cook_fixture("first-git-reads", "exit 1");
+        let (second, _, _) = repro_cook_fixture("second-git-reads", "exit 1");
+        let checkout = first.path().join("source");
+        let path = checkout.to_str().unwrap();
+        let read = |args: &[&str]| homeboy_core::git::run_git_trimmed(&checkout, args).unwrap();
+        let dirs = || {
+            let _git = homeboy_core::git::fixed_read_scope();
+            (
+                read(&["rev-parse", "--absolute-git-dir"]),
+                read(&["rev-parse", "--path-format=absolute", "--git-path", "index"]),
+                read(&["remote", "get-url", "origin"]),
+            )
+        };
+        let before = dirs();
+        homeboy_test_support::git::output(first.path(), &["worktree", "remove", path]);
+        homeboy_test_support::git::output(
+            second.path(),
+            &["worktree", "add", "--detach", path, "HEAD"],
+        );
+        let after = dirs();
+        assert_ne!(before.0, after.0);
+        assert_ne!(before.1, after.1);
+        assert_ne!(before.2, after.2);
+        assert!(std::path::Path::new(&after.0).starts_with(second.path()));
+    });
+}
+
 #[test]
 fn cook_test_delta_compares_a_mixed_base_and_only_blocks_new_failures() {
     for regression in [false, true] {

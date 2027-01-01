@@ -289,6 +289,7 @@ fn resume_promoted_patch_internal(
     replacement_gates: bool,
     before_gates: Option<Box<dyn FnOnce() -> Result<()>>>,
 ) -> Result<AgentTaskPromotionReport> {
+    let _git = homeboy_core::git::fixed_read_scope();
     let ResumePromotedPatchAdmission {
         source_kind,
         outcome,
@@ -848,6 +849,7 @@ fn promote_with_provider_and_checkpoint_internal(
     checkpoint: &mut impl FnMut(&AgentTaskPromotionReport) -> Result<()>,
     observation_store: &homeboy_core::observation::ObservationStore,
 ) -> Result<AgentTaskPromotionReport> {
+    let _git = homeboy_core::git::fixed_read_scope();
     emit_promotion_progress(
         "apply",
         None,
@@ -2425,6 +2427,7 @@ fn run_promotion_gate_round(
     let root = homeboy_core::git::repo_root(worktree_path);
     let worktree_path = root.as_deref().unwrap_or(worktree_path);
     // One gate round: toolchain admission and every gate command share it.
+    let _git = homeboy_core::git::fixed_read_scope();
     let _identities = crate::agent_task_gate::placement::runner_identity_scope();
     let mut operation = || {
         // Gates and their dependency setup run in the destination, but their

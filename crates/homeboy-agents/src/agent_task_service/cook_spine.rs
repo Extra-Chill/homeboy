@@ -999,6 +999,20 @@ pub(super) fn run_cook_spine(
     // Admission runs in its own stack frame, so its temporaries are released
     // before the attempt loop dispatches a provider through the deep
     // scheduler and lifecycle call chain below.
+    let admission = {
+        let _git = homeboy_core::git::fixed_read_scope();
+        admit_cook_spine(
+            store,
+            lifecycle_store,
+            resolve_cook_admission(
+                store,
+                lifecycle_store,
+                options,
+                replay_keeps_recorded_transport,
+            )?,
+            durable_observer,
+        )?
+    };
     let CookSpineAdmission {
         options,
         recipe,
@@ -1006,17 +1020,7 @@ pub(super) fn run_cook_spine(
         notify_component,
         _materialization_capacity,
         _runtime_generation,
-    } = match admit_cook_spine(
-        store,
-        lifecycle_store,
-        resolve_cook_admission(
-            store,
-            lifecycle_store,
-            options,
-            replay_keeps_recorded_transport,
-        )?,
-        durable_observer,
-    )? {
+    } = match admission {
         ControlFlow::Break(report) => return Ok(report),
         ControlFlow::Continue(admission) => admission,
     };
@@ -1082,6 +1086,7 @@ pub(super) fn run_cook_spine(
         attempt_limit,
     };
     while attempt <= attempt_limit {
+        let _git = homeboy_core::git::fixed_read_scope();
         // Attempt boundary. Checked before any provider work is dispatched, so
         // an expired budget costs nothing further and the attempt that would
         // have run is never started rather than started and killed.

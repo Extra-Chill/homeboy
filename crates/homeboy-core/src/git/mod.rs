@@ -27,6 +27,8 @@ mod bounded_pack;
 pub use bounded_pack::bounded_pack_args;
 mod checkout_files;
 mod common_dir;
+mod fixed_reads;
+pub use fixed_reads::fixed_read_scope;
 mod github_types;
 mod operation_output;
 mod operations;
