@@ -1080,6 +1080,35 @@ exec '{}' "$@"
                 fs::read_to_string(external.join("extensions/scripts/lib/helper.sh")).unwrap(),
                 "declared helper\n"
             );
+
+            // A gate's private store links the extension and the host's shared
+            // directories: reading goes through the links, writing does not.
+            #[cfg(unix)]
+            {
+                let gate = home.path().join("gate/extensions");
+                fs::create_dir_all(&gate).unwrap();
+                for name in ["rust", "scripts"] {
+                    std::os::unix::fs::symlink(
+                        external.join("extensions").join(name),
+                        gate.join(name),
+                    )
+                    .unwrap();
+                }
+                let linked = shared_assets_for_extension_source(&gate.join("rust")).unwrap();
+                assert!(linked.contains(&("scripts/lib".into(), gate.join("scripts/lib"))));
+                let error = super::resolve_cloned_extension(
+                    &source,
+                    "rust",
+                    &gate.join("second"),
+                    "fixture-source",
+                )
+                .unwrap_err();
+                assert!(error.message.contains("symlink"), "{error}");
+                assert_eq!(
+                    fs::read_to_string(external.join("extensions/scripts/lib/helper.sh")).unwrap(),
+                    "declared helper\n"
+                );
+            }
         });
     }
 
