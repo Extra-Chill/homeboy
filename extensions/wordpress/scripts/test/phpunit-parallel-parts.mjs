@@ -13,30 +13,50 @@ async function readKernelFile(file) {
   }
 }
 
-export async function sandboxSlots() {
-  let cpus = availableParallelism(); // Inherits the job's CPU affinity mask.
-  let memory = freemem();
-  if (process.platform !== 'linux') return 1;
+async function jobCgroupDirectories() {
+  if (process.platform !== 'linux') return [];
+  const group = (await readKernelFile('/proc/self/cgroup')).match(/^0::(\/.*)$/m)?.[1];
+  if (!group || group.split('/').includes('..')) return [];
+  const mount = '/sys/fs/cgroup';
+  // An unlimited job cgroup still inherits its service and slice limits.
+  const directories = [];
+  for (let dir = path.join(mount, group); ; dir = path.dirname(dir)) {
+    directories.push(dir);
+    if (dir === mount) return directories;
+  }
+}
+
+export async function jobCpuAllowance(directories) {
   try {
-    const available = (await readKernelFile('/proc/meminfo')).match(/^MemAvailable:\s+(\d+) kB/m);
-    if (available) memory = Number(available[1]) * 1024;
-    const group = (await readKernelFile('/proc/self/cgroup')).match(/^0::(\/.*)$/m)?.[1];
-    if (!group || group.split('/').includes('..')) return 1;
-    const mount = '/sys/fs/cgroup';
-    // Both CPU and memory limits are hierarchical. An unlimited job cgroup
-    // still inherits the limits of its service and slice.
-    for (let dir = path.join(mount, group); ; dir = path.dirname(dir)) {
+    directories ??= await jobCgroupDirectories();
+    if (!directories.length) return 1;
+    let cpus = availableParallelism(); // Inherits the job's CPU affinity mask.
+    for (const dir of directories) {
       const [quota, period] = (await readKernelFile(path.join(dir, 'cpu.max'))).trim().split(/\s+/).map(Number);
       if (quota > 0 && period > 0) cpus = Math.min(cpus, Math.floor(quota / period));
+    }
+    return Math.max(1, cpus);
+  } catch {
+    return 1; // No reliable estimate of the job's CPU allowance.
+  }
+}
+
+export async function sandboxSlots() {
+  try {
+    const directories = await jobCgroupDirectories();
+    if (!directories.length) return 1;
+    let memory = freemem();
+    const available = (await readKernelFile('/proc/meminfo')).match(/^MemAvailable:\s+(\d+) kB/m);
+    if (available) memory = Number(available[1]) * 1024;
+    for (const dir of directories) {
       const limit = Number.parseInt(await readKernelFile(path.join(dir, 'memory.max')), 10);
       const used = Number.parseInt(await readKernelFile(path.join(dir, 'memory.current')), 10);
       if (Number.isFinite(limit) && Number.isFinite(used)) memory = Math.min(memory, limit - used);
-      if (dir === mount) break;
     }
+    return Math.max(1, Math.min(await jobCpuAllowance(directories), Math.floor(memory / BYTES_PER_SANDBOX)));
   } catch {
     return 1; // No reliable estimate of the job's resource limits.
   }
-  return Math.max(1, Math.min(cpus, Math.floor(memory / BYTES_PER_SANDBOX)));
 }
 
 export async function parallelParts(files, slots, sourcePath, readTimings) {
