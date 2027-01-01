@@ -23,7 +23,7 @@ use super::{
 };
 
 pub(super) const ROOT_MANIFEST: &str = "homeboy-extension-root.json";
-const INSTALLED_ROOT_MANIFEST: &str = ".homeboy-extension-root.json";
+pub(super) const INSTALLED_ROOT_MANIFEST: &str = ".homeboy-extension-root.json";
 
 fn shared_assets_for_manifest(manifest_path: &Path) -> Vec<String> {
     std::fs::read_to_string(manifest_path)
@@ -232,14 +232,28 @@ pub(crate) fn resolve_cloned_extension(
     extension_dir: &Path,
     url: &str,
 ) -> Result<String> {
+    materialize_cloned_extension(temp_dir, extension_id, extension_dir, url, false)
+}
+
+pub(super) fn materialize_cloned_extension(
+    temp_dir: &Path,
+    extension_id: &str,
+    extension_dir: &Path,
+    url: &str,
+    keep_checkout: bool,
+) -> Result<String> {
     let manifest_at_root = temp_dir.join(format!("{}.json", extension_id));
 
     // Case 1: Single-extension repo — manifest at clone root.
     if manifest_at_root.exists() {
         load_extension_at(extension_id, temp_dir)?;
-        std::fs::rename(temp_dir, extension_dir).map_err(|e| {
-            Error::internal_io(e.to_string(), Some("move cloned extension".to_string()))
-        })?;
+        if keep_checkout {
+            copy_checkout_tree(temp_dir, extension_dir)?;
+        } else {
+            std::fs::rename(temp_dir, extension_dir).map_err(|e| {
+                Error::internal_io(e.to_string(), Some("move cloned extension".to_string()))
+            })?;
+        }
         return Ok(extension_id.to_string());
     }
 
@@ -257,7 +271,11 @@ pub(crate) fn resolve_cloned_extension(
         )?;
 
         // Move just the subdirectory to the final extension location.
-        rename_dir(&subdir, extension_dir)?;
+        if keep_checkout {
+            copy_checkout_tree(&subdir, extension_dir)?;
+        } else {
+            rename_dir(&subdir, extension_dir)?;
+        }
         persist_installed_root_manifest(&source_root, extension_dir)?;
         return Ok(extension_id.to_string());
     }
@@ -291,6 +309,15 @@ pub(crate) fn resolve_cloned_extension(
         "Install a specific extension with: homeboy extension install <url> --id <extension>\nAvailable: {}",
         list
     )))
+}
+
+fn copy_checkout_tree(source: &Path, destination: &Path) -> Result<()> {
+    homeboy_core::io::copy_tree(
+        source,
+        destination,
+        "copy extension from shared checkout",
+        homeboy_core::io::EntryPolicy::PreserveSymlinks,
+    )
 }
 
 /// How a shared monorepo asset tree is materialized into `~/.config/homeboy/`.
@@ -538,7 +565,10 @@ fn declared_shared_asset_path(extension_dir: &Path, shared_dir: &str) -> Result<
 
 /// Where an install writes a shared asset. Writing through a symlinked parent
 /// would change the store the link points to.
-fn installed_shared_asset_target(extension_dir: &Path, shared_dir: &str) -> Result<PathBuf> {
+pub(super) fn installed_shared_asset_target(
+    extension_dir: &Path,
+    shared_dir: &str,
+) -> Result<PathBuf> {
     let target = declared_shared_asset_path(extension_dir, shared_dir)?;
     let linked_parent = target
         .ancestors()
@@ -645,7 +675,7 @@ pub(crate) fn install_linked_shared_assets(source: &Path, extension_dir: &Path) 
     Ok(())
 }
 
-fn extension_parent_root(source: &Path, id: &str) -> Option<PathBuf> {
+pub(super) fn extension_parent_root(source: &Path, id: &str) -> Option<PathBuf> {
     let matches = |root: &Path| manifest_path_for_extension(&root.join(id), id).is_file();
     if matches(source) {
         return Some(source.to_path_buf());

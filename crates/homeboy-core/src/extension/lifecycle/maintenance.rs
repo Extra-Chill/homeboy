@@ -28,7 +28,7 @@ pub fn update_all_for_release(
     update_all_at_release(force, revision.as_deref(), product_only, progress)
 }
 
-fn update_all_at_release(
+pub(super) fn update_all_at_release(
     force: bool,
     release: Option<&str>,
     product_only: bool,
@@ -81,14 +81,45 @@ fn update_all_at_release(
             grouped.insert(id.clone(), ids.clone());
         }
     }
+    let mut release_groups: Vec<(String, Vec<String>)> = Vec::new();
+    if release.is_some() {
+        for id in &extension_ids {
+            if let Ok(source) = super::source_metadata::resolve_source_url_read_only(id) {
+                if super::is_product_extension_source(&source) {
+                    if let Some((_, ids)) = release_groups.iter_mut().find(|(url, _)| {
+                        super::install_sources::same_extension_source(url, &source)
+                    }) {
+                        ids.push(id.clone());
+                    } else {
+                        release_groups.push((source, vec![id.clone()]));
+                    }
+                }
+            }
+        }
+    }
+    let release_groups: HashMap<_, _> = release_groups
+        .iter()
+        .flat_map(|(source, ids)| {
+            ids.iter()
+                .map(move |id| (id.as_str(), (source.as_str(), ids)))
+        })
+        .collect();
     let mut scheduled = std::collections::HashSet::new();
     for id in &extension_ids {
         if scheduled.contains(id) {
             continue;
         }
-        let ids = grouped.get(id).cloned().unwrap_or_else(|| vec![id.clone()]);
+        let release_source = release_groups.get(id.as_str());
+        let ids = release_source
+            .map(|(_, ids)| (*ids).clone())
+            .or_else(|| grouped.get(id).cloned())
+            .unwrap_or_else(|| vec![id.clone()]);
         scheduled.extend(ids.iter().cloned());
-        units.push((grouped.contains_key(id), ids));
+        units.push((
+            grouped.contains_key(id),
+            release_source.map(|(source, _)| *source),
+            ids,
+        ));
     }
     let mut units = units.chunks(4);
     let mut results: HashMap<String, Result<UpdateResult>> = HashMap::new();
@@ -96,7 +127,12 @@ fn update_all_at_release(
     let revisions = if force {
         HashMap::new()
     } else {
-        super::resolve_update_revisions(&extension_ids)
+        let other_ids: Vec<_> = extension_ids
+            .iter()
+            .filter(|id| !release_groups.contains_key(id.as_str()))
+            .cloned()
+            .collect();
+        super::resolve_update_revisions(&other_ids)
     };
 
     for (index, id) in extension_ids.iter().enumerate() {
@@ -109,7 +145,7 @@ fn update_all_at_release(
             std::thread::scope(|scope| {
                 let handles: Vec<_> = batch
                     .iter()
-                    .map(|(linked, ids)| {
+                    .map(|(linked, source, ids)| {
                         let revisions = &revisions;
                         scope.spawn(move || {
                             // Snapshot every member before this unit changes its root.
@@ -122,7 +158,9 @@ fn update_all_at_release(
                                 ))
                                 })
                                 .collect();
-                            let results = if *linked {
+                            let results = if let Some((source, target)) = source.zip(release) {
+                                super::release_sweep::update_group(source, target, ids, force)
+                            } else if *linked {
                                 match update_linked_group(ids, force) {
                                     Ok(entries) => entries
                                         .into_iter()
@@ -137,11 +175,10 @@ fn update_all_at_release(
                                 let id = &ids[0];
                                 vec![(
                                     id.clone(),
-                                    super::update::update_at_release(
+                                    super::update::update(
                                         id,
                                         force,
                                         revisions.get(id).map(|r| r.as_deref()),
-                                        release,
                                     ),
                                 )]
                             };

@@ -1,4 +1,6 @@
-use super::sparse_clone::{clone_extension, clone_ids_with_runner, clone_with_runner};
+use super::sparse_clone::{
+    clone_extension, clone_ids_with_runner, clone_with_history, clone_with_runner,
+};
 use homeboy_core::{error::Error, git};
 use std::path::Path;
 
@@ -126,6 +128,29 @@ fn sparse_clone_full_sha_fetches_and_checks_out_resolved_commit() {
         }).unwrap();
         assert_eq!(calls, expected);
     }
+}
+
+#[test]
+fn sparse_checkout_survives_unavailable_old_tree() {
+    let repo = fixture();
+    let target = git::head_sha(repo.path()).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let checkout = scratch.path().join("checkout");
+    let source = format!("file://{}", repo.path().display());
+    let missing = "1".repeat(target.len());
+    clone_with_history(
+        &source,
+        &checkout,
+        Some(&target),
+        &["wordpress"],
+        &[&missing, "12345678"],
+    )
+    .unwrap();
+    assert_eq!(git::head_sha(&checkout).as_deref(), Some(target.as_str()));
+    assert!(checkout
+        .join("extensions/wordpress/wordpress.json")
+        .is_file());
+    assert!(!checkout.join("crates").exists());
 }
 
 #[test]

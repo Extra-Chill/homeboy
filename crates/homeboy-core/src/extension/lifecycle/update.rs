@@ -11,7 +11,7 @@ use homeboy_core::error::{Error, Result};
 use homeboy_core::git;
 use homeboy_core::paths;
 
-use super::install_sources::{install_linked_shared_assets, rename_dir, resolve_cloned_extension};
+use super::install_sources::{install_linked_shared_assets, rename_dir};
 use super::source::{
     dirty_path_from_status_line, is_generated_extension_metadata_path, managed_snapshot_path,
     managed_snapshot_source,
@@ -109,31 +109,13 @@ pub fn update(
     force: bool,
     remote_revision: Option<Option<&str>>,
 ) -> Result<UpdateResult> {
-    update_at_release(extension_id, force, remote_revision, None)
-}
-
-pub(super) fn update_at_release(
-    extension_id: &str,
-    force: bool,
-    remote_revision: Option<Option<&str>>,
-    release: Option<&str>,
-) -> Result<UpdateResult> {
     let extension_dir = paths::extension(extension_id)?;
     if !extension_dir.exists() {
         return Err(Error::extension_not_found(extension_id.to_string(), vec![]));
     }
 
-    let target = release.filter(|_| {
-        source_metadata::resolve_source_url_read_only(extension_id)
-            .is_ok_and(|url| super::is_product_extension_source(&url))
-    });
     let snapshot = managed_snapshot_path(&extension_dir);
-    // Linked development installs update their checkout in place, except on
-    // release convergence: the checkout itself is an operator selection.
     if snapshot.is_none() && is_extension_linked(extension_id) {
-        if target.is_some() {
-            return Err(operator_pin("linked development checkout"));
-        }
         return update_linked_extension(extension_id, &extension_dir, force);
     }
 
@@ -154,7 +136,7 @@ pub(super) fn update_at_release(
         }
     }
 
-    if let Some(snapshot) = snapshot.filter(|_| target.is_none()) {
+    if let Some(snapshot) = snapshot {
         return update_managed_snapshot(extension_id, &extension_dir, &snapshot);
     }
 
@@ -162,7 +144,7 @@ pub(super) fn update_at_release(
     let source_url = source.url;
     let mut source_repair = source.repair;
 
-    if target.is_none() && extension_dir.join(".git").exists() {
+    if extension_dir.join(".git").exists() {
         let old_branch = git::current_branch(&extension_dir);
         let old_revision = git::head_sha(&extension_dir);
         let metadata = read_in_place_metadata(&extension_dir);
@@ -210,22 +192,10 @@ pub(super) fn update_at_release(
 
     let old_revision = super::read_source_revision_at(&extension_dir);
     let requested_ref = read_source_requested_ref(&extension_dir);
-    let (requested_ref, release) = if target.is_some() {
-        if !super::release_revision::follows_product_release(&source_url, requested_ref.as_deref())?
-        {
-            return Err(operator_pin(requested_ref.as_deref().unwrap_or_default()));
-        }
-        (None, None)
-    } else {
-        let release =
-            resolve_extension_release(extension_id, &source_url, requested_ref.as_deref())?;
-        (requested_ref, release)
-    };
-    let selected = target.or_else(|| release.as_ref().map(|release| release.commit.as_str()));
+    let release = resolve_extension_release(extension_id, &source_url, requested_ref.as_deref())?;
+    let selected = release.as_ref().map(|release| release.commit.as_str());
     let resolved;
-    let remote_revision = if target.is_some() {
-        target
-    } else if force {
+    let remote_revision = if force {
         None
     } else if let Some(release) = &release {
         Some(release.commit.as_str())
@@ -267,7 +237,7 @@ pub(super) fn update_at_release(
     })
 }
 
-fn operator_pin(reference: &str) -> Error {
+pub(super) fn operator_pin(reference: &str) -> Error {
     Error::new(
         homeboy_core::error::ErrorCode::ValidationInvalidArgument,
         format!("{OPERATOR_PIN_PREFIX} at {reference}"),
@@ -497,51 +467,72 @@ fn update_extracted_extension(
 ) -> Result<()> {
     let extensions_dir = paths::extensions()?;
     let clone_dir = extensions_dir.join(format!(".update-clone-tmp-{}", extension_id));
-    let staged_dir = extensions_dir.join(format!(".update-stage-tmp-{}", extension_id));
-    let backup_dir = extensions_dir.join(format!(".update-backup-tmp-{}", extension_id));
+    clean_update_dir(&clone_dir)?;
+    let result = (|| {
+        super::sparse_clone::clone_extension(
+            source_url,
+            &clone_dir,
+            release_revision.or(requested_ref),
+            extension_id,
+        )?;
+        let source_revision = git::head_sha(&clone_dir);
+        super::release_revision::guard_replacement(
+            extension_dir,
+            source_url,
+            source_revision.as_deref(),
+        )?;
+        replace_from_checkout(
+            extension_id,
+            extension_dir,
+            source_url,
+            requested_ref,
+            source_revision,
+            &clone_dir,
+            false,
+        )
+    })();
+    let _ = clean_update_dir(&clone_dir);
+    result
+}
 
-    for stale in [&clone_dir, &staged_dir, &backup_dir] {
-        let removed = if stale.is_symlink() {
-            std::fs::remove_file(stale)
-        } else if stale.exists() {
-            std::fs::remove_dir_all(stale)
-        } else {
-            continue;
-        };
-        removed.map_err(|e| {
-            Error::internal_io(
-                e.to_string(),
-                Some("clean stale extension update dir".to_string()),
-            )
-        })?;
-    }
+fn clean_update_dir(stale: &Path) -> Result<()> {
+    let removed = if stale.is_symlink() {
+        std::fs::remove_file(stale)
+    } else if stale.exists() {
+        std::fs::remove_dir_all(stale)
+    } else {
+        return Ok(());
+    };
+    removed.map_err(|e| {
+        Error::internal_io(
+            e.to_string(),
+            Some("clean stale extension update dir".to_string()),
+        )
+    })
+}
 
-    if let Err(err) = super::sparse_clone::clone_extension(
-        source_url,
-        &clone_dir,
-        release_revision.or(requested_ref),
+#[allow(clippy::too_many_arguments)]
+pub(super) fn replace_from_checkout(
+    extension_id: &str,
+    extension_dir: &Path,
+    source_url: &str,
+    requested_ref: Option<&str>,
+    source_revision: Option<String>,
+    checkout: &Path,
+    keep_checkout: bool,
+) -> Result<()> {
+    let extensions_dir = paths::extensions()?;
+    let staged_dir = extensions_dir.join(format!(".update-stage-tmp-{extension_id}"));
+    let backup_dir = extensions_dir.join(format!(".update-backup-tmp-{extension_id}"));
+    clean_update_dir(&staged_dir)?;
+    clean_update_dir(&backup_dir)?;
+    super::install_sources::materialize_cloned_extension(
+        checkout,
         extension_id,
-    ) {
-        if clone_dir.exists() {
-            let _ = std::fs::remove_dir_all(&clone_dir);
-        }
-        return Err(err);
-    }
-    let source_revision = git::head_sha(&clone_dir);
-    if let Err(error) = super::release_revision::guard_replacement(
-        extension_dir,
+        &staged_dir,
         source_url,
-        source_revision.as_deref(),
-    ) {
-        let _ = std::fs::remove_dir_all(&clone_dir);
-        return Err(error);
-    }
-
-    let result = resolve_cloned_extension(&clone_dir, extension_id, &staged_dir, source_url);
-    if clone_dir.exists() {
-        let _ = std::fs::remove_dir_all(&clone_dir);
-    }
-    result?;
+        keep_checkout,
+    )?;
 
     write_source_metadata(&staged_dir, source_url, source_revision.clone());
     write_requested_source_ref(&staged_dir, requested_ref);
@@ -661,7 +652,7 @@ pub fn extension_update_dirty_paths(git_root: &Path, extension_dir: &Path) -> Op
 /// Human detail for the dirty paths blocking an update. Falls back to an
 /// explicit "cannot be verified" when the gate refused without names (e.g. git
 /// status unavailable), so the message never names an empty list.
-fn dirty_path_detail(dirty_paths: &[String]) -> String {
+pub(super) fn dirty_path_detail(dirty_paths: &[String]) -> String {
     if dirty_paths.is_empty() {
         "state could not be verified".to_string()
     } else {

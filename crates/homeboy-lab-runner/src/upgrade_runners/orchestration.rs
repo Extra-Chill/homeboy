@@ -382,15 +382,7 @@ pub fn upgrade_configured_runners(
     promotion_lease: Option<&homeboy_core::runtime_promotion::RuntimePromotionLease>,
 ) -> Result<(Vec<RunnerUpgradeEntry>, Vec<RunnerUpgradeEntry>)> {
     let runners = if runner_targets.is_empty() {
-        runner::list()?
-            .into_iter()
-            .filter(|runner| configured_binary_pin(runner).is_some())
-            .filter(|runner| match runner.kind {
-                RunnerKind::Local => true,
-                RunnerKind::Ssh => crate::connection::persisted_status(&runner.id)
-                    .is_ok_and(|status| status.is_connected()),
-            })
-            .collect()
+        implicit_runner_upgrade_targets()?
     } else {
         runner_upgrade_targets(runner_targets)?
     };
@@ -438,6 +430,18 @@ pub fn upgrade_configured_runners(
         ),
         None => upgrade(),
     }
+}
+
+pub(super) fn implicit_runner_upgrade_targets() -> Result<Vec<Runner>> {
+    Ok(runner::list()?
+        .into_iter()
+        .filter(|runner| configured_binary_pin(runner).is_some())
+        .filter(|runner| match runner.kind {
+            RunnerKind::Local => true,
+            RunnerKind::Ssh => crate::connection::persisted_status(&runner.id)
+                .is_ok_and(|status| status.is_connected()),
+        })
+        .collect())
 }
 
 pub(crate) fn runner_upgrade_targets(runner_targets: &[String]) -> Result<Vec<Runner>> {

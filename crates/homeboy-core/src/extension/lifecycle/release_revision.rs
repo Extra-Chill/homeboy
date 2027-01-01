@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::{git, product_identity};
@@ -16,24 +17,54 @@ pub(super) fn running_release_revision() -> Option<String> {
 }
 
 pub fn installed_precedes_running_release(source: &str, installed: &str) -> bool {
-    if !is_product_extension_source(source) {
-        return false;
-    }
-    running_release_revision()
-        .is_some_and(|release| revision_precedes(source, installed, &release).unwrap_or(false))
+    installed_revisions_preceding_release([(source, installed)]).contains(installed)
+}
+
+/// Resolve installed status for a single report, grouping equivalent product
+/// sources before fetching their shared history.
+pub fn installed_revisions_preceding_release<'a>(
+    installed: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> HashSet<&'a str> {
+    let Some(target) = running_release_revision() else {
+        return HashSet::new();
+    };
+    let mut installed = installed
+        .into_iter()
+        .filter(|(source, _)| is_product_extension_source(source));
+    let Some((source, first)) = installed.next() else {
+        return HashSet::new();
+    };
+    compare_to_target(
+        source,
+        &target,
+        std::iter::once(first).chain(installed.map(|(_, revision)| revision)),
+    )
+    .unwrap_or_default()
+    .into_iter()
+    .filter_map(|(revision, relation)| matches!(relation, Ok((true, _))).then_some(revision))
+    .collect()
 }
 
 /// Unpinned installs and legacy product release SHA pins follow the binary.
 /// Keep named operator refs, even if they happen to name a product release.
 /// Legacy metadata cannot distinguish a manually entered release SHA from an
 /// automatically recorded one.
-pub(super) fn follows_product_release(source: &str, requested: Option<&str>) -> Result<bool> {
-    let Some(requested) = requested else {
-        return Ok(true);
-    };
-    if !matches!(requested.len(), 40 | 64) || !requested.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Ok(false);
+pub(super) fn follows_product_release_with(
+    requested: Option<&str>,
+    pins: impl FnOnce(&str) -> Result<bool>,
+) -> Result<bool> {
+    match requested {
+        None => Ok(true),
+        Some(requested) if is_object_id(requested) => pins(&requested.to_ascii_lowercase()),
+        Some(_) => Ok(false),
     }
+}
+
+pub(super) fn is_object_id(revision: &str) -> bool {
+    matches!(revision.len(), 40 | 64) && revision.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+pub(super) fn release_pins(source: &str) -> Result<HashSet<String>> {
     let tags = git::run_git_with_env_timeout(
         Path::new("."),
         &["ls-remote", "--tags", "--", source, "refs/tags/v*"],
@@ -41,18 +72,32 @@ pub(super) fn follows_product_release(source: &str, requested: Option<&str>) -> 
         &[],
         EXTENSION_SOURCE_PREPARE_TIMEOUT,
     )?;
-    Ok(tags.lines().any(|line| {
-        let Some((sha, tag)) = line.split_once('\t') else {
-            return false;
-        };
-        sha.eq_ignore_ascii_case(requested)
-            && tag.strip_prefix("refs/tags/v").is_some_and(|tag| {
-                semver::Version::parse(tag.strip_suffix("^{}").unwrap_or(tag)).is_ok()
-            })
-    }))
+    Ok(tags
+        .lines()
+        .filter_map(|line| {
+            let (sha, tag) = line.split_once('\t')?;
+            let version = tag.strip_prefix("refs/tags/v")?;
+            semver::Version::parse(version.strip_suffix("^{}").unwrap_or(version)).ok()?;
+            Some(sha.to_ascii_lowercase())
+        })
+        .collect())
 }
 
 pub(super) fn guard_replacement(path: &Path, source: &str, candidate: Option<&str>) -> Result<()> {
+    guard_replacement_with(path, source, candidate, |candidate, installed| {
+        compare_to_target(source, candidate, [installed])?[installed]
+            .as_ref()
+            .map(|relation| relation.1)
+            .map_err(Clone::clone)
+    })
+}
+
+pub(super) fn guard_replacement_with(
+    path: &Path,
+    source: &str,
+    candidate: Option<&str>,
+    compare: impl FnOnce(&str, &str) -> Result<bool>,
+) -> Result<()> {
     let recorded = super::read_source_url(path)
         .or_else(|| git::remote_origin_url(path))
         .or_else(|| {
@@ -64,7 +109,7 @@ pub(super) fn guard_replacement(path: &Path, source: &str, candidate: Option<&st
         (candidate, super::read_source_revision_at(path), recorded)
     {
         if same_extension_source(source, &recorded) {
-            if revision_precedes(source, candidate, &installed)? {
+            if compare(candidate, &installed)? {
                 return Err(Error::invalid_argument("ref", format!(
                     "Refusing to replace installed revision {installed} with older revision {candidate}; request that revision explicitly with --ref"
                 )));
@@ -74,12 +119,43 @@ pub(super) fn guard_replacement(path: &Path, source: &str, candidate: Option<&st
     Ok(())
 }
 
-fn revision_precedes(source: &str, older: &str, newer: &str) -> Result<bool> {
-    if older == newer {
-        return Ok(false);
+type RevisionComparisons<'a> = HashMap<&'a str, Result<(bool, bool)>>;
+
+/// (Installed precedes target, target precedes installed). Both directions
+/// share one history fetch; no trees or checkout are needed for the guard.
+pub(super) fn compare_to_target<'a>(
+    source: &str,
+    target: &str,
+    revisions: impl IntoIterator<Item = &'a str>,
+) -> Result<RevisionComparisons<'a>> {
+    if !is_object_id(target) {
+        return Err(Error::invalid_argument(
+            "revision",
+            format!("Expected a full target object ID: {target}"),
+        ));
     }
-    // Extracted installs don't have history, and sparse clones are shallow.
-    // Fetch commit history only, without checking out either revision.
+    let mut history = HashMap::new();
+    let mut valid = std::collections::BTreeSet::new();
+    for revision in revisions {
+        if revision == target {
+            history.insert(revision, Ok((false, false)));
+        } else if is_object_id(revision) && revision.len() == target.len() {
+            valid.insert(revision);
+        } else {
+            history.insert(
+                revision,
+                Err(Error::invalid_argument(
+                    "revision",
+                    format!(
+                        "Cannot compare installed revision {revision}: expected a full object ID"
+                    ),
+                )),
+            );
+        }
+    }
+    if valid.is_empty() {
+        return Ok(history);
+    }
     let scratch =
         tempfile::tempdir().map_err(|error| Error::internal_io(error.to_string(), None))?;
     let run = |args: &[&str]| {
@@ -91,27 +167,58 @@ fn revision_precedes(source: &str, older: &str, newer: &str) -> Result<bool> {
             EXTENSION_SOURCE_PREPARE_TIMEOUT,
         )
     };
-    if older.len() == 64 {
+    if target.len() == 64 {
         run(&["init", "--object-format=sha256"])?;
     } else {
         run(&["init"])?;
     }
-    run(&[
-        "fetch",
-        "--no-tags",
-        "--filter=tree:0",
-        "--",
-        source,
-        older,
-        newer,
-    ])?;
-    git::is_ancestor(&scratch.path().to_string_lossy(), older, newer)
+    let fetch = |revisions: &[&str]| {
+        let mut args = vec!["fetch", "--no-tags", "--filter=tree:0", "--", source];
+        args.extend_from_slice(revisions);
+        run(&args)
+    };
+    let mut batch = vec![target];
+    batch.extend(valid.iter().copied());
+    let retry_individually = fetch(&batch).is_err();
+    if retry_individually {
+        fetch(&[target])?;
+    }
+    let repo = scratch.path().to_string_lossy();
+    for revision in valid.iter().copied() {
+        let comparison = (|| {
+            if retry_individually {
+                // A fetch of the target already supplies its ancestors. Only
+                // retry objects not present after the failed batch.
+                if run(&["cat-file", "-e", &format!("{revision}^{{commit}}")]).is_err() {
+                    fetch(&[revision])?;
+                }
+            }
+            let behind = git::is_ancestor(&repo, revision, target)?;
+            let ahead = !behind && git::is_ancestor(&repo, target, revision)?;
+            Ok((behind, ahead))
+        })()
+        .map_err(|error: Error| {
+            Error::invalid_argument(
+                "revision",
+                format!(
+                    "Cannot compare installed revision {revision} against {target}: {}",
+                    error.attributed_message()
+                ),
+            )
+        });
+        history.insert(revision, comparison);
+    }
+    Ok(history)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use homeboy_test_support::git::run;
+
+    fn follows_product_release(source: &str, requested: Option<&str>) -> Result<bool> {
+        follows_product_release_with(requested, |pin| Ok(release_pins(source)?.contains(pin)))
+    }
 
     #[test]
     fn legacy_release_sha_follows_the_binary_but_named_and_unreleased_pins_do_not() {

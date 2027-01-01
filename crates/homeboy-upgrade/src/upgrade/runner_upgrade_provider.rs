@@ -18,6 +18,12 @@ use std::sync::OnceLock;
 /// Runner id to whether its release slot was already prefetched.
 pub type RunnerReleasePrefetch = std::collections::BTreeMap<String, bool>;
 
+#[derive(Debug, Default)]
+pub struct RunnerReleaseAcquisition {
+    pub prefetched: RunnerReleasePrefetch,
+    pub failures: Vec<(String, homeboy_core::Error)>,
+}
+
 /// The runner-upgrade contract the core upgrade flow depends on. Implemented by
 /// the runner layer and registered at startup.
 pub trait RunnerUpgradeProvider: Send + Sync {
@@ -38,8 +44,8 @@ pub trait RunnerUpgradeProvider: Send + Sync {
         &self,
         _tag: &str,
         _runner_targets: &[String],
-    ) -> Result<RunnerReleasePrefetch> {
-        Ok(RunnerReleasePrefetch::new())
+    ) -> Result<RunnerReleaseAcquisition> {
+        Ok(RunnerReleaseAcquisition::default())
     }
 
     /// Refresh the configured runners into managed release slots,

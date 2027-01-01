@@ -1063,11 +1063,35 @@ fn diff_installed(
         return runner_diff_installed(extension_id, runner_id);
     }
 
-    let rows = extension_inventory(None, ExtensionReadinessMode::Cached)
+    let mut rows = extension_inventory(None, ExtensionReadinessMode::Cached)
         .into_iter()
         .filter(|summary| extension_id.is_none_or(|id| summary.id == id))
         .map(installed_extension_diff)
         .collect::<Vec<_>>();
+    let outdated = extension::lifecycle::installed_revisions_preceding_release(
+        rows.iter().filter_map(|row| {
+            row.source_url
+                .as_deref()
+                .zip(row.installed_source_revision.as_deref())
+        }),
+    )
+    .into_iter()
+    .map(str::to_owned)
+    .collect::<std::collections::HashSet<_>>();
+    for row in &mut rows {
+        if row
+            .source_url
+            .as_deref()
+            .is_some_and(extension::lifecycle::is_product_extension_source)
+            && row
+                .installed_source_revision
+                .as_ref()
+                .is_some_and(|rev| outdated.contains(rev))
+        {
+            row.status = "outdated".into();
+            row.next_command = "homeboy upgrade".into();
+        }
+    }
 
     if rows.is_empty() {
         if let Some(id) = extension_id {
@@ -1216,16 +1240,6 @@ fn installed_extension_diff(summary: ExtensionInventoryEntry) -> InstalledExtens
         checkout_head_revision.as_deref(),
         snapshot,
     );
-    let status = if source_url
-        .as_deref()
-        .zip(summary.source_revision.as_deref())
-        .is_some_and(|(source, revision)| {
-            homeboy_core::extension::lifecycle::installed_precedes_running_release(source, revision)
-        }) {
-        "outdated".to_string()
-    } else {
-        status
-    };
     let next_command = installed_extension_diff_next_command(
         &summary,
         &status,
@@ -1326,7 +1340,6 @@ fn installed_extension_diff_next_command(
         "snapshot" | "stale" if refresh_from_source => {
             format!("homeboy extension refresh {}", shell_arg(&summary.id))
         }
-        "outdated" => "homeboy upgrade".to_string(),
         "current" => format!("homeboy extension show {}", shell_arg(&summary.id)),
         "stale" => format!("homeboy extension update {}", shell_arg(&summary.id)),
         "unready" => format!("homeboy extension setup {}", shell_arg(&summary.id)),

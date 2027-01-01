@@ -423,7 +423,6 @@ fn run_controller_upgrade_with_operation(
     pinned_version: Option<&str>,
     operation: &mut UpgradeOperation,
 ) -> Result<UpgradeResult> {
-    let skip_runners = runner_targets.is_empty();
     let (install_method, inferred_from_pin) =
         resolve_install_method(method_override, pinned_version, detect_install_method);
 
@@ -608,7 +607,9 @@ fn run_controller_upgrade_with_operation(
         return Ok(result);
     }
     controller_mutation_lease.assert_generation()?;
-    let runner_revalidation = if skip_runners {
+    // Explicit runner admission is unchanged; implicit connected runners are
+    // selected by the provider, just as in the later runner refresh.
+    let runner_revalidation = if runner_targets.is_empty() {
         Vec::new()
     } else {
         super::with_runner_upgrade(|provider| {
@@ -626,7 +627,6 @@ fn run_controller_upgrade_with_operation(
     operation.set_phase_durable(UpgradePhase::PrepareController)?;
     let runner_release = selected_release
         .as_ref()
-        .filter(|_| !skip_runners)
         .map(|release| release.tag.as_str());
     // A background-prefetched slot turns controller installation into a
     // hash check plus promotion; report whether this upgrade downloaded.
@@ -652,7 +652,7 @@ fn run_controller_upgrade_with_operation(
             });
         let mut join_acquisition = || {
             if let Some(job) = runner_acquisition.take() {
-                let (_error, prefetched) = job.join().expect("runner release acquisition panicked");
+                let prefetched = job.join().expect("runner release acquisition panicked");
                 for (runner, prefetched) in &prefetched {
                     eprintln!("[upgrade] runner {runner} release prefetched={prefetched}");
                 }
@@ -1066,22 +1066,34 @@ fn source_upgrade_noop_result(
     }
 }
 
-type RunnerAcquisitionOutcome = (Option<String>, super::RunnerReleasePrefetch);
-
 /// Stage immutable runner slots through controller installation and extension refresh.
 /// The worker records timing on the upgrade run, even when acquisition fails.
 fn overlap_runner_release_acquisition<'scope, 'env>(
     scope: &'scope std::thread::Scope<'scope, 'env>,
     tag: Option<&'scope str>,
-    acquire: impl FnOnce(&str) -> Result<super::RunnerReleasePrefetch> + Send + 'scope,
-) -> Option<std::thread::ScopedJoinHandle<'scope, RunnerAcquisitionOutcome>> {
+    acquire: impl FnOnce(&str) -> Result<super::RunnerReleaseAcquisition> + Send + 'scope,
+) -> Option<std::thread::ScopedJoinHandle<'scope, super::RunnerReleasePrefetch>> {
     tag.map(|tag| {
         scope.spawn(homeboy_core::observation::phase_context::inherit(
             move || {
                 use homeboy_engine_primitives::phase_timing::PhaseTimer;
-                match PhaseTimer::current().time("acquire_runner_release", || acquire(tag)) {
-                    Ok(prefetched) => (None, prefetched),
-                    Err(error) => (Some(error.message), Default::default()),
+                upgrade_phase(&format!("acquiring runner release {tag}"));
+                let result = PhaseTimer::current().time_with_outcome(
+                    "acquire_runner_release",
+                    || acquire(tag),
+                    |outcome| !outcome.failures.is_empty(),
+                );
+                match result {
+                    Ok(outcome) => {
+                        for (runner, error) in outcome.failures {
+                            eprintln!("[upgrade] runner {runner} release acquisition failed for {tag}: {}", error.attributed_message());
+                        }
+                        outcome.prefetched
+                    }
+                    Err(error) => {
+                        eprintln!("[upgrade] runner release acquisition failed for {tag}: {}", error.attributed_message());
+                        Default::default()
+                    }
                 }
             },
         ))
@@ -5015,118 +5027,34 @@ mod convergence_tests {
     }
 
     #[test]
-    fn runner_release_acquisition_overlaps_install_and_extension_refresh() {
-        // Also pin the production call-site boundaries: the channel exercise below
-        // must describe the upgrade, not just a manually ordered helper invocation.
-        let source = include_str!("helpers.rs");
-        let body = source
-            .split("fn run_controller_upgrade_with_operation(")
-            .nth(1)
-            .unwrap()
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap();
-        let revalidation = body.find("let runner_revalidation =").unwrap();
-        let acquisition = body.find("let mut runner_acquisition =").unwrap();
-        // The no-op path has its own extension refresh; use the last occurrence.
-        let extension_refresh = body.rfind("refresh_installed_extensions(").unwrap();
-        let join = body.find("join_acquisition();").unwrap();
-        let runner_refresh = body
-            .rfind("set_phase_durable(UpgradePhase::RefreshRunners)")
-            .unwrap();
-        assert!(revalidation < acquisition);
-        assert!(
-            acquisition < extension_refresh && extension_refresh < join && join < runner_refresh
-        );
+    fn failed_runner_release_acquisition_retains_successful_slots() {
+        use homeboy_core::observation::{NewRunRecordBuilder, ObservationStore};
+        use homeboy_engine_primitives::phase_timing::PhaseStatus;
 
-        use super::super::{register_runner_upgrade_provider, RunnerUpgradeProvider};
-        use std::sync::{mpsc, Mutex};
-
-        struct Runners {
-            revalidated: Mutex<bool>,
-            acquiring: mpsc::Sender<()>,
-            refreshed: Mutex<mpsc::Receiver<()>>,
-        }
-        impl RunnerUpgradeProvider for Runners {
-            fn preflight_configured_runners_for_upgrade(
-                &self,
-                _: &[String],
-                _: &str,
-            ) -> Result<Vec<RunnerUpgradeEntry>> {
-                *self.revalidated.lock().unwrap() = true;
-                Ok(vec![])
-            }
-            fn acquire_runner_release(
-                &self,
-                _: &str,
-                _: &[String],
-            ) -> Result<super::super::RunnerReleasePrefetch> {
-                assert!(
-                    *self.revalidated.lock().unwrap(),
-                    "revalidation must finish first"
-                );
-                self.acquiring.send(()).unwrap();
-                self.refreshed
-                    .lock()
-                    .unwrap()
-                    .recv_timeout(Duration::from_secs(10))
-                    .expect("extensions refresh before acquisition is joined");
-                Err(Error::internal_unexpected("download failed"))
-            }
-            fn upgrade_configured_runners(
-                &self,
-                _: Option<&str>,
-                _: &[String],
-                _: &[ExtensionUpgradeEntry],
-                _: bool,
-                _: Option<&homeboy_core::runtime_promotion::RuntimePromotionLease>,
-            ) -> Result<(Vec<RunnerUpgradeEntry>, Vec<RunnerUpgradeEntry>)> {
-                Ok((vec![], vec![]))
-            }
-        }
-        homeboy_core::test_support::with_isolated_home(|_| {
-            let (acquiring, started) = mpsc::channel();
-            let (refreshed, refresh_started) = mpsc::channel();
-            register_runner_upgrade_provider(Box::new(Runners {
-                revalidated: Mutex::new(false),
-                acquiring,
-                refreshed: Mutex::new(refresh_started),
-            }));
-            super::super::with_runner_upgrade(|p| {
-                p.preflight_configured_runners_for_upgrade(&[], "1.2.3")
+        let dir = tempfile::tempdir().unwrap();
+        let store = ObservationStore::open_initialized_at(dir.path().join("timing.db")).unwrap();
+        let run = store
+            .start_run(NewRunRecordBuilder::new("upgrade").build())
+            .unwrap();
+        let _scope = homeboy_core::observation::phase_context::for_run(&store, &run.id);
+        std::thread::scope(|scope| {
+            let job = overlap_runner_release_acquisition(scope, Some("v1.2.3"), |_| {
+                Ok(super::super::RunnerReleaseAcquisition {
+                    prefetched: [("ready".into(), true)].into(),
+                    failures: vec![(
+                        "failed".into(),
+                        Error::internal_unexpected("download failed"),
+                    )],
+                })
             })
             .unwrap();
-            std::thread::scope(|scope| {
-                let job = overlap_runner_release_acquisition(scope, Some("v1.2.3"), |tag| {
-                    super::super::with_runner_upgrade(|p| p.acquire_runner_release(tag, &[]))
-                })
-                .unwrap();
-                started.recv_timeout(Duration::from_secs(10)).unwrap();
-                assert!(
-                    !job.is_finished(),
-                    "install runs while acquisition is in flight"
-                );
-                refresh_installed_extensions(None, None).unwrap();
-                assert!(
-                    !job.is_finished(),
-                    "extension refresh precedes acquisition completion"
-                );
-                refreshed.send(()).unwrap();
-                let (error, prefetched) = job.join().unwrap();
-                assert!(prefetched.is_empty());
-                assert!(error.unwrap().contains("download failed"));
-                assert!(
-                    overlap_runner_release_acquisition(scope, None, |_| unreachable!()).is_none()
-                );
-            });
-            let (acquiring, _) = mpsc::channel();
-            let (_, refreshed) = mpsc::channel();
-            register_runner_upgrade_provider(Box::new(Runners {
-                revalidated: Mutex::new(false),
-                acquiring,
-                refreshed: Mutex::new(refreshed),
-            }));
+            assert_eq!(job.join().unwrap(), [("ready".into(), true)].into());
         });
+        let report = store.phase_spans(&run.id).unwrap();
+        assert_eq!(
+            report.span("acquire_runner_release").unwrap().status,
+            PhaseStatus::Failed
+        );
     }
 
     #[test]
@@ -5743,6 +5671,45 @@ mod installed_controller_phase_tests {
         use homeboy_core::test_support::{with_isolated_home, EnvVarGuard};
         use homeboy_engine_primitives::content_hash::sha256_file;
 
+        use super::super::runner_upgrade_provider::replace_test_runner_upgrade_provider;
+        use super::super::{RunnerReleaseAcquisition, RunnerUpgradeProvider};
+
+        struct FixtureRunner(PathBuf);
+        impl RunnerUpgradeProvider for FixtureRunner {
+            fn preflight_configured_runners_for_upgrade(
+                &self,
+                _: &[String],
+                _: &str,
+            ) -> Result<Vec<RunnerUpgradeEntry>> {
+                Ok(vec![])
+            }
+
+            fn acquire_runner_release(
+                &self,
+                tag: &str,
+                targets: &[String],
+            ) -> Result<RunnerReleaseAcquisition> {
+                assert_eq!(tag, "v99.0.0");
+                assert!(targets.is_empty());
+                std::fs::write(&self.0, "started").unwrap();
+                Ok(RunnerReleaseAcquisition {
+                    prefetched: [("fixture-runner".into(), false)].into(),
+                    ..Default::default()
+                })
+            }
+
+            fn upgrade_configured_runners(
+                &self,
+                _: Option<&str>,
+                _: &[String],
+                _: &[ExtensionUpgradeEntry],
+                _: bool,
+                _: Option<&homeboy_core::runtime_promotion::RuntimePromotionLease>,
+            ) -> Result<(Vec<RunnerUpgradeEntry>, Vec<RunnerUpgradeEntry>)> {
+                Ok((vec![], vec![]))
+            }
+        }
+
         // Model the old controller's strict archive policy without the new field.
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -5783,6 +5750,7 @@ mod installed_controller_phase_tests {
             );
             let candidate = tools.join("candidate");
             let payload = extension_result(json!([]));
+            let acquisition_started = home.path().join("runner-acquisition-started");
             let schema = homeboy_core::observation::store::CURRENT_SCHEMA_VERSION;
             write_executable(
                 &candidate,
@@ -5794,12 +5762,18 @@ case "$*" in
   '--observation-schema-version') echo '{schema}' ;;
   'self identity') echo '{{"version":"99.0.0"}}' ;;
   'extension update --all --placement local --for-release')
+    attempt=0
+    while [ ! -f '{}' ]; do
+      attempt=$((attempt + 1)); [ "$attempt" -lt 200 ] || exit 42
+      sleep 0.05
+    done
     cp '{}' '{}'
     printf '%s\n' '{payload}' ;;
   'upgrade --runner-only') echo '{{"data":{{"outcome":"runner_only"}}}}' ;;
   *) exit 2 ;;
 esac
 "#,
+                    acquisition_started.display(),
                     available_manifest.display(),
                     installed_manifest.display()
                 ),
@@ -5823,6 +5797,9 @@ esac
             ]}]);
             release_catalog::tests::with_catalog_server("200 OK", &catalog.to_string(), |_| {
                 TEST_SKIP_DAEMON_CONVERGENCE.set(true);
+                let previous = replace_test_runner_upgrade_provider(Some(Box::new(FixtureRunner(
+                    acquisition_started.clone(),
+                ))));
                 let result = run_upgrade_with_operation(
                     false,
                     Some(InstallMethod::Binary),
@@ -5833,8 +5810,18 @@ esac
                     None,
                     Some("v99.0.0"),
                 );
+                replace_test_runner_upgrade_provider(previous);
                 TEST_SKIP_DAEMON_CONVERGENCE.set(false);
                 let result = result.unwrap();
+                assert_eq!(
+                    result
+                        .release_prefetch
+                        .as_ref()
+                        .unwrap()
+                        .runners
+                        .get("fixture-runner"),
+                    Some(&false)
+                );
                 assert!(result.upgraded);
                 assert_eq!(result.exit_code(), 0);
                 assert!(result.extension_skips.is_empty());

@@ -40,7 +40,8 @@ pub use runner_admission_provider::{
 };
 pub use runner_upgrade_provider::{
     register_runner_convergence_progress, register_runner_upgrade_provider,
-    RunnerConvergenceProgress, RunnerReleasePrefetch, RunnerUpgradeProvider,
+    RunnerConvergenceProgress, RunnerReleaseAcquisition, RunnerReleasePrefetch,
+    RunnerUpgradeProvider,
 };
 pub(crate) use runner_upgrade_provider::{runner_convergence_progress, with_runner_upgrade};
 pub use services::restart_extension_services;
