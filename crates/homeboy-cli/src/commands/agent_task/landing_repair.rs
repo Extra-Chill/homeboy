@@ -210,13 +210,21 @@ pub(super) fn repair(child: &mut Child, args: &ShipArgs, sha: &str, repair: Repa
             "feedback_key": idempotency_key, "queued_after_run": queued_after_run,
             "feedback": repair.feedback}),
     )?;
-    (child.queue_feedback)(&FeedbackRequest {
-        cook: &child.cook,
-        candidate: &candidate,
-        idempotency_key: &idempotency_key,
-        text: &repair.feedback,
-    })
-    .map_err(|error| Error::internal_unexpected(format!("Cook repair blocked: {}", error.message)))
+    child.wait_phase = None;
+    super::PhaseTimer::current()
+        .time("send_cook_feedback", || {
+            (child.queue_feedback)(&FeedbackRequest {
+                cook: &child.cook,
+                candidate: &candidate,
+                idempotency_key: &idempotency_key,
+                text: &repair.feedback,
+            })
+        })
+        .map_err(|error| {
+            Error::internal_unexpected(format!("Cook repair blocked: {}", error.message))
+        })?;
+    child.set_wait_phase("wait_for_cook_publication");
+    Ok(())
 }
 
 pub(super) fn requested_head(child: &Child) -> Option<&str> {
@@ -315,8 +323,8 @@ fn delivery(child: &Child, queued: &Value) -> Result<FeedbackDelivery> {
 
 fn record_wait(child: &mut Child, queued: &Value, sha: &str) -> Result<()> {
     let key = queued["feedback_key"].as_str().unwrap_or_default();
-    child.record(
-        "waiting",
+    child.wait_for(
+        "wait_for_cook_publication",
         json!({"reason": "Cook repair already queued", "sha": sha, "feedback_key": key}),
     )
 }
@@ -649,6 +657,7 @@ esac
                 merged: false,
                 observed: ("waiting", String::new()),
                 timed_out: false,
+                wait_phase: None,
                 queue_feedback: record_feedback,
             };
             advance(&mut child, &args, true, 1).unwrap();
@@ -820,6 +829,7 @@ esac
                 merged: false,
                 observed: ("waiting", String::new()),
                 timed_out: false,
+                wait_phase: None,
                 queue_feedback: record_feedback,
             };
 

@@ -17,6 +17,7 @@ use homeboy_core::observation::{
     run_owner_pid, running_status_note, ActiveObservation, ObservationStore, RunListFilter,
     RunRecord, RunStatus,
 };
+use homeboy_engine_primitives::phase_timing::PhaseTimer;
 
 use super::runner_upgrade_provider::RunnerConvergenceProgress;
 #[cfg(test)]
@@ -34,7 +35,6 @@ pub struct UpgradeOperationStatus {
     pub status: String,
     pub phase: String,
     pub elapsed_seconds: u64,
-    pub phases: Value,
     /// True when the durable terminal operation did not satisfy every required
     /// upgrade postcondition. This is independent from the controller swap.
     pub failed: bool,
@@ -191,21 +191,6 @@ impl UpgradeOperation {
         Ok(operation)
     }
 
-    /// Record a phase that ran concurrently with the sequential phases.
-    pub fn record_concurrent_phase(
-        &mut self,
-        phase: &str,
-        started_at: u64,
-        duration_ms: u64,
-        error: Option<String>,
-    ) {
-        self.metadata["phases"][phase] =
-            json!({"started_at": started_at, "duration_ms": duration_ms});
-        if let Some(error) = error {
-            self.metadata["phases"][phase]["error"] = json!(error);
-        }
-    }
-
     pub fn id(&self) -> Option<&str> {
         self.observation.as_ref().map(ActiveObservation::run_id)
     }
@@ -227,19 +212,30 @@ impl UpgradeOperation {
     }
 
     fn transition_phase(&mut self, phase: &str) {
-        let now = homeboy_core::daemon::workflow_cadence::now_ms();
         if self.timed_phase == phase {
             return;
         }
         let previous = std::mem::replace(&mut self.timed_phase, phase.to_string());
-        let elapsed = self.phase_started.elapsed().as_millis() as u64;
-        self.phase_started = Instant::now();
-        let duration = self.metadata["phases"][&previous]["duration_ms"]
-            .as_u64()
-            .unwrap_or(0);
-        self.metadata["phases"][&previous]["duration_ms"] = json!(duration + elapsed);
-        if self.metadata["phases"][phase].is_null() {
-            self.metadata["phases"][phase] = json!({"started_at": now});
+        let start = std::mem::replace(&mut self.phase_started, Instant::now());
+        let id = match previous.as_str() {
+            "mutating controller" => "prepare_controller",
+            "running_candidate_admission" => "admit_candidate",
+            "building_candidate" => "build_candidate",
+            "installing_controller" => "install_controller",
+            "verifying_install" => "verify_install",
+            "waiting_for_controller_admission_lock" => "wait_for_admission_lock",
+            "waiting_for_compatible_controller_upgrade" => "wait_for_controller_upgrade",
+            "controller installation verified; continuing with optional post-install refresh" => {
+                "prepare_refresh"
+            }
+            "refreshing installed extensions" => "refresh_extensions",
+            "extensions_refreshed" => "extensions_refreshed",
+            "refreshing configured runners" => "refresh_runners",
+            "admitted" => "admitted",
+            _ => "",
+        };
+        if !id.is_empty() && self.observation.is_some() {
+            PhaseTimer::current().finish(id, start, phase == "failed");
         }
         self.metadata["phase"] = json!(phase);
     }
@@ -555,7 +551,6 @@ fn initial_metadata() -> Value {
     json!({
         "schema": UPGRADE_OPERATION_SCHEMA,
         "phase": "admitted",
-        "phases": {"admitted": {"started_at": homeboy_core::daemon::workflow_cadence::now_ms()}},
         "elapsed_seconds": 0,
         "controller": component("pending", "controller mutation has not started"),
         "extensions": component("pending", "extension refresh has not started"),
@@ -1035,7 +1030,6 @@ fn status_from_run(run: &RunRecord) -> Result<UpgradeOperationStatus> {
             .get("elapsed_seconds")
             .and_then(Value::as_u64)
             .unwrap_or(0),
-        phases: metadata["phases"].clone(),
         failed: matches!(run.status.as_str(), "fail" | "error"),
         controller: component_from_metadata(&metadata, "controller"),
         extensions: component_from_metadata(&metadata, "extensions"),
@@ -1439,7 +1433,7 @@ mod tests {
     }
 
     #[test]
-    fn phase_timings_survive_completion_in_metadata_and_status() {
+    fn phase_timings_survive_completion_as_spans() {
         homeboy_core::test_support::with_isolated_home(|_| {
             let mut operation = UpgradeOperation::start("homeboy upgrade");
             let id = operation.id().unwrap().to_string();
@@ -1459,25 +1453,18 @@ mod tests {
             operation
                 .finish_completed_durable(&completed_upgrade_result())
                 .unwrap();
-            let run = ObservationStore::open_initialized()
-                .unwrap()
-                .get_run(&id)
-                .unwrap()
-                .unwrap();
-            let phases = &run.metadata_json["phases"];
+            let store = ObservationStore::open_initialized().unwrap();
+            let run = store.get_run(&id).unwrap().unwrap();
+            assert!(run.metadata_json.get("phases").is_none());
+            let spans = store.phase_spans(&id).unwrap();
             for phase in [
-                "running_candidate_admission",
-                "installing_controller",
-                "verifying_install",
-                "refreshing installed extensions",
+                "admit_candidate",
+                "install_controller",
+                "verify_install",
+                "refresh_extensions",
             ] {
-                assert!(phases[phase]["started_at"].as_u64().unwrap() > 0);
-                assert!(phases[phase]["duration_ms"].is_u64());
+                assert!(spans.span(phase).unwrap().duration_ms.is_some());
             }
-            assert_eq!(
-                load_upgrade_operation_status(Some(&id)).unwrap().phases,
-                *phases
-            );
         });
     }
 

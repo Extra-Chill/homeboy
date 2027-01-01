@@ -578,7 +578,8 @@ fn execute_uncached_build_component(
         );
     }
 
-    let resolved = resolve_build_command(comp)?;
+    let resolved =
+        PhaseTimer::current().time("build.resolve_command", || resolve_build_command(comp))?;
     let build_cmd = resolved.command().to_string();
     let active_env_keys = configured_env_keys(comp);
     let build_context = match &resolved {
@@ -587,7 +588,9 @@ fn execute_uncached_build_component(
         ResolvedBuildCommand::LocalScript { context, .. } => Some(context),
     };
 
-    let changed_scope = resolve_changed_scope(comp, build_context, changed_since, &local_path_str)?;
+    let changed_scope = PhaseTimer::current().time("build.resolve_scope", || {
+        resolve_changed_scope(comp, build_context, changed_since, &local_path_str)
+    })?;
     if matches!(
         changed_scope.as_ref().map(|decision| &decision.outcome),
         Some(BuildChangedScopeOutcome::NoOp)
@@ -629,7 +632,11 @@ fn execute_uncached_build_component(
     homeboy_core::cleanup::admit_reconstructable_artifact_work(vec![validated_path.clone()], None)?;
 
     // Run pre-build script if extension provides one
-    if let Some((exit_code, stderr)) = run_pre_build_scripts(build_context)? {
+    if let Some((exit_code, stderr)) = PhaseTimer::current().time_with_outcome(
+        "build.pre_build",
+        || run_pre_build_scripts(build_context),
+        |result| result.as_ref().is_some_and(|(code, _)| *code != 0),
+    )? {
         if exit_code != 0 {
             return Ok((
                 BuildOutput {
@@ -667,7 +674,8 @@ fn execute_uncached_build_component(
         comp.id,
         build_timeout.as_secs()
     );
-    let runner_output = if let ResolvedBuildCommand::ComponentScript { .. } = &resolved {
+    let runner_output = PhaseTimer::current().time_with_outcome("build.execute", || {
+      Ok::<extension::invoke::RunnerOutput, Error>(if let ResolvedBuildCommand::ComponentScript { .. } = &resolved {
         crate::extension::component_script::run_component_scripts_with_run_dir_and_timeout(
             comp,
             crate::extension::component_script::ComponentScriptRunRequest {
@@ -711,7 +719,8 @@ fn execute_uncached_build_component(
             runner = runner.env(&key, &value);
         }
         runner.run()?
-    };
+    })
+    }, |output| !output.success)?;
 
     let success = runner_output.success;
     let cargo_target = runner_output.cargo_target.clone();

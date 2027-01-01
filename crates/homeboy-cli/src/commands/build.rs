@@ -51,6 +51,35 @@ pub struct BuildArgs {
 }
 
 pub fn run(args: BuildArgs) -> CmdResult<build::BuildResult> {
+    use homeboy_core::observation::{ActiveObservation, NewRunRecordBuilder, RunStatus};
+    use homeboy_engine_primitives::phase_timing::PhaseTimer;
+
+    let mut record = NewRunRecordBuilder::new("build")
+        .command("homeboy review build")
+        .current_homeboy_version();
+    if !args.all && args.json.is_none() && args.component_ids.is_empty() {
+        if let Some(target) = &args.target_id {
+            record = record.component_id(target);
+        }
+    }
+    let observation = ActiveObservation::start_best_effort(record.build());
+    let result = PhaseTimer::current().time_with_outcome(
+        "build.workflow",
+        || run_inner(args),
+        |(_, code)| *code != 0,
+    );
+    if let Some(observation) = observation {
+        let status = match &result {
+            Ok((_, 0)) => RunStatus::Pass,
+            Ok(_) => RunStatus::Fail,
+            Err(_) => RunStatus::Error,
+        };
+        observation.finish(status, None);
+    }
+    result
+}
+
+fn run_inner(args: BuildArgs) -> CmdResult<build::BuildResult> {
     if args.ci_job.is_some() || !args.extension_override.extensions.is_empty() {
         if args
             .scope

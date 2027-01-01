@@ -296,6 +296,9 @@ impl ExtensionRunner {
     /// [`Self::run`], also returning the `PATH` the child process received so
     /// callers can record which executables the child resolved.
     pub fn run_with_child_path(&self) -> Result<(RunnerOutput, Option<String>)> {
+        use homeboy_engine_primitives::phase_timing::PhaseTimer;
+
+        let setup = PhaseTimer::current().into_wall_guard("extension.setup");
         let prepared = super::prepare_capability_run(
             &self.execution_context,
             self.pre_loaded_component
@@ -392,10 +395,17 @@ impl ExtensionRunner {
             .map(|(_, value)| value.clone())
             .or_else(|| std::env::var("PATH").ok());
 
-        let output = self.execute_script(
-            &prepared.execution.extension_path,
-            &env_vars,
-            !secret_env.is_empty(),
+        drop(setup);
+        let output = PhaseTimer::current().time_with_outcome(
+            "tool.run",
+            || {
+                self.execute_script(
+                    &prepared.execution.extension_path,
+                    &env_vars,
+                    !secret_env.is_empty(),
+                )
+            },
+            |output| !output.success,
         )?;
         let output = redact_runner_output(output, &secret_env);
         // Secret-bearing children cannot tee raw bytes. Honor the caller's

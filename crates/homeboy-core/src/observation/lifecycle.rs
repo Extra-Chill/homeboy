@@ -1,6 +1,10 @@
 use std::path::Path;
 
-use super::{NewFindingRecord, NewRunRecord, ObservationStore, RunRecord, RunStatus};
+use homeboy_engine_primitives::phase_timing::{PhaseGuard, PhaseTimer, PhaseTimingReport};
+
+use super::{
+    phase_context, NewFindingRecord, NewRunRecord, ObservationStore, RunRecord, RunStatus,
+};
 
 pub const RUN_OWNER_METADATA_KEY: &str = "homeboy_run_owner";
 pub const ACTIVE_RUN_ID_ENV: &str = "HOMEBOY_ACTIVE_RUN_ID";
@@ -9,6 +13,8 @@ pub struct ActiveObservation {
     store: ObservationStore,
     run: RunRecord,
     initial_metadata: serde_json::Value,
+    _phase_scope: phase_context::Scope,
+    _parent_phase: Option<PhaseGuard<'static>>,
 }
 
 impl ActiveObservation {
@@ -18,15 +24,36 @@ impl ActiveObservation {
         let run = store.start_run(record)?;
         std::env::set_var(ACTIVE_RUN_ID_ENV, &run.id);
 
-        Ok(Self {
-            store,
-            run,
-            initial_metadata,
-        })
+        Ok(Self::bind(store, run, initial_metadata))
     }
 
     pub fn start_best_effort(record: NewRunRecord) -> Option<Self> {
-        Self::start(record).ok()
+        phase_context::best_effort(|| {
+            let store = ObservationStore::open_initialized_for_lifecycle().ok()?;
+            let initial_metadata = record.metadata_json.clone();
+            let run = store.start_run(record).ok()?;
+            std::env::set_var(ACTIVE_RUN_ID_ENV, &run.id);
+            Some(Self::bind(store, run, initial_metadata))
+        })
+    }
+
+    fn bind(store: ObservationStore, run: RunRecord, initial_metadata: serde_json::Value) -> Self {
+        // Keep only the inclusive delegation on the parent, not copies of
+        // the child's phases. Hotspots can subtract linked child coverage.
+        let parent_phase = phase_context::current()
+            .filter(|(path, id)| path == store.database_path() && id != &run.id)
+            .map(|_| {
+                PhaseTimer::current()
+                    .into_guard(run.kind.clone())
+                    .with_child_run(Some(run.id.clone()))
+            });
+        Self {
+            _phase_scope: phase_context::for_run(&store, &run.id),
+            _parent_phase: parent_phase,
+            store,
+            run,
+            initial_metadata,
+        }
     }
 
     /// Start an observation under a caller-owned, stable run id.
@@ -40,11 +67,7 @@ impl ActiveObservation {
         let run = store.restart_run_with_id(record, run_id.to_string())?;
         std::env::set_var(ACTIVE_RUN_ID_ENV, &run.id);
 
-        Ok(Self {
-            store,
-            run,
-            initial_metadata,
-        })
+        Ok(Self::bind(store, run, initial_metadata))
     }
 
     /// Reopen a durable running observation in a detached worker.
@@ -66,11 +89,8 @@ impl ActiveObservation {
                 None,
             ));
         }
-        Ok(Self {
-            initial_metadata: run.metadata_json.clone(),
-            store,
-            run,
-        })
+        let initial_metadata = run.metadata_json.clone();
+        Ok(Self::bind(store, run, initial_metadata))
     }
 
     pub fn store(&self) -> &ObservationStore {
@@ -98,7 +118,9 @@ impl ActiveObservation {
     }
 
     pub fn finish(&self, status: RunStatus, metadata: Option<serde_json::Value>) {
-        let _ = self.store.finish_run(self.run_id(), status, metadata);
+        phase_context::best_effort(|| {
+            let _ = self.store.finish_run(self.run_id(), status, metadata);
+        });
     }
 
     pub fn finish_with_merged_metadata(&self, status: RunStatus, metadata: serde_json::Value) {
@@ -129,6 +151,16 @@ impl ActiveObservation {
 
     pub fn finish_error_with_merged_metadata(&self, metadata: serde_json::Value) {
         self.finish_with_merged_metadata(RunStatus::Error, metadata);
+    }
+
+    /// Attach phases measured before this run could be admitted (for example,
+    /// resolving its component and preparing review dependencies).
+    pub fn record_preflight_phases(&self, report: &PhaseTimingReport) {
+        phase_context::best_effort(|| {
+            let _ = self
+                .store
+                .record_phase_spans(self.run_id(), "preflight", report);
+        });
     }
 
     pub fn record_findings(&self, records: &[NewFindingRecord]) {

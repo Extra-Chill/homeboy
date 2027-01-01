@@ -681,7 +681,7 @@ pub(super) fn canonical_database_path(path: &Path) -> Result<PathBuf> {
 }
 
 fn with_initialization_lock<T>(path: &Path, operation: impl FnOnce() -> Result<T>) -> Result<T> {
-    const TIMEOUT: Duration = Duration::from_secs(5);
+    let timeout = Duration::from_secs(5).min(super::control_plane_write_wait());
     const RETRY: Duration = Duration::from_millis(25);
 
     let lock_path = path.with_extension("sqlite.init.lock");
@@ -715,11 +715,11 @@ fn with_initialization_lock<T>(path: &Path, operation: impl FnOnce() -> Result<T
                 ));
             }
         }
-        if started.elapsed() >= TIMEOUT {
+        if started.elapsed() >= timeout {
             return Err(crate::Error::observation_store_busy(
                 path.to_string_lossy(),
                 "initialize observation store",
-                TIMEOUT.as_millis() as u64,
+                timeout.as_millis() as u64,
             ));
         }
         std::thread::sleep(RETRY);

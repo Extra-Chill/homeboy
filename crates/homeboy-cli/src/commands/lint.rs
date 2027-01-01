@@ -223,13 +223,28 @@ impl LintArgs {
     }
 }
 
+use homeboy_engine_primitives::phase_timing::{capture_spans, PhaseTimer, PhaseTimingReport};
+
 pub fn run(args: LintArgs) -> CmdResult<LintCommandOutput> {
-    let source_ctx = resolve_source_context(
-        &args.comp,
-        &args.setting_args,
-        &args.extension_override,
-        None,
-    )?;
+    run_with_preflight(args, PhaseTimingReport::default())
+}
+
+pub(super) fn run_with_preflight(
+    args: LintArgs,
+    mut preflight: PhaseTimingReport,
+) -> CmdResult<LintCommandOutput> {
+    let (source_ctx, phases) = capture_spans(|| {
+        PhaseTimer::current().time("resolve_component", || {
+            resolve_source_context(
+                &args.comp,
+                &args.setting_args,
+                &args.extension_override,
+                None,
+            )
+        })
+    });
+    let source_ctx = source_ctx?;
+    preflight.spans.extend(phases.spans);
 
     if args.uses_component_script(&source_ctx.component)? {
         let runner =
@@ -241,6 +256,9 @@ pub fn run(args: LintArgs) -> CmdResult<LintCommandOutput> {
             Some(runner.run_dir()),
         );
         let active_observation = ActiveObservation::start_best_effort(observation.start_record());
+        if let Some(run) = &active_observation {
+            run.record_preflight_phases(&preflight);
+        }
         let run_id = active_observation
             .as_ref()
             .map(|observation| observation.run_id().to_string());
@@ -280,12 +298,18 @@ pub fn run(args: LintArgs) -> CmdResult<LintCommandOutput> {
         return Ok((output, exit_code));
     }
 
-    let ctx = resolve_source_context(
-        &args.comp,
-        &args.setting_args,
-        &args.extension_override,
-        Some(ExtensionCapability::Lint),
-    )?;
+    let (ctx, phases) = capture_spans(|| {
+        PhaseTimer::current().time("resolve_component", || {
+            resolve_source_context(
+                &args.comp,
+                &args.setting_args,
+                &args.extension_override,
+                Some(ExtensionCapability::Lint),
+            )
+        })
+    });
+    let ctx = ctx?;
+    preflight.spans.extend(phases.spans);
     let effective_id = ctx.component_id.clone();
     let ci_job = resolve_ci_job_for_command(args.ci_job.as_deref(), &ctx.component, "lint")?;
 
@@ -309,6 +333,9 @@ pub fn run(args: LintArgs) -> CmdResult<LintCommandOutput> {
     );
 
     let active_observation = ActiveObservation::start_best_effort(observation.start_record());
+    if let Some(run) = &active_observation {
+        run.record_preflight_phases(&preflight);
+    }
     let run_id = active_observation
         .as_ref()
         .map(|observation| observation.run_id().to_string());

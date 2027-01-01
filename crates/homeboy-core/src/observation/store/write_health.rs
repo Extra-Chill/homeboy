@@ -11,6 +11,11 @@ fn path(database: &std::path::Path) -> PathBuf {
 }
 
 pub(crate) fn record(connection: &Connection, event: serde_json::Value) {
+    // An optional write that skipped the primary writer queue must not wait
+    // behind the write-health store or emit a diagnostic on failure.
+    if super::control_plane_write_wait().is_zero() {
+        return;
+    }
     let Some(database) = connection.path().filter(|path| !path.is_empty()) else {
         return;
     };

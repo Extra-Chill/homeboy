@@ -45,11 +45,10 @@ pub fn enter(context: Option<Context>) -> Scope {
                 let report = homeboy_engine_primitives::phase_timing::PhaseTimingReport {
                     spans: vec![span],
                 };
-                if let Err(error) = ObservationStore::open_initialized_at(&path)
-                    .and_then(|store| store.record_phase_spans(&run_id, &identity, &report))
-                {
-                    crate::log_status!("observe", "phase timing persistence failed: {}", error);
-                }
+                best_effort(|| {
+                    let _ = ObservationStore::open_initialized_for_lifecycle_at(&path)
+                        .and_then(|store| store.record_phase_spans(&run_id, &identity, &report));
+                });
             },
         )
             as std::sync::Arc<
@@ -139,6 +138,11 @@ fn append_materialization_event(kind: &str, key_prefix: &str, data: serde_json::
     if let Err(error) = result {
         crate::log_status!("observe", "{kind} persistence failed: {}", error);
     }
+}
+
+/// Telemetry must not wait behind control-plane writers.
+pub(super) fn best_effort<T>(write: impl FnOnce() -> T) -> T {
+    super::store::with_write_wait(std::time::Duration::ZERO, write)
 }
 
 pub fn for_run(store: &ObservationStore, run_id: &str) -> Scope {

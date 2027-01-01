@@ -12,8 +12,10 @@ use behind::BehindLanding;
 use clap::Args;
 use homeboy::agents::agent_task_lifecycle::{CookRunPhase, CookRunState};
 use homeboy::agents::agent_task_service::CookDeliveryRecord;
+use homeboy::core::observation::{ActiveObservation, NewRunRecordBuilder, RunStatus};
 use homeboy::core::{Error, Result};
 use homeboy_core::git::{is_base_modified_race, GhClient};
+use homeboy_engine_primitives::phase_timing::{PhaseGuard, PhaseTimer};
 use observations::{base_check_passed, observation_failures};
 use repair::{repair, Repair};
 use serde_json::{json, Value};
@@ -126,10 +128,26 @@ struct Child {
     /// The last observed unfinished state and its reason.
     observed: (&'static str, String),
     timed_out: bool,
+    wait_phase: Option<(&'static str, PhaseGuard<'static>)>,
     /// Hands repair feedback to the Cook's continuation admission.
     queue_feedback: fn(&repair::FeedbackRequest<'_>) -> Result<()>,
 }
 impl Child {
+    fn set_wait_phase(&mut self, phase: &'static str) {
+        if self
+            .wait_phase
+            .as_ref()
+            .is_none_or(|(current, _)| *current != phase)
+        {
+            self.wait_phase = Some((phase, PhaseTimer::current().into_wall_guard(phase)));
+        }
+    }
+
+    fn wait_for(&mut self, phase: &'static str, detail: Value) -> Result<()> {
+        self.set_wait_phase(phase);
+        self.record("waiting", detail)
+    }
+
     fn count(&self, action: &str) -> usize {
         self.taken(action).len()
     }
@@ -154,8 +172,17 @@ impl Child {
         detail: Value,
         write: impl FnOnce(&Self) -> Result<()>,
     ) -> Result<()> {
+        self.wait_phase = None;
         self.record(action, detail)?;
-        let result = write(self);
+        let result = PhaseTimer::current().time(action, || write(self));
+        if result.is_ok() {
+            match action {
+                "merge" => self.set_wait_phase("verify_merge"),
+                "rerun" => self.set_wait_phase("wait_for_rerun"),
+                "update" => self.set_wait_phase("wait_for_updated_head"),
+                _ => {}
+            }
+        }
         if let Some(error) = result.as_ref().err().filter(|e| is_transient(e)) {
             self.record(
                 "unconfirmed",
@@ -300,7 +327,28 @@ pub(crate) fn land(args: ShipArgs) -> CmdResult<Value> {
 }
 
 /// Land with `wait` holding ship between two observations of GitHub.
-fn land_with(args: ShipArgs, mut wait: impl FnMut(Duration)) -> CmdResult<Value> {
+fn land_with(args: ShipArgs, wait: impl FnMut(Duration)) -> CmdResult<Value> {
+    let observation = ActiveObservation::start_best_effort(
+        NewRunRecordBuilder::new("ship")
+            .command("homeboy agent-task ship")
+            .current_homeboy_version()
+            .build(),
+    );
+    let result = land_children(args, wait);
+    if let Some(observation) = observation {
+        observation.finish(
+            match &result {
+                Ok((_, 0)) => RunStatus::Pass,
+                Ok(_) => RunStatus::Fail,
+                Err(_) => RunStatus::Error,
+            },
+            None,
+        );
+    }
+    result
+}
+
+fn land_children(args: ShipArgs, mut wait: impl FnMut(Duration)) -> CmdResult<Value> {
     let inputs = match &args.batch {
         Some(instance) => {
             let client = homeboy::core::daemon::LocalControllerJobClient::connect()?;
@@ -346,6 +394,7 @@ fn land_with(args: ShipArgs, mut wait: impl FnMut(Duration)) -> CmdResult<Value>
             events,
             reason: None,
             merged: false,
+            wait_phase: None,
             queue_feedback: repair::queue_feedback,
         });
     }
@@ -368,6 +417,7 @@ fn land_with(args: ShipArgs, mut wait: impl FnMut(Duration)) -> CmdResult<Value>
             }
             let may_merge = !args.ordered || first == Some(index);
             if let Err(error) = advance(child, &args, may_merge, max_updates) {
+                child.wait_phase = None;
                 child.record("blocked", json!({"reason": error.message}))?;
                 child.reason = Some(error.message);
                 if args.ordered && !args.skip_blocked {
@@ -528,7 +578,7 @@ fn batch_result(children: &[Child], flakes: Vec<Value>) -> Value {
 fn advance(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usize) -> Result<()> {
     match step(child, args, may_merge, max_updates) {
         Err(error) if is_transient(&error) => {
-            child.record("waiting", json!({"reason": error.message}))
+            child.wait_for("wait_for_forge", json!({"reason": error.message}))
         }
         result => result,
     }
@@ -544,6 +594,7 @@ fn step(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usize)
     ])?;
     if pr["state"] == "MERGED" {
         child.record("merged", json!({}))?;
+        child.wait_phase = None;
         child.merged = true;
         return Ok(());
     }
@@ -556,8 +607,8 @@ fn step(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usize)
     if child.ship_intent.is_none() {
         let selected = homeboy::agents::agent_task_service::select_cook_candidate(&child.cook)?;
         if selected.incomplete || selected.run_id.is_empty() {
-            return child.record(
-                "waiting",
+            return child.wait_for(
+                "wait_for_cook_candidate",
                 json!({"reason": "Cook has no unique completed candidate"}),
             );
         }
@@ -578,8 +629,8 @@ fn step(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usize)
     }
     let unpublished = match repair::retry_publication(child)? {
         repair::RetryPublication::Awaiting => {
-            return child.record(
-                "waiting",
+            return child.wait_for(
+                "wait_for_cook_publication",
                 json!({"reason": AWAITING_COOK_PUBLICATION, "sha": sha}),
             );
         }
@@ -595,8 +646,8 @@ fn step(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usize)
         let state = CookRunState::of(&record);
         // Provider execution can finish before its live controller publishes.
         if state.is_provisional() || (state.phase == CookRunPhase::Succeeded && state.live_owner) {
-            return child.record(
-                "waiting",
+            return child.wait_for(
+                "wait_for_cook_publication",
                 json!({"reason": AWAITING_COOK_PUBLICATION, "sha": sha}),
             );
         }
@@ -607,8 +658,8 @@ fn step(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usize)
         publication_sha(record.cook_delivery())?
     };
     if pr["mergeStateStatus"] == "UNKNOWN" {
-        return child.record(
-            "waiting",
+        return child.wait_for(
+            "wait_for_mergeability",
             json!({"reason": "awaiting mergeability", "sha": sha}),
         );
     }
@@ -718,8 +769,8 @@ fn step(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usize)
             .iter()
             .any(|event| event["detail"]["sha"] == sha && event["detail"]["base"] == base)
         {
-            return child.record(
-                "waiting",
+            return child.wait_for(
+                "wait_for_updated_head",
                 json!({"reason": "base update requested; awaiting new head", "sha": sha}),
             );
         }
@@ -742,21 +793,25 @@ fn step(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usize)
         } else {
             format!("checks pending: {}", names.join(", "))
         };
-        return child.record(
-            "waiting",
+        let phase = match child.wait_phase.as_ref() {
+            Some(("wait_for_rerun", _)) => "wait_for_rerun",
+            _ => "wait_for_checks",
+        };
+        return child.wait_for(
+            phase,
             json!({"reason": reason, "checks": names, "sha": sha}),
         );
     }
     let missing = missing_checks(&checks, &required_checks).join(", ");
     if !missing.is_empty() {
-        return child.record(
-            "waiting",
+        return child.wait_for(
+            "wait_for_checks",
             json!({"reason": format!("required check missing: {missing}"), "check": missing, "sha": sha}),
         );
     }
     if checks.iter().all(green) {
         if !may_merge {
-            return child.record("waiting", json!({"reason": "checks green; awaiting earlier children in the ordered queue", "sha": sha}));
+            return child.wait_for("wait_for_ordered_queue", json!({"reason": "checks green; awaiting earlier children in the ordered queue", "sha": sha}));
         }
         if pr["isDraft"] == true {
             child.perform("ready", json!({"sha": sha}), |child| {
@@ -866,8 +921,8 @@ fn step(child: &mut Child, args: &ShipArgs, may_merge: bool, max_updates: usize)
             "check set already acted on; awaiting new results: {}",
             names.join(", ")
         );
-        return child.record(
-            "waiting",
+        return child.wait_for(
+            "wait_for_rerun",
             json!({"reason": reason, "checks": names, "sha": sha}),
         );
     }
@@ -1208,6 +1263,7 @@ esac
                     merged: false,
                     observed: ("repair_requested", "fix it".into()),
                     timed_out: false,
+                    wait_phase: None,
                     queue_feedback: repair::queue_feedback,
                 };
                 let result = advance(&mut child, &args, false, 1);
@@ -1256,6 +1312,7 @@ esac
             reason: reason.map(str::to_string),
             merged: false,
             timed_out: reason.is_none(),
+            wait_phase: None,
             queue_feedback: repair::queue_feedback,
         };
         let event = |action: &str, detail: Value| json!({"action": action, "detail": detail});

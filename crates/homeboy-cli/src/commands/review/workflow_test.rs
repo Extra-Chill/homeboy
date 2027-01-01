@@ -72,6 +72,33 @@ fn select_plan(
 }
 
 pub(crate) fn run(root: &Path, plan: WorkflowPlan) -> CmdResult<Value> {
+    use homeboy_core::observation::{ActiveObservation, NewRunRecordBuilder, RunStatus};
+    use homeboy_engine_primitives::phase_timing::PhaseTimer;
+
+    let observation = ActiveObservation::start_best_effort(
+        NewRunRecordBuilder::new("test")
+            .command("homeboy review test")
+            .cwd_path(root)
+            .current_homeboy_version()
+            .build(),
+    );
+    let result = PhaseTimer::current().time_with_outcome(
+        "workflow_test.execute",
+        || run_plan(root, plan),
+        |(_, code)| *code != 0,
+    );
+    if let Some(observation) = observation {
+        let status = match &result {
+            Ok((_, 0)) => RunStatus::Pass,
+            Ok(_) => RunStatus::Fail,
+            Err(_) => RunStatus::Error,
+        };
+        observation.finish(status, None);
+    }
+    result
+}
+
+fn run_plan(root: &Path, plan: WorkflowPlan) -> CmdResult<Value> {
     // Zero executed commands is never a pass: report why instead.
     if plan.commands.is_empty() {
         return Ok((

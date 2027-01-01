@@ -480,22 +480,22 @@ pub(crate) const SQLITE_WRITE_BASE_BACKOFF_MS: u64 = 25;
 pub(crate) const SQLITE_CONTROL_PLANE_WRITE_TIMEOUT: std::time::Duration =
     crate::substrate_wait::SUBSTRATE_WAIT_DEADLINE;
 
-#[cfg(test)]
 thread_local!(static WRITE_WAIT_OVERRIDE: std::cell::Cell<Option<std::time::Duration>> = const { std::cell::Cell::new(None) });
 
-/// Run `operation` with a shorter writer wait on this thread, so tests can
-/// exercise exhaustion without waiting out the production deadline.
-#[cfg(test)]
+/// Shorten the writer wait for optional telemetry without changing lifecycle writes.
 pub(crate) fn with_write_wait<T>(budget: std::time::Duration, operation: impl FnOnce() -> T) -> T {
-    WRITE_WAIT_OVERRIDE.with(|cell| cell.set(Some(budget)));
-    let outcome = operation();
-    WRITE_WAIT_OVERRIDE.with(|cell| cell.set(None));
-    outcome
+    struct Restore(Option<std::time::Duration>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WRITE_WAIT_OVERRIDE.with(|cell| cell.set(self.0));
+        }
+    }
+    let _restore = Restore(WRITE_WAIT_OVERRIDE.with(|cell| cell.replace(Some(budget))));
+    operation()
 }
 
 /// The writer wait in force on this thread.
 pub(crate) fn control_plane_write_wait() -> std::time::Duration {
-    #[cfg(test)]
     if let Some(budget) = WRITE_WAIT_OVERRIDE.with(std::cell::Cell::get) {
         return budget;
     }

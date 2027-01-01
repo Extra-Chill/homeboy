@@ -21,6 +21,7 @@ use homeboy_engine_primitives::baseline::BaselineFlags;
 use homeboy_engine_primitives::local_files;
 use homeboy_engine_primitives::measurement::{Measurement, Verdict};
 use homeboy_engine_primitives::output_parse::ParseSpec;
+use homeboy_engine_primitives::phase_timing::PhaseTimer;
 use homeboy_engine_primitives::workload_compare::{
     apply_baseline_flags, BaselineGate, BaselineSlot,
 };
@@ -1442,6 +1443,7 @@ fn run_main_test_workflow_inner(
     args: TestRunWorkflowArgs,
     run_dir: &RunDir,
 ) -> homeboy_core::Result<TestRunWorkflowResult> {
+    let scope = PhaseTimer::current().into_wall_guard("resolve_scope");
     let plan = if let Some(ref git_ref) = args.changed_since {
         Some(plan_changed_test_scope(
             component,
@@ -1489,6 +1491,7 @@ fn run_main_test_workflow_inner(
     // changed scope; a widened run executes as a full-scope run.
     let scope_changed_since = changed_scope.as_ref().and(args.changed_since.as_deref());
 
+    drop(scope);
     let coverage_enabled = args.coverage || args.coverage_min.is_some();
     let results_file = run_dir.step_file(run_dir::files::TEST_RESULTS);
     let coverage_file = if coverage_enabled {
@@ -1941,6 +1944,7 @@ fn run_main_test_workflow_inner(
     let stderr_artifact = write_command_artifact(run_dir, 0, "stderr", &output.stderr)?;
     progress.finish(0, output.exit_code, stdout_artifact, stderr_artifact)?;
 
+    let _parse = PhaseTimer::current().into_wall_guard("parse_results");
     if let (Some(context), Some(spec)) = (test_context.as_ref(), result_parse.as_ref()) {
         run_declared_result_parser(component, context, spec, &output.stdout, run_dir)?;
     }
