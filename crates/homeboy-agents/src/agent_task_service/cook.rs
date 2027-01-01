@@ -1692,9 +1692,14 @@ pub(super) fn gate_environment_unavailable_stop_reason(
         .filter(|failure| failure["error_code"] == "runner.lab_transport_failure")
     {
         if let Some(connect) = failure["next_action"].as_str() {
-            return format!("Blocked: {}. Candidate preserved. Next: {connect} && homeboy agent-task recover {} --regate",
-                failure["message"].as_str().unwrap_or("runner transport unavailable"),
-                homeboy_core::error::posix_quote_arg(cook_id));
+            let (regate, external) = super::CookRecoveryStep::candidate_regate_actions(cook_id);
+            let next = regate.map_or(external, |command| format!("{connect} && {command}"));
+            return format!(
+                "Blocked: {}. Candidate preserved. Next: {next}",
+                failure["message"]
+                    .as_str()
+                    .unwrap_or("runner transport unavailable")
+            );
         }
     }
     if let Some(reason) = gate_wall_clock_timeout_stop_reason(promotion, cook_id) {

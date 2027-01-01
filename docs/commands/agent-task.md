@@ -1916,12 +1916,12 @@ recorded as the operator authorization;
 proof for the exact retained candidate instead, then publishes without another
 provider attempt (an incomplete review form still requires a publication decision).
 The receipt and PR evidence name the overridden gate IDs, operator, reason,
-report SHA-256, and candidate SHA. For a `gate_failed` Cook, run
-`recover <ID> --regate --placement local` to re-run its gates on the controller,
-or use `--placement lab` if another runner is ready.
-`--regate --reason <TEXT>` records
-the operator's authorization when the regate reruns gates after an
-interrupted execution; `--review-form <SPEC>` with top-level `tool`,
+report SHA-256, and candidate SHA. Candidate regate hints omit
+`--placement` to keep the recorded placement. If this host forbids local gates
+and the Cook recorded local placement, the hint uses `--placement lab` when a
+runner is configured; otherwise it offers only external proof.
+Hints for interrupted gate reruns include `--reason '<TEXT>'` to record the
+operator's authorization; `--review-form <SPEC>` with top-level `tool`,
 `model` (a concrete model), and `author` document fields, plus
 `--review-override`, feed publication. `--title <TITLE>` sets the
 publication title (PR title and commit subject) ahead of any recorded

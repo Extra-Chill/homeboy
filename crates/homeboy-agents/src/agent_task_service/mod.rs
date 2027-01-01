@@ -187,17 +187,17 @@ pub use cook_recovery::{
     perform_admitted_continuation, plan_cook_recovery, plan_cook_recovery_recorded,
     prepare_admitted_recovery_continuation, published_feedback_admission,
     published_feedback_candidate, recover_cook, recovers_as_run, resolve_recovery_target,
-    timed_out_regate_command, with_store_contention_backoff, CookContinueNoProgressReason,
-    CookExternalProof, CookPublishRequest, CookRecoveryNextAction, CookRecoveryOverrides,
-    CookRecoveryPerformer, CookRecoveryPlan, CookRecoveryReport, CookRecoveryRequest,
-    CookRecoveryStep, CookRegateInputs, CONTINUE_NO_PROGRESS_CODE, COOK_RECOVERY_SCHEMA,
+    with_store_contention_backoff, CookContinueNoProgressReason, CookExternalProof,
+    CookPublishRequest, CookRecoveryNextAction, CookRecoveryOverrides, CookRecoveryPerformer,
+    CookRecoveryPlan, CookRecoveryReport, CookRecoveryRequest, CookRecoveryStep, CookRegateHint,
+    CookRegateInputs, CONTINUE_NO_PROGRESS_CODE, COOK_RECOVERY_SCHEMA,
     RECOVER_UNDECLARED_FAILURE_CODE, STORE_BUSY_CODE,
 };
 #[cfg(test)]
 pub(crate) use cook_recovery::{cook_recovery_step, CookRecoveryInputs};
 pub(crate) use cook_recovery::{
     incomplete_review_recovery_command, published_cook_pull_request, record_base_conflict,
-    recorded_delivery_blocker, regate_recovery_command,
+    recorded_delivery_blocker,
 };
 pub use cook_task_pr::COOK_TASK_PR_FIELDS;
 

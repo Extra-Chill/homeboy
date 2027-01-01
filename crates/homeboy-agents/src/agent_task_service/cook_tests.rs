@@ -12676,6 +12676,54 @@ fn with_corrected_gate_failure(lab: bool, test: impl FnOnce(CookRequest, PathBuf
     });
 }
 
+#[test]
+fn a_lab_cooks_regate_hint_keeps_its_placement() {
+    with_corrected_gate_failure(true, |options, _| {
+        let id = &options.identity.cook_id;
+        let next = || {
+            crate::agent_task_service::CookRecoveryStep::Regate
+                .next_action("homeboy", id)
+                .command
+        };
+        assert_eq!(next(), format!("homeboy agent-task recover {id} --regate"));
+        deny_local_regate_for_test();
+        assert_eq!(next(), format!("homeboy agent-task recover {id} --regate"));
+    });
+}
+
+#[test]
+fn a_denied_local_cooks_regate_hint_names_the_lab() {
+    with_corrected_gate_failure(false, |options, _| {
+        let id = &options.identity.cook_id;
+        let next = || {
+            crate::agent_task_service::CookRecoveryStep::Regate
+                .next_action("homeboy", id)
+                .command
+        };
+        assert_eq!(next(), format!("homeboy agent-task recover {id} --regate"));
+        deny_local_regate_for_test();
+        assert_eq!(
+            next(),
+            format!("homeboy agent-task recover {id} --regate --promotion @FILE --reason '<TEXT>'")
+        );
+        homeboy_core::server::create(
+            r#"{"id":"lab-1","host":"lab.example.test","user":"runner","runner":{}}"#,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            next(),
+            format!("homeboy agent-task recover {id} --regate --placement lab")
+        );
+    });
+}
+
+fn deny_local_regate_for_test() {
+    let mut config = homeboy_core::defaults::load_config();
+    config.placement.local = homeboy_core::placement_policy::LocalPlacement::Denied;
+    homeboy_core::defaults::save_config(&config).unwrap();
+}
+
 fn corrected_replacement_gates(run_id: &str, verify: &str) -> Result<AgentTaskPromotionReport> {
     regate_with_gates(
         run_id,
@@ -14078,7 +14126,7 @@ fn regate_local_placement_overrides_the_recorded_lab_runner() {
 /// #18042 / #18075: an interrupted regate leaves a start fence whose owner is
 /// gone. Require a reason before rerunning gates and keep it with the proof.
 #[test]
-fn regate_after_interrupted_regate_fence_requires_reason() {
+fn an_interrupted_regate_hint_asks_for_a_reason() {
     with_corrected_gate_failure(false, |mut options, _| {
         let run_id = options.identity.initial_run_id.clone();
         persist_deferred_fixture(&run_id);
@@ -14108,10 +14156,25 @@ fn regate_after_interrupted_regate_fence_requires_reason() {
 
         let (refused, exit) = recover_regate_with_reason(&run_id, false, None);
         assert_ne!(exit, 0, "{refused:#?}");
-        assert!(refused.failure.unwrap()["message"]
+        let failure = refused.failure.unwrap();
+        assert!(failure["message"]
             .as_str()
             .unwrap()
             .contains("requires --reason"));
+        let hint = crate::agent_task_service::CookRecoveryStep::Regate
+            .next_action("homeboy", &options.identity.cook_id)
+            .command;
+        assert_eq!(
+            hint,
+            format!(
+                "homeboy agent-task recover {} --regate --reason '<TEXT>'",
+                options.identity.cook_id
+            )
+        );
+        assert_eq!(
+            failure["details"]["next_command"],
+            format!("homeboy agent-task recover {run_id} --regate --reason '<TEXT>'")
+        );
         assert!(!ledger.exists());
         assert!(!replacement_gate_fence(&run_id).is_null());
         let (report, exit) =
@@ -15290,7 +15353,9 @@ fn missing_playwright_browser_blocks_cook_without_another_agent_attempt() {
         let reason = result.value.stop_reason.as_deref().unwrap_or_default();
         assert!(reason.contains("npx playwright install"), "{reason}");
         assert!(
-            reason.contains(&format!("homeboy agent-task recover {cook_id} --regate")),
+            reason.contains(&format!(
+                "After repairing the gate environment, run `homeboy agent-task recover {cook_id} --regate"
+            )),
             "{reason}"
         );
         let record = store.read_record(&run_id).unwrap();
@@ -16614,7 +16679,7 @@ fn operator_verified_incomplete_cook_publishes_complete() {
         let error =
             test_publish_with_review_inputs(run_id, &request, false, &mut backend).unwrap_err();
         assert!(
-            error.message.contains("--regate --placement local")
+            error.message.contains("--regate`")
                 && error.message.contains("--regate --promotion @FILE"),
             "{error:?}"
         );
@@ -16630,7 +16695,7 @@ fn operator_verified_incomplete_cook_publishes_complete() {
         )
         .unwrap_err();
         assert!(
-            partial.message.contains("--regate --placement local")
+            partial.message.contains("--regate`")
                 && partial.message.contains("--regate --promotion @FILE"),
             "{partial:?}"
         );
@@ -16995,8 +17060,7 @@ fn every_publish_entry_makes_the_same_candidate_proof_decision() {
             }
             assert!(
                 decisions[0].1.as_deref().is_some_and(|message| {
-                    message.contains("--regate --placement local")
-                        && message.contains("--regate --promotion @FILE")
+                    message.contains("--regate`") && message.contains("--regate --promotion @FILE")
                 }),
                 "{name}: {decisions:?}"
             );
