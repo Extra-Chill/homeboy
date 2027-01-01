@@ -392,7 +392,8 @@ fn default_hydrate_dependencies() -> bool {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentTaskGateExecutionPolicy {
-    /// Cook admits lint gates first and still runs them after a failure.
+    /// Cook admits lint gates first. Lint findings do not block later gates;
+    /// other failures block later non-lint gates.
     #[default]
     OrderedFailFast,
     /// Keep the declared order and block subsequent gates on failure.
@@ -2015,9 +2016,8 @@ impl AgentTaskGateReport {
             HomeboyGateKind::Command,
             HomeboyGateStatus::Skipped,
         )
-        .summary(format!(
-            "deterministic gate skipped after prerequisite {} failed",
-            skip_reason.blocking_gate_id
+        .summary(projections::skipped_gate_summary(
+            &skip_reason.blocking_gate_id,
         ))
         .visibility(visibility)
         .reveal_policy(reveal_policy)
@@ -2232,8 +2232,11 @@ impl AgentTaskGateReport {
     /// environment failures, and a verdict the command declared final are not
     /// re-run.
     fn reruns_on_failure(&self) -> bool {
-        !self.verdict_final
-            && self.status == AgentTaskGateStatus::Failed
+        !self.verdict_final && self.candidate_code_failure()
+    }
+
+    pub(crate) fn candidate_code_failure(&self) -> bool {
+        self.status == AgentTaskGateStatus::Failed
             && self.termination == AgentTaskGateTermination::Completed
             && self.failure_evidence.as_ref().is_none_or(|evidence| {
                 evidence.classification == AgentTaskGateFailureClassification::CandidateCode

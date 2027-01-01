@@ -488,8 +488,9 @@ pub struct VerifyGateArgs {
         value_name = "POLICY"
     )]
     pub private_gate_reveal: AgentTaskGateRevealPolicy,
-    /// Gate scheduling policy: `ordered-fail-fast` (default) puts lint first and
-    /// still runs later lint gates after a failure. `declared-order` keeps
+    /// Gate scheduling policy: `ordered-fail-fast` (default) puts lint first.
+    /// Lint findings do not block later gates; non-lint failures and lint gates
+    /// without a verdict block later non-lint gates. `declared-order` keeps
     /// caller order and stops on failure; `continue-all` keeps caller order and
     /// runs all gates. Cook's inferred lint gate goes first under every policy.
     #[arg(
