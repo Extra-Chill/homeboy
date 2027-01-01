@@ -186,6 +186,11 @@ and resolved by one shared resolver (`scripts/test/test_path_resolver.py`) for
 both test execution and shard inventories, so a new smoke added under `tests/`
 is picked up without a settings edit.
 
+Standalone PHP smokes run in batches of up to four, limited by the same job CPU
+allowance as PHPUnit. Output stays in selection order on its original streams.
+A failed parallel attempt is confirmed alone; only the confirmation counts,
+and a passing confirmation names the smoke as a parallel-only failure.
+
 Standalone PHP smokes receive `HOMEBOY_WORDPRESS_CORE_ROOT`, a WordPress core
 source tree resolved through `wp-codebox wordpress-source` at the configured
 `wordpress_runtime_version`, for smokes that load core files without booting
@@ -1228,7 +1233,7 @@ wordpress/
 
 ## Requirements
 
-- **bash 4.0+** (macOS users: `brew install bash`; system bash 3.2 is rejected at runtime)
+- **bash 4.0+** for lint and JavaScript package routing (macOS users: `brew install bash`). Standalone PHP smokes also work with system Bash 3.2.
 - **PHP** — host PHP is required for host PHPUnit suites, the `host-smoke` backend, lint, and build verbs. WordPress integration PHPUnit suites run through WP Codebox.
 - **Node.js 18.12+** (WP Codebox tooling and ESLint)
 - **Composer** (PHP toolchain install)

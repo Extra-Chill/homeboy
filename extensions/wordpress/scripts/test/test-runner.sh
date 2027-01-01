@@ -16,7 +16,7 @@ SHARED_LIB_DIR="${SHARED_LIB_DIR:-$(cd "${SCRIPT_DIR}/../../../scripts/lib" && p
 
 # shellcheck source=/dev/null
 source "${SHARED_LIB_DIR}/runner-harness.sh"
-homeboy_runner_harness_init --bash 4 --sidecar-writer --component-alias PLUGIN_PATH
+homeboy_runner_harness_init --sidecar-writer --component-alias PLUGIN_PATH
 homeboy_runner_harness_load_adapter test-failures-adapter
 
 SMOKE_RUNNER="${HOMEBOY_RUNTIME_TEST_RUNNER_HOST_SMOKE_WP:-${SCRIPT_DIR}/test-runner-host-smoke-wp.sh}"
@@ -427,7 +427,7 @@ homeboy_wordpress_lend_standalone_vendor() {
 homeboy_wordpress_return_standalone_vendors() {
     local stage vendor
 
-    for stage in "${STANDALONE_LENT_VENDOR_STAGES[@]}"; do
+    for stage in ${STANDALONE_LENT_VENDOR_STAGES[@]+"${STANDALONE_LENT_VENDOR_STAGES[@]}"}; do
         vendor="${stage%/*}/vendor"
         if [ -e "${vendor}/${stage##*/}" ]; then
             rm -rf -- "$vendor"
@@ -620,11 +620,41 @@ homeboy_wordpress_record_standalone_php_failure() {
     homeboy_test_failure_emit_record_json "$failure_json"
 }
 
+# Job control gives each attempt its own process group, including any PHP
+# children (such as WP-CLI). The parent can interrupt a wait and reap the
+# attempts before the harness removes their captures and returns lent vendors.
+homeboy_wordpress_interrupt_standalone_php_smokes() {
+    local status="$1" pid pids
+    trap '' HUP INT TERM
+    pids="$(jobs -p)"
+    for pid in $pids; do
+        kill -KILL -- "-$pid" 2>/dev/null || true
+    done
+    for pid in $pids; do
+        wait "$pid" 2>/dev/null || true
+    done
+    exit "$status"
+}
+
+homeboy_wordpress_capture_standalone_php_smoke() {
+    local rel_path="$1" stdout_file="$2" stderr_file="$3"
+    local command=(env ${core_env[@]+"${core_env[@]}"} "${smoke_env[@]}" "$php_bin" "${PLUGIN_PATH}/${rel_path}")
+    if [ "$4" = buffered ]; then
+        exec "${command[@]}" </dev/null > "$stdout_file" 2> "$stderr_file"
+    fi
+    # One-at-a-time runs keep their live output, as before.
+    {
+        "${command[@]}" </dev/null 2>&1 1>&3 3>&- | tee "$stderr_file" >&2 3>&-
+        exit "${PIPESTATUS[0]}"
+    } 3>&1 | tee "$stdout_file"
+    return "${PIPESTATUS[0]}"
+}
+
 homeboy_wordpress_run_standalone_php_smoke_files() {
     local smoke_files_raw="$1"
     local php_bin="${HOMEBOY_PHP_BIN:-php}"
-    local smoke_file smoke_abs rel_path exit_code cause
-    local smoke_stdout="" smoke_stderr=""
+    local smoke_file rel_path exit_code cause
+    local capture_dir="" smoke_stdout smoke_stderr
     local passed=0
     local failed=0
     local last_failure_exit=0
@@ -694,57 +724,96 @@ homeboy_wordpress_run_standalone_php_smoke_files() {
         printf "  WP-CLI: %s (%s)\n" "$wp_path" "${wp_version:-version unavailable}"
     ' || true
 
-    if ! homeboy_runner_harness_temp smoke_stdout || ! homeboy_runner_harness_temp smoke_stderr; then
+    local -a files=() pids=() statuses=()
+    local file_count=0
+    while IFS= read -r smoke_file; do
+        [ -n "$smoke_file" ] || continue
+        if ! rel_path="$(homeboy_wordpress_rel_test_file "$smoke_file")"; then
+            echo "ERROR: requested standalone PHP smoke file not found or outside the component: ${smoke_file}" >&2
+            homeboy_runner_harness_cleanup_path directory "$shim_root"
+            return 2
+        fi
+        files[$file_count]="$rel_path"
+        file_count=$((file_count + 1))
+    done <<< "$smoke_files_raw"
+
+    local slots=1
+    if [ "$file_count" -gt 1 ]; then
+        slots="$("${HOMEBOY_NODE_BIN:-node}" --input-type=module -e '
+            import { pathToFileURL } from "node:url";
+            const { jobCpuAllowance } = await import(pathToFileURL(process.argv[1]));
+            console.log(Math.min(4, await jobCpuAllowance()));
+        ' "${SCRIPT_DIR}/phpunit-parallel-parts.mjs")" || return 1
+    fi
+    if ! homeboy_runner_harness_temp_dir capture_dir; then
         echo "ERROR: could not create the standalone smoke output captures." >&2
         homeboy_runner_harness_cleanup_path directory "$shim_root"
         return 1
     fi
 
-    while IFS= read -r smoke_file; do
-        [ -n "$smoke_file" ] || continue
-        if ! smoke_abs="$(homeboy_wordpress_rel_test_file "$smoke_file")"; then
-            echo "ERROR: requested standalone PHP smoke file not found or outside the component: ${smoke_file}" >&2
-            homeboy_runner_harness_cleanup_path directory "$shim_root"
-            return 2
+    trap 'homeboy_wordpress_interrupt_standalone_php_smokes 129' HUP
+    trap 'homeboy_wordpress_interrupt_standalone_php_smokes 130' INT
+    trap 'homeboy_wordpress_interrupt_standalone_php_smokes 143' TERM
+    set -m
+    local start count i mode
+    for (( start=0; start<file_count; start+=count )); do
+        count=$((file_count - start))
+        if [ "$count" -gt "$slots" ]; then count="$slots"; fi
+        mode=buffered
+        if [ "$count" -eq 1 ]; then
+            mode=live
+            echo "PHP_SMOKE_BEGIN:${files[$start]}"
         fi
-        rel_path="$smoke_abs"
-        echo "PHP_SMOKE_BEGIN:${rel_path}"
-        # Stream both outputs live and capture each. The pipeline ends only when
-        # both copies are flushed, so the markers below stay after the output.
-        if {
-            env ${core_env[@]+"${core_env[@]}"} "${smoke_env[@]}" "$php_bin" "${PLUGIN_PATH}/${rel_path}" 2>&1 1>&3 3>&- \
-                | tee "$smoke_stderr" >&2 3>&-
-            exit "${PIPESTATUS[0]}"
-        } 3>&1 | tee "$smoke_stdout"; then
-            exit_code=0
-        else
-            # The smoke's own status, not that of the copies.
-            exit_code="${PIPESTATUS[0]}"
-        fi
-        # Markers are read as whole lines; end an unfinished one first.
-        if [ -n "$(tail -c 1 "$smoke_stdout" | tr -d '\0')$(tail -c 1 "$smoke_stderr" | tr -d '\0')" ]; then
-            echo
-        fi
-        if [ "$exit_code" -eq 0 ]; then
-            echo "PHP_SMOKE_OK:${rel_path}"
-            passed=$((passed + 1))
-        else
-            cause="$(homeboy_wordpress_standalone_php_failure_cause "$smoke_stderr" "$smoke_stdout")" || cause=""
-            [ -z "$cause" ] || echo "PHP_SMOKE_CAUSE:${rel_path}:${cause}"
-            echo "PHP_SMOKE_FAIL:${rel_path}:exit=${exit_code}"
-            # The test ID is the inventory member ID (the component-relative
-            # path), so core can attribute this failure to its planned test.
-            # A record that cannot be written leaves the failure unattributed;
-            # the failing exit status below still stands.
-            homeboy_wordpress_record_standalone_php_failure "$rel_path" "$exit_code" "$cause" "$smoke_stdout" "$smoke_stderr" || true
-            failed=$((failed + 1))
-            last_failure_exit="$exit_code"
-        fi
-    done <<< "$smoke_files_raw"
+        for (( i=0; i<count; i++ )); do
+            (set +m; homeboy_wordpress_capture_standalone_php_smoke "${files[$((start + i))]}" "$capture_dir/$i.out" "$capture_dir/$i.err" "$mode") &
+            pids[$i]=$!
+        done
+        # Drain the whole batch before confirming any failures in isolation.
+        for (( i=0; i<count; i++ )); do
+            statuses[$i]=0
+            wait "${pids[$i]}" 2>/dev/null || statuses[$i]=$?
+        done
+        for (( i=0; i<count; i++ )); do
+            rel_path="${files[$((start + i))]}"
+            smoke_stdout="$capture_dir/$i.out"
+            smoke_stderr="$capture_dir/$i.err"
+            exit_code="${statuses[$i]}"
+            if [ "$mode" = buffered ]; then
+                echo "PHP_SMOKE_BEGIN:${rel_path}"
+                if [ "$exit_code" -ne 0 ]; then
+                    (set +m; homeboy_wordpress_capture_standalone_php_smoke "$rel_path" "$smoke_stdout" "$smoke_stderr" buffered) &
+                    exit_code=0
+                    wait "$!" 2>/dev/null || exit_code=$?
+                    if [ "$exit_code" -eq 0 ]; then
+                        echo "PHP_SMOKE_PARALLEL_ONLY_FAILURE:${rel_path}"
+                    fi
+                fi
+                cat "$smoke_stdout"
+            fi
+            # Neither stream may run into the next file or its markers.
+            if [ -n "$(tail -c 1 "$smoke_stdout" | tr -d '\0')" ]; then echo; fi
+            if [ "$mode" = buffered ]; then cat "$smoke_stderr" >&2; fi
+            if [ -n "$(tail -c 1 "$smoke_stderr" | tr -d '\0')" ]; then echo >&2; fi
+            if [ "$exit_code" -eq 0 ]; then
+                echo "PHP_SMOKE_OK:${rel_path}"
+                passed=$((passed + 1))
+            else
+                cause="$(homeboy_wordpress_standalone_php_failure_cause "$smoke_stderr" "$smoke_stdout")" || cause=""
+                [ -z "$cause" ] || echo "PHP_SMOKE_CAUSE:${rel_path}:${cause}"
+                echo "PHP_SMOKE_FAIL:${rel_path}:exit=${exit_code}"
+                # Record the final verdict under the inventory member ID. If
+                # writing the record fails, the test's status still stands.
+                homeboy_wordpress_record_standalone_php_failure "$rel_path" "$exit_code" "$cause" "$smoke_stdout" "$smoke_stderr" || true
+                failed=$((failed + 1))
+                last_failure_exit="$exit_code"
+            fi
+        done
+    done
+    set +m
+    trap - HUP INT TERM
     # The router can exec a PHPUnit backend, bypassing the EXIT trap.
     homeboy_runner_harness_cleanup_path directory "$shim_root"
-    homeboy_runner_harness_cleanup_path file "$smoke_stdout"
-    homeboy_runner_harness_cleanup_path file "$smoke_stderr"
+    homeboy_runner_harness_cleanup_path directory "$capture_dir"
     homeboy_wordpress_return_standalone_vendors
 
     echo "PHP_SMOKE_SUMMARY:passed=${passed} failed=${failed}"
@@ -1271,6 +1340,10 @@ homeboy_wordpress_run_js_unit_test_files() {
     local owner_list=()
     local owner_key
     local status=0
+    # Only JS package routing needs associative arrays; PHP runs on Bash 3.2.
+    if (( BASH_VERSINFO[0] < 4 )); then
+        homeboy_require_bash_version 4
+    fi
     declare -A owner_files
     declare -A seen_owner
 
@@ -1513,7 +1586,7 @@ homeboy_wordpress_load_test_shard_manifest() {
 
     [ -n "$manifest_path" ] || return 0
 
-    if [ -n "${HOMEBOY_CHANGED_TEST_FILES:-}" ] || [ -n "$TARGET_FILE" ] || [ -n "$TARGET_HOST_SMOKE_FILE" ] || [ "${#PASSTHROUGH_ARGS[@]}" -gt 0 ]; then
+    if [ -n "${HOMEBOY_CHANGED_TEST_FILES:-}" ] || [ -n "$TARGET_FILE" ] || [ -n "$TARGET_HOST_SMOKE_FILE" ] || [ -n "${PASSTHROUGH_ARGS[0]+set}" ]; then
         echo "ERROR: HOMEBOY_TEST_SHARD_MANIFEST is mutually exclusive with other test selectors and passthrough arguments." >&2
         return 2
     fi
