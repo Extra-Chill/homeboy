@@ -110,6 +110,12 @@ Runtime setup defaults to a 300-second budget. The extension can set
 `runtime.setup_timeout_seconds`, and `HOMEBOY_EXTENSION_SETUP_TIMEOUT_SECONDS`
 overrides it for the current invocation (1–3600 seconds).
 
+When setup succeeds, Homeboy sends both redacted script streams to stderr, so
+stdout remains available for the command's JSON result. This also applies when
+install, refresh, update, converge, or a runner install job runs setup. The two
+streams are stored separately as `extension-setup-stdout` and
+`extension-setup-stderr` run artifacts.
+
 Homeboy records an `extension.setup` run before launching the command. A timeout
 returns `extension.setup_timeout` with the extension ID, redacted shell
 invocation, timing, bounded stdout/stderr tails, process cleanup result, and

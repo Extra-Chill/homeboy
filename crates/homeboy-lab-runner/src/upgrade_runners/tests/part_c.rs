@@ -1,6 +1,29 @@
 use super::*;
 
 #[test]
+fn runner_release_refresh_rejects_noisy_stdout_with_command_and_preview() {
+    let runner = ssh_runner("lab", Some("/opt/bin/homeboy"));
+    let prefix = format!("setup output\n{}", "é".repeat(187));
+    assert_eq!(prefix.chars().count(), 200);
+    let json = r#"{"data":{"updated":[],"skipped_details":[]}}"#;
+    let stdout = format!("{prefix}omitted suffix\n{json}");
+    let (synced, skipped, failed) = refresh_runner_release_extensions(
+        &runner,
+        "/opt/bin/homeboy",
+        &mut |runner_id, options| Ok((exec_output(runner_id, options.command, &stdout, "", 0), 0)),
+    );
+    assert!(synced.is_empty() && skipped.is_empty());
+    assert_eq!(failed.len(), 1);
+    let detail = failed[0].detail.as_deref().unwrap();
+    assert!(
+        detail.contains("/opt/bin/homeboy extension update --all --placement local --for-release --product-only"),
+        "{detail}"
+    );
+    assert!(detail.contains(&format!("{prefix:?}")), "{detail}");
+    assert!(!detail.contains("omitted suffix"), "{detail}");
+}
+
+#[test]
 fn runner_extension_sync_installs_only_changed_or_unknown_revisions() {
     let runner = ssh_runner("lab", Some("homeboy"));
     let full_sha = "123456abcdef123456abcdef123456abcdef1234";
