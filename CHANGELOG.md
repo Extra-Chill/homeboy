@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.580.1] - 2027-01-01
+
+### Fixed
+- suggest a regate where the Cook's gates ran
+
 ## [0.580.0] - 2027-01-01
 
 ### Added
