@@ -350,6 +350,7 @@ fn resume_promoted_patch_internal(
             (None, Some(commit)),
             observation_store,
             &passes,
+            None,
         )
     };
     let gates = match before_gates {
@@ -1075,63 +1076,62 @@ fn promote_candidate(
     } else {
         None
     };
-    let verified_base = if let Some(worktree_path) = applied_worktree_path.as_deref() {
+    let mut formatted = None;
+    let (gates, verified_base) = if let Some(worktree_path) = applied_worktree_path.as_deref() {
         let verified_base = pre_apply_verified_base;
         (
-            run_promotion_gates(
-                &options,
+            run_promotion_gate_round(
+                options,
                 worktree_path,
-                post_apply
-                    .as_ref()
-                    .and_then(|report| report.provenance.get("candidate"))
-                    .filter(|candidate| !candidate.is_null())
-                    .cloned()
-                    .map(serde_json::from_value)
-                    .transpose()
-                    .map_err(|_| {
-                        Error::validation_invalid_argument(
-                            "promotion.provenance.candidate",
-                            "post-apply promotion candidate fingerprint is invalid",
-                            None,
-                            None,
-                        )
-                    })?
-                    .as_ref(),
-                outcome.candidate.as_ref(),
+                (
+                    post_apply
+                        .as_ref()
+                        .and_then(|report| report.provenance.get("candidate"))
+                        .filter(|candidate| !candidate.is_null())
+                        .cloned()
+                        .map(serde_json::from_value)
+                        .transpose()
+                        .map_err(|_| {
+                            Error::validation_invalid_argument(
+                                "promotion.provenance.candidate",
+                                "post-apply promotion candidate fingerprint is invalid",
+                                None,
+                                None,
+                            )
+                        })?
+                        .as_ref(),
+                    outcome.candidate.as_ref(),
+                ),
                 observation_store,
+                &[],
+                Some(&mut formatted),
             )?,
             verified_base,
         )
     } else {
         (PromotionGateRun::without_gates(options.dry_run), None)
     };
-    let (gates, verified_base) = verified_base;
-    let formatted = match applied_worktree_path.as_deref() {
-        Some(path) => lint_fix::fix_and_verify(options, path, commit, &gates, observation_store)?,
-        None => None,
-    };
-    let (commit, gates, candidate, gate_feedback_baseline, formatting) =
-        if let Some(formatted) = formatted {
-            changed_files = formatted.changed_files;
-            (
-                formatted.candidate,
-                formatted.gates,
-                Some(formatted.fingerprint),
-                None,
-                Some(formatted.files),
-            )
-        } else {
-            // Gate feedback retains the original pre-gate identity.
-            let candidate = post_apply
-                .as_ref()
-                .and_then(|report| report.provenance.get("candidate").cloned())
-                .and_then(|value| serde_json::from_value(value).ok());
-            let baseline = match &post_apply {
-                Some(report) => report.recorded_gate_feedback_baseline()?.cloned(),
-                None => None,
-            };
-            (commit.clone(), gates, candidate, baseline, None)
+    let (commit, candidate, gate_feedback_baseline, formatting) = if let Some(formatted) = formatted
+    {
+        changed_files = formatted.changed_files;
+        (
+            formatted.candidate,
+            Some(formatted.fingerprint),
+            None,
+            Some(formatted.files),
+        )
+    } else {
+        // Gate feedback retains the original pre-gate identity.
+        let candidate = post_apply
+            .as_ref()
+            .and_then(|report| report.provenance.get("candidate").cloned())
+            .and_then(|value| serde_json::from_value(value).ok());
+        let baseline = match &post_apply {
+            Some(report) => report.recorded_gate_feedback_baseline()?.cloned(),
+            None => None,
         };
+        (commit.clone(), candidate, baseline, None)
+    };
     let operator_notification =
         promotion_notification_with_gate_summary(gates.status, &target, &gates.deterministic_gates);
     let mut operator_notification = operator_notification;
@@ -2405,6 +2405,7 @@ fn run_promotion_gates(
         (expected_candidate, committed_candidate),
         observation_store,
         &[],
+        None,
     )
 }
 
@@ -2417,6 +2418,7 @@ fn run_promotion_gate_round(
     ),
     observation_store: &homeboy_core::observation::ObservationStore,
     passes: &[AgentTaskGateReport],
+    mut formatted: Option<&mut Option<lint_fix::FormattedCandidate>>,
 ) -> Result<PromotionGateRun> {
     // Gate paths are relative to the destination repository, not the source
     // checkout or the admitted package directory.
@@ -2424,7 +2426,7 @@ fn run_promotion_gate_round(
     let worktree_path = root.as_deref().unwrap_or(worktree_path);
     // One gate round: toolchain admission and every gate command share it.
     let _identities = crate::agent_task_gate::placement::runner_identity_scope();
-    let operation = || {
+    let mut operation = || {
         // Gates and their dependency setup run in the destination, but their
         // writes belong to the gate round, not the candidate. Every round,
         // passing or failing, leaves the destination as it found it so a
@@ -2435,7 +2437,7 @@ fn run_promotion_gate_round(
         } else {
             None
         };
-        let run_inner = || {
+        let result =
             crate::agent_task_gate::verdict::with_data_root(observation_store.data_root(), || {
                 run_promotion_gates_inner(
                     options,
@@ -2443,11 +2445,12 @@ fn run_promotion_gate_round(
                     (expected_candidate, committed_candidate),
                     observation_store,
                     passes,
+                    snapshot.as_ref().zip(formatted.as_deref_mut()),
                 )
-            })
-        };
-        let result = run_inner();
-        if let Some(snapshot) = snapshot {
+            });
+        if let Some(snapshot) =
+            snapshot.filter(|_| !formatted.as_deref().is_some_and(Option::is_some))
+        {
             snapshot.restore(worktree_path)?;
         }
         result
@@ -2641,7 +2644,21 @@ fn run_promotion_gates_inner(
     ),
     observation_store: &homeboy_core::observation::ObservationStore,
     passes: &[AgentTaskGateReport],
+    formatting: Option<(
+        &GateWorkspaceSnapshot,
+        &mut Option<lint_fix::FormattedCandidate>,
+    )>,
 ) -> Result<PromotionGateRun> {
+    let mut formatting = formatting.and_then(|(snapshot, output)| {
+        let (program, _) =
+            crate::agent_task_gate::lint_scope::generated_component_lint(&options.gates)?;
+        let offset = options
+            .gates
+            .verify
+            .iter()
+            .position(|gate| gate == program)?;
+        Some((offset, snapshot, output))
+    });
     // Generated gates are templates until the immutable candidate is harvested.
     // Never resolve a moving remote branch in the executable gate.
     let mut bound_options = options.clone();
@@ -2699,6 +2716,7 @@ fn run_promotion_gates_inner(
             .gates
             .bind_programs(|command| linked.bind_placeholders(command, worktree_path));
     }
+    let unbound_options = options;
     let options = &bound_options;
     // Only Cook-owned runs opt into baseline comparison. A standalone
     // promotion still requires a clean command exit.
@@ -2978,17 +2996,21 @@ fn run_promotion_gates_inner(
             )
         }));
     let policy = options.gates.execution_policy;
-    let blocks_successors = |gate: &mut crate::agent_task_gate::AgentTaskGateReport| {
+    let blocks_successors = |gate: &mut AgentTaskGateReport, lint: bool| {
         if policy == AgentTaskGateExecutionPolicy::ContinueAll {
             return false;
         }
         gate.reclassify_setup_stall();
-        // An unavailable gate never judged the candidate, so it must not stop
-        // later gates from producing evidence (#19718).
-        matches!(
-            gate.status,
-            AgentTaskGateStatus::Failed | AgentTaskGateStatus::Deferred
-        )
+        // An unavailable gate never blocks later gates, including when it is lint (#19718).
+        match gate.status {
+            AgentTaskGateStatus::Failed => {
+                policy != AgentTaskGateExecutionPolicy::OrderedFailFast
+                    || !lint
+                    || !gate.candidate_code_failure()
+            }
+            AgentTaskGateStatus::Deferred => true,
+            _ => false,
+        }
     };
     let _lab_setup = crate::agent_task_gate::placement::active_transport().setup_scope();
     let mut deterministic_gates = Vec::new();
@@ -3029,7 +3051,7 @@ fn run_promotion_gates_inner(
         if setup_error.is_some() {
             gate.setup = destination_gate_setup.clone();
         }
-        if blocks_successors(&mut gate) {
+        if blocks_successors(&mut gate, false) {
             blocking_gate_id = Some(gate.id.clone());
         }
         deterministic_gates.push(gate);
@@ -3037,6 +3059,7 @@ fn run_promotion_gates_inner(
     let legacy_gate_offset = deterministic_gates.len();
     for (offset, (command, visibility, reveal_policy)) in declared_gates.enumerate() {
         let index = offset + legacy_gate_offset + 1;
+        let lint = is_lint_gate(command);
         let mut gate = if let Some(report) = cached.remove(&index) {
             report
         } else if let Some(error) = setup_error.as_ref() {
@@ -3047,9 +3070,10 @@ fn run_promotion_gates_inner(
                 reveal_policy,
                 error,
             )
-        } else if let Some(blocking_gate_id) = blocking_gate_id.as_deref().filter(|_| {
-            policy != AgentTaskGateExecutionPolicy::OrderedFailFast || !is_lint_gate(command)
-        }) {
+        } else if let Some(blocking_gate_id) = blocking_gate_id
+            .as_deref()
+            .filter(|_| policy != AgentTaskGateExecutionPolicy::OrderedFailFast || !lint)
+        {
             crate::agent_task_gate::AgentTaskGateReport::skipped(
                 format!("gate-{index}"),
                 crate::agent_task_gate::legacy_gate_argv(command),
@@ -3121,7 +3145,27 @@ fn run_promotion_gates_inner(
         if setup_error.is_some() {
             gate.setup = destination_gate_setup.clone();
         }
-        if blocks_successors(&mut gate) && blocking_gate_id.is_none() {
+        if formatting
+            .as_ref()
+            .is_some_and(|(lint_offset, ..)| *lint_offset == offset)
+        {
+            if let (Some((_, snapshot, output)), Some(original)) =
+                (formatting.take(), committed_candidate)
+            {
+                if let Some((candidate, gates)) = lint_fix::fix_and_verify(
+                    unbound_options,
+                    worktree_path,
+                    original,
+                    &gate,
+                    snapshot,
+                    observation_store,
+                )? {
+                    *output = Some(candidate);
+                    return Ok(gates);
+                }
+            }
+        }
+        if blocks_successors(&mut gate, lint) && blocking_gate_id.is_none() {
             blocking_gate_id = Some(gate.id.clone());
         }
         gate.cwd = Some(crate::agent_task_gate::AgentTaskGateCwdEvidence {
@@ -3337,7 +3381,7 @@ mod lab_gate_binding_tests {
     }
 
     #[test]
-    fn a_failed_gate_still_runs_later_lint_gates() {
+    fn a_failed_test_gate_still_skips_later_gates() {
         with_git_candidate(|repo, store| {
             let base = run_git_trimmed(repo, &["rev-parse", "HEAD"]).unwrap();
             let candidate = hand_commit_candidate(repo);
@@ -3446,14 +3490,21 @@ mod lab_gate_binding_tests {
     }
 
     #[test]
-    fn unavailable_lab_promotion_retains_checkout_and_still_runs_ordered_successors() {
+    fn an_unavailable_lint_gate_does_not_skip_the_tests() {
+        for command in ["printf must-not-run", "homeboy review lint fixture"] {
+            assert_unavailable_lab_gate_does_not_skip_successor(command);
+        }
+    }
+
+    fn assert_unavailable_lab_gate_does_not_skip_successor(command: &str) {
         with_git_candidate(|repo, store| {
             let candidate =
                 crate::agent_task_promotion::candidate_fingerprint(&repo.display().to_string())
                     .unwrap();
             let options: AgentTaskPromotionRequest = serde_json::from_value(json!({
                 "source":"{}", "to_worktree":"fixture", "gates":{
-                    "verify":["printf must-not-run", "printf successor-still-dispatched"], "hydrate_dependencies":false,
+                    "verify":[command, "printf successor-still-dispatched"], "hydrate_dependencies":false,
+                    "execution_policy":"ordered_fail_fast",
                     "gate_environment":{"lab_runner":"absent-fixture-runner", "hydrate_rust_cache":false}
                 }
             })).unwrap();
