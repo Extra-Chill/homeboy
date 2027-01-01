@@ -2996,23 +2996,21 @@ fn run_promotion_gates_inner(
             )
         }));
     let policy = options.gates.execution_policy;
-    let blocks_successors = |gate: &mut AgentTaskGateReport, lint| {
+    let blocks_successors = |gate: &mut AgentTaskGateReport, lint: bool| {
         if policy == AgentTaskGateExecutionPolicy::ContinueAll {
             return false;
         }
         gate.reclassify_setup_stall();
-        if policy == AgentTaskGateExecutionPolicy::OrderedFailFast && lint {
-            return match gate.status {
-                AgentTaskGateStatus::Failed => !gate.candidate_code_failure(),
-                AgentTaskGateStatus::Unavailable | AgentTaskGateStatus::Deferred => true,
-                _ => false,
-            };
+        // An unavailable gate never blocks later gates, including when it is lint (#19718).
+        match gate.status {
+            AgentTaskGateStatus::Failed => {
+                policy != AgentTaskGateExecutionPolicy::OrderedFailFast
+                    || !lint
+                    || !gate.candidate_code_failure()
+            }
+            AgentTaskGateStatus::Deferred => true,
+            _ => false,
         }
-        // Preserve ordered successors after a non-lint dispatch failure (#19718).
-        matches!(
-            gate.status,
-            AgentTaskGateStatus::Failed | AgentTaskGateStatus::Deferred
-        )
     };
     let _lab_setup = crate::agent_task_gate::placement::active_transport().setup_scope();
     let mut deterministic_gates = Vec::new();
@@ -3492,14 +3490,21 @@ mod lab_gate_binding_tests {
     }
 
     #[test]
-    fn unavailable_lab_promotion_retains_checkout_and_still_runs_ordered_successors() {
+    fn an_unavailable_lint_gate_does_not_skip_the_tests() {
+        for command in ["printf must-not-run", "homeboy review lint fixture"] {
+            assert_unavailable_lab_gate_does_not_skip_successor(command);
+        }
+    }
+
+    fn assert_unavailable_lab_gate_does_not_skip_successor(command: &str) {
         with_git_candidate(|repo, store| {
             let candidate =
                 crate::agent_task_promotion::candidate_fingerprint(&repo.display().to_string())
                     .unwrap();
             let options: AgentTaskPromotionRequest = serde_json::from_value(json!({
                 "source":"{}", "to_worktree":"fixture", "gates":{
-                    "verify":["printf must-not-run", "printf successor-still-dispatched"], "hydrate_dependencies":false,
+                    "verify":[command, "printf successor-still-dispatched"], "hydrate_dependencies":false,
+                    "execution_policy":"ordered_fail_fast",
                     "gate_environment":{"lab_runner":"absent-fixture-runner", "hydrate_rust_cache":false}
                 }
             })).unwrap();

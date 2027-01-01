@@ -1200,12 +1200,13 @@ as lint. The plan and `--preview` show the effective order; retained gate
 contracts and recorded recipes are not reordered.
 
 Under the default policy, lint findings reject the candidate but do not block
-later gates. A non-lint failure or a lint gate without a verdict blocks later
-non-lint gates, which are marked `skipped` with the blocking gate ID. Later lint
-gates can still run, and a gate accepted as an inherited failure does not block.
-This also applies to recorded recipes using that policy. The repair prompt
-includes every failed gate, subject to the existing evidence limits and
-private-gate reveal policy.
+later gates. Other failures (including lint environment failures or terminated
+lint commands) and `deferred` gates block later non-lint gates, which are marked
+`skipped` with the blocking gate ID. Later lint gates can still run. An
+`unavailable` gate does not block later gates, nor does a gate accepted as an
+inherited failure. This also applies to recorded recipes using that policy.
+The repair prompt includes every failed gate, subject to the existing evidence
+limits and private-gate reveal policy.
 Use `--gate-execution-policy declared-order` to keep the caller's order and stop
 at the first failure, or `--gate-execution-policy continue-all` to keep that
 order and run every gate. If Cook adds an inferred lint gate, it goes ahead of

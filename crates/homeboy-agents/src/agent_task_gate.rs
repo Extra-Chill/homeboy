@@ -392,8 +392,8 @@ fn default_hydrate_dependencies() -> bool {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentTaskGateExecutionPolicy {
-    /// Cook admits lint gates first. Lint findings do not block later gates;
-    /// other failures block later non-lint gates.
+    /// Cook admits lint gates first. Lint findings and unavailable gates do not
+    /// block later gates; other failures and deferred gates block later non-lint gates.
     #[default]
     OrderedFailFast,
     /// Keep the declared order and block subsequent gates on failure.
