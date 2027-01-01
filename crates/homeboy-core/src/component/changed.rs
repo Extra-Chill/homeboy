@@ -86,61 +86,28 @@ pub fn changed(
     };
     let base = resolve(base)?;
     let head = resolve(head)?;
-    let files = paths(
-        &crate::git::run_git_bytes_with_env(
-            &root,
-            &[
-                "ls-files",
-                "--cached",
-                "--others",
-                "--exclude-standard",
-                "-z",
-            ],
-            "inspect component changes",
-            &[],
-        )
-        .map_err(|error| invalid(error.to_string()))?,
-    )?;
-    let mut components = Vec::new();
-    let mut ids = BTreeSet::new();
-    let mut manifests = BTreeSet::new();
-    for file in files {
-        let path = Path::new(&file);
-        if path.file_name().and_then(|s| s.to_str()) != Some("homeboy.json")
-            || !root.join(path).is_file()
-        {
-            continue;
-        }
-        manifests.insert(path.parent().unwrap_or(Path::new("")).to_path_buf());
-    }
-    for dir in manifests {
-        let source = root.join(&dir);
-        let bytes =
-            std::fs::read(source.join("homeboy.json")).map_err(|e| invalid(e.to_string()))?;
-        let component = super::portable::component_from_portable_bytes(&bytes, &source)?;
-        let id = component.id.clone();
-        if !ids.insert(id.clone()) {
-            return Err(invalid(format!("Duplicate component id: {id}")));
-        }
-        let mut excludes =
-            super::resolve_component_scope(&component, ScopeCommand::Release).exclude;
-        excludes.extend(super::resolve_component_scope(&component, ScopeCommand::Deploy).exclude);
-        let dependencies = crate::hygiene::validation_dependency_ids(&source)?;
-        components.push((
-            ChangedComponent {
-                component: id,
-                reason: ChangeReason::Changed,
-                path: if dir.as_os_str().is_empty() {
-                    ".".into()
-                } else {
-                    dir.to_string_lossy().replace('\\', "/")
-                },
-            },
-            excludes,
-            dependencies,
-        ));
-    }
-    components.sort_by(|a, b| a.0.component.cmp(&b.0.component));
+    let topology = RepositoryComponents::discover(&root)?;
+    let mut components: Vec<_> = topology
+        .components
+        .iter()
+        .map(|(entry, _)| entry.clone())
+        .collect();
+    let excludes: Vec<_> = topology
+        .components
+        .iter()
+        .map(|(_, component)| {
+            let mut excludes =
+                super::resolve_component_scope(component, ScopeCommand::Release).exclude;
+            excludes
+                .extend(super::resolve_component_scope(component, ScopeCommand::Deploy).exclude);
+            excludes
+        })
+        .collect();
+    let dependencies = topology
+        .components
+        .iter()
+        .map(|(entry, _)| crate::hygiene::validation_dependency_ids(&root.join(&entry.path)))
+        .collect::<Result<Vec<_>>>()?;
     let changed_paths = paths(
         &crate::git::run_git_bytes_with_env(
             &root,
@@ -161,68 +128,199 @@ pub fn changed(
     let mut selected = BTreeSet::new();
     for path in changed_paths {
         if shared.iter().any(|p| matches(p, &path)) {
-            selected.extend(0..components.len());
-            for (component, _, _) in &mut components {
+            for component in &mut components {
                 component.reason = ChangeReason::Shared;
             }
+            selected.extend(0..components.len());
             break;
         }
-        // Ownership is established BEFORE exclusions. An excluded nested path
-        // must not fall through and accidentally select the root component.
-        let owner = components
-            .iter()
-            .enumerate()
-            .filter(|(_, (c, _, _))| c.path == "." || path.starts_with(&format!("{}/", c.path)))
-            .max_by_key(|(_, (c, _, _))| if c.path == "." { 0 } else { c.path.len() });
-        if let Some((index, (component, excludes, _))) = owner {
-            let relative = if component.path == "." {
-                &path
-            } else {
-                &path[component.path.len() + 1..]
-            };
-            if !excludes.iter().any(|p| matches(p, relative)) {
+        // Ownership precedes exclusions, so an excluded nested path does not
+        // fall through to the root component.
+        if let Some((index, relative)) = topology.owner(&path) {
+            if !excludes[index].iter().any(|p| matches(p, relative)) {
                 selected.insert(index);
             }
         }
     }
-    loop {
-        if direct_only {
-            break;
-        }
-        let mut added = Vec::new();
-        for (index, (component, _, deps)) in components.iter().enumerate() {
-            if selected.contains(&index) {
-                continue;
-            }
-            if deps.iter().any(|dep| {
-                selected.iter().any(|i| {
-                    let target = &components[*i].0;
-                    if dep == &target.component {
-                        return true;
-                    }
-                    // Path dependencies are relative to the declaring component;
-                    // resolve only against discovered same-repo roots, not registry.
-                    let from = root.join(&component.path).join(dep).canonicalize().ok();
-                    from.is_some() && from == root.join(&target.path).canonicalize().ok()
+    if !direct_only {
+        loop {
+            let added: Vec<_> = topology
+                .components
+                .iter()
+                .enumerate()
+                .filter(|(index, (entry, _))| {
+                    !selected.contains(index)
+                        && topology
+                            .resolve_dependencies(&root.join(&entry.path), &dependencies[*index])
+                            .any(|target| selected.contains(&target))
                 })
-            }) {
-                added.push(index);
+                .map(|(index, _)| index)
+                .collect();
+            if added.is_empty() {
+                break;
             }
+            for &index in &added {
+                components[index].reason = ChangeReason::Dependent;
+            }
+            selected.extend(added);
         }
-        if added.is_empty() {
-            break;
-        }
-        for &index in &added {
-            components[index].0.reason = ChangeReason::Dependent;
-        }
-        selected.extend(added);
     }
     Ok(ChangedComponents {
         include: selected
             .into_iter()
-            .map(|i| components[i].0.clone())
+            .map(|i| components[i].clone())
             .collect(),
     })
+}
+
+struct RepositoryComponents<'a> {
+    root: &'a Path,
+    components: Vec<(ChangedComponent, super::Component)>,
+}
+
+impl<'a> RepositoryComponents<'a> {
+    fn discover(root: &'a Path) -> Result<Self> {
+        let files = paths(
+            &crate::git::run_git_bytes_with_env(
+                root,
+                &[
+                    "ls-files",
+                    "--cached",
+                    "--others",
+                    "--exclude-standard",
+                    "-z",
+                ],
+                "inspect component changes",
+                &[],
+            )
+            .map_err(|error| invalid(error.to_string()))?,
+        )?;
+        let mut components = Vec::new();
+        let mut ids = BTreeSet::new();
+        let mut manifests = BTreeSet::new();
+        for file in files {
+            let path = Path::new(&file);
+            if path.file_name().and_then(|s| s.to_str()) != Some("homeboy.json")
+                || !root.join(path).is_file()
+            {
+                continue;
+            }
+            manifests.insert(path.parent().unwrap_or(Path::new("")).to_path_buf());
+        }
+        for dir in manifests {
+            let source = root.join(&dir);
+            let bytes =
+                std::fs::read(source.join("homeboy.json")).map_err(|e| invalid(e.to_string()))?;
+            let component = super::portable::component_from_portable_bytes(&bytes, &source)?;
+            if !ids.insert(component.id.clone()) {
+                return Err(invalid(format!("Duplicate component id: {}", component.id)));
+            }
+            components.push((
+                ChangedComponent {
+                    component: component.id.clone(),
+                    reason: ChangeReason::Changed,
+                    path: if dir.as_os_str().is_empty() {
+                        ".".into()
+                    } else {
+                        dir.to_string_lossy().replace('\\', "/")
+                    },
+                },
+                component,
+            ));
+        }
+        components.sort_by(|a, b| a.0.component.cmp(&b.0.component));
+        Ok(Self { root, components })
+    }
+
+    fn owner<'p>(&self, path: &'p str) -> Option<(usize, &'p str)> {
+        self.components
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (entry, _))| {
+                let relative = if entry.path == "." {
+                    path
+                } else {
+                    path.strip_prefix(&entry.path)?.strip_prefix('/')?
+                };
+                Some((index, relative))
+            })
+            .min_by_key(|(_, relative)| relative.len())
+    }
+
+    fn resolve_dependencies<'s>(
+        &'s self,
+        source: &Path,
+        dependencies: &'s [String],
+    ) -> impl Iterator<Item = usize> + 's {
+        // Paths are relative to the declaring component and can only match
+        // discovered roots, never registry entries or external checkouts.
+        let paths: BTreeSet<_> = dependencies
+            .iter()
+            .filter_map(|dep| source.join(dep).canonicalize().ok())
+            .collect();
+        let ids: BTreeSet<_> = dependencies.iter().collect();
+        self.components
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, (entry, _))| {
+                (ids.contains(&entry.component)
+                    || (!paths.is_empty()
+                        && self
+                            .root
+                            .join(&entry.path)
+                            .canonicalize()
+                            .is_ok_and(|path| paths.contains(&path))))
+                .then_some(index)
+            })
+    }
+}
+
+pub(crate) struct ValidationDependencyChange<'a> {
+    pub id: String,
+    pub path: &'a str,
+    pub relative: &'a str,
+}
+
+/// Match repository-relative changed paths to the component's direct or
+/// transitive in-repository validation dependencies. Unlike release/deploy
+/// selection, this applies no scope exclusions.
+pub(crate) fn changed_validation_dependencies<'p>(
+    root: &Path,
+    source: &Path,
+    paths: impl IntoIterator<Item = &'p str>,
+) -> Result<Vec<ValidationDependencyChange<'p>>> {
+    let declarations = crate::hygiene::validation_dependency_ids(source)?;
+    if declarations.is_empty() {
+        return Ok(Vec::new());
+    }
+    let topology = RepositoryComponents::discover(root)?;
+    let mut pending: Vec<_> = topology
+        .resolve_dependencies(source, &declarations)
+        .collect();
+    let source = source.canonicalize().map_err(|e| invalid(e.to_string()))?;
+    let mut dependencies = BTreeSet::new();
+    while let Some(index) = pending.pop() {
+        let path = root.join(&topology.components[index].0.path);
+        if path.canonicalize().ok().as_deref() != Some(source.as_path())
+            && dependencies.insert(index)
+        {
+            let declarations = crate::hygiene::validation_dependency_ids(&path)?;
+            pending.extend(topology.resolve_dependencies(&path, &declarations));
+        }
+    }
+    Ok(paths
+        .into_iter()
+        .filter_map(|path| {
+            let (index, relative) = topology.owner(path)?;
+            dependencies
+                .contains(&index)
+                .then(|| ValidationDependencyChange {
+                    id: topology.components[index].0.component.clone(),
+                    path,
+                    relative,
+                })
+        })
+        .collect())
 }
 
 #[cfg(test)]

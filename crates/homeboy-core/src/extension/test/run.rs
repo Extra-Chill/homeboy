@@ -6,10 +6,9 @@ use crate::extension::test::durations::{
     build_test_durations, parse_duration_samples, SlowTestPolicy, TestDurations,
 };
 use crate::extension::test::{
-    build_test_runner, build_test_summary, compute_changed_test_scope,
-    normalize_test_passthrough_args, parse_coverage_file, parse_failures_file,
-    parse_test_results_file_with_spec, parse_test_results_text, parse_test_results_text_with_spec,
-    TestScopeOutput,
+    build_test_runner, build_test_summary, normalize_test_passthrough_args, parse_coverage_file,
+    parse_failures_file, parse_test_results_file_with_spec, parse_test_results_text,
+    parse_test_results_text_with_spec, plan_changed_test_scope, TestScopeOutput,
 };
 use homeboy_core::component::Component;
 use homeboy_core::engine::run_dir::{self, RunDir};
@@ -1443,33 +1442,48 @@ fn run_main_test_workflow_inner(
     args: TestRunWorkflowArgs,
     run_dir: &RunDir,
 ) -> homeboy_core::Result<TestRunWorkflowResult> {
-    let planned_changed_scope = if let Some(ref git_ref) = args.changed_since {
-        Some(match args.precomputed_changed_files.as_ref() {
-            Some(changes) => crate::extension::test::compute_changed_test_scope_for_files(
-                component, git_ref, changes,
-            )?,
-            None => compute_changed_test_scope(component, git_ref)?,
-        })
+    let plan = if let Some(ref git_ref) = args.changed_since {
+        Some(plan_changed_test_scope(
+            component,
+            git_ref,
+            args.precomputed_changed_files.as_ref(),
+        )?)
     } else {
         None
+    };
+    let (planned_scope, has_relevant_changes, dependency_changes) = match plan {
+        Some(plan) => (
+            Some(plan.scope),
+            plan.has_relevant_changes,
+            plan.dependency_changes,
+        ),
+        None => (None, false, Vec::new()),
     };
     let inventory_mode = test_inventory_mode(&args.ci_env);
 
     // A missing test mapping is not evidence. Run the full suite through the
     // same path as `--scope full` instead of failing before the runner starts.
-    let (changed_scope, test_scope_receipt) =
-        plan_changed_scope_widening(planned_changed_scope, inventory_mode);
-    if let Some(widened) = test_scope_receipt
-        .as_ref()
+    let (changed_scope, mut test_scope_receipt) =
+        plan_changed_scope_widening(planned_scope, inventory_mode);
+    let widening_hint = test_scope_receipt
+        .as_mut()
         .filter(|scope| scope.widened_from.is_some())
-    {
-        homeboy_core::log_status!(
-            "test",
-            "changed scope since {} widened to the full suite ({}): no selected test is known to cover {}",
-            widened.changed_since.as_deref().unwrap_or("unknown"),
-            widened.widening_reason.as_deref().unwrap_or("unknown"),
-            widened.widening_files.join(", ")
-        );
+        .map(|widened| {
+            let dependency_detail = if dependency_changes.is_empty() {
+                String::new()
+            } else {
+                widened.widening_reason = Some("validation_dependency_changed".to_string());
+                format!("; changed validation dependencies: {}", dependency_changes.join(", "))
+            };
+            format!(
+                "Changed scope since {} widened to the full suite ({}): no selected test is known to cover {}{dependency_detail}.",
+                widened.changed_since.as_deref().unwrap_or("unknown"),
+                widened.widening_reason.as_deref().unwrap_or("unknown"),
+                widened.widening_files.join(", ")
+            )
+        });
+    if let Some(ref hint) = widening_hint {
+        homeboy_core::log_status!("test", "{hint}");
     }
     // Changed-scope runner env applies only to a run that still executes the
     // changed scope; a widened run executes as a full-scope run.
@@ -1501,10 +1515,13 @@ fn run_main_test_workflow_inner(
 
             // A change that may affect tests already widened to the full suite, so
             // this empty scope is a valid, passing no-test decision (#15022).
+            let reason = if has_relevant_changes {
+                "only documentation or relocated code changed"
+            } else {
+                "no file of the component or its dependencies changed"
+            };
             let hints = vec![
-                format!(
-                    "No impacted tests found for --changed-since {changed_ref} (only documentation or relocated code changed)"
-                ),
+                format!("No impacted tests found for --changed-since {changed_ref} ({reason})"),
                 format!(
                     "Run full suite if needed: homeboy review test {}",
                     args.component_id
@@ -2072,17 +2089,7 @@ fn run_main_test_workflow_inner(
 
     let mut hints = Vec::new();
 
-    if let Some(widened) = test_scope_receipt
-        .as_ref()
-        .filter(|scope| scope.widened_from.is_some())
-    {
-        hints.push(format!(
-            "Changed scope since {} widened to the full suite ({}): no selected test is known to cover {}.",
-            widened.changed_since.as_deref().unwrap_or("unknown"),
-            widened.widening_reason.as_deref().unwrap_or("unknown"),
-            widened.widening_files.join(", ")
-        ));
-    }
+    hints.extend(widening_hint);
 
     // Surface an ignored malformed failure sidecar as a secondary diagnostic so
     // the degraded classification is visible without masking the primary result.
@@ -4799,6 +4806,147 @@ Path(os.environ["HOMEBOY_TEST_INVENTORY_FILE"]).write_text(json.dumps(inventory)
             }
             let scope = result.test_scope.expect("scope preserved");
             assert!(scope.source_changes_without_tests.is_empty());
+        });
+    }
+
+    #[cfg(unix)]
+    fn dependency_scope_fixture(home: &Path, root: &Path) -> (Component, PathBuf) {
+        homeboy_test_support::git::init(root);
+        for (dir, manifest) in [
+            (
+                "consumer",
+                r#"{"id":"consumer","validation_dependencies":["../core"]}"#,
+            ),
+            (
+                "core",
+                r#"{"id":"core","validation_dependencies":["shared"]}"#,
+            ),
+            (
+                "shared-lib",
+                r#"{"id":"shared","validation_dependencies":["consumer"]}"#,
+            ),
+            ("core-tools", r#"{"id":"tools"}"#),
+        ] {
+            let dir = root.join(dir);
+            std::fs::create_dir(&dir).expect("component directory");
+            std::fs::write(dir.join("homeboy.json"), manifest).expect("component manifest");
+        }
+        homeboy_test_support::git::commit_all(root, "Add component manifests");
+        let source = root.join("consumer");
+        (
+            zero_scope_fixture_component(home, &source, "consumer"),
+            source,
+        )
+    }
+
+    #[cfg(unix)]
+    fn run_dependency_scope(
+        component: &Component,
+        source: &Path,
+        since: &str,
+        paths: Option<&[&str]>,
+    ) -> TestRunWorkflowResult {
+        let mut args = fixture_workflow_args(component);
+        args.changed_since = Some(since.to_string());
+        args.precomputed_changed_files = paths
+            .map(|paths| ChangeSet::from_edited_paths(paths.iter().map(|path| path.to_string())));
+        run_main_test_workflow(
+            component,
+            source,
+            args,
+            &RunDir::create().expect("run directory"),
+        )
+        .expect("changed test workflow")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_changed_dependency_widens_the_test_scope() {
+        homeboy_core::test_support::with_isolated_home(|home| {
+            let repo = tempfile::tempdir().expect("monorepo");
+            let (component, source) = dependency_scope_fixture(home.path(), repo.path());
+            let marker = source.join("runner-ran");
+            homeboy_test_support::git::commit_file(
+                repo.path(),
+                "core/src/lib.rs",
+                "// change",
+                "Change core",
+            );
+            for (dependency, path, changed) in [
+                ("core", "core/src/lib.rs", None),
+                (
+                    "shared",
+                    "shared-lib/src/lib.rs",
+                    Some(&["shared-lib/src/lib.rs", "consumer/tests/selected.rs"][..]),
+                ),
+            ] {
+                let result = run_dependency_scope(&component, &source, "HEAD~1", changed);
+                assert_eq!(result.runner_exit_code, Some(0), "{dependency}");
+                let env = std::fs::read_to_string(&marker).expect("full suite runner ran");
+                assert!(env.contains("HOMEBOY_CHANGED_SINCE=unset"), "{env}");
+                assert!(env.contains("HOMEBOY_CHANGED_TEST_FILES=unset"), "{env}");
+                std::fs::remove_file(&marker).expect("clear runner marker");
+                let scope = result.test_scope.expect("widened scope");
+                assert_eq!(scope.mode, "full");
+                assert_eq!(scope.widened_from.as_deref(), Some("changed"));
+                assert_eq!(
+                    scope.widening_reason.as_deref(),
+                    Some("validation_dependency_changed")
+                );
+                assert_eq!(scope.widening_files, [path]);
+                let detail = format!("{dependency}: {path}");
+                assert!(result
+                    .hints
+                    .unwrap()
+                    .iter()
+                    .any(|hint| hint.contains(&detail)));
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn documentation_in_a_dependency_selects_nothing() {
+        homeboy_core::test_support::with_isolated_home(|home| {
+            let repo = tempfile::tempdir().expect("monorepo");
+            let (component, source) = dependency_scope_fixture(home.path(), repo.path());
+            let result = run_dependency_scope(
+                &component,
+                &source,
+                "HEAD",
+                Some(&["core/README.md", "shared-lib/docs/guide.md"]),
+            );
+            assert_eq!(result.status, "passed");
+            assert_eq!(result.runner_exit_code, None);
+            assert_eq!(result.test_scope.unwrap().selected_count, 0);
+            assert!(result
+                .hints
+                .unwrap()
+                .iter()
+                .any(|hint| hint.contains("only documentation")));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unrelated_sibling_change_selects_nothing_and_says_so() {
+        homeboy_core::test_support::with_isolated_home(|home| {
+            let repo = tempfile::tempdir().expect("monorepo");
+            let (component, source) = dependency_scope_fixture(home.path(), repo.path());
+            let result = run_dependency_scope(
+                &component,
+                &source,
+                "HEAD",
+                Some(&["core-tools/src/lib.rs"]),
+            );
+            assert_eq!(result.status, "passed");
+            assert_eq!(result.runner_exit_code, None);
+            assert_eq!(result.test_scope.unwrap().selected_count, 0);
+            assert!(result
+                .hints
+                .unwrap()
+                .iter()
+                .any(|hint| hint.contains("no file of the component or its dependencies changed")));
         });
     }
 
