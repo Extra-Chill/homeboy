@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.580.2] - 2027-01-01
+
+### Fixed
+- run the other gates when only lint rejects a candidate
+
 ## [0.580.1] - 2027-01-01
 
 ### Fixed
