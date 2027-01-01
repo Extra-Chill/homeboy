@@ -77,11 +77,14 @@ today's behavior of blaming the PR outright. See
 Set `test-build-command` (for example, `cargo nextest run --workspace --no-run`)
 when the Test build also produces the Homeboy binary. `Candidate Test` runs that
 command from the candidate checkout root, then uses `test-build-binary-path`
-(default `target/debug/homeboy`) instead of waiting for the prepared binary.
-The job installs nextest and shares the checkout's `target` directory and
-`NEXTEST_PROFILE` between the build and the Test phase. Use matching build
-flags and profile to reuse the build. Other commands and PR policy still use
-the prepared binary. Leave the command empty to keep the existing path.
+(default `target/debug/homeboy`, relative to the checkout or absolute) instead
+of waiting for the prepared binary. For Cargo source builds, `Candidate Test`
+restores the same source cache as Prepare before running the command, but
+never saves to it. With no source build, no hit, or a failed restore, the
+command runs as usual. The build and Test phase share the checkout's `target`
+directory and `NEXTEST_PROFILE`; use matching build flags and profile to
+reuse the built tests. Other commands and PR policy still use the prepared
+binary. Leave the command empty to keep the existing path.
 This option cannot be combined with `test-shards` above `1`,
 `differential-gating: 'true'`, or `components`.
 
