@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.579.7] - 2027-01-01
+
+### Changed
+- notice the end of a short Lab job without a 5 s wait
+
 ## [0.579.6] - 2027-01-01
 
 ### Fixed
