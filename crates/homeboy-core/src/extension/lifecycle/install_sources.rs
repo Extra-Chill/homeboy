@@ -378,7 +378,13 @@ fn install_shared_assets_from_root(
                     remove_existing_target(&staging, &shared_dir)?;
                 }
                 let staged = (|| {
-                    copy_dir_recursive(&source, &staging)?;
+                    // Keep the source link target as part of the installed asset's identity.
+                    homeboy_core::io::copy_tree(
+                        &source,
+                        &staging,
+                        "copy shared extension asset",
+                        homeboy_core::io::EntryPolicy::PreserveSymlinks,
+                    )?;
                     if let Some((_, url)) = owner {
                         // Reuse generated provenance metadata, excluded from source content.
                         std::fs::write(staging.join(shared_asset_integrity::SOURCE_URL_FILE), url)

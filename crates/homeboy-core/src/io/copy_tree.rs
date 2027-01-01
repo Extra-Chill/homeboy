@@ -20,6 +20,8 @@ pub enum EntryPolicy {
     /// behavior; symlinks fall through to `fs::copy` (which follows them).
     /// Error messages contain only the underlying IO error.
     CopyAnyNonDir,
+    /// Copy regular files and directories, preserving symlink targets.
+    PreserveSymlinks,
     /// Copy only entries whose `DirEntry` metadata reports `is_file()`,
     /// silently skipping symlinks and other non-regular files. Mirrors the
     /// historical `engine::invocation::copy_directory` behavior used for
@@ -43,7 +45,7 @@ pub fn copy_tree(src: &Path, dst: &Path, error_context: &str, policy: EntryPolic
 
     fs::create_dir_all(dst).map_err(|e| {
         let msg = match policy {
-            EntryPolicy::CopyAnyNonDir => e.to_string(),
+            EntryPolicy::CopyAnyNonDir | EntryPolicy::PreserveSymlinks => e.to_string(),
             EntryPolicy::CopyRegularFilesOnly => {
                 format!("Failed to create directory {}: {e}", dst.display())
             }
@@ -53,7 +55,7 @@ pub fn copy_tree(src: &Path, dst: &Path, error_context: &str, policy: EntryPolic
 
     let read_dir = fs::read_dir(src).map_err(|e| {
         let msg = match policy {
-            EntryPolicy::CopyAnyNonDir => e.to_string(),
+            EntryPolicy::CopyAnyNonDir | EntryPolicy::PreserveSymlinks => e.to_string(),
             EntryPolicy::CopyRegularFilesOnly => {
                 format!("Failed to read directory {}: {e}", src.display())
             }
@@ -64,7 +66,7 @@ pub fn copy_tree(src: &Path, dst: &Path, error_context: &str, policy: EntryPolic
     for entry in read_dir {
         let entry = entry.map_err(|e| {
             let msg = match policy {
-                EntryPolicy::CopyAnyNonDir => e.to_string(),
+                EntryPolicy::CopyAnyNonDir | EntryPolicy::PreserveSymlinks => e.to_string(),
                 EntryPolicy::CopyRegularFilesOnly => {
                     format!("Failed to read directory entry in {}: {e}", src.display())
                 }
@@ -81,6 +83,29 @@ pub fn copy_tree(src: &Path, dst: &Path, error_context: &str, policy: EntryPolic
                 } else {
                     fs::copy(&src_path, &dst_path)
                         .map_err(|e| Error::internal_io(e.to_string(), Some(ctx())))?;
+                }
+            }
+            EntryPolicy::PreserveSymlinks => {
+                let io_error = |e: std::io::Error| Error::internal_io(e.to_string(), Some(ctx()));
+                let kind = entry.file_type().map_err(io_error)?;
+                if kind.is_dir() {
+                    copy_tree(&src_path, &dst_path, error_context, policy)?;
+                } else if kind.is_symlink() {
+                    let target = fs::read_link(&src_path).map_err(io_error)?;
+                    #[cfg(unix)]
+                    let result = std::os::unix::fs::symlink(target, dst_path);
+                    #[cfg(windows)]
+                    let result = {
+                        use std::os::windows::fs::FileTypeExt;
+                        if kind.is_symlink_dir() {
+                            std::os::windows::fs::symlink_dir(target, dst_path)
+                        } else {
+                            std::os::windows::fs::symlink_file(target, dst_path)
+                        }
+                    };
+                    result.map_err(io_error)?;
+                } else if kind.is_file() {
+                    fs::copy(src_path, dst_path).map_err(io_error)?;
                 }
             }
             EntryPolicy::CopyRegularFilesOnly => {

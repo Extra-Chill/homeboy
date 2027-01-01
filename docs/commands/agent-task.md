@@ -871,6 +871,19 @@ Lab gate commands use private HOME and XDG directories by default. Preview and
 admission reject `--isolate-gate-home false` or `--isolate-gate-xdg false` for
 Lab gates before starting a provider attempt.
 
+For a recorded extension pin, the gate links the runner's installation when
+its recorded revision matches. If revisions differ, it fetches the pin and
+compares source files and declared shared assets (including executable bits
+and symlink targets). Host-only dependency directories, install metadata,
+and the Composer install lock do not count as source changes. A content
+match links the runner's installation and shared assets without rerunning
+setup. Otherwise the gate uses a private copy of the pin and runs its setup
+with the manifest's `executable.runtime.setup_timeout_seconds` (or the
+`HOMEBOY_EXTENSION_SETUP_TIMEOUT_SECONDS` override in the gate environment).
+If provisioning fails, the gate reports the extension, cause, and provision
+command before starting the verification command. This is an environment
+failure; Cook keeps the candidate for recovery.
+
 Homeboy sets `TMPDIR`, `TMP`, and `TEMP` to a private [scratch lease](scratch.md)
 on the runner's runtime data volume and releases it when the gate ends.
 `--isolate-gate-home` and `--isolate-gate-xdg` put the isolated roots inside that
