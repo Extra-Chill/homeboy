@@ -1096,6 +1096,7 @@ exec '{}' "$@"
                 }
                 let linked = shared_assets_for_extension_source(&gate.join("rust")).unwrap();
                 assert!(linked.contains(&("scripts/lib".into(), gate.join("scripts/lib"))));
+                write_extension_fixture(&source, "rust");
                 let error = super::resolve_cloned_extension(
                     &source,
                     "rust",
