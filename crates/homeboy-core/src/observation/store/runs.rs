@@ -471,6 +471,15 @@ impl ObservationStore {
         Self::open_initialized_at_with_maintenance(path.into(), false)
     }
 
+    pub(in crate::observation) fn open_for_phase_spans(path: &Path) -> Result<Self> {
+        Ok(Self {
+            connection: schema::open_phase_connection(path)?,
+            path: path.to_path_buf(),
+            readonly: false,
+            roots: None,
+        })
+    }
+
     fn open_in_roots_with_maintenance(roots: &PathRoots, maintain_artifacts: bool) -> Result<Self> {
         Self::open_initialized_with_maintenance(
             crate::paths::observation_db_in_root(roots.data()),

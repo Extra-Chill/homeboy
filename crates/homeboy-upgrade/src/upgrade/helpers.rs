@@ -20,7 +20,8 @@ use super::execution::{
 };
 use super::operation::{
     persist_extension_progress, persist_runner_progress, persist_upgrade_heartbeat,
-    run_with_upgrade_heartbeats, UpgradeOperation, UPGRADE_PROGRESS_HEARTBEAT_INTERVAL,
+    run_with_upgrade_heartbeats, UpgradeOperation, UpgradePhase,
+    UPGRADE_PROGRESS_HEARTBEAT_INTERVAL,
 };
 use super::release_catalog::{self, InstallableSelection, ReleaseEntry, SelectedRelease};
 use super::services;
@@ -250,7 +251,7 @@ fn complete_without_controller_replacement(
             operation.mark_extensions_durable("skipped", "extension refresh skipped")?;
             (vec![], vec![])
         } else {
-            operation.set_phase_durable("refreshing installed extensions")?;
+            operation.set_phase_durable(UpgradePhase::RefreshExtensions)?;
             let (updated, skipped) = refresh_installed_extensions(operation.id(), None)?;
             let status = extension_component_status(true, false, &updated, &skipped);
             operation.mark_extensions_durable(&status.status, &status.summary)?;
@@ -266,7 +267,7 @@ fn complete_without_controller_replacement(
         if completion.superseded {
             (vec![], vec![])
         } else {
-            operation.set_phase_durable("refreshing configured runners")?;
+            operation.set_phase_durable(UpgradePhase::RefreshRunners)?;
             // Runner refresh already acquires its own generation-checked
             // publication lease after materialization. Delegating a
             // controller lease here would hold Cook admission during Git
@@ -622,7 +623,7 @@ fn run_controller_upgrade_with_operation(
             runner_revalidation,
         ));
     }
-    operation.set_phase_durable("mutating controller")?;
+    operation.set_phase_durable(UpgradePhase::PrepareController)?;
     let runner_release = selected_release
         .as_ref()
         .filter(|_| !skip_runners)
@@ -707,7 +708,7 @@ fn run_controller_upgrade_with_operation(
                     },
                     || {
                         let operation = std::cell::RefCell::new(&mut *operation);
-                        let mut report_phase = |phase: &str| {
+                        let mut report_phase = |phase| {
                             let _phase = phase_sync.lock().expect("serialize upgrade progress");
                             let result = operation.borrow_mut().set_phase_durable(phase);
                             if result.is_ok() {
@@ -827,7 +828,7 @@ fn run_controller_upgrade_with_operation(
                     )?;
                     (vec![], vec![])
                 } else if upgrade_completed && !skip_extensions {
-                    operation.set_phase_durable("refreshing installed extensions")?;
+                    operation.set_phase_durable(UpgradePhase::RefreshExtensions)?;
                     let (updated, skipped) = refresh_installed_extensions(
                         operation.id(),
                         initial_completion.build_identity.as_deref(),
@@ -863,7 +864,7 @@ fn run_controller_upgrade_with_operation(
                     )?;
                     (vec![], vec![])
                 } else {
-                    operation.set_phase_durable("refreshing configured runners")?;
+                    operation.set_phase_durable(UpgradePhase::RefreshRunners)?;
                     refresh_configured_runners_with_progress(operation, || {
                         upgrade_configured_runners_as_installed_controller(
                             new_build_identity.as_deref(),
@@ -5031,7 +5032,7 @@ mod convergence_tests {
         let extension_refresh = body.rfind("refresh_installed_extensions(").unwrap();
         let join = body.find("join_acquisition();").unwrap();
         let runner_refresh = body
-            .rfind("set_phase_durable(\"refreshing configured runners\")")
+            .rfind("set_phase_durable(UpgradePhase::RefreshRunners)")
             .unwrap();
         assert!(revalidation < acquisition);
         assert!(

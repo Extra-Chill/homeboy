@@ -18,6 +18,7 @@ use std::{io, os::fd::RawFd};
 
 use super::constants::{VERIFY_READBACK_ATTEMPTS, VERIFY_READBACK_DELAY};
 use super::helpers::{current_version, source_promotion_decision};
+use super::operation::UpgradePhase;
 use super::planning::resolve_binary_on_path;
 use super::release_catalog::{self, SelectedRelease};
 use super::types::InstallMethod;
@@ -149,7 +150,7 @@ pub(crate) fn execute_upgrade(
     previous_build_identity: Option<&str>,
     selected_release: Option<&SelectedRelease>,
     promotion_lease: Option<&homeboy_core::runtime_promotion::RuntimePromotionLease>,
-    phase: &mut dyn FnMut(&str) -> Result<()>,
+    phase: &mut dyn FnMut(UpgradePhase) -> Result<()>,
     replacement_evidence: &mut dyn FnMut(&ReplacementEvidence) -> Result<()>,
 ) -> UpgradeExecutionResult {
     let selected_binary_version = selected_release.map(|release| release.version.as_str());
@@ -170,8 +171,8 @@ pub(crate) fn execute_upgrade(
         )?;
     }
     if method != InstallMethod::Source {
-        phase("running_candidate_admission")?;
-        phase("installing_controller")?;
+        phase(UpgradePhase::AdmitCandidate)?;
+        phase(UpgradePhase::InstallController)?;
     }
     let staged_release_binary = if release_binary {
         Some(super::release_slot::acquire_release_slot(
@@ -224,7 +225,7 @@ pub(crate) fn execute_upgrade(
                 &defaults.install_methods.source.upgrade_command,
                 source_revision.is_some(),
             );
-            phase("building_candidate")?;
+            phase(UpgradePhase::BuildCandidate)?;
             run_source_upgrade_command(
                 &cmd,
                 &workspace_root,
@@ -313,7 +314,7 @@ pub(crate) fn execute_upgrade(
                 None,
             ));
         }
-        phase("verifying_install")?;
+        phase(UpgradePhase::VerifyInstall)?;
         return Ok((
             true,
             candidate.version,
@@ -323,7 +324,7 @@ pub(crate) fn execute_upgrade(
         ));
     }
 
-    phase("verifying_install")?;
+    phase(UpgradePhase::VerifyInstall)?;
 
     // The upgrade command above succeeded, so the new binary is already on
     // disk. Reading the version back can race the just-replaced binary (atomic
@@ -858,7 +859,7 @@ fn complete_source_upgrade(
     previous_build_identity: Option<&str>,
     source_revision: Option<String>,
     promotion_lease: Option<&homeboy_core::runtime_promotion::RuntimePromotionLease>,
-    phase: &mut dyn FnMut(&str) -> Result<()>,
+    phase: &mut dyn FnMut(UpgradePhase) -> Result<()>,
     replacement_evidence: &mut dyn FnMut(&ReplacementEvidence) -> Result<()>,
 ) -> UpgradeExecutionResult {
     let replacement_target = replacement_target.ok_or_else(|| {
@@ -891,14 +892,14 @@ fn complete_source_upgrade(
     // The promotion decision above verifies source ancestry against the final
     // installed target. The staged binary owns recovery and admission before
     // this lease permits a byte change.
-    phase("running_candidate_admission")?;
+    phase(UpgradePhase::AdmitCandidate)?;
     let candidate_identity = verify_source_candidate_target_admission(
         &workspace_root,
         &built_binary,
         source_revision.as_deref(),
     )?;
     promotion_lease.assert_generation()?;
-    phase("installing_controller")?;
+    phase(UpgradePhase::InstallController)?;
     let replacement = ReplacementEvidence::new(
         replacement_target,
         candidate_identity.version.as_deref(),
@@ -913,7 +914,7 @@ fn complete_source_upgrade(
             "source installer completed without an observable controller byte transition",
         ));
     }
-    phase("verifying_install")?;
+    phase(UpgradePhase::VerifyInstall)?;
     upgrade_phase("verifying installed source binary");
 
     let (_verified_version, active_binary) = verify_upgrade_with_retry(

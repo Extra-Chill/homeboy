@@ -28,13 +28,7 @@ impl ActiveObservation {
     }
 
     pub fn start_best_effort(record: NewRunRecord) -> Option<Self> {
-        phase_context::best_effort(|| {
-            let store = ObservationStore::open_initialized_for_lifecycle().ok()?;
-            let initial_metadata = record.metadata_json.clone();
-            let run = store.start_run(record).ok()?;
-            std::env::set_var(ACTIVE_RUN_ID_ENV, &run.id);
-            Some(Self::bind(store, run, initial_metadata))
-        })
+        Self::start(record).ok()
     }
 
     fn bind(store: ObservationStore, run: RunRecord, initial_metadata: serde_json::Value) -> Self {
@@ -118,9 +112,7 @@ impl ActiveObservation {
     }
 
     pub fn finish(&self, status: RunStatus, metadata: Option<serde_json::Value>) {
-        phase_context::best_effort(|| {
-            let _ = self.store.finish_run(self.run_id(), status, metadata);
-        });
+        let _ = self.store.finish_run(self.run_id(), status, metadata);
     }
 
     pub fn finish_with_merged_metadata(&self, status: RunStatus, metadata: serde_json::Value) {
@@ -156,10 +148,9 @@ impl ActiveObservation {
     /// Attach phases measured before this run could be admitted (for example,
     /// resolving its component and preparing review dependencies).
     pub fn record_preflight_phases(&self, report: &PhaseTimingReport) {
-        phase_context::best_effort(|| {
-            let _ = self
-                .store
-                .record_phase_spans(self.run_id(), "preflight", report);
+        phase_context::persist_spans(|| {
+            self.store
+                .record_phase_spans(self.run_id(), "preflight", report)
         });
     }
 
@@ -352,6 +343,55 @@ mod tests {
             let rerun = ActiveObservation::start_with_stable_id(run_record(), "stable-run")
                 .expect("re-run the same stable id");
             assert_eq!(rerun.run().status, "running");
+        });
+    }
+
+    #[test]
+    fn lifecycle_and_phase_writes_survive_transient_writer_contention() {
+        use std::time::Duration;
+
+        // Confirm the second connection owns the slot before exercising each
+        // public write path. The timeout also bounds a failing test's wait.
+        fn while_writer_is_busy<T>(path: &Path, write: impl FnOnce() -> T) -> T {
+            std::thread::scope(|scope| {
+                let (locked, ready) = std::sync::mpsc::channel();
+                scope.spawn(move || {
+                    let blocker = rusqlite::Connection::open(path).unwrap();
+                    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+                    locked.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(500));
+                    blocker.execute_batch("ROLLBACK").unwrap();
+                });
+                ready.recv_timeout(Duration::from_secs(5)).unwrap();
+                write()
+            })
+        }
+
+        with_isolated_home(|_| {
+            let store = ObservationStore::open_initialized().unwrap();
+            let path = store.database_path();
+            let observation = active_observation();
+            let id = observation.run_id();
+            while_writer_is_busy(path, || {
+                observation.finish_with_merged_metadata(
+                    RunStatus::Fail,
+                    serde_json::json!({"outcome": "fixture failed"}),
+                );
+            });
+            let run = store.get_run(id).unwrap().unwrap();
+            assert_eq!(run.status, "fail");
+            assert_eq!(run.metadata_json["outcome"], "fixture failed");
+
+            while_writer_is_busy(path, || {
+                PhaseTimer::current().record_ok("tool", Duration::from_millis(1));
+            });
+            assert!(store.phase_spans(id).unwrap().span("tool").is_some());
+
+            drop(observation);
+            let observation =
+                while_writer_is_busy(path, || ActiveObservation::start_best_effort(run_record()))
+                    .expect("run was not dropped under contention");
+            observation.finish(RunStatus::Pass, None);
         });
     }
 

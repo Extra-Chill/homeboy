@@ -441,7 +441,7 @@ fn source_update_that_cannot_fast_forward_stops_before_the_build() {
             None,
             None,
             &mut |phase| {
-                phases.push(phase.to_string());
+                phases.push(phase);
                 Ok(())
             },
             &mut |_| panic!("diverged checkout must not be installed"),

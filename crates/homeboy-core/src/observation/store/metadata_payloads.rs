@@ -418,21 +418,7 @@ impl ObservationStore {
             .truncate(false)
             .open(self.path.with_extension("sqlite.metadata-payloads.lock"))
             .map_err(io)?;
-        if super::control_plane_write_wait().is_zero() {
-            let acquired = if exclusive {
-                FileExt::try_lock_exclusive(&file)
-            } else {
-                FileExt::try_lock_shared(&file)
-            }
-            .map_err(io)?;
-            if !acquired {
-                return Err(crate::Error::observation_store_busy(
-                    self.path.to_string_lossy(),
-                    "lock observation metadata payloads",
-                    0,
-                ));
-            }
-        } else if exclusive {
+        if exclusive {
             file.lock_exclusive().map_err(io)?;
         } else {
             file.lock_shared().map_err(io)?;
