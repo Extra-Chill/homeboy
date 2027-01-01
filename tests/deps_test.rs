@@ -1266,6 +1266,19 @@ fn stack_refresh_breaking_verdict_covers_major_feat_bang_and_uninspectable_range
         "fix: tighten parsing",
         &["transformer-v1.0.1"],
     );
+    // Only the commits are fetched, so a repository's files never slow this down.
+    git_fixture(
+        &clean_upstream,
+        &["config", "uploadpack.allowFilter", "true"],
+    );
+    let blob = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD:README.md"])
+        .current_dir(&clean_upstream)
+        .output()
+        .unwrap();
+    let blob = String::from_utf8(blob.stdout).unwrap();
+    let (folder, file) = blob.trim().split_at(2);
+    fs::remove_file(clean_upstream.join(".git/objects").join(folder).join(file)).unwrap();
     edge.source = Some(homeboy::core::component::DependencyStackEdgeSource {
         repo: clean_upstream.display().to_string(),
         prefix: "transformer".to_string(),

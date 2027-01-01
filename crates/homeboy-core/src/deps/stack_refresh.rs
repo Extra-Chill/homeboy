@@ -589,12 +589,22 @@ fn inspect_release_range(
     )
     .map_err(|error| format!("cannot init scratch repository: {}", error.message))?;
 
+    // A filtered fetch needs a named remote: Git rejects a local path as one.
+    crate::git::run_git(
+        scratch_path,
+        &["remote", "add", "origin", repo],
+        "add release-range remote",
+    )
+    .map_err(|error| format!("cannot use release source {repo}: {}", error.message))?;
+
     crate::git::run_git_with_env_timeout(
         scratch_path,
         &[
             "fetch",
             "--no-tags",
-            repo,
+            // Only commit messages are read, and a large repository's files take minutes.
+            "--filter=tree:0",
+            "origin",
             &format!("+refs/tags/{from_tag}:refs/tags/{from_tag}"),
             &format!("+refs/tags/{to_tag}:refs/tags/{to_tag}"),
         ],
