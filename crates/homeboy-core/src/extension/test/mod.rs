@@ -1486,29 +1486,24 @@ pub fn resolve_drift_options(
     Ok(opts)
 }
 
-/// Git reports paths relative to the repository root, while extension test
-/// contracts operate relative to the component root. Restrict a nested
-/// component's changed scope to its subtree and remove that shared prefix.
-fn component_relative_changed_files(
-    component: &Component,
-    changes: &ChangeSet,
+/// Extension test contracts use component-relative, not repository-relative,
+/// paths. Dependency files are handled separately by the scope planner.
+fn component_relative_changed_files<'a>(
+    prefix: Option<&str>,
+    changes: impl IntoIterator<Item = &'a ChangedFile>,
 ) -> Vec<ChangedFile> {
-    let prefix = git::get_component_path_prefix(&component.local_path)
-        .map(|prefix| prefix.replace('\\', "/").trim_matches('/').to_string());
-
     changes
-        .files()
-        .iter()
+        .into_iter()
         .filter_map(|file| {
-            let path = file.path.replace('\\', "/");
-            let path = match prefix.as_deref() {
+            let path = &file.path;
+            let path = match prefix {
                 // The separator check avoids treating sibling paths such as
                 // `wordpress-tools/**` as belonging to `wordpress/**`.
                 Some(prefix) => path
                     .strip_prefix(prefix)
                     .and_then(|path| path.strip_prefix('/'))?
                     .to_string(),
-                None => path,
+                None => path.clone(),
             };
             Some(ChangedFile {
                 path,
@@ -1602,8 +1597,56 @@ pub fn compute_changed_test_scope_for_files(
     git_ref: &str,
     changes: &ChangeSet,
 ) -> homeboy_core::error::Result<TestScopeOutput> {
+    Ok(plan_changed_test_scope(component, git_ref, Some(changes))?.scope)
+}
+
+struct ChangedTestPlan {
+    scope: TestScopeOutput,
+    has_relevant_changes: bool,
+    dependency_changes: Vec<String>,
+}
+
+fn plan_changed_test_scope(
+    component: &Component,
+    git_ref: &str,
+    precomputed_changes: Option<&ChangeSet>,
+) -> homeboy_core::error::Result<ChangedTestPlan> {
+    let source = component_source_path(component);
+    let changes = match precomputed_changes {
+        Some(changes) => changes,
+        None => &git::get_changes_since(&source.to_string_lossy(), git_ref)?,
+    };
     let opts = resolve_drift_options(component, git_ref)?;
-    let changed_files = component_relative_changed_files(component, changes);
+    let root = git::get_git_root(&source.to_string_lossy()).ok();
+    let prefix = root
+        .as_deref()
+        .and_then(|root| git::component_path_prefix_in(root, &source.to_string_lossy()))
+        .map(|prefix| prefix.replace('\\', "/"));
+    let files: Vec<_> = changes
+        .files()
+        .iter()
+        .map(|file| ChangedFile {
+            path: file.path.replace('\\', "/"),
+            state: file.state,
+        })
+        .collect();
+    let dependencies = match root.as_deref() {
+        Some(root) if !files.is_empty() => {
+            crate::component::changed::changed_validation_dependencies(
+                Path::new(root),
+                &source,
+                files.iter().map(|file| file.path.as_str()),
+            )?
+        }
+        _ => Vec::new(),
+    };
+    let dependency_paths: BTreeSet<_> = dependencies.iter().map(|change| change.path).collect();
+    let changed_files = component_relative_changed_files(
+        prefix.as_deref(),
+        files
+            .iter()
+            .filter(|file| !dependency_paths.contains(file.path.as_str())),
+    );
     let selected_files =
         compute_changed_test_files_with_drift_options(component, &changed_files, &opts)?;
     if selected_files.is_empty() && !opts.has_usable_patterns() {
@@ -1623,7 +1666,7 @@ pub fn compute_changed_test_scope_for_files(
     } else {
         BTreeSet::new()
     };
-    let source_changes_without_tests = changed_files
+    let mut source_changes_without_tests: Vec<_> = changed_files
         .iter()
         .map(|file| &file.path)
         .filter(|path| match opts.change_effect(path) {
@@ -1634,15 +1677,27 @@ pub fn compute_changed_test_scope_for_files(
         .cloned()
         .collect();
 
-    Ok(TestScopeOutput {
-        mode: "changed".to_string(),
-        changed_since: Some(git_ref.to_string()),
-        selected_count: selected_files.len(),
-        selected_files,
-        source_changes_without_tests,
-        widened_from: None,
-        widening_reason: None,
-        widening_files: Vec::new(),
+    let mut dependency_changes = Vec::new();
+    for change in dependencies {
+        if opts.change_effect(change.relative) != ChangeEffect::Documentation {
+            source_changes_without_tests.push(change.path.to_string());
+            dependency_changes.push(format!("{}: {}", change.id, change.path));
+        }
+    }
+
+    Ok(ChangedTestPlan {
+        scope: TestScopeOutput {
+            mode: "changed".to_string(),
+            changed_since: Some(git_ref.to_string()),
+            selected_count: selected_files.len(),
+            selected_files,
+            source_changes_without_tests,
+            widened_from: None,
+            widening_reason: None,
+            widening_files: Vec::new(),
+        },
+        has_relevant_changes: !changed_files.is_empty() || !dependency_paths.is_empty(),
+        dependency_changes,
     })
 }
 
@@ -1654,10 +1709,7 @@ pub fn compute_changed_test_scope(
     component: &Component,
     git_ref: &str,
 ) -> homeboy_core::error::Result<TestScopeOutput> {
-    let source_path = component_source_path(component);
-    let changes = git::get_changes_since(&source_path.to_string_lossy(), git_ref)?;
-
-    compute_changed_test_scope_for_files(component, git_ref, &changes)
+    Ok(plan_changed_test_scope(component, git_ref, None)?.scope)
 }
 
 /// True when a changed file is itself a test to select. Shared fixtures are
@@ -2403,37 +2455,26 @@ mod tests {
             .try_execute(&["init"])
             .expect("git init");
 
-        let nested_component = Component::new(
-            "wordpress".to_string(),
-            component_root.to_string_lossy().to_string(),
-            "/tmp/remote".to_string(),
-            None,
-        );
-        assert_eq!(
-            component_relative_changed_files(
-                &nested_component,
-                &ChangeSet::from_edited_paths([
-                    "wordpress\\tests\\selected-smoke.mjs".to_string(),
-                    "wordpress-tools\\tests\\sibling-smoke.mjs".to_string(),
-                    "outside\\tests\\outside-smoke.mjs".to_string(),
-                ]),
+        for (source, paths, expected) in [
+            (
+                component_root.as_path(),
+                &[
+                    "wordpress\\tests\\selected-smoke.mjs",
+                    "wordpress-tools\\tests\\sibling-smoke.mjs",
+                    "outside\\tests\\outside-smoke.mjs",
+                ][..],
+                "tests/selected-smoke.mjs",
             ),
-            ChangeSet::from_edited_paths(["tests/selected-smoke.mjs".to_string()]).files()
-        );
-
-        let root_component = Component::new(
-            "root".to_string(),
-            root.to_string_lossy().to_string(),
-            "/tmp/remote".to_string(),
-            None,
-        );
-        assert_eq!(
-            component_relative_changed_files(
-                &root_component,
-                &ChangeSet::from_edited_paths(["tests\\root-smoke.mjs".to_string()]),
-            ),
-            ChangeSet::from_edited_paths(["tests/root-smoke.mjs".to_string()]).files()
-        );
+            (root, &["tests\\root-smoke.mjs"][..], "tests/root-smoke.mjs"),
+        ] {
+            let component = Component {
+                local_path: source.to_string_lossy().into_owned(),
+                ..Default::default()
+            };
+            let changes = ChangeSet::from_edited_paths(paths.iter().map(|path| path.to_string()));
+            let scope = compute_changed_test_scope_for_files(&component, "HEAD", &changes).unwrap();
+            assert_eq!(scope.selected_files, [expected]);
+        }
     }
 
     /// Initialize a git repo with a committed baseline (`src/lib.rs`,

@@ -355,8 +355,13 @@ local component.
   never selected to run.
   Rust test-support files such as `src/test_support.rs` select the owning crate's
   tests. When changed source maps to no tests, `review test` runs the full suite
-  instead. Only documentation can skip test execution: Markdown and similar
-  documents, license and readme files, and images or text files under `docs/`.
+  instead. A non-documentation change in a direct or transitive in-repository
+  validation dependency also runs the full suite, even if the component's own
+  changes selected tests. The widening message names the dependency and files.
+  Documentation-only changes do not widen the scope; if no changed file belongs
+  to the component or its dependencies, the test step reports that and skips
+  execution. Documentation includes Markdown and similar documents, license and
+  readme files, and images or text files under `docs/`.
   Any other file, such as a script, a build manifest, or CI configuration, runs
   the full suite, even beside selected tests, because nothing says which tests
   depend on it. The receipt lists these files in `widening_files`. A component
