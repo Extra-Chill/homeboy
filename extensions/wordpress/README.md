@@ -186,10 +186,11 @@ and resolved by one shared resolver (`scripts/test/test_path_resolver.py`) for
 both test execution and shard inventories, so a new smoke added under `tests/`
 is picked up without a settings edit.
 
-Standalone PHP smokes run in batches of up to four, limited by the same job CPU
-allowance as PHPUnit. Output stays in selection order on its original streams.
-A failed parallel attempt is confirmed alone; only the confirmation counts,
-and a passing confirmation names the smoke as a parallel-only failure.
+Standalone PHP smokes use a rolling pool of up to four slots, limited by the
+same job CPU allowance as PHPUnit. As slots free up, they take the next smoke.
+Completed results print in selection order on their original streams. If a
+parallel attempt fails, its confirmation waits for the pool to drain. Only the
+confirmation counts, and a passing confirmation names the parallel-only failure.
 
 Standalone PHP smokes receive `HOMEBOY_WORDPRESS_CORE_ROOT`, a WordPress core
 source tree resolved through `wp-codebox wordpress-source` at the configured

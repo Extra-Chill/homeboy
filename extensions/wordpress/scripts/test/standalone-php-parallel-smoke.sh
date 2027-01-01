@@ -64,13 +64,23 @@ file_put_contents("$dir/$name.pid", getmypid());
 if ($mode === 'interrupt') {
     awaitFile("$dir/never");
 }
-if ($mode === 'parallel' && $name === 'a') {
-    awaitFile("$dir/b.overlap");
-} elseif ($mode === 'parallel' && $name === 'b' && !is_file("$dir/b.overlap")) {
-    awaitFile("$dir/a.pid");
-    touch("$dir/b.overlap");
-    fwrite(STDERR, "FAIL: only on parallel attempt\n");
-    exit(19);
+if ($mode === 'parallel') {
+    if ($name === 'a') {
+        // With two slots, e can only start after b, c and d have finished.
+        awaitFile("$dir/e.ready");
+    } elseif ($name === 'b' && !is_file("$dir/b.overlap")) {
+        awaitFile("$dir/a.pid");
+        touch("$dir/b.overlap");
+        fwrite(STDERR, "FAIL: only on parallel attempt\n");
+        exit(19);
+    } elseif ($name === 'e') {
+        touch("$dir/e.ready");
+        awaitFile("$dir/e.release");
+    }
+    if (($name === 'b' || $name === 'c') && count(file("$dir/$name.attempts")) > 1 && !is_file("$dir/e.done")) {
+        fwrite(STDERR, "FAIL: confirmation overlapped the pool\n");
+        exit(96);
+    }
 }
 if ($mode === 'serial') {
     if (($name === 'a' && is_file("$dir/b.pid")) || ($name === 'b' && !is_file("$dir/a.done"))) {
@@ -84,8 +94,11 @@ if ($name === 'c') {
     echo "\nFAIL: real failure\n";
     exit(23);
 }
+if ($name === 'e') {
+    touch("$dir/e.done");
+}
 PHP
-for name in a b c d; do
+for name in a b c d e; do
     cp "$work/smoke.php" "$HOMEBOY_COMPONENT_PATH/tests/$name-smoke.php"
 done
 
@@ -117,6 +130,16 @@ def check(mode, cpus):
                         assert proc.poll() is None and time.monotonic() < deadline, 'two live smokes not observed'
                         time.sleep(.02)
                     proc.terminate()
+                elif mode == 'parallel':
+                    # e cannot finish until the runner prints a's complete result.
+                    deadline = time.monotonic() + 10
+                    while 'PHP_SMOKE_OK:tests/a-smoke.php\n' not in (case / 'stdout').read_text():
+                        assert proc.poll() is None and time.monotonic() < deadline, (
+                            'rolling pool did not complete and print a while e was still running',
+                            (case / 'stdout').read_text(), (case / 'stderr').read_text())
+                        time.sleep(.02)
+                    assert (case / 'e.ready').exists() and not (case / 'e.done').exists()
+                    (case / 'e.release').touch()
                 status = proc.wait(timeout=12)
             finally:
                 if proc.poll() is None:
@@ -140,7 +163,7 @@ def check(mode, cpus):
 
     assert status == 23, (status, stdout, stderr)
     expected = []
-    for name in 'abcd':
+    for name in 'abcde':
         path = f'tests/{name}-smoke.php'
         expected.append(f'PHP_SMOKE_BEGIN:{path}')
         if name == 'b' and mode == 'parallel':
@@ -151,16 +174,16 @@ def check(mode, cpus):
                              f'PHP_SMOKE_FAIL:{path}:exit=23'])
         else:
             expected.append(f'PHP_SMOKE_OK:{path}')
-    expected.append('PHP_SMOKE_SUMMARY:passed=3 failed=1')
+    expected.append('PHP_SMOKE_SUMMARY:passed=4 failed=1')
     assert stdout[stdout.index('PHP_SMOKE_BEGIN:'):].splitlines()[:len(expected)] == expected, stdout
     assert [line for line in stderr.splitlines() if line.startswith('err ')] == [
-        f'err {name} {part}' for name in 'abcd' for part in ('first', 'last')], stderr
+        f'err {name} {part}' for name in 'abcde' for part in ('first', 'last')], stderr
     assert 'only on parallel attempt' not in stderr + stdout
     assert 'err a first' not in stdout and 'out a first' not in stderr
     failures = [json.loads(line) for line in records.read_text().splitlines()]
     assert [record['test_id'] for record in failures] == ['tests/c-smoke.php'], failures
     assert 'exited 23: FAIL: real failure' in failures[0]['message'], failures
-    for name in 'abcd':
+    for name in 'abcde':
         attempts = (case / f'{name}.attempts').read_text().splitlines()
         assert len(attempts) == (2 if mode == 'parallel' and name in 'bc' else 1), (name, attempts)
     assert (case / 'b.overlap').exists() == (mode == 'parallel')

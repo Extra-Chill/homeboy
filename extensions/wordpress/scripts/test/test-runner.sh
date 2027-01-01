@@ -755,59 +755,65 @@ homeboy_wordpress_run_standalone_php_smoke_files() {
     trap 'homeboy_wordpress_interrupt_standalone_php_smokes 130' INT
     trap 'homeboy_wordpress_interrupt_standalone_php_smokes 143' TERM
     set -m
-    local start count i mode
-    for (( start=0; start<file_count; start+=count )); do
-        count=$((file_count - start))
-        if [ "$count" -gt "$slots" ]; then count="$slots"; fi
-        mode=buffered
-        if [ "$count" -eq 1 ]; then
-            mode=live
-            echo "PHP_SMOKE_BEGIN:${files[$start]}"
+    local i index next=0 active=0 mode=buffered
+    if [ "$slots" -eq 1 ]; then mode=live; fi
+    for (( i=0; i<file_count; i++ )); do
+        if [ "$mode" = buffered ]; then
+            # Poll only the active jobs (Bash 3.2 has no wait -n). Refill free
+            # slots before checking the next result in output order.
+            while :; do
+                for index in "${!pids[@]}"; do
+                    if kill -0 "${pids[$index]}" 2>/dev/null; then continue; fi
+                    statuses[index]=0
+                    wait "${pids[$index]}" 2>/dev/null || statuses[index]=$?
+                    unset 'pids[index]'
+                    active=$((active - 1))
+                done
+                while [ "$active" -lt "$slots" ] && [ "$next" -lt "$file_count" ]; do
+                    (set +m; homeboy_wordpress_capture_standalone_php_smoke "${files[$next]}" "$capture_dir/$next.out" "$capture_dir/$next.err" buffered) &
+                    pids[next]=$!
+                    next=$((next + 1))
+                    active=$((active + 1))
+                done
+                # Success can print now; a failure must wait for the pool
+                # to drain before its isolated confirmation can print.
+                if [ "${statuses[$i]:-}" = 0 ] || [ "$active" -eq 0 ]; then break; fi
+                sleep 0.01
+            done
         fi
-        for (( i=0; i<count; i++ )); do
-            (set +m; homeboy_wordpress_capture_standalone_php_smoke "${files[$((start + i))]}" "$capture_dir/$i.out" "$capture_dir/$i.err" "$mode") &
-            pids[$i]=$!
-        done
-        # Drain the whole batch before confirming any failures in isolation.
-        for (( i=0; i<count; i++ )); do
-            statuses[$i]=0
-            wait "${pids[$i]}" 2>/dev/null || statuses[$i]=$?
-        done
-        for (( i=0; i<count; i++ )); do
-            rel_path="${files[$((start + i))]}"
-            smoke_stdout="$capture_dir/$i.out"
-            smoke_stderr="$capture_dir/$i.err"
-            exit_code="${statuses[$i]}"
-            if [ "$mode" = buffered ]; then
-                echo "PHP_SMOKE_BEGIN:${rel_path}"
-                if [ "$exit_code" -ne 0 ]; then
-                    (set +m; homeboy_wordpress_capture_standalone_php_smoke "$rel_path" "$smoke_stdout" "$smoke_stderr" buffered) &
-                    exit_code=0
-                    wait "$!" 2>/dev/null || exit_code=$?
-                    if [ "$exit_code" -eq 0 ]; then
-                        echo "PHP_SMOKE_PARALLEL_ONLY_FAILURE:${rel_path}"
-                    fi
-                fi
-                cat "$smoke_stdout"
+
+        rel_path="${files[$i]}"
+        smoke_stdout="$capture_dir/$i.out"
+        smoke_stderr="$capture_dir/$i.err"
+        echo "PHP_SMOKE_BEGIN:${rel_path}"
+        exit_code=0
+        if [ "$mode" = buffered ]; then exit_code="${statuses[$i]}"; fi
+        if [ "$mode" = live ] || [ "$exit_code" -ne 0 ]; then
+            (set +m; homeboy_wordpress_capture_standalone_php_smoke "$rel_path" "$smoke_stdout" "$smoke_stderr" "$mode") &
+            exit_code=0
+            wait "$!" 2>/dev/null || exit_code=$?
+            if [ "$mode" = buffered ] && [ "$exit_code" -eq 0 ]; then
+                echo "PHP_SMOKE_PARALLEL_ONLY_FAILURE:${rel_path}"
             fi
-            # Neither stream may run into the next file or its markers.
-            if [ -n "$(tail -c 1 "$smoke_stdout" | tr -d '\0')" ]; then echo; fi
-            if [ "$mode" = buffered ]; then cat "$smoke_stderr" >&2; fi
-            if [ -n "$(tail -c 1 "$smoke_stderr" | tr -d '\0')" ]; then echo >&2; fi
-            if [ "$exit_code" -eq 0 ]; then
-                echo "PHP_SMOKE_OK:${rel_path}"
-                passed=$((passed + 1))
-            else
-                cause="$(homeboy_wordpress_standalone_php_failure_cause "$smoke_stderr" "$smoke_stdout")" || cause=""
-                [ -z "$cause" ] || echo "PHP_SMOKE_CAUSE:${rel_path}:${cause}"
-                echo "PHP_SMOKE_FAIL:${rel_path}:exit=${exit_code}"
-                # Record the final verdict under the inventory member ID. If
-                # writing the record fails, the test's status still stands.
-                homeboy_wordpress_record_standalone_php_failure "$rel_path" "$exit_code" "$cause" "$smoke_stdout" "$smoke_stderr" || true
-                failed=$((failed + 1))
-                last_failure_exit="$exit_code"
-            fi
-        done
+        fi
+        if [ "$mode" = buffered ]; then cat "$smoke_stdout"; fi
+        # Neither stream may run into the next file or its markers.
+        if [ -n "$(tail -c 1 "$smoke_stdout" | tr -d '\0')" ]; then echo; fi
+        if [ "$mode" = buffered ]; then cat "$smoke_stderr" >&2; fi
+        if [ -n "$(tail -c 1 "$smoke_stderr" | tr -d '\0')" ]; then echo >&2; fi
+        if [ "$exit_code" -eq 0 ]; then
+            echo "PHP_SMOKE_OK:${rel_path}"
+            passed=$((passed + 1))
+        else
+            cause="$(homeboy_wordpress_standalone_php_failure_cause "$smoke_stderr" "$smoke_stdout")" || cause=""
+            [ -z "$cause" ] || echo "PHP_SMOKE_CAUSE:${rel_path}:${cause}"
+            echo "PHP_SMOKE_FAIL:${rel_path}:exit=${exit_code}"
+            # Record the final verdict under the inventory member ID. If
+            # writing the record fails, the test's status still stands.
+            homeboy_wordpress_record_standalone_php_failure "$rel_path" "$exit_code" "$cause" "$smoke_stdout" "$smoke_stderr" || true
+            failed=$((failed + 1))
+            last_failure_exit="$exit_code"
+        fi
     done
     set +m
     trap - HUP INT TERM
