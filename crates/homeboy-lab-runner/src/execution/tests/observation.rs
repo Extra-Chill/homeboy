@@ -1,12 +1,89 @@
 //! A gate observer that loses its daemon transport keeps following the same
 //! job to its terminal status.
 
-use super::super::daemon::follow_daemon_job_to_terminal;
+use super::super::daemon::{
+    follow_daemon_job_to_terminal, next_terminal_wait, TerminalPoll, TerminalWaitClock,
+    DAEMON_TERMINAL_WAIT_CLOCK,
+};
 use super::*;
 use crate::daemon_http_get::{daemon_transport_error, DaemonHttpErrorKind};
 use homeboy_core::api_jobs::{Job, JobStatus};
-use std::cell::RefCell;
-use std::time::Duration;
+use std::cell::{Cell, RefCell};
+use std::time::{Duration, Instant};
+
+#[test]
+fn terminal_wait_grows_with_the_running_time() {
+    let started = Instant::now();
+    for (age, wait_ms) in [(0, 200), (5, 200), (10, 300), (60, 1800), (180, 5000)] {
+        let (_, wait) = next_terminal_wait(
+            TerminalPoll::Running(started),
+            false,
+            started + Duration::from_secs(age),
+        );
+        assert_eq!(wait, Duration::from_millis(wait_ms), "at {age}s");
+    }
+}
+
+fn terminal_read_times(status_at: impl Fn(Duration) -> JobStatus) -> Vec<Duration> {
+    let started = Instant::now();
+    let elapsed = Cell::new(Duration::ZERO);
+    let mut reads = Vec::new();
+    let (terminal, _) = follow_daemon_job_to_terminal(
+        "http://runner".into(),
+        "gate",
+        Duration::from_secs(700),
+        &|| false,
+        |_| {
+            let at = elapsed.get();
+            reads.push(at);
+            Ok(job(status_at(at)))
+        },
+        || panic!("the test transport never disconnects"),
+        TerminalWaitClock {
+            now: &|| started + elapsed.get(),
+            sleep: &|delay, _| {
+                elapsed.set(elapsed.get() + delay);
+                false
+            },
+        },
+    )
+    .unwrap();
+    assert_eq!(terminal.status, JobStatus::Succeeded);
+    reads
+}
+
+#[test]
+fn a_job_leaving_the_queue_is_read_quickly_again() {
+    let reads = terminal_read_times(|at| {
+        if at < Duration::from_secs(10) {
+            JobStatus::Queued
+        } else if at < Duration::from_millis(11_300) {
+            JobStatus::Running
+        } else {
+            JobStatus::Succeeded
+        }
+    });
+    assert_eq!(
+        reads,
+        [0, 200, 600, 1400, 3000, 6200, 11_200, 11_400].map(Duration::from_millis)
+    );
+}
+
+#[test]
+fn a_long_job_is_not_read_more_often_than_every_five_seconds() {
+    let reads = terminal_read_times(|at| {
+        if at < Duration::from_secs(600) {
+            JobStatus::Running
+        } else {
+            JobStatus::Succeeded
+        }
+    });
+    let steady_reads = &reads[reads.partition_point(|at| *at < Duration::from_secs(180))..];
+    assert!(steady_reads.len() > 2);
+    for pair in steady_reads.windows(2) {
+        assert_eq!(pair[1] - pair[0], Duration::from_secs(5));
+    }
+}
 
 #[test]
 fn queued_admission_outlives_execution_budget_and_remains_cancellable() {
@@ -25,6 +102,7 @@ fn queued_admission_outlives_execution_budget_and_remains_cancellable() {
             }))
         },
         || Ok(None),
+        DAEMON_TERMINAL_WAIT_CLOCK,
     )
     .unwrap();
     assert_eq!(result.0.status, JobStatus::Succeeded);
@@ -39,6 +117,7 @@ fn queued_admission_outlives_execution_budget_and_remains_cancellable() {
             Ok(job(JobStatus::Queued))
         },
         || Ok(None),
+        DAEMON_TERMINAL_WAIT_CLOCK,
     )
     .unwrap_err();
     assert!(error.message.contains("cancelled"));
@@ -110,6 +189,7 @@ fn daemon_follows_a_queued_gate_replacement_without_resubmission() {
             Ok(observed)
         },
         || Ok(None),
+        DAEMON_TERMINAL_WAIT_CLOCK,
     )
     .unwrap();
     assert_eq!(terminal.id, successor.id);
@@ -160,6 +240,7 @@ fn lost_transport_reattaches_and_reads_the_same_jobs_terminal_status() {
                 Ok(Some("http://new".to_string()))
             }
         },
+        DAEMON_TERMINAL_WAIT_CLOCK,
     )
     .expect("the job stays observable across the transport loss");
 
@@ -188,6 +269,7 @@ fn a_queued_job_whose_daemon_is_gone_ends_the_wait_at_the_budget() {
             }
         },
         || Err(no_session()),
+        DAEMON_TERMINAL_WAIT_CLOCK,
     )
     .expect_err("a gone daemon must not pause the budget forever");
 
@@ -203,6 +285,7 @@ fn transport_lost_past_the_budget_is_a_lost_observation_not_a_failure() {
         &|| false,
         |_| Err(send_failed()),
         || Ok(None),
+        DAEMON_TERMINAL_WAIT_CLOCK,
     )
     .expect_err("the daemon never came back");
 

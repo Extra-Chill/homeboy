@@ -2206,12 +2206,9 @@ pub(super) const DAEMON_POLL_RETRY_BACKOFF: Duration = Duration::from_millis(500
 /// instead of twice a second for its whole duration.
 const DAEMON_POLL_MAX_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 
-/// First wait between terminal-status polls. Matches the flat 200ms this loop
-/// used before it was bounded, so a job that settles quickly is still observed
-/// just as quickly.
-const DAEMON_TERMINAL_WAIT_INITIAL_BACKOFF: Duration = Duration::from_millis(200);
-/// Ceiling for terminal-wait backoff, so a long-running job is polled at a
-/// steady low rate instead of 5 times a second for its whole duration.
+const DAEMON_TERMINAL_WAIT_MIN: Duration = Duration::from_millis(200);
+/// Polling ceiling for queued and long-running jobs, also used for the gate
+/// admission heartbeat's next-check deadline.
 pub(crate) const DAEMON_TERMINAL_WAIT_MAX_BACKOFF: Duration = Duration::from_secs(5);
 
 /// Renew well within both the attached-exec deadline and the longer
@@ -2538,6 +2535,7 @@ pub(crate) fn observe_daemon_job_until_terminal_with(
             Ok(job)
         },
         reload,
+        DAEMON_TERMINAL_WAIT_CLOCK,
     )?;
     let job_id = followed_job_id.borrow().clone();
     let (terminal, _) = daemon_read_resilient_with_endpoint_reload(
@@ -2628,6 +2626,50 @@ fn gate_replacement_id<'a>(
     Ok(replacement)
 }
 
+// Replaces the single exponential backoff with timing for the last observed
+// status. Transport retries do not advance this cadence.
+pub(super) enum TerminalPoll {
+    Queued(Duration),
+    Running(Instant),
+}
+
+pub(super) fn next_terminal_wait(
+    previous: TerminalPoll,
+    queued: bool,
+    now: Instant,
+) -> (TerminalPoll, Duration) {
+    use TerminalPoll::{Queued, Running};
+
+    let clamp =
+        |wait: Duration| wait.clamp(DAEMON_TERMINAL_WAIT_MIN, DAEMON_TERMINAL_WAIT_MAX_BACKOFF);
+    if queued {
+        let wait = clamp(match previous {
+            Queued(wait) => wait.saturating_mul(2),
+            Running(_) => Duration::ZERO,
+        });
+        (Queued(wait), wait)
+    } else {
+        // Count from the first running read, not from admission or a runner phase.
+        let since = match previous {
+            Running(since) => since,
+            Queued(_) => now,
+        };
+        (Running(since), clamp((now - since).mul_f64(0.03)))
+    }
+}
+
+type TerminalSleep<'a> = &'a dyn Fn(Duration, &dyn Fn() -> bool) -> bool;
+
+pub(super) struct TerminalWaitClock<'a> {
+    pub(super) now: &'a dyn Fn() -> Instant,
+    pub(super) sleep: TerminalSleep<'a>,
+}
+
+pub(super) const DAEMON_TERMINAL_WAIT_CLOCK: TerminalWaitClock<'static> = TerminalWaitClock {
+    now: &Instant::now,
+    sleep: &sleep_daemon_wait_unless_cancelled,
+};
+
 /// Poll a known job until it reaches a terminal status within `budget`.
 ///
 /// A lost daemon transport does not end the wait. The daemon persists the
@@ -2638,51 +2680,47 @@ fn gate_replacement_id<'a>(
 /// daemon reports the job queued, never while the daemon is unreachable.
 /// Authoritative answers, such as
 /// an unknown job or a refused reattach, still end it at once.
-pub(crate) fn follow_daemon_job_to_terminal<Read, Reload>(
+pub(super) fn follow_daemon_job_to_terminal<Read, Reload>(
     mut endpoint: String,
     runner_job_id: &str,
     budget: Duration,
     cancelled: &dyn Fn() -> bool,
     mut read: Read,
     reload_endpoint: Reload,
+    clock: TerminalWaitClock<'_>,
 ) -> Result<(Job, String)>
 where
     Read: FnMut(&str) -> Result<Job>,
     Reload: Fn() -> Result<Option<String>>,
 {
-    let started = Instant::now();
+    let started = (clock.now)();
     let mut deadline = started + budget;
     let mut last_observed = started;
     let mut queued = false;
-    let mut backoff = DAEMON_TERMINAL_WAIT_INITIAL_BACKOFF;
+    let mut poll = TerminalPoll::Queued(Duration::ZERO);
     loop {
         if cancelled() {
             return Err(daemon_terminal_wait_cancelled_error(runner_job_id));
         }
-        let observed = Instant::now();
+        let observed = (clock.now)();
         if queued {
             deadline += observed.duration_since(last_observed);
         }
         last_observed = observed;
-        let interval = match read(&endpoint) {
+        match read(&endpoint) {
             Ok(job) if job.status.is_terminal() => return Ok((job, endpoint)),
             Ok(job) => {
                 // Admission has no execution deadline: the budget pauses while
                 // the job is queued, so a queued Cook keeps its durable place
                 // until capacity clears or its owner cancels it.
-                queued = job.status == homeboy_core::api_jobs::JobStatus::Queued;
-                let interval = backoff;
-                backoff = backoff
-                    .saturating_mul(2)
-                    .min(DAEMON_TERMINAL_WAIT_MAX_BACKOFF);
-                interval
+                queued = job.status == JobStatus::Queued;
             }
             Err(error) if daemon_poll_transport_was_lost(&error) => {
                 // An unreachable daemon is not a queued job. The budget runs
                 // again, so a runner whose daemon is gone ends the wait
                 // instead of holding a queued job's place forever (#18197).
                 queued = false;
-                if Instant::now() >= deadline {
+                if (clock.now)() >= deadline {
                     let mut surfaced = error;
                     surfaced.retryable = Some(true);
                     return Err(surfaced.with_hint(format!(
@@ -2696,11 +2734,8 @@ where
                     Err(reload_error) if reattach_failure_is_transient(&reload_error) => {}
                     Err(reload_error) => return Err(reload_error),
                 }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if sleep_daemon_wait_unless_cancelled(
-                    DAEMON_POLL_RETRY_BACKOFF.min(remaining),
-                    cancelled,
-                ) {
+                let remaining = deadline.saturating_duration_since((clock.now)());
+                if (clock.sleep)(DAEMON_POLL_RETRY_BACKOFF.min(remaining), cancelled) {
                     return Err(daemon_terminal_wait_cancelled_error(runner_job_id));
                 }
                 // Read once more even if reload used up the budget: it may
@@ -2708,19 +2743,20 @@ where
                 continue;
             }
             Err(error) => return Err(error),
-        };
-        let now = Instant::now();
+        }
+        let now = (clock.now)();
         if now >= deadline {
             return Err(daemon_terminal_wait_deadline_error(
                 runner_job_id,
-                started.elapsed(),
+                now - started,
                 budget,
             ));
         }
+        let (next_poll, interval) = next_terminal_wait(poll, queued, now);
+        poll = next_poll;
         // Never sleep past the deadline, and never sleep longer than the
-        // cancellation slice in one go, so growing backoff cannot delay a
-        // cancellation response.
-        if sleep_daemon_wait_unless_cancelled(interval.min(deadline - now), cancelled) {
+        // cancellation slice in one go, so polling cannot delay a cancellation.
+        if (clock.sleep)(interval.min(deadline - now), cancelled) {
             return Err(daemon_terminal_wait_cancelled_error(runner_job_id));
         }
     }
