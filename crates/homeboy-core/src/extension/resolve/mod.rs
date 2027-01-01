@@ -396,7 +396,7 @@ fn unreadable_catalog_error(
 ) -> Error {
     let names = failures
         .iter()
-        .map(|failure| failure.0.as_str())
+        .map(|(id, reason)| format!("{id} ({reason})"))
         .collect::<Vec<_>>()
         .join(", ");
 
@@ -1016,6 +1016,12 @@ mod tests {
             assert!(
                 err.message.contains("could not be read"),
                 "a load failure must not be reported as 'no provider configured': {}",
+                err.message
+            );
+            assert!(
+                err.message
+                    .contains("The extension manifest does not match the supported schema."),
+                "the load reason must appear in the message: {}",
                 err.message
             );
         });

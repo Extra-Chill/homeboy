@@ -288,6 +288,9 @@ pub(super) fn preflight_gate_toolchains_local(
         .collect();
     let component = resolve_gate_component(policy.admitted_component_id.as_deref(), cwd);
     selected_environment.configure_component_inputs(component.as_ref(), cwd, &gate_argvs)?;
+    if let Some(error) = selected_environment.pinned_extension_error() {
+        return Err(error);
+    }
     // The deadline covers declared probe execution. Controller scheduling before
     // the first child starts cannot make an otherwise successful probe fail.
     let mut started = None;
@@ -392,7 +395,7 @@ pub(super) fn preflight_gate_toolchains_local(
                     "{reason}; {MISSING_GATE_EXTENSIONS}(s) {}",
                     missing
                         .iter()
-                        .map(|(id, command)| format!("`{id}` (provision with `{command}`)"))
+                        .map(UnprovisionedExtension::diagnostic)
                         .collect::<Vec<_>>()
                         .join(", ")
                 ),

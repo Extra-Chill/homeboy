@@ -40,6 +40,10 @@ PY
 fi
 printf 'lint:%s\n' "$(command cat dirty)" >> "$TRACE"
 if [ "$MODE" = unreadable ]; then exit 1; fi
+if [ "$MODE" = no_verdict ]; then
+  printf 'fixture-lint-tool: not found\n' >&2
+  exit 127
+fi
 new='[{"fingerprint":"fmt"}]'
 [ "$MODE" != mixed ] || new='[{"fingerprint":"fmt"},{"fingerprint":"old"}]'
 tool=rustfmt
@@ -66,8 +70,8 @@ exit "$code"
         let mut options = request(repo, Some(candidate.clone()));
         let lint = "HOMEBOY_LINT_BASE=__HOMEBOY_COOK_BASE_SHA__ homeboy --placement local review lint fixture --path . --changed-since __HOMEBOY_COOK_BASE_SHA__".to_string();
         options.gates.verify = vec![
-            "printf 'first:%s\\n' \"$(command cat dirty)\" >> \"$TRACE\"".into(),
             lint.clone(),
+            "printf 'first:%s\\n' \"$(command cat dirty)\" >> \"$TRACE\"; if [ \"$MODE\" = two_failures ]; then echo 'fixture test failed' >&2; exit 1; fi".into(),
             "printf 'last:%s\\n' \"$(command cat dirty)\" >> \"$TRACE\"".into(),
         ];
         if injected {
@@ -123,6 +127,82 @@ exit "$code"
 }
 
 #[test]
+fn a_failed_lint_gate_does_not_skip_the_tests() {
+    use crate::agent_task_cook_loop::{evaluate_cook_loop, AgentTaskCookLoopOptions};
+    use crate::agent_task_gate::AgentTaskGateStatus;
+
+    with_lint_fixture("two_failures", false, |repo, _, report, trace| {
+        assert_eq!(
+            report.status,
+            AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
+        );
+        assert!(!report.finalization_eligible());
+        assert_eq!(
+            report.deterministic_gates[0].status,
+            AgentTaskGateStatus::Failed
+        );
+        assert_eq!(
+            report.deterministic_gates[1].status,
+            AgentTaskGateStatus::Failed
+        );
+        assert_eq!(
+            report.deterministic_gates[2].status,
+            AgentTaskGateStatus::Skipped
+        );
+        assert!(trace.iter().any(|line| line == "first:uncommitted"));
+        let feedback = evaluate_cook_loop(AgentTaskCookLoopOptions {
+            source_request: serde_json::from_value(json!({
+                "task_id": "lint-and-test", "executor": {"backend": "test"},
+                "instructions": "change the candidate", "workspace": {"root": repo},
+            }))
+            .unwrap(),
+            promotion_report: report,
+            attempt: 1,
+            max_attempts: 2,
+            source_run_id: None,
+            current_diff: String::new(),
+            review_form: None,
+            metadata: Value::Null,
+            previous_failure_set: None,
+        });
+        let request = feedback.follow_up_request.expect("repair request");
+        let failures = request.inputs["cook_loop"]["failed_gates"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            failures
+                .iter()
+                .map(|failure| failure["gate_id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["gate-1", "gate-2"]
+        );
+        assert!(request.instructions.contains("format dirty"));
+        assert!(request.instructions.contains("fixture test failed"));
+    });
+}
+
+#[test]
+fn a_lint_gate_without_a_verdict_skips_the_tests() {
+    use crate::agent_task_gate::AgentTaskGateStatus;
+
+    with_lint_fixture("no_verdict", true, |_, _, report, trace| {
+        assert_eq!(
+            report.status,
+            AgentTaskPromotionStatus::Gate(GateVerdict::GateEnvironmentUnavailable)
+        );
+        assert!(report.deterministic_gates[0].environment_unavailable());
+        for gate in &report.deterministic_gates[1..] {
+            assert_eq!(gate.status, AgentTaskGateStatus::Skipped);
+            assert_eq!(
+                gate.skip_reason.as_ref().unwrap().blocking_gate_id,
+                "gate-1"
+            );
+        }
+        assert!(trace.iter().all(|line| line == "lint:uncommitted"));
+    });
+}
+
+#[test]
 fn formatting_only_lint_failure_is_fixed_without_an_agent_attempt() {
     with_lint_fixture("fix", true, |repo, original, report, trace| {
         assert_eq!(
@@ -153,7 +233,7 @@ fn mixed_lint_findings_still_go_to_the_agent() {
                 AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
             );
             assert_eq!(report.candidate, Some(original));
-            assert!(report.deterministic_gates[1].failure_evidence.is_some());
+            assert!(report.deterministic_gates[0].failure_evidence.is_some());
             assert!(!trace.iter().any(|line| line == "fix"));
         });
     }
@@ -168,7 +248,7 @@ fn accepted_baseline_findings_do_not_block_the_formatting_fix() {
             "{trace:?}"
         );
         assert_eq!(report.provenance["lint_formatting_files"], json!(["dirty"]));
-        assert!(report.deterministic_gates[1]
+        assert!(report.deterministic_gates[0]
             .stdout
             .contains("nonfixable finding"));
     });
@@ -182,7 +262,7 @@ fn clippy_findings_go_to_the_agent() {
             AgentTaskPromotionStatus::Gate(GateVerdict::GateFailed)
         );
         assert_eq!(report.candidate, Some(original));
-        assert!(report.deterministic_gates[1].stdout.contains("clippy"));
+        assert!(report.deterministic_gates[0].stdout.contains("clippy"));
         assert!(!trace.iter().any(|line| line == "fix"));
     });
 }
@@ -205,11 +285,11 @@ fn a_failed_lint_fixer_keeps_the_original_candidate_and_findings() {
                 std::fs::read_to_string(repo.join("dirty")).unwrap(),
                 "uncommitted\n"
             );
-            assert!(report.deterministic_gates[1]
+            assert!(report.deterministic_gates[0]
                 .stdout
                 .contains("format dirty"));
             assert_eq!(
-                report.deterministic_gates[1]
+                report.deterministic_gates[0]
                     .candidate_checkout
                     .as_ref()
                     .unwrap()
@@ -226,16 +306,15 @@ fn a_failed_lint_fixer_keeps_the_original_candidate_and_findings() {
 }
 
 #[test]
-fn a_formatted_candidate_reruns_every_gate() {
+fn gates_after_a_formatting_fix_judge_the_fixed_tree() {
     with_lint_fixture("fix", true, |_, _, report, trace| {
         assert_eq!(
             trace,
             [
-                "first:uncommitted",
                 "lint:uncommitted",
                 "fix",
-                "first:formatted",
                 "lint:formatted",
+                "first:formatted",
                 "last:formatted"
             ]
         );

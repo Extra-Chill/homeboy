@@ -871,6 +871,19 @@ Lab gate commands use private HOME and XDG directories by default. Preview and
 admission reject `--isolate-gate-home false` or `--isolate-gate-xdg false` for
 Lab gates before starting a provider attempt.
 
+For a recorded extension pin, the gate links the runner's installation when
+its recorded revision matches. If revisions differ, it fetches the pin and
+compares source files and declared shared assets (including executable bits
+and symlink targets). Host-only dependency directories, install metadata,
+and the Composer install lock do not count as source changes. A content
+match links the runner's installation and shared assets without rerunning
+setup. Otherwise the gate uses a private copy of the pin and runs its setup
+with the manifest's `executable.runtime.setup_timeout_seconds` (or the
+`HOMEBOY_EXTENSION_SETUP_TIMEOUT_SECONDS` override in the gate environment).
+If provisioning fails, the gate reports the extension, cause, and provision
+command before starting the verification command. This is an environment
+failure; Cook keeps the candidate for recovery.
+
 Homeboy sets `TMPDIR`, `TMP`, and `TEMP` to a private [scratch lease](scratch.md)
 on the runner's runtime data volume and releases it when the gate ends.
 `--isolate-gate-home` and `--isolate-gate-xdg` put the isolated roots inside that
@@ -1199,11 +1212,14 @@ among lint gates and among other gates. Opaque shell programs are not classified
 as lint. The plan and `--preview` show the effective order; retained gate
 contracts and recorded recipes are not reordered.
 
-Under the default policy, later lint gates still run after a failure and other
-gates are marked `skipped` with the blocking gate ID. This also applies when
-running a recorded recipe with that policy. The repair prompt includes the first
-failure and all other failed lint gates, subject to the existing evidence limits
-and private-gate reveal policy. An `unavailable` gate does not block later gates.
+Under the default policy, lint findings reject the candidate but do not block
+later gates. Other failures (including lint environment failures or terminated
+lint commands) and `deferred` gates block later non-lint gates, which are marked
+`skipped` with the blocking gate ID. Later lint gates can still run. An
+`unavailable` gate does not block later gates, nor does a gate accepted as an
+inherited failure. This also applies to recorded recipes using that policy.
+The repair prompt includes every failed gate, subject to the existing evidence
+limits and private-gate reveal policy.
 Use `--gate-execution-policy declared-order` to keep the caller's order and stop
 at the first failure, or `--gate-execution-policy continue-all` to keep that
 order and run every gate. If Cook adds an inferred lint gate, it goes ahead of
@@ -1211,7 +1227,8 @@ the caller's gates under every policy.
 
 If Cook's generated scoped lint gate reports only new, fixable findings, Cook
 tries the same lint scope once with `--fix`, without spending an agent attempt.
-It accepts a formatting commit only after every gate passes on the new tree.
+Cook reruns lint on the formatted tree before the gates that follow it. It
+accepts a formatting commit only after every gate passes on that tree.
 The commit and PR evidence list the files Homeboy formatted. If the fixer fails,
 makes no changes, or verification stays red, Cook keeps the original candidate
 and findings. User-declared gates are never invoked with `--fix` by Cook.
@@ -1929,12 +1946,12 @@ the opt-out flags. Preview `--replace --regate --verify '<COMMAND>' --reason
 proof for the exact retained candidate instead, then publishes without another
 provider attempt (an incomplete review form still requires a publication decision).
 The receipt and PR evidence name the overridden gate IDs, operator, reason,
-report SHA-256, and candidate SHA. For a `gate_failed` Cook, run
-`recover <ID> --regate --placement local` to re-run its gates on the controller,
-or use `--placement lab` if another runner is ready.
-`--regate --reason <TEXT>` records
-the operator's authorization when the regate reruns gates after an
-interrupted execution; `--review-form <SPEC>` with top-level `tool`,
+report SHA-256, and candidate SHA. Candidate regate hints omit
+`--placement` to keep the recorded placement. If this host forbids local gates
+and the Cook recorded local placement, the hint uses `--placement lab` when a
+runner is configured; otherwise it offers only external proof.
+Hints for interrupted gate reruns include `--reason '<TEXT>'` to record the
+operator's authorization; `--review-form <SPEC>` with top-level `tool`,
 `model` (a concrete model), and `author` document fields, plus
 `--review-override`, feed publication. `--title <TITLE>` sets the
 publication title (PR title and commit subject) ahead of any recorded

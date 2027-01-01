@@ -519,6 +519,21 @@ fn status_without_ci(args: StatusArgs) -> CmdResult<Value> {
         }]);
     }
     super::cook_summary::attach(&mut value, summary);
+    if let Some(Ok(plan)) = recovery_plan.as_ref() {
+        if matches!(
+            plan.step,
+            CookRecoveryStep::Repair | CookRecoveryStep::Regate
+        ) {
+            let (regate, external) = plan.regate_hint.actions(&plan.cook_id);
+            let next = crate::commands::agent_task_summary::control_plane_next_action(
+                &value,
+                &plan.run_id,
+            );
+            if regate.as_deref() == Some(next.as_str()) {
+                value["external_gate_proof_command"] = json!(external);
+            }
+        }
+    }
     if args.json {
         return Ok((value, exit_code));
     }

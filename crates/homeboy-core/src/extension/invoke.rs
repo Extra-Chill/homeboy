@@ -99,9 +99,9 @@ pub struct ExtensionSetupResult {
 
 const DEFAULT_EXTENSION_SETUP_TIMEOUT_SECONDS: u64 = 300;
 const MAX_EXTENSION_SETUP_TIMEOUT_SECONDS: u64 = 3600;
-const EXTENSION_SETUP_TIMEOUT_ENV: &str = "HOMEBOY_EXTENSION_SETUP_TIMEOUT_SECONDS";
+pub const EXTENSION_SETUP_TIMEOUT_ENV: &str = "HOMEBOY_EXTENSION_SETUP_TIMEOUT_SECONDS";
 
-fn resolve_setup_timeout(
+pub fn resolve_setup_timeout(
     runtime: &RuntimeConfig,
     override_seconds: Option<&str>,
 ) -> Result<Duration> {

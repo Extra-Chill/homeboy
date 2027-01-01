@@ -13,31 +13,17 @@ pub(super) struct FormattedCandidate {
     pub(super) files: Vec<String>,
     pub(super) changed_files: Vec<String>,
     pub(super) fingerprint: super::super::AgentTaskPromotionCandidate,
-    pub(super) gates: PromotionGateRun,
 }
 
 pub(super) fn fix_and_verify(
     options: &AgentTaskPromotionRequest,
     root: &Path,
     original: &AgentTaskCandidate,
-    gates: &PromotionGateRun,
+    gate: &AgentTaskGateReport,
+    original_workspace: &GateWorkspaceSnapshot,
     store: &homeboy_core::observation::ObservationStore,
-) -> Result<Option<FormattedCandidate>> {
-    let Some((program, _)) = lint_scope::generated_component_lint(&options.gates) else {
-        return Ok(None);
-    };
-    let offset = usize::from(options.gates.test_execution_plan.is_some());
-    let Some(gate) = options
-        .gates
-        .verify
-        .iter()
-        .position(|gate| gate == program)
-        .and_then(|index| gates.deterministic_gates.get(index + offset))
-        .filter(|gate| gate.rejected_candidate())
-    else {
-        return Ok(None);
-    };
-    if promotion_cancellation()() {
+) -> Result<Option<(FormattedCandidate, PromotionGateRun)>> {
+    if !gate.candidate_code_failure() || promotion_cancellation()() {
         return Ok(None);
     }
     let Some((component, findings)) = recorded_findings(gate) else {
@@ -53,18 +39,21 @@ pub(super) fn fix_and_verify(
         "{invocation} --fix --recorded-findings {}",
         homeboy_engine_primitives::shell::quote_args(&[serde_json::to_string(&findings)?])
     );
-    let root = homeboy_core::git::repo_root(root).unwrap_or_else(|| root.to_path_buf());
-    let formatted = format_candidate(options, &root, original, &command, store);
-    let Ok(Some((candidate, files))) = formatted else {
-        return Ok(None);
-    };
     // Local gates still execute in the destination, with its ordinary setup.
-    // Stage the speculative tree for one round; restore the original index and
-    // worktree on every non-passing outcome, even if the round returned an error.
-    let snapshot = GateWorkspaceSnapshot::capture(&root)?;
+    // Start the speculative round without writes from the original gates or
+    // their setup. If it fails, resume the interrupted round where it left off.
+    let snapshot = GateWorkspaceSnapshot::capture(root)?;
     let checked = (|| {
+        original_workspace.restore(root)?;
+        let Some((candidate, files)) = format_candidate(options, root, original, &command, store)?
+        else {
+            return Ok(None);
+        };
+        // The snapshot restores bytes through a private index. Refresh the
+        // destination index's stat information before the two-tree merge.
+        run_git_trimmed(root, &["update-index", "--refresh"])?;
         run_git_trimmed(
-            &root,
+            root,
             &[
                 "read-tree",
                 "-u",
@@ -74,11 +63,13 @@ pub(super) fn fix_and_verify(
             ],
         )?;
         let fingerprint = super::super::candidate_fingerprint(&root.display().to_string())?;
-        let changed_files = candidate_changed_files(&root, &candidate)?;
+        let changed_files = candidate_changed_files(root, &candidate)?;
         let mut rerun = options.clone();
-        rerun.gates.execution_policy = AgentTaskGateExecutionPolicy::ContinueAll;
+        // A red lint recheck cannot validate the formatted tree. Leave the
+        // remaining gates to the original round if the recheck fails.
+        rerun.gates.execution_policy = AgentTaskGateExecutionPolicy::DeclaredOrder;
         let gates = verdict::without_reuse(|| {
-            run_promotion_gates(&rerun, &root, Some(&fingerprint), Some(&candidate), store)
+            run_promotion_gates(&rerun, root, Some(&fingerprint), Some(&candidate), store)
         })?;
         if gates.status != AgentTaskPromotionStatus::Applied
             || gates
@@ -89,18 +80,20 @@ pub(super) fn fix_and_verify(
         {
             return Ok(None);
         }
-        Ok::<_, Error>(Some(FormattedCandidate {
-            candidate,
-            files,
-            changed_files,
-            fingerprint,
+        Ok::<_, Error>(Some((
+            FormattedCandidate {
+                candidate,
+                files,
+                changed_files,
+                fingerprint,
+            },
             gates,
-        }))
+        )))
     })();
     if let Ok(Some(formatted)) = checked {
         return Ok(Some(formatted));
     }
-    snapshot.restore(&root)?;
+    snapshot.restore(root)?;
     Ok(None)
 }
 

@@ -2,7 +2,13 @@ use super::*;
 use homeboy_core::component::Component;
 use homeboy_core::extension::isolated_home::link_declared_home_paths;
 
-/// Prefix of the probe-failure sentence naming unprovisioned extensions.
+mod pinned_extension;
+pub(super) use pinned_extension::UnprovisionedExtension;
+#[cfg(all(test, unix))]
+pub(super) use pinned_extension::TEST_SETUP_BINARY;
+use pinned_extension::*;
+
+/// Prefix of the diagnostic naming unprovisioned extensions.
 pub(super) const MISSING_GATE_EXTENSIONS: &str =
     "the gate environment is missing declared extension";
 
@@ -17,9 +23,7 @@ pub(super) struct SelectedGateEnvironment {
     /// Isolated HOME, when the policy isolates it.
     pub(super) isolated_home: Option<PathBuf>,
     pub(super) extension_sources: Vec<AgentTaskGateExtensionSource>,
-    /// Declared extensions neither installed nor installable on this host,
-    /// with the command that provisions each.
-    pub(super) unprovisioned_extensions: Vec<(String, String)>,
+    pub(super) unprovisioned_extensions: Vec<UnprovisionedExtension>,
     // Remove private tooling state before releasing the target lease, including
     // on an early return before the gate starts.
     pub(super) _pooled_rust_overlay: Option<PooledRustOverlay>,
@@ -221,67 +225,105 @@ impl SelectedGateEnvironment {
             {
                 continue;
             }
-            let installed = source.is_some_and(|source| {
-                homeboy_core::extension::lifecycle::materialize_extension_input(
-                    destination_root,
-                    id,
-                    &source.source,
-                    source.revision.as_deref(),
-                )
-                .is_ok()
-            });
-            let installed = installed && self.setup_private_extension(destination_root, id);
-            // Do not silently fall back to the host for an unsatisfied pin.
-            explicit.insert(id.clone());
-            if !installed {
-                let _ = fs::remove_dir_all(destination_root.join(id));
-                self.unprovisioned_extensions.push((
-                    id.clone(),
-                    AgentTaskGateExtensionSource::provision_command(id, source),
-                ));
-            }
+            let failure = match source {
+                Some(source) => {
+                    match self.provision_recorded_extension(destination_root, &host, source) {
+                        Ok(true) => continue, // Link the matching runner install below.
+                        Ok(false) => {
+                            explicit.insert(id.clone());
+                            continue;
+                        }
+                        Err(error) => {
+                            explicit.insert(id.clone()); // Never fall back for an unsatisfied pin.
+                            Some(error.to_string())
+                        }
+                    }
+                }
+                None => None, // A sibling can declare an extension this gate never uses.
+            };
+            self.unprovisioned_extensions
+                .push(UnprovisionedExtension::new(id, source, failure));
         }
     }
 
-    fn setup_private_extension(&self, extensions: &Path, id: &str) -> bool {
-        let path = extensions.join(id);
-        let Ok(manifest) = homeboy_core::extension::catalog::load_extension_from_dir(&path) else {
-            return false;
-        };
-        if self._lookup_root.is_some()
-            || manifest
-                .runtime()
-                .is_none_or(|runtime| runtime.setup_command.is_none())
-        {
-            return true;
+    fn provision_recorded_extension(
+        &self,
+        destination_root: &Path,
+        host: &Path,
+        source: &AgentTaskGateExtensionSource,
+    ) -> Result<bool> {
+        use homeboy_core::extension::lifecycle::materialize_extension_input;
+
+        fs::create_dir_all(destination_root)?;
+        // Keep staged shared assets separate: comparing/discarding this pin must
+        // not replace assets already selected for another gate extension.
+        let staged = tempfile::tempdir_in(destination_root)?;
+        let id = &source.id;
+        materialize_extension_input(
+            staged.path(),
+            id,
+            &source.source,
+            source.revision.as_deref(),
+        )?;
+        let pinned = staged.path().join(id);
+        if host.is_dir() && same_installed_source(&pinned, host).unwrap_or(false) {
+            return Ok(true);
         }
-        let Ok(binary) = std::env::current_exe() else {
-            return false;
+        promote_pinned_extension(staged.path(), destination_root, id)?;
+        if let Err(error) = self.setup_private_extension(destination_root, id) {
+            let _ = fs::remove_dir_all(destination_root.join(id));
+            return Err(error);
+        }
+        Ok(false)
+    }
+
+    fn setup_private_extension(&self, extensions: &Path, id: &str) -> Result<()> {
+        let path = extensions.join(id);
+        let manifest = homeboy_core::extension::catalog::load_extension_from_dir(&path)?;
+        if self._lookup_root.is_some() {
+            return Ok(());
+        }
+        let Some(runtime) = manifest
+            .runtime()
+            .filter(|runtime| runtime.setup_command.is_some())
+        else {
+            return Ok(());
         };
-        let mut command = Command::new(binary);
+        use homeboy_core::extension::invoke::{resolve_setup_timeout, EXTENSION_SETUP_TIMEOUT_ENV};
+        let mut command = private_extension_setup_command(id)?;
         command
-            .args(["extension", "setup", id, "--placement", "local"])
             .current_dir(&path)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         self.apply(&mut command);
-        use homeboy_core::engine::command;
-        command::isolate_process_tree(&mut command);
-        command
-            .spawn()
-            .ok()
-            .and_then(|mut child| {
-                command::wait_with_bounded_output_supervised(
-                    &mut child,
-                    16 * 1024,
-                    Duration::from_secs(300),
-                    Duration::from_secs(300),
-                    || false,
-                    |_, _| Ok(()),
-                )
-                .ok()
-            })
-            .is_some_and(|result| result.output.status.success())
+        let timeout_override = command
+            .get_envs()
+            .find(|(name, _)| *name == EXTENSION_SETUP_TIMEOUT_ENV)
+            .map(|(_, value)| value.map(|value| value.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| {
+                (self.report.mode == AgentTaskGateEnvironmentMode::Inherit)
+                    .then(|| std::env::var(EXTENSION_SETUP_TIMEOUT_ENV).ok())
+                    .flatten()
+            });
+        let timeout = resolve_setup_timeout(runtime, timeout_override.as_deref())?;
+        run_private_extension_setup(command, timeout, extensions)
+    }
+
+    pub(super) fn pinned_extension_error(&self) -> Option<Error> {
+        let failures = self
+            .unprovisioned_extensions
+            .iter()
+            .filter(|extension| extension.reason.is_some())
+            .map(UnprovisionedExtension::diagnostic)
+            .collect::<Vec<_>>();
+        (!failures.is_empty()).then(|| {
+            Error::new(
+                homeboy_core::ErrorCode::InternalIoError,
+                format!("{MISSING_GATE_EXTENSIONS}(s) {}", failures.join(", ")),
+                json!({"gate_disposition": "unavailable", "stage": "extension_provisioning"}),
+            )
+            .with_retryable(true)
+        })
     }
 
     pub(super) fn configure_linked_extensions(

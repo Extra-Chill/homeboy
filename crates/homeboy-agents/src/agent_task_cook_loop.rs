@@ -373,40 +373,26 @@ pub fn evaluate_cook_loop(options: AgentTaskCookLoopOptions) -> AgentTaskCookLoo
         && options.metadata["pending_operator_feedback"] == true
         && retry_budget_remaining > 0;
 
-    let follow_up_request = if should_retry
-        || (unfinished && gates_green_with_changes && retry_budget_remaining > 0)
-    {
-        // Repair the first failure and every lint failure together, but do
-        // not widen feedback to unrelated later failures.
-        let repair_failures: Vec<_> = failures
-            .into_iter()
-            .zip(&failed_gates)
-            .enumerate()
-            .filter(|(index, (gate, _))| {
-                *index == 0
-                    || matches!(gate.invocation(), Ok(crate::agent_task_gate::AgentTaskGateInvocation::LegacyShell { command, .. })
-                        if crate::agent_task_gate::lint_scope::is_lint_gate(&command))
-            })
-            .map(|(_, (_, failure))| failure.clone())
-            .collect();
-        Some(build_follow_up_request(
-            &options,
-            &repair_failures,
-            &failure_progression,
-        ))
-    } else if no_change_gap
-        && !unavailable
-        && environment_failure.is_none()
-        && !invalid_gate_declaration
-        && !gate_budget_exceeded
-        && retry_budget_remaining > 0
-    {
-        Some(build_no_change_follow_up_request(&options, &failed_gates))
-    } else if operator_feedback_pending {
-        Some(build_operator_feedback_follow_up_request(&options))
-    } else {
-        None
-    };
+    let follow_up_request =
+        if should_retry || (unfinished && gates_green_with_changes && retry_budget_remaining > 0) {
+            Some(build_follow_up_request(
+                &options,
+                &failed_gates,
+                &failure_progression,
+            ))
+        } else if no_change_gap
+            && !unavailable
+            && environment_failure.is_none()
+            && !invalid_gate_declaration
+            && !gate_budget_exceeded
+            && retry_budget_remaining > 0
+        {
+            Some(build_no_change_follow_up_request(&options, &failed_gates))
+        } else if operator_feedback_pending {
+            Some(build_operator_feedback_follow_up_request(&options))
+        } else {
+            None
+        };
 
     let status = if follow_up_request.is_some() {
         AgentTaskCookLoopStatus::RetryRequested
@@ -2182,7 +2168,7 @@ mod tests {
     }
 
     #[test]
-    fn repair_feedback_includes_every_failed_lint_gate() {
+    fn repair_feedback_includes_all_failures_without_revealing_private_evidence() {
         let mut lint = failed_gate();
         lint.id = "gate-3".to_string();
         let command = "homeboy review lint c --changed-only";
@@ -2230,11 +2216,11 @@ mod tests {
                 .iter()
                 .map(|failure| failure["gate_id"].as_str().unwrap())
                 .collect::<Vec<_>>(),
-            ["gate-1", "gate-3", "gate-4"]
+            ["gate-1", "gate-2", "gate-3", "gate-4"]
         );
         assert!(request.instructions.contains("boom"));
         assert!(request.instructions.contains("visible lint finding"));
-        assert!(!request.instructions.contains("broad-gate"));
+        assert!(request.instructions.contains("broad-gate"));
         assert!(!request.instructions.contains("withheld lint finding"));
         assert!(!request.inputs.to_string().contains("withheld lint finding"));
     }

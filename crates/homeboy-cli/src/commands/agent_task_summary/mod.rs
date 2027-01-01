@@ -1773,16 +1773,8 @@ fn render_status_summary(payload: &Value) -> Option<String> {
     if let Some(summary) = string_value(payload, &["component_gate_summary"]) {
         lines.push(summary.to_string());
     }
-    if matches!(
-        string_value(payload, &["recovery", "step"]),
-        Some("repair" | "regate")
-    ) {
-        let id = string_value(payload, &["recovery", "cook_id"]).unwrap_or(run_id);
-        let (regate, external) =
-            homeboy::agents::agent_task_service::CookRecoveryStep::candidate_regate_actions(id);
-        if regate.as_deref() == Some(next.as_str()) {
-            lines.push(format!("  Or record candidate-bound proof: {external}"));
-        }
+    if let Some(external) = string_value(payload, &["external_gate_proof_command"]) {
+        lines.push(format!("  Or record candidate-bound proof: {external}"));
     }
     Some(finish(lines))
 }

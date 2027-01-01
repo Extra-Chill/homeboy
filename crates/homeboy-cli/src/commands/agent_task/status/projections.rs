@@ -337,6 +337,7 @@ pub(super) fn compact_control_plane_status(value: Value) -> Value {
             .map(|gates| gates.len().saturating_sub(COMPACT_REF_LIMIT)).unwrap_or_default(),
         "publication": bounded_control_plane_value(value.get("publication").unwrap_or(&Value::Null)),
         "recovery": compact_recovery(value.get("recovery").unwrap_or(&Value::Null)),
+        "external_gate_proof_command": value["external_gate_proof_command"].as_str().filter(|command| command.len() <= COMPACT_COMMAND_LIMIT),
         "waiting_for": value.get("waiting_for"),
         "lab_admission_wait": bounded_control_plane_value(value.get("lab_admission_wait").unwrap_or(&Value::Null)),
         "wait": bounded_control_plane_value(value.get("wait").unwrap_or(&Value::Null)),

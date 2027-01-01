@@ -4,6 +4,26 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.580.3] - 2027-01-01
+
+### Fixed
+- reuse installed extensions when pinned content matches
+
+## [0.580.2] - 2027-01-01
+
+### Fixed
+- run the other gates when only lint rejects a candidate
+
+## [0.580.1] - 2027-01-01
+
+### Fixed
+- suggest a regate where the Cook's gates ran
+
+## [0.580.0] - 2027-01-01
+
+### Added
+- expose review, upgrade, and ship timings in run hotspots
+
 ## [0.579.7] - 2027-01-01
 
 ### Changed

@@ -124,6 +124,10 @@ impl AgentTaskGateReport {
     }
 }
 
+pub(super) fn skipped_gate_summary(blocker: &str) -> String {
+    format!("deterministic gate skipped: {blocker} blocked it under the gate execution policy (under ordered-fail-fast, lint findings alone do not block later gates)")
+}
+
 pub(super) fn gate_result_summary(report: &AgentTaskGateReport, command: &str) -> String {
     if report.status == AgentTaskGateStatus::Skipped {
         let blocker = report
@@ -131,7 +135,7 @@ pub(super) fn gate_result_summary(report: &AgentTaskGateReport, command: &str) -
             .as_ref()
             .map(|reason| reason.blocking_gate_id.as_str())
             .unwrap_or("an earlier gate");
-        return format!("deterministic gate skipped after prerequisite {blocker} failed");
+        return skipped_gate_summary(blocker);
     }
     // A gate that never ran has no verdict: never "passed", never "failed".
     if matches!(
