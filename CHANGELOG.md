@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.579.3] - 2027-01-01
+
+### Fixed
+- build gates from the manifest at the Cook's base commit
+
 ## [0.579.2] - 2026-12-31
 
 ### Changed
