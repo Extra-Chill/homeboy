@@ -1086,7 +1086,6 @@ pub(super) fn run_cook_spine(
         attempt_limit,
     };
     while attempt <= attempt_limit {
-        let _git = homeboy_core::git::fixed_read_scope();
         // Attempt boundary. Checked before any provider work is dispatched, so
         // an expired budget costs nothing further and the attempt that would
         // have run is never started rather than started and killed.
@@ -1115,6 +1114,7 @@ pub(super) fn run_cook_spine(
             if !needs_execution {
                 return Ok(());
             }
+            let git = homeboy_core::git::fixed_read_scope();
             let preparation = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
                 .into_guard("cook.prepare_attempt");
             let record = lifecycle_store.read_record_bounded(&run_id)?;
@@ -1289,6 +1289,8 @@ pub(super) fn run_cook_spine(
             }
             failed_dispatch_plan = Some(dispatch_plan.clone());
             drop(preparation);
+            // Provider execution and handoff can outlive these checkout facts.
+            drop(git);
             if let Some(dispatcher) = &options.provider_transport.attempt_dispatcher {
                 admit_explicit_cook_workspace_before_provider(lifecycle_store, &options)?;
                 let dispatched = homeboy_engine_primitives::phase_timing::PhaseTimer::current()

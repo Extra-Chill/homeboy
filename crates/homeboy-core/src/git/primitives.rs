@@ -494,6 +494,7 @@ pub fn git_command(
         .iter()
         .map(|arg| arg.as_ref().to_str().unwrap_or(""))
         .collect();
+    super::fixed_reads::invalidate(&transport_args);
     super::transport::apply_configured_transport(&mut command, git_root, &transport_args, env);
     command
 }

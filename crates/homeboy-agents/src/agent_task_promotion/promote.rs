@@ -2422,12 +2422,12 @@ fn run_promotion_gate_round(
     passes: &[AgentTaskGateReport],
     mut formatted: Option<&mut Option<lint_fix::FormattedCandidate>>,
 ) -> Result<PromotionGateRun> {
+    // One gate round: toolchain admission and every gate command share it.
+    let _git = homeboy_core::git::fixed_read_scope();
     // Gate paths are relative to the destination repository, not the source
     // checkout or the admitted package directory.
     let root = homeboy_core::git::repo_root(worktree_path);
     let worktree_path = root.as_deref().unwrap_or(worktree_path);
-    // One gate round: toolchain admission and every gate command share it.
-    let _git = homeboy_core::git::fixed_read_scope();
     let _identities = crate::agent_task_gate::placement::runner_identity_scope();
     let mut operation = || {
         // Gates and their dependency setup run in the destination, but their
@@ -2458,7 +2458,7 @@ fn run_promotion_gate_round(
         }
         result
     };
-    if let Some(run_id) = options.source_run_id.as_deref() {
+    let result = if let Some(run_id) = options.source_run_id.as_deref() {
         observation_store
             .phase_timer(run_id)
             .time_with_outcome::<_, homeboy_core::Error>("gate", operation, |gates| {
@@ -2466,7 +2466,11 @@ fn run_promotion_gate_round(
             })
     } else {
         operation()
-    }
+    };
+    // The claim protects the checkout location, not its remote configuration
+    // while gates run or wait for Lab. Promotion must resolve URLs again.
+    homeboy_core::git::forget_remote_urls();
+    result
 }
 
 /// The destination as a gate round found it: its working tree and its index.
@@ -3815,15 +3819,20 @@ mod lab_gate_binding_tests {
                 .unwrap();
             let options: AgentTaskPromotionRequest = serde_json::from_value(json!({
                 "source":"{}", "source_run_id":run.id, "to_worktree":"fixture", "gates":{
-                    "verify":["printf gated"], "hydrate_dependencies":false,
+                    "verify":["git config remote.origin.url ../after-gate && printf gated"], "hydrate_dependencies":false,
                     "gate_environment":{"hydrate_rust_cache":false}
                 }
             }))
             .unwrap();
 
+            run_git_trimmed(repo, &["remote", "add", "origin", "../before-gate"]).unwrap();
+            let _git = homeboy_core::git::fixed_read_scope();
+            let origin = || run_git_trimmed(repo, &["remote", "get-url", "origin"]).unwrap();
+            assert_eq!(origin(), "../before-gate");
             let report =
                 run_promotion_gates(&options, repo, Some(&fingerprint), Some(&candidate), store)
                     .expect("a hand commit of the candidate tree is the candidate");
+            assert_eq!(origin(), "../after-gate");
 
             let checkout = report.candidate_checkout.as_ref().unwrap();
             assert_eq!(checkout.commit, candidate.candidate_sha);

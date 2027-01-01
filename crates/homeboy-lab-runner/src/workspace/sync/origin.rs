@@ -100,10 +100,17 @@ pub(super) fn fetch(
             "sha1"
         };
         let output = control.output(
-            command()
-                .current_dir(parent)
-                .args(["init", "--bare", "--object-format", format])
-                .arg(cache),
+            &mut homeboy_core::git::git_command(
+                parent,
+                &[
+                    std::ffi::OsStr::new("init"),
+                    std::ffi::OsStr::new("--bare"),
+                    std::ffi::OsStr::new("--object-format"),
+                    std::ffi::OsStr::new(format),
+                    cache.as_os_str(),
+                ],
+                &[],
+            ),
             "initialize runner Git cache",
         )?;
         super::protocol::child_output(output, "initialize runner Git cache")?;

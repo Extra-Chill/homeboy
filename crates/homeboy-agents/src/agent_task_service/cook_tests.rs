@@ -20449,9 +20449,10 @@ fn a_cook_asks_git_where_its_checkout_is_only_once_per_operation() {
             }
         }
         assert!(!checkout.is_empty() && !objects.is_empty());
-        // The trace includes admission, the scheduler worker, promotion and
-        // terminal reporting; each can independently need the pinned base.
-        assert!(checkout.values().all(|&n| n <= 3), "{checkout:#?}");
+        // The full trace includes Cook admission, dispatch preparation, the
+        // scheduler worker, promotion (which creates a gate checkout), and
+        // terminal reporting. No fixed answers are shared across dispatch.
+        assert!(checkout.values().all(|&n| n <= 5), "{checkout:#?}");
         assert!(objects.values().all(|&n| n <= 4), "{objects:#?}");
     });
 }
@@ -20465,24 +20466,79 @@ fn a_recreated_worktree_gets_fresh_answers() {
         let path = checkout.to_str().unwrap();
         let read = |args: &[&str]| homeboy_core::git::run_git_trimmed(&checkout, args).unwrap();
         let dirs = || {
-            let _git = homeboy_core::git::fixed_read_scope();
             (
                 read(&["rev-parse", "--absolute-git-dir"]),
                 read(&["rev-parse", "--path-format=absolute", "--git-path", "index"]),
                 read(&["remote", "get-url", "origin"]),
             )
         };
+        let git = homeboy_core::git::fixed_read_scope();
         let before = dirs();
-        homeboy_test_support::git::output(first.path(), &["worktree", "remove", path]);
-        homeboy_test_support::git::output(
+        // No Git removal command to invalidate the cached answers.
+        std::fs::remove_dir_all(&checkout).unwrap();
+        homeboy_core::git::run_git_trimmed(
             second.path(),
             &["worktree", "add", "--detach", path, "HEAD"],
-        );
+        )
+        .unwrap();
         let after = dirs();
         assert_ne!(before.0, after.0);
         assert_ne!(before.1, after.1);
         assert_ne!(before.2, after.2);
         assert!(std::path::Path::new(&after.0).starts_with(second.path()));
+        drop(git);
+
+        // An external recreation between operations is not visible to the
+        // primitives; it relies on the previous scope having been dropped.
+        homeboy_test_support::git::run(second.path(), &["worktree", "remove", path]);
+        homeboy_test_support::git::run(first.path(), &["worktree", "prune"]);
+        homeboy_test_support::git::run(first.path(), &["worktree", "add", "--detach", path]);
+        let _git = homeboy_core::git::fixed_read_scope();
+        assert_eq!(dirs(), before);
+    });
+}
+
+#[test]
+fn provider_dispatch_does_not_reuse_fixed_git_answers() {
+    #[derive(Debug)]
+    struct RemoteChangingDispatcher(std::path::PathBuf);
+
+    impl AgentTaskCookAttemptDispatcher for RemoteChangingDispatcher {
+        fn durable_recipe(&self) -> Result<Value> {
+            AcceptedDetachedAttemptDispatcher.durable_recipe()
+        }
+
+        fn dispatch_attempt(
+            &self,
+            plan: AgentTaskPlan,
+            run_id: &str,
+            baseline: Option<&DerivedCookBaselineCapability>,
+        ) -> Result<()> {
+            let remote = || {
+                homeboy_core::git::run_git_trimmed(&self.0, &["remote", "get-url", "origin"])
+                    .unwrap()
+            };
+            let before = remote();
+            // This writer runs outside Homeboy's Git primitives, as an
+            // operator or provider process can during a dispatch.
+            homeboy_test_support::git::run(
+                &self.0,
+                &["remote", "set-url", "origin", "../changed-origin"],
+            );
+            assert_ne!(before, "../changed-origin");
+            assert_eq!(remote(), "../changed-origin");
+            AcceptedDetachedAttemptDispatcher.dispatch_attempt(plan, run_id, baseline)
+        }
+    }
+
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let (repository, mut options, _) = repro_cook_fixture("dispatch-git-reads", "exit 1");
+        options.gates.repro.clear();
+        options.retry_policy.max_attempts = 1;
+        options.provider_transport.attempt_dispatcher =
+            Some(Arc::new(RemoteChangingDispatcher(repository.path().into())));
+        let result = run_cook(CookContext::new(options, Arc::new(UnusedExecutor))).unwrap();
+        assert_eq!(result.value.status, CookStatus::InFlight);
     });
 }
 

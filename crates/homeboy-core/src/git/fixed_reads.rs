@@ -45,6 +45,16 @@ pub fn fixed_read_scope() -> impl Drop {
     Scope(owns_scope, std::marker::PhantomData)
 }
 
+/// Forget remote URLs at a boundary where another process could change Git
+/// configuration, without discarding the fixed facts of a claimed checkout.
+pub fn forget_remote_urls() {
+    ANSWERS.with(|slot| {
+        if let Some(answers) = slot.borrow_mut().as_mut() {
+            answers.retain(|(fact, _, _), _| *fact != Fact::Remote);
+        }
+    });
+}
+
 fn full_oid(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
@@ -95,7 +105,6 @@ pub(super) fn read(
     else {
         return run();
     };
-    invalidate(&args);
     // A private index, object directory, or transport override is a different
     // Git context. Leave explicitly overridden reads alone.
     let Some(fact) = fact(&args).filter(|_| env.is_empty()) else {
@@ -125,10 +134,14 @@ pub(super) fn read(
     Ok(output)
 }
 
-fn invalidate(args: &[&str]) {
+pub(super) fn invalidate(args: &[&str]) {
     let clear = matches!(
         args,
-        ["worktree", "move" | "remove" | "repair" | "prune", ..] | ["replace", ..]
+        [
+            "worktree",
+            "add" | "move" | "remove" | "repair" | "prune",
+            ..
+        ] | ["init" | "clone" | "replace", ..]
     );
     let remotes = matches!(
         args,
