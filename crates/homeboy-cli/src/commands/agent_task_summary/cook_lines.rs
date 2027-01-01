@@ -18,6 +18,13 @@ pub(super) fn status(payload: &Value) -> Option<String> {
         line.push('\n');
         line.push_str(&timing);
     }
+    let mut repair = Vec::new();
+    if !super::recovery_step_in_flight(payload)
+        && super::append_gate_environment_repair(&mut repair, payload)
+    {
+        line.push('\n');
+        line.push_str(&repair.join("\n"));
+    }
     Some(format!("{line}\n"))
 }
 

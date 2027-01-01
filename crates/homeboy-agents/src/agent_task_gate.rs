@@ -327,7 +327,7 @@ impl AgentTaskGateInputSource {
             .filter(|name| !name.is_empty() && !is_materialized_label(name))
     }
 
-    fn describes_program(&self, program: &str) -> bool {
+    pub(crate) fn describes_program(&self, program: &str) -> bool {
         self.sha256 == format!("sha256:{:x}", Sha256::digest(program.as_bytes()))
     }
 }

@@ -3565,7 +3565,7 @@ fn assert_gate_recovery_steps() {
             let store = test_lifecycle_store();
             let sha = "b".repeat(40);
             let message = "fixture test failed: expected candidate to preserve the invariant";
-            store.record_promotion(run_id, json!({
+            let promotion = json!({
                 "status": if status == "unavailable" { "gate_environment_unavailable" } else { "gate_failed" },
                 "source": {"kind": "run", "task_id": "provider", "run_id": run_id},
                 "to_worktree": "fixture@legacy-null-model",
@@ -3577,7 +3577,8 @@ fn assert_gate_recovery_steps() {
                         "command": "false", "exit_code": 1, "agent_feedback": message}
                 }],
                 "operator_notification": {"status": "blocked", "message": message}
-            })).unwrap();
+            });
+            store.record_promotion(run_id, promotion.clone()).unwrap();
             let invoke = |args: &[&str]| {
                 let cli = Cli::try_parse_from(
                     ["homeboy", "agent-task"]
@@ -3604,6 +3605,28 @@ fn assert_gate_recovery_steps() {
                 .as_array()
                 .unwrap()
                 .contains(&json!(external)));
+            if status == "failed" && classification == "environment" {
+                let mut repeated = promotion;
+                repeated["provenance"]["regate_gate_run"] = json!({"recorded_at": "later"});
+                repeated["deterministic_gates"][0]["failure_evidence"]["agent_feedback"] =
+                    json!("Install the missing extension on the gate runner.");
+                store.record_promotion(run_id, repeated).unwrap();
+                for result in [invoke(&["diagnose", run_id]), invoke(&["status", run_id])] {
+                    let repair = &result["gate_environment_repair"];
+                    let description = repair["description"].as_str().expect("repair advice");
+                    assert!(description.contains(message), "{result:#}");
+                    assert!(
+                        description.contains("Install the missing extension on the gate runner."),
+                        "{result:#}"
+                    );
+                    assert!(repair["after_repair"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with("--regate"));
+                    assert!(result["next_action"]["command"].is_null(), "{result:#}");
+                }
+                return;
+            }
             let report = service::with_scheduling_daemon_start(
                 || Ok(()),
                 || {

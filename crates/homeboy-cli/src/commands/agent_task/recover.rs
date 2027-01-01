@@ -209,6 +209,8 @@ fn recover_action(args: RecoverArgs) -> CmdResult<Value> {
         gate_timeout_seconds: recovery.regate_inputs.gate_timeout_seconds,
         gate_no_progress_timeout_seconds: recovery.regate_inputs.gate_no_progress_timeout_seconds,
         gate_placement: recovery.regate_inputs.placement,
+        no_component_lint_gate: recovery.regate_inputs.no_component_lint_gate,
+        no_component_test_gate: recovery.regate_inputs.no_component_test_gate,
         admission_timeout: recovery.regate_inputs.admission_timeout,
     };
 
@@ -272,6 +274,10 @@ fn recover_action(args: RecoverArgs) -> CmdResult<Value> {
             return Ok((report, 1));
         }
         let step_exit = agent_task_service::recovery_step_exit_code(&run_id)?.unwrap_or(exit_code);
+        let mut status = status;
+        if let Some(summary) = report.get("component_gate_summary") {
+            status["component_gate_summary"] = summary.clone();
+        }
         return Ok((status, step_exit));
     }
     Ok((report, code))
@@ -311,6 +317,12 @@ pub(super) fn recover_with(
 /// malformed input fails before any durable state is read.
 fn recovery_request(mut args: RecoverArgs) -> homeboy::core::Result<CookRecoveryRequest> {
     let overrides = args.overrides();
+    if args.preflight && args.replace && !args.regate {
+        return Err(homeboy::core::Error::invalid_argument(
+            "replace",
+            "--preflight with --replace requires --regate",
+        ));
+    }
     // Gate budgets alone only change a regate; refuse them rather than
     // silently ignoring them (#18556).
     let budgets_only = !args.gates.has_deterministic_gate()
@@ -404,6 +416,14 @@ fn operator_evidence(spec: &str) -> homeboy::core::Result<String> {
 /// with `--reason` records external candidate-bound proof
 /// instead of executing gates. Everything else keeps the recorded gate policy.
 fn regate_inputs(args: &mut RecoverArgs) -> homeboy::core::Result<CookRegateInputs> {
+    let no_component_lint_gate = args.gates.no_component_lint_gate;
+    let no_component_test_gate = args.gates.no_component_test_gate;
+    if (no_component_lint_gate || no_component_test_gate) && !args.gates.has_deterministic_gate() {
+        return Err(homeboy::core::Error::invalid_argument(
+            "verify",
+            "component gate opt-outs on regate require replacement verification gates",
+        ));
+    }
     let gate_timeout_seconds = args.gates.gate_timeout_seconds;
     let gate_no_progress_timeout_seconds = args.gates.gate_no_progress_timeout_seconds;
     let external_proof = match (args.promotion.as_deref(), &args.reason) {
@@ -431,6 +451,8 @@ fn regate_inputs(args: &mut RecoverArgs) -> homeboy::core::Result<CookRegateInpu
     };
     let inputs = CookRegateInputs {
         gates,
+        no_component_lint_gate,
+        no_component_test_gate,
         gate_timeout_seconds,
         gate_no_progress_timeout_seconds,
         placement: regate_placement(args.placement, &args.id, || {
@@ -1036,7 +1058,16 @@ mod tests {
         assert!(parse(&["--cancel-step"]).is_ok());
         assert!(parse(&["--cancel-step", "--regate"]).is_err());
         assert!(parse(&["--cancel-step", "--replace", "--reason", "stop"]).is_err());
-        assert!(parse(&["--replace", "--reason", "stop", "--preflight"]).is_err());
+        let Commands::AgentTask(preview) = parse(&["--replace", "--reason", "stop", "--preflight"])
+            .unwrap()
+            .command
+        else {
+            panic!("agent-task")
+        };
+        let AgentTaskCommand::Recover(preview) = preview.command else {
+            panic!("recover")
+        };
+        assert!(super::recovery_request(preview).is_err());
         let Commands::AgentTask(task) = parse(&[
             "--replace",
             "--reason",
@@ -1054,6 +1085,48 @@ mod tests {
             panic!("recover")
         };
         assert!(args.replace && args.regate && !args.cancel_step);
+    }
+
+    #[test]
+    fn recover_regate_replacement_flags_reach_policy_in_preview_and_execution() {
+        for preflight in [false, true] {
+            for opt_out in [false, true] {
+                let cli = Cli::try_parse_from(
+                    [
+                        "homeboy",
+                        "agent-task",
+                        "recover",
+                        "cook-1",
+                        "--regate",
+                        "--replace",
+                        "--reason",
+                        "replace gates",
+                        "--verify",
+                        "true",
+                    ]
+                    .into_iter()
+                    .chain(preflight.then_some("--preflight"))
+                    .chain(
+                        opt_out
+                            .then_some(["--no-component-lint-gate", "--no-component-test-gate"])
+                            .into_iter()
+                            .flatten(),
+                    ),
+                )
+                .unwrap();
+                let Commands::AgentTask(task) = cli.command else {
+                    panic!("agent-task")
+                };
+                let AgentTaskCommand::Recover(args) = task.command else {
+                    panic!("recover")
+                };
+                let request = super::recovery_request(args).unwrap();
+                assert_eq!(request.preflight, preflight);
+                assert!(request.unblock);
+                assert_eq!(request.regate_inputs.no_component_lint_gate, opt_out);
+                assert_eq!(request.regate_inputs.no_component_test_gate, opt_out);
+            }
+        }
     }
 
     #[test]

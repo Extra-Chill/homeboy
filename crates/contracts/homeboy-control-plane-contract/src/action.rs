@@ -45,6 +45,10 @@ pub struct ControlPlaneRecoverParameters<G = Value, P = Value, R = Value> {
     /// verify commands for that re-gate; otherwise a pre-provider recipe
     /// gate correction.
     pub corrected_gates: Option<G>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_component_lint_gate: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_component_test_gate: bool,
     pub publish: Option<P>,
     /// With `regate`, external candidate-bound proof recorded instead of
     /// executing gates.

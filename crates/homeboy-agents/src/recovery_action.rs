@@ -200,6 +200,8 @@ fn execute_step(id: &str, parameters: RecoverParameters) -> Result<(Value, i32)>
             None,
             service::CookRegateInputs {
                 gates: parameters.corrected_gates,
+                no_component_lint_gate: parameters.no_component_lint_gate,
+                no_component_test_gate: parameters.no_component_test_gate,
                 gate_timeout_seconds: parameters.gate_timeout_seconds,
                 gate_no_progress_timeout_seconds: parameters.gate_no_progress_timeout_seconds,
                 placement: parameters.gate_placement,

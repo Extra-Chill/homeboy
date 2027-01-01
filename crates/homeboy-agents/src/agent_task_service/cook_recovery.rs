@@ -36,6 +36,8 @@ pub enum CookRecoveryStep {
     Continue { rearm: bool },
     /// Re-run the recorded gates on the existing candidate, then publish.
     Regate,
+    /// A fresh regate reproduced the previous gate environment failure.
+    RepairGateEnvironment { reason: String, remediation: String },
     /// Retry publication verification on the current target, keeping the
     /// original candidate's green gate receipt intact.
     Reverify,
@@ -240,6 +242,10 @@ impl CookRecoveryStep {
                 "retry verification on the current target; the candidate's original gates passed".to_string(),
                 command(&["recover", run_id, "--regate"]),
             ),
+            Self::RepairGateEnvironment { reason, remediation } => (
+                format!("Repair the gate environment first: {reason}\n{remediation}"),
+                command(&["recover", run_id, "--regate"]),
+            ),
             Self::Repair | Self::Regate => {
                 let (regate, external) = Self::candidate_regate_actions(run_id);
                 match regate {
@@ -291,7 +297,8 @@ impl CookRecoveryStep {
             Self::Blocked { .. }
             | Self::None { .. }
             | Self::NotRecoverable { .. }
-            | Self::DependencyHydrationFailed { .. } => return None,
+            | Self::DependencyHydrationFailed { .. }
+            | Self::RepairGateEnvironment { .. } => return None,
         })
     }
 
@@ -303,6 +310,7 @@ impl CookRecoveryStep {
                 | Self::Blocked { .. }
                 | Self::NotRecoverable { .. }
                 | Self::DependencyHydrationFailed { .. }
+                | Self::RepairGateEnvironment { .. }
         )
     }
 
@@ -449,6 +457,11 @@ pub(crate) fn regate_recovery_command(id: &str) -> String {
 /// would not perform.
 pub(crate) fn cook_recovery_step(inputs: &CookRecoveryInputs<'_>) -> CookRecoveryStep {
     let step = decide_cook_recovery_step(inputs);
+    if step == CookRecoveryStep::Regate {
+        if let Some(repair) = inputs.record.and_then(repeated_gate_environment_failure) {
+            return repair;
+        }
+    }
     // Newly submitted feedback changes the next attempt's input even when
     // the preserved candidate fingerprint has not changed.
     if inputs.pending_operator_feedback
@@ -472,6 +485,59 @@ pub(crate) fn cook_recovery_step(inputs: &CookRecoveryInputs<'_>) -> CookRecover
         return step;
     }
     block_repeated_step(step, inputs.no_progress)
+}
+
+fn repeated_gate_environment_failure(
+    record: &agent_task_lifecycle::AgentTaskRunRecord,
+) -> Option<CookRecoveryStep> {
+    if record.cook_continuation_cancellation().is_some() {
+        return None;
+    }
+    let history = super::recorded_promotion_history(record.cook_delivery()).ok()??;
+    let [.., previous, latest] = history.as_slice() else {
+        return None;
+    };
+    repeated_regate_repair(previous, latest)
+}
+
+fn repeated_regate_repair(previous: &Value, latest: &Value) -> Option<CookRecoveryStep> {
+    if !latest["provenance"]["regate_gate_run"].is_object() {
+        return None;
+    }
+    let (_, gate) = super::first_rejecting_gate(latest)?;
+    let (_, prior_gate) = super::first_rejecting_gate(previous)?;
+    let evidence = &gate["failure_evidence"];
+    let prior = &prior_gate["failure_evidence"];
+    let message = evidence["summary"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())?;
+    if evidence["classification"] != "environment"
+        || prior["classification"] != evidence["classification"]
+        || prior["summary"].as_str() != Some(message)
+        || super::gate_failure_projection(latest, None)?["reason"] != "gate_environment_unavailable"
+        || super::gate_failure_projection(previous, None)?["reason"]
+            != "gate_environment_unavailable"
+    {
+        return None;
+    }
+    let remediation = evidence["agent_feedback"]
+        .as_str()
+        .filter(|text| !text.trim().is_empty())
+        .unwrap_or("Repair the reported failure where the gates ran before retrying verification.");
+    let revealed = gate["visibility"] != "private"
+        || gate["reveal_policy"].as_str().unwrap_or("full_evidence") == "full_evidence";
+    Some(CookRecoveryStep::RepairGateEnvironment {
+        reason: homeboy_core::redaction::redact_string(if revealed {
+            message
+        } else {
+            "A private gate reported the same environment failure again."
+        }),
+        remediation: homeboy_core::redaction::redact_string(if revealed {
+            remediation
+        } else {
+            "Ask the private gate owner to repair its environment."
+        }),
+    })
 }
 
 fn block_repeated_step(
@@ -1048,6 +1114,10 @@ pub struct CookRegateInputs {
     /// `--private-verify`, `--private-verify-file`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gates: Option<crate::agent_task_gate::VerifyGateOptions>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_component_lint_gate: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_component_test_gate: bool,
     /// Replacement wall-clock limit for each gate (`--gate-timeout-seconds`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gate_timeout_seconds: Option<u64>,
@@ -1098,6 +1168,8 @@ impl CookRegateInputs {
 
     fn changes_gate_policy(&self) -> bool {
         self.gates.is_some()
+            || self.no_component_lint_gate
+            || self.no_component_test_gate
             || self.gate_timeout_seconds.is_some()
             || self.gate_no_progress_timeout_seconds.is_some()
             || self.placement.is_some()
@@ -1142,6 +1214,22 @@ impl CookRegateInputs {
     ) -> crate::agent_task_gate::VerifyGateOptions {
         use crate::agent_task_gate::lint_scope::{contains_lint, generated_component_lint};
 
+        if self.no_component_lint_gate || self.no_component_test_gate {
+            let drop_source = |source: &crate::agent_task_gate::AgentTaskGateInputSource| {
+                match generated_component_gate(source) {
+                    Some((_, "--no-component-lint-gate")) => self.no_component_lint_gate,
+                    Some((_, "--no-component-test-gate")) => self.no_component_test_gate,
+                    _ => false,
+                }
+            };
+            recorded.verify.retain(|program| {
+                !recorded
+                    .input_sources
+                    .iter()
+                    .any(|source| drop_source(source) && source.describes_program(program))
+            });
+            recorded.input_sources.retain(|source| !drop_source(source));
+        }
         if let Some(replacement) = &self.gates {
             if !replacement.verify.is_empty() {
                 let retained_lint = if replacement
@@ -1245,23 +1333,42 @@ impl CookRegateInputs {
     }
 }
 
-/// The placement a regate of `run_id` executes its gates on, from the same
-/// gate policy the regate runs. `None` when the attempt has no recipe.
-fn regate_gate_placement(
-    run_id: &str,
-    inputs: &CookRegateInputs,
-) -> Result<Option<homeboy_control_plane_contract::ControlPlaneGatePlacement>> {
-    let Some(recipe) = super::load_recipe_for_attempt(run_id, None)? else {
-        return Ok(None);
-    };
-    Ok(Some(
-        match inputs.recipe_gates(&recipe)?.gate_environment.lab_runner {
-            Some(runner_id) => {
-                homeboy_control_plane_contract::ControlPlaneGatePlacement::Lab { runner_id }
-            }
-            None => homeboy_control_plane_contract::ControlPlaneGatePlacement::Local,
-        },
-    ))
+/// Identify Cook-generated component verification by provenance, not command text.
+fn generated_component_gate(
+    source: &crate::agent_task_gate::AgentTaskGateInputSource,
+) -> Option<(&str, &'static str)> {
+    use homeboy_core::gate::HomeboyGateVisibility::Visible;
+    let label = source.label.as_deref();
+    match (source.visibility, source.source_kind.as_str(), label) {
+        (Visible, "homeboy-injected", Some(label))
+            if label.starts_with("changed-component lint (") =>
+        {
+            Some((label, "--no-component-lint-gate"))
+        }
+        (Visible, "homeboy-injected" | "extension-inferred", Some(label))
+            if label.starts_with("changed-component tests (") =>
+        {
+            Some((label, "--no-component-test-gate"))
+        }
+        (Visible, "extension-inferred", None) => Some((
+            "extension-inferred component tests",
+            "--no-component-test-gate",
+        )),
+        _ => None,
+    }
+}
+
+fn replacement_component_gate_summary(gates: &crate::agent_task_gate::VerifyGateOptions) -> String {
+    let retained = gates
+        .input_sources
+        .iter()
+        .filter_map(generated_component_gate)
+        .map(|(label, flag)| format!("{label} (drop with {flag})"))
+        .collect::<Vec<_>>();
+    format!(
+        "Generated component gates kept: {}. Opt out with --no-component-lint-gate or --no-component-test-gate.",
+        if retained.is_empty() { "none".to_string() } else { retained.join(", ") },
+    )
 }
 
 /// Operator inputs that feed [`CookRecoveryStep::Publish`].
@@ -1636,6 +1743,9 @@ pub struct CookRecoveryReport {
     /// the recorded gate placement (#19701).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gate_placement: Option<homeboy_control_plane_contract::ControlPlaneGatePlacement>,
+    /// Generated component gates in the effective replacement policy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub component_gate_summary: Option<String>,
     /// Continuation admission `--preflight` validated for a continuation step.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub admission: Option<Value>,
@@ -1722,6 +1832,14 @@ fn finish_without_step(mut report: CookRecoveryReport) -> (CookRecoveryReport, i
                 "status": report.status,
                 "run_id": report.run_id,
             },
+        }));
+        return (report, 1);
+    }
+    if matches!(report.step, CookRecoveryStep::RepairGateEnvironment { .. }) {
+        let action = report.step.next_action("homeboy", &report.cook_id);
+        report.failure = Some(serde_json::json!({
+            "code": "agent_task.regate_environment_repair_required",
+            "message": format!("{}\nAfter repair: {}", action.label, action.command),
         }));
         return (report, 1);
     }
@@ -3357,6 +3475,7 @@ fn recover_cook_once(
             | CookRecoveryStep::None { .. }
             | CookRecoveryStep::NotRecoverable { .. }
             | CookRecoveryStep::DependencyHydrationFailed { .. }
+            | CookRecoveryStep::RepairGateEnvironment { .. }
             | CookRecoveryStep::FeedbackHandoff { .. } => {
                 unreachable!("no-step handled before performing")
             }
@@ -3487,6 +3606,7 @@ fn plan_recovery_step(
                     overrides: None,
                     regate: None,
                     gate_placement: None,
+                    component_gate_summary: None,
                     admission: None,
                     result: Some(ci),
                     failure: None,
@@ -3508,6 +3628,7 @@ fn plan_recovery_step(
                 overrides: None,
                 regate: None,
                 gate_placement: None,
+                component_gate_summary: None,
                 admission: None,
                 result: None,
                 failure: None,
@@ -3738,6 +3859,7 @@ fn plan_recovery_step(
                     overrides: None,
                     regate: None,
                     gate_placement: None,
+                    component_gate_summary: None,
                     admission: None,
                     result: Some(serde_json::json!({
                         "continuation": owner,
@@ -3830,11 +3952,26 @@ fn plan_recovery_step(
     {
         validate_green_regate(&plan.run_id, &regate_inputs)?;
     }
-    let gate_placement = if is_regate {
-        regate_gate_placement(&plan.run_id, &regate_inputs)?
+    let effective_gates = if is_regate {
+        super::load_recipe_for_attempt(&plan.run_id, None)?
+            .map(|recipe| regate_inputs.recipe_gates(&recipe))
+            .transpose()?
     } else {
         None
     };
+    let gate_placement = effective_gates.as_ref().map(|gates| {
+        use homeboy_control_plane_contract::ControlPlaneGatePlacement;
+        match &gates.gate_environment.lab_runner {
+            Some(runner_id) => ControlPlaneGatePlacement::Lab {
+                runner_id: runner_id.clone(),
+            },
+            None => ControlPlaneGatePlacement::Local,
+        }
+    });
+    let component_gate_summary = effective_gates
+        .as_ref()
+        .filter(|_| regate_inputs.gates.is_some())
+        .map(replacement_component_gate_summary);
     let report = CookRecoveryReport {
         schema: COOK_RECOVERY_SCHEMA,
         cook_id: plan.cook_id,
@@ -3845,6 +3982,7 @@ fn plan_recovery_step(
         overrides: (!overrides.is_empty()).then(|| overrides.clone()),
         regate: (!regate_inputs.is_empty()).then(|| regate_inputs.clone()),
         gate_placement,
+        component_gate_summary,
         admission: None,
         result: None,
         failure: None,
@@ -4889,6 +5027,64 @@ mod tests {
     }
 
     #[test]
+    fn regate_environment_advice_uses_consecutive_recorded_failures() {
+        use serde_json::json;
+        let report = |classification: &str, message: &str, regate: bool| {
+            json!({
+                "source": {"run_id": if regate { "fresh" } else { "original" }},
+                "provenance": {"regate_gate_run": regate.then(|| json!({"recorded_at": "later"}))},
+                "deterministic_gates": [{
+                    "status": "failed",
+                    "duration_ms": if regate { 800 } else { 200 },
+                    "failure_evidence": {
+                        "classification": classification,
+                        "summary": message,
+                        "agent_feedback": if regate { "Install the missing extension on Lab." } else { "Original advice." }
+                    }
+                }]
+            })
+        };
+        let first = report("environment", "Extension not installed", false);
+        let regate = report("environment", "Extension not installed", true);
+        let changed = report("environment", "Dependency unavailable", true);
+        let different_classification = report("candidate_code", "Extension not installed", false);
+        for (history, expects_repair) in [
+            (vec![&first], false),
+            (vec![&first, &regate], true),
+            (vec![&first, &changed], false),
+            (vec![&different_classification, &regate], false),
+            (vec![&first, &changed, &regate], false),
+            (vec![&first, &first], false),
+        ] {
+            let mut record = agent_task_lifecycle::AgentTaskRunRecord::new_queued(
+                "attempt",
+                "plan",
+                "plan.json",
+                "now",
+            );
+            record.set_cook_delivery_for_test(json!({"artifacts": {
+                "promotion": history.last(), "promotions": history,
+            }}));
+            let recovery = step("blocked_environment", |inputs| {
+                inputs.run_id = "attempt";
+                inputs.record = Some(&record);
+                inputs.regate_ready = true;
+            });
+            if expects_repair {
+                let action = recovery.next_action("homeboy --runner lab-a", "cook");
+                assert_eq!(action.label, "Repair the gate environment first: Extension not installed\nInstall the missing extension on Lab.");
+                assert_eq!(
+                    action.command,
+                    "homeboy --runner lab-a agent-task recover cook --regate"
+                );
+                assert!(recovery.is_none());
+            } else {
+                assert_eq!(recovery, CookRecoveryStep::Regate);
+            }
+        }
+    }
+
+    #[test]
     fn recorded_delivery_blocker_plans_a_bounded_recovery() {
         use super::super::CookDeliveryBlockerCode as Code;
         for (code, cause, green, expected) in [
@@ -5103,6 +5299,7 @@ mod tests {
             overrides: None,
             regate: None,
             gate_placement: None,
+            component_gate_summary: None,
             admission: None,
             result: None,
             failure: None,
@@ -5243,23 +5440,30 @@ mod tests {
             size_bytes: program.len() as u64,
             redaction_policy: AgentTaskGateRevealPolicy::FullEvidence,
         };
+        let generated_test = source(
+            old_test,
+            "extension-inferred",
+            Some("changed-component tests (fixture)"),
+        );
         let generated = source(lint, "homeboy-injected", Some(label));
         let operator = source(lint, "inline", Some(label));
 
-        for (case, old_lint, replacement, keep_generated) in [
-            ("generated lint", Some(&generated), new_test, true),
+        for (case, old_lint, replacement, opt_out, keep_generated) in [
+            ("generated lint", Some(&generated), new_test, false, true),
+            ("opt out", Some(&generated), new_test, true, false),
             (
                 "replacement runs lint",
                 Some(&generated),
                 scripted_lint,
                 false,
+                false,
             ),
-            ("no generated lint", None, new_test, false),
-            ("operator lint", Some(&operator), new_test, false),
+            ("no generated lint", None, new_test, false, false),
+            ("operator lint", Some(&operator), new_test, false, false),
         ] {
             let mut recorded = VerifyGateOptions {
                 verify: vec![old_test.into()],
-                input_sources: vec![source(old_test, "inline", None)],
+                input_sources: vec![generated_test.clone()],
                 ..Default::default()
             };
             if let Some(old_lint) = old_lint {
@@ -5268,6 +5472,8 @@ mod tests {
             }
             let replacement_source = source(replacement, "inline", None);
             let executed = CookRegateInputs {
+                no_component_lint_gate: opt_out,
+                no_component_test_gate: opt_out,
                 gates: Some(VerifyGateOptions {
                     verify: vec![replacement.into()],
                     input_sources: vec![replacement_source.clone()],
@@ -5276,6 +5482,14 @@ mod tests {
                 ..Default::default()
             }
             .apply(recorded);
+            let summary = replacement_component_gate_summary(&executed);
+            assert!(summary.contains("--no-component-lint-gate"), "{summary}");
+            assert!(summary.contains("--no-component-test-gate"), "{summary}");
+            assert_eq!(summary.contains(label), keep_generated, "{summary}");
+            assert!(
+                !summary.contains("changed-component tests (fixture)"),
+                "{summary}"
+            );
             if keep_generated {
                 assert_eq!(executed.verify, [lint, replacement], "{case}");
                 assert_eq!(
@@ -5587,6 +5801,7 @@ mod tests {
             overrides: None,
             regate: None,
             gate_placement: None,
+            component_gate_summary: None,
             admission: None,
             result: None,
             failure: None,

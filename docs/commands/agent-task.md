@@ -1898,8 +1898,12 @@ If the candidate passed its own gates but infrastructure prevented verification 
 Every candidate regate outcome is persisted: a regate whose fresh gates fail or
 cannot execute becomes the attempt's latest promotion (the earlier one
 stays in promotion history), so `status` and `diagnose` show the new
-gate run. After an interrupted gate execution, a fresh rerun requires
-`--reason <TEXT>` and the original owner must no longer be live.
+gate run. If the latest regate reports the same environment failure as the
+previous gate run (matching classification and message), `status` and
+`diagnose` show the recorded repair advice first and list `recover <id>
+--regate` as the step after repair. A first or different failure keeps the
+usual recovery guidance. After an interrupted gate execution, a fresh rerun
+requires `--reason <TEXT>` and the original owner must no longer be live.
 
 `--preflight` reports the step and its read-only admission without mutation.
 After a wall-clock provider timeout without a candidate, bare `recover` starts
@@ -1911,7 +1915,16 @@ fresh attempt with a higher limit, with or without pending feedback. Add
 `--regate` with replacement verification flags (including
 `--verify` and `--verify-file`) re-verifies an applied
 candidate whose gates failed, deferred or timed out, with those commands
-recorded as the operator authorization;
+recorded as the operator authorization. A public replacement keeps recorded
+generated component lint unless the replacement already includes lint or you
+pass `--no-component-lint-gate`. It replaces the recorded component tests;
+`--no-component-test-gate` opts out of any generated component tests still in
+the policy (for example, when replacing only private verification). These flags
+do not remove explicitly supplied commands. Both the recovery report and
+`--preflight` name the generated component gates kept by the replacement and
+the opt-out flags. Preview `--replace --regate --verify '<COMMAND>' --reason
+'<TEXT>'` with `--preflight` without cancelling an in-flight step.
+
 `--regate --promotion @REPORT.json --reason <TEXT>` records passing external
 proof for the exact retained candidate instead, then publishes without another
 provider attempt (an incomplete review form still requires a publication decision).

@@ -284,7 +284,7 @@ pub struct RecoverArgs {
     #[arg(long, hide = true)]
     pub stop: bool,
     /// Supersede an in-flight or blocked recovery step, or a stale candidate adoption.
-    #[arg(long, requires = "reason", conflicts_with = "preflight")]
+    #[arg(long, requires = "reason")]
     pub replace: bool,
     /// Follow the admitted daemon step (default 30m); timing out never cancels it.
     #[arg(long, value_name = "DURATION", require_equals = true, num_args = 0..=1, default_missing_value = "30m", value_parser = crate::commands::utils::watch::parse_duration_arg, conflicts_with = "preflight")]
@@ -305,7 +305,8 @@ pub struct RecoverArgs {
     /// for this regate whether the candidate's original gates failed, deferred
     /// or timed out; supplying them is the operator authorization recorded
     /// in the candidate's gate evidence. Public gate replacements keep
-    /// Homeboy's generated lint gate first unless the replacement includes lint.
+    /// Homeboy's generated lint gate first unless the replacement includes lint
+    /// or `--no-component-lint-gate` is passed. They replace recorded component tests.
     /// `--promotion` with `--reason` records external
     /// candidate-bound proof instead. `--gate-timeout-seconds` and
     /// `--gate-no-progress-timeout-seconds` (`0` disables it) replace the

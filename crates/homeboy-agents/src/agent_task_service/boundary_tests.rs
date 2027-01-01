@@ -173,6 +173,7 @@ fn regate_report(
         overrides: None,
         regate: None,
         gate_placement: Some(gates),
+        component_gate_summary: None,
         admission: None,
         result: None,
         failure: None,

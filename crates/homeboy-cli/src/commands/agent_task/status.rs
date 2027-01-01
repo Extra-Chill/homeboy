@@ -641,7 +641,7 @@ fn attach_recovery_step(value: &mut Value, record: &AgentTaskRunRecord) {
         return;
     };
     if let Some(step) = agent_task_service::recovery_step_projection(&store, record) {
-        if step["state"] == "failed" {
+        if step["state"] == "failed" && value["gate_environment_repair"].is_null() {
             value["blocker"] = step["failure"].clone();
             value["failure"] = step["failure"].clone();
         } else if step["blocker"].is_object() {
