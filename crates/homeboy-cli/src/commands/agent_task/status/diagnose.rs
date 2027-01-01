@@ -1341,14 +1341,11 @@ fn attach_gate_recovery_action(
     } else {
         &plan.run_id
     };
-    let mut action = cook_diagnose_next_action(&plan.step, prefix, id);
-    if let Some(command) = (record.run_id == plan.run_id)
-        .then(|| agent_task_service::timed_out_regate_command(&plan.step, record, id))
-        .flatten()
-    {
+    let mut action = command_next_action(plan.next_action(prefix, id));
+    if let Some(command) = plan.timed_out_regate_command(record, id) {
         action.command = command;
     }
-    let alternatives = candidate_regate.then(|| CookRecoveryStep::candidate_regate_actions(id));
+    let alternatives = candidate_regate.then(|| plan.regate_hint.actions(id));
     let mut commands = Vec::new();
     if plan.step == CookRecoveryStep::Regate
         && alternatives
@@ -1404,15 +1401,14 @@ pub(super) fn cook_diagnose_recovery_actions(
         _ => &plan.cook_id,
     };
     actions.extend(
-        plan.step
-            .next_actions(prefix, id)
+        plan.next_actions(prefix, id)
             .into_iter()
             .map(command_next_action),
     );
     actions
 }
 
-/// Use the shared recovery renderer for the Cook's default next step.
+#[cfg(test)]
 pub(super) fn cook_diagnose_next_action(
     step: &CookRecoveryStep,
     prefix: &str,

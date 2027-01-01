@@ -4404,7 +4404,13 @@ fn project_record_with_recovery_plan(
     // Status reads must expose a dead adoption owner without persisting the
     // interruption; the reconcile action remains the mutating path.
     let record = &project_dead_candidate_adoption(record);
-    let mut resource = project_summary_fields(record, plan, fence)?;
+    let recovery_plan = cook_recovery_plan(record);
+    let hint = recovery_plan
+        .as_ref()
+        .and_then(|plan| plan.as_ref().ok())
+        .filter(|plan| plan.run_id == record.run_id)
+        .map(|plan| &plan.regate_hint);
+    let mut resource = project_summary_fields(record, plan, fence, hint)?;
     attach_provider_liveness(&mut resource, record, plan);
     // A replaced attempt's own failure is history; the Cook continues through
     // the successor its recipe names (#20238).
@@ -4420,7 +4426,6 @@ fn project_record_with_recovery_plan(
     // `CookRecoveryPlan` that `recover` executes, gated on `Recover` being
     // legal, and the report is empty exactly when no action is legal. So a
     // projected step other than `none` always comes with a non-empty report.
-    let recovery_plan = cook_recovery_plan(record);
     resource.recovery = projected_cook_recovery(record, &recovery_plan, fence.is_some());
     let mut eligibility = lifecycle_action_eligibility_fenced(record, plan, fence.is_some());
     // An empty report means no action is legal for this state; `recover`
@@ -4514,13 +4519,18 @@ fn project_snapshot_with_recovery_plan(
             // A candidate whose gates never passed can be re-gated first;
             // the review-form path stays available either way (#17802).
             let review_form = crate::agent_task_service::incomplete_review_recovery_command(id);
-            let next = if crate::agent_task_service::applied_candidate_awaits_verification(
-                &snapshot.record.run_id,
+            let next = if crate::agent_task_service::record_candidate_awaits_verification(
+                &snapshot.record,
             ) {
-                format!(
-                    "{}; or publish with a complete review form: {review_form}",
-                    crate::agent_task_service::regate_recovery_command(id)
-                )
+                let regate = recovery_plan
+                    .as_ref()
+                    .and_then(|plan| plan.as_ref().ok())
+                    .map(|plan| plan.regate_hint.recovery_command(id))
+                    .unwrap_or_else(|| {
+                        crate::agent_task_service::CookRegateHint::for_record(&snapshot.record)
+                            .recovery_command(id)
+                    });
+                format!("{regate}; or publish with a complete review form: {review_form}")
             } else {
                 review_form
             };
@@ -4550,13 +4560,14 @@ pub(crate) fn project_run_summary(
     plan: Option<&AgentTaskPlan>,
     fence: Option<&Value>,
 ) -> Result<ControlPlaneRun, ControlPlaneError> {
-    project_summary_fields(&project_dead_candidate_adoption(record), plan, fence)
+    project_summary_fields(&project_dead_candidate_adoption(record), plan, fence, None)
 }
 
 fn project_summary_fields(
     record: &AgentTaskRunRecord,
     plan: Option<&AgentTaskPlan>,
     fence: Option<&Value>,
+    regate_hint: Option<&crate::agent_task_service::CookRegateHint>,
 ) -> Result<ControlPlaneRun, ControlPlaneError> {
     let run = RunId::new(&record.run_id)
         .map_err(|error| ControlPlaneError::invalid_argument(format!("durable run id: {error}")))?;
@@ -4611,10 +4622,11 @@ fn project_summary_fields(
                 code: Some("runner.lab_transport_failure".into()),
                 message: failure.message.clone(),
                 reason: failure.next_action.as_deref().map(|connect| {
-                    let (regate, external) =
-                        crate::agent_task_service::CookRecoveryStep::candidate_regate_actions(
-                            &record.run_id,
-                        );
+                    let (regate, external) = match regate_hint {
+                        Some(hint) => hint.actions(&record.run_id),
+                        None => crate::agent_task_service::CookRegateHint::for_record(record)
+                            .actions(&record.run_id),
+                    };
                     regate.map_or(external, |command| format!("{connect} && {command}"))
                 }),
                 details: None,
@@ -4836,16 +4848,13 @@ fn projected_cook_recovery(
         crate::agent_task_service::CookRecoveryStep::FeedbackHandoff { command } => {
             (None, command.clone())
         }
-        step @ (crate::agent_task_service::CookRecoveryStep::Repair
+        crate::agent_task_service::CookRecoveryStep::Repair
         | crate::agent_task_service::CookRecoveryStep::Regate
         | crate::agent_task_service::CookRecoveryStep::RepairTarget
-        | crate::agent_task_service::CookRecoveryStep::Reverify) => {
-            let command = (record.run_id == plan.run_id)
-                .then(|| {
-                    crate::agent_task_service::timed_out_regate_command(step, record, &plan.cook_id)
-                })
-                .flatten()
-                .unwrap_or_else(|| step.next_action("homeboy", &plan.cook_id).command);
+        | crate::agent_task_service::CookRecoveryStep::Reverify => {
+            let command = plan
+                .timed_out_regate_command(record, &plan.cook_id)
+                .unwrap_or_else(|| plan.next_action("homeboy", &plan.cook_id).command);
             (None, command)
         }
         step if step.is_none() => (
@@ -7382,7 +7391,8 @@ mod tests {
         let projected = std::thread::scope(|scope| {
             scope
                 .spawn(|| {
-                    let mut resource = super::project_summary_fields(&record, None, None).unwrap();
+                    let mut resource =
+                        super::project_summary_fields(&record, None, None, None).unwrap();
                     assert_eq!(resource.state, ControlPlaneState::CandidateRecoverable);
                     super::project_live_gate_verification_in(&mut resource, &record, &store);
                     resource
@@ -7398,7 +7408,7 @@ mod tests {
         assert!(projected.recovery.is_none());
         // Releasing the driver exposes the same durable recovery latch again.
         drop(driver);
-        let mut resource = super::project_summary_fields(&record, None, None).unwrap();
+        let mut resource = super::project_summary_fields(&record, None, None, None).unwrap();
         super::project_live_gate_verification_in(&mut resource, &record, &store);
         assert_eq!(resource.state, ControlPlaneState::CandidateRecoverable);
         assert_ne!(

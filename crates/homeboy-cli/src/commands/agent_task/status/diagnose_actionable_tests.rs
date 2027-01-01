@@ -296,6 +296,7 @@ fn cook_retry_uses_the_recorded_lab_runner_or_offers_runner_repair() {
         cook_id: "cook-1".into(),
         run_id: "cook-1-transport-retry".into(),
         status: "cancelled".into(),
+        regate_hint: Default::default(),
         step: CookRecoveryStep::Retry {
             replaces_checkpoint: false,
         },

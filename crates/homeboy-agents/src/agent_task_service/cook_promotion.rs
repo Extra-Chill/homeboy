@@ -5684,6 +5684,27 @@ pub(crate) fn cook_failure_context_with_probe_policy(
     latest_record: Option<&agent_task_lifecycle::AgentTaskRunRecord>,
 ) -> Option<super::AgentTaskCookFailureContext> {
     let recipe = recipe_store.load_recipe(cook_id).ok()?;
+    cook_failure_context_from_recipe(
+        &recipe,
+        lifecycle_store,
+        latest_run_id,
+        status,
+        live_probes,
+        latest_record,
+        None,
+    )
+}
+
+pub(super) fn cook_failure_context_from_recipe(
+    recipe: &super::cook_recipe::AgentTaskCookRecipe,
+    lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
+    latest_run_id: Option<&str>,
+    status: &str,
+    live_probes: bool,
+    latest_record: Option<&agent_task_lifecycle::AgentTaskRunRecord>,
+    regate_hint: Option<&super::cook_recovery::CookRegateHint>,
+) -> Option<super::AgentTaskCookFailureContext> {
+    let cook_id = recipe.cook_id.as_str();
     let chronological_latest_run_id = latest_run_id
         .map(str::to_string)
         .or_else(|| recipe.attempts.last().map(|attempt| attempt.run_id.clone()))?;
@@ -6014,7 +6035,7 @@ pub(crate) fn cook_failure_context_with_probe_policy(
                 return None;
             }
             dirty_candidate_adoption_recovery_actions(
-                &recipe,
+                recipe,
                 record.as_ref(),
                 cook_id,
                 &chronological_latest_run_id,
@@ -6028,7 +6049,7 @@ pub(crate) fn cook_failure_context_with_probe_policy(
                 return None;
             }
             unfingerprinted_timeout_worktree_recovery(
-                &recipe,
+                recipe,
                 &chronological_latest_run_id,
                 diagnostic.as_ref(),
                 lifecycle_store,
@@ -6095,7 +6116,7 @@ pub(crate) fn cook_failure_context_with_probe_policy(
             // attempt; skip the worktree inspection for every other state.
             let adoptable_candidate_ref = (live_probes
                 && recovery_status == Some(CookStatus::Gate(GateVerdict::NoChanges)))
-            .then(|| no_changes_adoption_candidate(&recipe))
+            .then(|| no_changes_adoption_candidate(recipe))
             .flatten();
             // The kernel driver lock is the one liveness fact: a live driver
             // owns every transition, so recovery has no step to take, which
@@ -6135,10 +6156,12 @@ pub(crate) fn cook_failure_context_with_probe_policy(
             let feedback_handoff = (pending_operator_feedback
                 && !retry_admitted
                 && delivered_candidate.verified_unpublished)
-                .then(|| super::cook_recovery::feedback_budget_handoff(lifecycle_store, &recipe))
+                .then(|| super::cook_recovery::feedback_budget_handoff(lifecycle_store, recipe))
                 .flatten();
             cook_recovery_actions_with_prefix(
                 record.as_ref(),
+                regate_hint,
+                Some(recipe),
                 run_state.clone(),
                 &chronological_latest_run_id,
                 record.as_ref().is_some_and(|record| {
@@ -6914,7 +6937,14 @@ pub(crate) fn regate_stranded_candidate(
 /// them green. Publication refuses such a candidate, so nothing may select
 /// publication ahead of the verification that clears it (#17494).
 pub(crate) fn applied_candidate_awaits_verification(run_id: &str) -> bool {
-    persisted_promotion_for_attempt(run_id)
+    agent_task_lifecycle::reconcile_status(run_id)
+        .is_ok_and(|record| record_candidate_awaits_verification(&record))
+}
+
+pub(crate) fn record_candidate_awaits_verification(
+    record: &agent_task_lifecycle::AgentTaskRunRecord,
+) -> bool {
+    persisted_promotion_from_record(&record.run_id, record)
         .ok()
         .flatten()
         .is_some_and(|promotion| applied_candidate_needs_replacement_gates(&promotion))
@@ -6943,6 +6973,8 @@ fn cook_recovery_actions(
     let record = agent_task_lifecycle::exact_record(run_id).ok();
     cook_recovery_actions_with_prefix(
         record.as_ref(),
+        None,
+        None,
         Some(agent_task_lifecycle::CookRunState::settled_as_for_test(
             status,
         )),
@@ -6977,6 +7009,8 @@ fn cook_recovery_actions(
 
 fn cook_recovery_actions_with_prefix(
     record: Option<&agent_task_lifecycle::AgentTaskRunRecord>,
+    regate_hint: Option<&super::cook_recovery::CookRegateHint>,
+    recipe: Option<&super::cook_recipe::AgentTaskCookRecipe>,
     run_state: Option<agent_task_lifecycle::CookRunState>,
     run_id: &str,
     disconnected_runner: bool,
@@ -7063,10 +7097,22 @@ fn cook_recovery_actions_with_prefix(
             command: command(&["diagnose", run_id]),
         },
     ];
-    let mut recovery = step.recovery_actions(&prefix, run_id);
+    let resolved_hint;
+    let regate_hint = if regate_hint.is_none()
+        && matches!(
+            step,
+            super::CookRecoveryStep::Regate | super::CookRecoveryStep::Repair
+        ) {
+        resolved_hint = super::cook_recovery::CookRegateHint::from_evidence(recipe, record);
+        Some(&resolved_hint)
+    } else {
+        regate_hint
+    };
+    let mut recovery = step.recovery_actions(&prefix, run_id, regate_hint);
     // The cause of a gate timeout is already known, so its regate leads (#21270).
-    let timeout_regate = record
-        .and_then(|record| super::cook_recovery::timed_out_regate_command(&step, record, run_id));
+    let timeout_regate = regate_hint
+        .zip(record)
+        .and_then(|(hint, record)| hint.timed_out_command(&step, record, run_id));
     if let Some(command) = timeout_regate {
         for action in &mut recovery {
             action.command.clone_from(&command);
@@ -7134,7 +7180,7 @@ fn recipe_only_recovery(
         action: "status".to_string(),
         command: command(&["status", run_id]),
     }];
-    legal_actions.extend(step.recovery_actions(&prefix, run_id));
+    legal_actions.extend(step.recovery_actions(&prefix, run_id, None));
     (
         true,
         CookRecoveryActions {
@@ -7378,6 +7424,8 @@ mod recovery_action_tests {
                        candidate: DeliveredCandidateFacts,
                        incomplete: Option<&str>| {
             let recovery = cook_recovery_actions_with_prefix(
+                None,
+                None,
                 None,
                 Some(agent_task_lifecycle::CookRunState::settled_as_for_test(
                     status,
