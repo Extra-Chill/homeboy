@@ -1304,6 +1304,9 @@ pub struct AgentTaskGateEnvironment {
     /// (#15383). Explicit `extension_inputs` take precedence by id.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked_extensions: Vec<AgentTaskGateLinkedExtensionProvenance>,
+    /// Declared extensions that could not be made available in the isolated HOME.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unprovisioned_extensions: Vec<AgentTaskGateUnprovisionedExtension>,
     /// Names (never values) of the admitted component's declared test secrets
     /// carried from the executing process into the gate child (#15824).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1396,12 +1399,23 @@ pub struct AgentTaskGateLinkedExtensionProvenance {
     pub source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_revision: Option<String>,
+    /// Whether this installation satisfied a recorded source pin.
+    #[serde(default)]
+    pub pinned: bool,
     /// Destination relative to the isolated HOME.
     pub destination: String,
     /// Extension-declared HOME-relative runtime directories linked from the
     /// executing host's HOME (#15836).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub home_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentTaskGateUnprovisionedExtension {
+    pub id: String,
+    pub provision_command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1427,6 +1441,8 @@ impl AgentTaskGateEnvironment {
             && self.package_artifacts.is_empty()
             && self.extension_inputs.is_empty()
             && self.data_inputs.is_empty()
+            && self.linked_extensions.is_empty()
+            && self.unprovisioned_extensions.is_empty()
             && self.rust_cache.is_none()
             && self.cargo_target.is_none()
             && self.resources.is_none()
@@ -2412,9 +2428,7 @@ use environment::*;
 
 mod gate_secret_env;
 pub(crate) use gate_secret_env::is_component_review_test;
-pub use gate_secret_env::{
-    gate_dependency_scopes, gate_test_extension_ids, gate_test_secret_env_names,
-};
+pub use gate_secret_env::{gate_dependency_scopes, gate_test_secret_env_names};
 
 mod rust_cache;
 pub(crate) use rust_cache::plan_rust_cache_setup;

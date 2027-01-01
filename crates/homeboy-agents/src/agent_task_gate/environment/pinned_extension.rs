@@ -2,13 +2,7 @@ use super::*;
 use homeboy_core::extension::lifecycle::shared_assets_for_extension_source;
 use std::io;
 
-pub(in super::super) struct UnprovisionedExtension {
-    id: String,
-    provision_command: String,
-    pub(super) reason: Option<String>,
-}
-
-impl UnprovisionedExtension {
+impl AgentTaskGateUnprovisionedExtension {
     pub(super) fn new(
         id: &str,
         source: Option<&AgentTaskGateExtensionSource>,
@@ -33,6 +27,31 @@ impl UnprovisionedExtension {
             None => provision,
         }
     }
+}
+
+/// Attach provisioning details only when a capability error names an omitted
+/// extension; unrelated command failures keep their original diagnosis.
+pub(in super::super) fn missing_extension_diagnostic(
+    diagnostic: &str,
+    missing: &[AgentTaskGateUnprovisionedExtension],
+) -> Option<String> {
+    if !diagnostic.contains("manifest(s) could not be read:")
+        && !diagnostic.contains("has no linked extensions that provide")
+        && !diagnostic.contains("no linked extensions provide")
+        && !diagnostic.contains("could not be read from the v1 catalog")
+    {
+        return None;
+    }
+    let failures = missing
+        .iter()
+        .filter(|extension| {
+            diagnostic
+                .split(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_')))
+                .any(|word| word == extension.id)
+        })
+        .map(AgentTaskGateUnprovisionedExtension::diagnostic)
+        .collect::<Vec<_>>();
+    (!failures.is_empty()).then(|| format!("{MISSING_GATE_EXTENSIONS}(s) {}", failures.join(", ")))
 }
 
 pub(super) fn same_installed_source(pinned: &Path, host: &Path) -> Result<bool> {

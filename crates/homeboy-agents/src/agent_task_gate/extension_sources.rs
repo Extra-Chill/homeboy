@@ -1,36 +1,19 @@
 use super::*;
+use homeboy_core::component::Component;
+use std::collections::BTreeSet;
 
 pub(super) fn select_command_extension_inputs(gates: &mut VerifyGateOptions) -> Result<()> {
     let policy = &mut gates.gate_environment;
     if !policy.isolate_home {
         return Ok(());
     }
-    let mut ids = std::collections::BTreeSet::new();
-    for command in gates
+    let ids: BTreeSet<_> = gates
         .verify
         .iter()
         .chain(&gates.private_verify)
         .chain(&gates.repro)
-    {
-        gate_runtime::for_each_command_argv(command, |argv| {
-            if Path::new(&argv[0]).file_name() != Some("homeboy".as_ref()) {
-                return;
-            }
-            let mut args = argv[1..]
-                .iter()
-                .map(String::as_str)
-                .take_while(|arg| *arg != "--");
-            while let Some(arg) = args.next() {
-                let id = match arg {
-                    "--extension" => args.next(),
-                    _ => arg.strip_prefix("--extension="),
-                };
-                if let Some(id) = id {
-                    ids.insert(id.to_owned());
-                }
-            }
-        });
-    }
+        .flat_map(|command| gate_secret_env::command_extension_ids(&legacy_gate_argv(command)))
+        .collect();
     for id in ids {
         if policy.extension_inputs.iter().any(|input| input.id == id) {
             continue;
@@ -54,15 +37,41 @@ pub(super) fn select_command_extension_inputs(gates: &mut VerifyGateOptions) -> 
     Ok(())
 }
 
-/// Extensions declared by the admitted component and by every portable
-/// `homeboy.json` in the executing checkout (#15383, #17569), plus the
-/// extensions the gate names by id.
-pub(super) fn declared_component_extension_ids(
-    component: Option<&homeboy_core::component::Component>,
+fn component_extension_ids(component: &Component) -> impl Iterator<Item = String> + '_ {
+    component
+        .extensions
+        .iter()
+        .flat_map(|linked| linked.keys().cloned())
+}
+
+/// Extensions whose recorded pins must be satisfied before this gate starts.
+pub(super) fn required_extension_ids(
+    component: Option<&Component>,
     named_extensions: &[String],
     cwd: &Path,
-) -> std::collections::BTreeSet<String> {
-    let mut siblings = Vec::new();
+    gate_argvs: &[Vec<String>],
+) -> BTreeSet<String> {
+    component
+        .into_iter()
+        .flat_map(component_extension_ids)
+        .chain(named_extensions.iter().cloned())
+        .chain(
+            gate_argvs
+                .iter()
+                .flat_map(|argv| gate_secret_env::command_extension_ids(argv)),
+        )
+        .chain(
+            gate_argvs
+                .iter()
+                .flat_map(|argv| gate_secret_env::gate_review_targets(cwd, argv, true))
+                .filter_map(|target| target.resolve(cwd))
+                .flat_map(|component| component.extensions.into_iter().flatten().map(|(id, _)| id)),
+        )
+        .collect()
+}
+
+/// Siblings may be used by commands that static inspection can't see.
+pub(super) fn include_checkout_extensions(ids: &mut BTreeSet<String>, cwd: &Path) {
     // Resolve portable sibling contracts from the executing checkout, not
     // controller registry paths. Git excludes ignored dependency trees.
     if let Some((root, files)) = homeboy_core::git::repo_root(cwd).and_then(|root| {
@@ -87,33 +96,44 @@ pub(super) fn declared_component_extension_ids(
             if let Some(component) =
                 homeboy_core::component::discover_from_portable(manifest.parent().unwrap_or(&root))
             {
-                siblings.push(component);
+                ids.extend(component_extension_ids(&component));
             }
         }
     }
-    component
-        .into_iter()
-        .chain(&siblings)
-        .filter_map(|component| component.extensions.as_ref())
-        .flat_map(|linked| linked.keys().cloned())
-        .chain(named_extensions.iter().cloned())
-        .collect()
 }
 
 /// Record the controller's install source and revision for each declared
 /// extension it has installed, so a Lab gate host can provision the same
-/// extension (#17769). Explicit inputs and recorded sources are kept.
-pub(super) fn with_controller_extension_sources(
+/// extension (#17769). Host-local install sources aren't pins on Lab;
+/// explicit inputs are transported separately as sealed artifacts.
+pub(super) fn runner_extension_policy(
     policy: &AgentTaskGateEnvironmentPolicy,
     cwd: &Path,
+    gate_argvs: &[Vec<String>],
 ) -> AgentTaskGateEnvironmentPolicy {
+    let portable = |source: &str| {
+        homeboy_core::extension::lifecycle::is_git_url(source)
+            && !source.starts_with("file://")
+            && (source.contains("://") || source.starts_with("git@"))
+    };
     let mut policy = policy.clone();
+    policy
+        .extension_sources
+        .retain(|source| portable(&source.source));
     if !policy.isolate_home {
         return policy;
     }
-    let component = resolve_gate_component(policy.admitted_component_id.as_deref(), cwd);
-    for id in declared_component_extension_ids(component.as_ref(), &policy.named_extensions, cwd) {
-        if policy.extension_inputs.iter().any(|input| input.id == id)
+    let component = resolve_gate_component(&policy, cwd);
+    let mut ids = required_extension_ids(
+        component.as_ref(),
+        &policy.named_extensions,
+        cwd,
+        gate_argvs,
+    );
+    include_checkout_extensions(&mut ids, cwd);
+    for id in ids {
+        if validate_extension_input_id(&id).is_err()
+            || policy.extension_inputs.iter().any(|input| input.id == id)
             || policy
                 .extension_sources
                 .iter()
@@ -124,7 +144,9 @@ pub(super) fn with_controller_extension_sources(
         let Ok(dir) = homeboy_core::paths::extension(&id) else {
             continue;
         };
-        if let Some(source) = homeboy_core::extension::lifecycle::read_source_url(&dir) {
+        if let Some(source) = homeboy_core::extension::lifecycle::read_source_url(&dir)
+            .filter(|source| portable(source))
+        {
             let revision = homeboy_core::extension::lifecycle::read_source_revision_at(&dir);
             policy.extension_sources.push(AgentTaskGateExtensionSource {
                 id,

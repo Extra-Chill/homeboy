@@ -308,7 +308,6 @@ pub(super) fn select_gate_environment(
         named_extensions: policy.named_extensions.clone(),
         isolated_home,
         extension_sources: policy.extension_sources.clone(),
-        unprovisioned_extensions: Vec::new(),
         _rust_overlay: None,
         _pooled_rust_overlay: None,
         _cargo_target: None,

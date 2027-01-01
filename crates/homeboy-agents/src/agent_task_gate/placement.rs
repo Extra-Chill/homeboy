@@ -1890,7 +1890,11 @@ pub(super) fn preflight(
         label: String::new(),
         visibility: AgentTaskGateVisibility::Visible,
         reveal_policy: AgentTaskGateRevealPolicy::FullEvidence,
-        environment: super::with_controller_extension_sources(environment, cwd),
+        environment: super::runner_extension_policy(
+            environment,
+            cwd,
+            &super::preflight::preflight_gate_argvs(toolchains),
+        ),
         required_environment_features,
         package_artifacts: packages.to_vec(),
         declared_plan: None,
