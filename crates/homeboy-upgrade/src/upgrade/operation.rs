@@ -17,6 +17,7 @@ use homeboy_core::observation::{
     run_owner_pid, running_status_note, ActiveObservation, ObservationStore, RunListFilter,
     RunRecord, RunStatus,
 };
+use homeboy_engine_primitives::phase_timing::PhaseTimer;
 
 use super::runner_upgrade_provider::RunnerConvergenceProgress;
 #[cfg(test)]
@@ -34,7 +35,6 @@ pub struct UpgradeOperationStatus {
     pub status: String,
     pub phase: String,
     pub elapsed_seconds: u64,
-    pub phases: Value,
     /// True when the durable terminal operation did not satisfy every required
     /// upgrade postcondition. This is independent from the controller swap.
     pub failed: bool,
@@ -95,11 +95,63 @@ pub struct UpgradePromotionWaitStatus {
     pub owner_generation: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum UpgradePhase {
+    Admitted,
+    PrepareController,
+    AdmitCandidate,
+    BuildCandidate,
+    InstallController,
+    VerifyInstall,
+    WaitForAdmissionLock,
+    WaitForControllerUpgrade,
+    PrepareRefresh,
+    RefreshExtensions,
+    ExtensionsRefreshed,
+    RefreshRunners,
+    Completed,
+    Failed,
+}
+
+impl UpgradePhase {
+    /// Operator-facing progress text and stable timing ID (none for terminal states).
+    fn labels(self) -> (&'static str, Option<&'static str>) {
+        match self {
+            Self::Admitted => ("admitted", Some("admitted")),
+            Self::PrepareController => ("mutating controller", Some("prepare_controller")),
+            Self::AdmitCandidate => ("running_candidate_admission", Some("admit_candidate")),
+            Self::BuildCandidate => ("building_candidate", Some("build_candidate")),
+            Self::InstallController => ("installing_controller", Some("install_controller")),
+            Self::VerifyInstall => ("verifying_install", Some("verify_install")),
+            Self::WaitForAdmissionLock => (
+                "waiting_for_controller_admission_lock",
+                Some("wait_for_admission_lock"),
+            ),
+            Self::WaitForControllerUpgrade => (
+                "waiting_for_compatible_controller_upgrade",
+                Some("wait_for_controller_upgrade"),
+            ),
+            Self::PrepareRefresh => (
+                "controller installation verified; continuing with optional post-install refresh",
+                Some("prepare_refresh"),
+            ),
+            Self::RefreshExtensions => (
+                "refreshing installed extensions",
+                Some("refresh_extensions"),
+            ),
+            Self::ExtensionsRefreshed => ("extensions_refreshed", Some("extensions_refreshed")),
+            Self::RefreshRunners => ("refreshing configured runners", Some("refresh_runners")),
+            Self::Completed => ("completed", None),
+            Self::Failed => ("failed", None),
+        }
+    }
+}
+
 pub struct UpgradeOperation {
     observation: Option<ActiveObservation>,
     metadata: Value,
     started: Instant,
-    timed_phase: String,
+    timed_phase: UpgradePhase,
     phase_started: Instant,
     finished: bool,
     pending_terminal: Option<TerminalIntent>,
@@ -138,7 +190,7 @@ impl UpgradeOperation {
             observation,
             metadata,
             started: Instant::now(),
-            timed_phase: "admitted".to_string(),
+            timed_phase: UpgradePhase::Admitted,
             phase_started: Instant::now(),
             finished: false,
             pending_terminal: None,
@@ -169,7 +221,7 @@ impl UpgradeOperation {
             observation: Some(observation),
             metadata,
             started: Instant::now(),
-            timed_phase: "admitted".to_string(),
+            timed_phase: UpgradePhase::Admitted,
             phase_started: Instant::now(),
             finished: false,
             pending_terminal: None,
@@ -191,33 +243,18 @@ impl UpgradeOperation {
         Ok(operation)
     }
 
-    /// Record a phase that ran concurrently with the sequential phases.
-    pub fn record_concurrent_phase(
-        &mut self,
-        phase: &str,
-        started_at: u64,
-        duration_ms: u64,
-        error: Option<String>,
-    ) {
-        self.metadata["phases"][phase] =
-            json!({"started_at": started_at, "duration_ms": duration_ms});
-        if let Some(error) = error {
-            self.metadata["phases"][phase]["error"] = json!(error);
-        }
-    }
-
     pub fn id(&self) -> Option<&str> {
         self.observation.as_ref().map(ActiveObservation::run_id)
     }
 
-    pub fn set_phase_durable(&mut self, phase: &str) -> Result<()> {
-        emit_upgrade_phase(phase);
+    pub(super) fn set_phase_durable(&mut self, phase: UpgradePhase) -> Result<()> {
+        emit_upgrade_phase(phase.labels().0);
         self.transition_phase(phase);
         match phase {
-            "refreshing installed extensions" => {
+            UpgradePhase::RefreshExtensions => {
                 self.metadata["extensions"] = component("running", "extension refresh in progress");
             }
-            "refreshing configured runners" => {
+            UpgradePhase::RefreshRunners => {
                 self.metadata["runners"] = component("running", "runner refresh in progress");
             }
             _ => {}
@@ -226,22 +263,16 @@ impl UpgradeOperation {
         self.persist_durable()
     }
 
-    fn transition_phase(&mut self, phase: &str) {
-        let now = homeboy_core::daemon::workflow_cadence::now_ms();
+    fn transition_phase(&mut self, phase: UpgradePhase) {
         if self.timed_phase == phase {
             return;
         }
-        let previous = std::mem::replace(&mut self.timed_phase, phase.to_string());
-        let elapsed = self.phase_started.elapsed().as_millis() as u64;
-        self.phase_started = Instant::now();
-        let duration = self.metadata["phases"][&previous]["duration_ms"]
-            .as_u64()
-            .unwrap_or(0);
-        self.metadata["phases"][&previous]["duration_ms"] = json!(duration + elapsed);
-        if self.metadata["phases"][phase].is_null() {
-            self.metadata["phases"][phase] = json!({"started_at": now});
+        let previous = std::mem::replace(&mut self.timed_phase, phase);
+        let start = std::mem::replace(&mut self.phase_started, Instant::now());
+        if let Some(id) = previous.labels().1.filter(|_| self.observation.is_some()) {
+            PhaseTimer::current().finish(id, start, phase == UpgradePhase::Failed);
         }
-        self.metadata["phase"] = json!(phase);
+        self.metadata["phase"] = json!(phase.labels().0);
     }
 
     pub fn record_promotion_wait(
@@ -254,8 +285,8 @@ impl UpgradeOperation {
         );
         self.metadata["promotion_wait"] = json!(event);
         if let Err(error) = self.set_phase_durable(match event.wait_stage {
-            "os_lock" => "waiting_for_controller_admission_lock",
-            _ => "waiting_for_compatible_controller_upgrade",
+            "os_lock" => UpgradePhase::WaitForAdmissionLock,
+            _ => UpgradePhase::WaitForControllerUpgrade,
         }) {
             self.persistence_error.get_or_insert(error);
         }
@@ -279,9 +310,7 @@ impl UpgradeOperation {
     pub fn mark_controller_promoted_durable(&mut self, summary: &str) -> Result<()> {
         self.controller_promoted = true;
         self.metadata["controller"] = component("updated", summary);
-        self.set_phase_durable(
-            "controller installation verified; continuing with optional post-install refresh",
-        )
+        self.set_phase_durable(UpgradePhase::PrepareRefresh)
     }
 
     pub fn mark_controller_durable(&mut self, status: &str, summary: &str) -> Result<()> {
@@ -299,7 +328,7 @@ impl UpgradeOperation {
         let previous_metadata = self.metadata.clone();
         let previous_controller_promoted = self.controller_promoted;
         self.metadata["replacement"] = json!(checkpoint);
-        self.metadata["phase"] = json!("installing_controller");
+        self.metadata["phase"] = json!(UpgradePhase::InstallController.labels().0);
         let persisted = self.persist_durable();
         if persisted.is_err() {
             self.metadata = previous_metadata;
@@ -309,8 +338,8 @@ impl UpgradeOperation {
     }
 
     pub fn mark_extensions_durable(&mut self, status: &str, summary: &str) -> Result<()> {
-        if self.metadata["phase"] == "refreshing installed extensions" {
-            self.transition_phase("extensions_refreshed");
+        if self.timed_phase == UpgradePhase::RefreshExtensions {
+            self.transition_phase(UpgradePhase::ExtensionsRefreshed);
         }
         self.metadata["extensions"] = component(status, summary);
         self.persist_durable()
@@ -335,12 +364,11 @@ impl UpgradeOperation {
         // The component summaries are intentionally compact. Keep the complete
         // result with the operation so a later status lookup can still explain
         // a runner failure after the caller has exited.
-        self.transition_phase("completed");
+        self.transition_phase(UpgradePhase::Completed);
         self.metadata["result"] = json!(result);
         if let Some(failure) = failure_from_result(result, self.started.elapsed().as_secs()) {
             self.metadata["failure"] = json!(failure);
         }
-        self.metadata["phase"] = json!("completed");
         self.metadata["elapsed_seconds"] = json!(self.started.elapsed().as_secs());
         let status = if result.exit_code() != 0 {
             RunStatus::Fail
@@ -354,7 +382,7 @@ impl UpgradeOperation {
         if let Some(metadata) = self.metadata.as_object_mut() {
             metadata.remove("promotion_wait");
         }
-        self.transition_phase("failed");
+        self.transition_phase(UpgradePhase::Failed);
         self.metadata["error"] = json!({
             "code": format!("{:?}", error.code),
             "message": error.message,
@@ -554,8 +582,7 @@ impl UpgradeOperation {
 fn initial_metadata() -> Value {
     json!({
         "schema": UPGRADE_OPERATION_SCHEMA,
-        "phase": "admitted",
-        "phases": {"admitted": {"started_at": homeboy_core::daemon::workflow_cadence::now_ms()}},
+        "phase": UpgradePhase::Admitted.labels().0,
         "elapsed_seconds": 0,
         "controller": component("pending", "controller mutation has not started"),
         "extensions": component("pending", "extension refresh has not started"),
@@ -1035,7 +1062,6 @@ fn status_from_run(run: &RunRecord) -> Result<UpgradeOperationStatus> {
             .get("elapsed_seconds")
             .and_then(Value::as_u64)
             .unwrap_or(0),
-        phases: metadata["phases"].clone(),
         failed: matches!(run.status.as_str(), "fail" | "error"),
         controller: component_from_metadata(&metadata, "controller"),
         extensions: component_from_metadata(&metadata, "extensions"),
@@ -1439,19 +1465,21 @@ mod tests {
     }
 
     #[test]
-    fn phase_timings_survive_completion_in_metadata_and_status() {
+    fn phase_timings_survive_completion_as_spans() {
         homeboy_core::test_support::with_isolated_home(|_| {
             let mut operation = UpgradeOperation::start("homeboy upgrade");
             let id = operation.id().unwrap().to_string();
             operation
-                .set_phase_durable("running_candidate_admission")
+                .set_phase_durable(UpgradePhase::AdmitCandidate)
                 .unwrap();
             operation
-                .set_phase_durable("installing_controller")
+                .set_phase_durable(UpgradePhase::InstallController)
                 .unwrap();
-            operation.set_phase_durable("verifying_install").unwrap();
             operation
-                .set_phase_durable("refreshing installed extensions")
+                .set_phase_durable(UpgradePhase::VerifyInstall)
+                .unwrap();
+            operation
+                .set_phase_durable(UpgradePhase::RefreshExtensions)
                 .unwrap();
             operation
                 .mark_extensions_durable("updated", "done")
@@ -1459,25 +1487,18 @@ mod tests {
             operation
                 .finish_completed_durable(&completed_upgrade_result())
                 .unwrap();
-            let run = ObservationStore::open_initialized()
-                .unwrap()
-                .get_run(&id)
-                .unwrap()
-                .unwrap();
-            let phases = &run.metadata_json["phases"];
+            let store = ObservationStore::open_initialized().unwrap();
+            let run = store.get_run(&id).unwrap().unwrap();
+            assert!(run.metadata_json.get("phases").is_none());
+            let spans = store.phase_spans(&id).unwrap();
             for phase in [
-                "running_candidate_admission",
-                "installing_controller",
-                "verifying_install",
-                "refreshing installed extensions",
+                "admit_candidate",
+                "install_controller",
+                "verify_install",
+                "refresh_extensions",
             ] {
-                assert!(phases[phase]["started_at"].as_u64().unwrap() > 0);
-                assert!(phases[phase]["duration_ms"].is_u64());
+                assert!(spans.span(phase).unwrap().duration_ms.is_some());
             }
-            assert_eq!(
-                load_upgrade_operation_status(Some(&id)).unwrap().phases,
-                *phases
-            );
         });
     }
 
@@ -1633,7 +1654,7 @@ mod tests {
             let mut operation = UpgradeOperation::start("homeboy upgrade");
             let id = operation.id().expect("persisted operation").to_string();
             operation
-                .set_phase_durable("building_candidate")
+                .set_phase_durable(UpgradePhase::BuildCandidate)
                 .expect("persist build phase");
             operation
                 .mark_controller_durable(
@@ -1787,13 +1808,13 @@ mod tests {
                 .mark_controller_promoted_durable("controller installation completed")
                 .expect("persist controller promotion");
             operation
-                .set_phase_durable("refreshing installed extensions")
+                .set_phase_durable(UpgradePhase::RefreshExtensions)
                 .expect("persist extension refresh phase");
             operation
                 .mark_extensions_durable("completed", "7 updated, 0 skipped")
                 .expect("persist completed extension refresh");
             operation
-                .set_phase_durable("refreshing configured runners")
+                .set_phase_durable(UpgradePhase::RefreshRunners)
                 .expect("persist runner refresh phase");
 
             let status = load_upgrade_operation_status(Some(&id)).expect("load status");
@@ -1831,7 +1852,7 @@ mod tests {
                     )
                     .expect("persist extension notice");
                 operation
-                    .set_phase_durable("refreshing configured runners")
+                    .set_phase_durable(UpgradePhase::RefreshRunners)
                     .expect("persist runner refresh");
                 id
             };
@@ -2164,7 +2185,7 @@ mod tests {
             persist_extension_progress(&id, "woocommerce", 1, 2, Duration::from_secs(2))
                 .expect("second extension clock restarts");
             operation
-                .set_phase_durable("refreshing configured runners")
+                .set_phase_durable(UpgradePhase::RefreshRunners)
                 .expect("stale operation clock persists a later phase");
 
             let status = load_upgrade_operation_status(Some(&id)).expect("load final status");

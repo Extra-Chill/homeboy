@@ -19,6 +19,7 @@ use homeboy::core::plan::PlanStep;
 use homeboy::core::quality::{build_quality_plan, QualityPlanOptions};
 use homeboy_core::extension::lint::LintCommandOutput;
 use homeboy_core::extension::test::TestCommandOutput;
+use homeboy_engine_primitives::phase_timing::{capture_spans, PhaseTimer};
 use homeboy_release::release::{changelog, version};
 use homeboy_review::review::{
     self, ReviewArtifactFindings, ReviewCommandOutput, ReviewOutputInput, ReviewService,
@@ -700,18 +701,30 @@ pub fn run(mut args: ReviewArgs) -> CmdResult<Value> {
         Some(ReviewCommand::Lint(mut lint_args)) => {
             let deadline = ReviewPreflightDeadline::start();
             let requested_source = lint_args.release_readiness_source.clone();
-            let component = load_component_with_deadline(&lint_args.comp, deadline)?;
-            // CI can lint a merge checkout while selecting committed files from
-            // the PR head. Locally, the scope includes working-tree edits.
-            let diff_head = super::utils::args::gate_diff_head().or_else(|| {
-                std::env::var("HOMEBOY_LINT_DIFF_HEAD")
-                    .ok()
-                    .filter(|head| !head.is_empty())
+            let (component, mut phases) = capture_spans(|| {
+                PhaseTimer::current().time("resolve_review_scope", || -> homeboy_core::Result<_> {
+                    let component = load_component_with_deadline(&lint_args.comp, deadline)?;
+                    // CI can lint a merge checkout while selecting committed files from
+                    // the PR head. Locally, the scope includes working-tree edits.
+                    let diff_head = super::utils::args::gate_diff_head().or_else(|| {
+                        std::env::var("HOMEBOY_LINT_DIFF_HEAD")
+                            .ok()
+                            .filter(|head| !head.is_empty())
+                    });
+                    lint_args.changed.lab.since.precomputed_changed_files =
+                        guarded_review_lint_scope(&component, &lint_args, diff_head.as_deref())?;
+                    Ok(component)
+                })
             });
-            lint_args.changed.lab.since.precomputed_changed_files =
-                guarded_review_lint_scope(&component, &lint_args, diff_head.as_deref())?;
-            let result = prepare_local_review_dependencies(&component, &None, deadline, false)
-                .and_then(|()| lint::run(review_lint_args(lint_args)));
+            let component = component?;
+            let (prepared, dependencies) = capture_spans(|| {
+                PhaseTimer::current().time("setup_dependencies", || {
+                    prepare_local_review_dependencies(&component, &None, deadline, false)
+                })
+            });
+            phases.spans.extend(dependencies.spans);
+            let result = prepared
+                .and_then(|()| lint::run_with_preflight(review_lint_args(lint_args), phases));
             to_value_with_readiness_provenance(
                 result,
                 &component,
@@ -723,16 +736,26 @@ pub fn run(mut args: ReviewArgs) -> CmdResult<Value> {
         Some(ReviewCommand::Test(test_args)) => {
             let deadline = ReviewPreflightDeadline::start_test();
             let requested_source = test_args.release_readiness_source.clone();
-            let component = load_component_with_deadline(&test_args.comp, deadline)?;
+            let (component, mut phases) = capture_spans(|| {
+                PhaseTimer::current().time("resolve_review_scope", || {
+                    load_component_with_deadline(&test_args.comp, deadline)
+                })
+            });
+            let component = component?;
             let comparison = host_only::Comparison::prepare(&test_args, &component);
             let exact_comparison = test_args.review_exact_test_ids.is_some();
-            let result = prepare_local_review_dependencies(
-                &component,
-                &None,
-                deadline,
-                test_args.comp.path.is_some(),
-            )
-            .and_then(|()| test::run(test_args));
+            let (prepared, dependencies) = capture_spans(|| {
+                PhaseTimer::current().time("setup_dependencies", || {
+                    prepare_local_review_dependencies(
+                        &component,
+                        &None,
+                        deadline,
+                        test_args.comp.path.is_some(),
+                    )
+                })
+            });
+            phases.spans.extend(dependencies.spans);
+            let result = prepared.and_then(|()| test::run_with_preflight(test_args, phases));
             let (mut value, mut code) = to_value_with_readiness_provenance(
                 result,
                 &component,
@@ -2742,6 +2765,117 @@ mod tests {
         let test_changes = build_test_args(&args, &context).changed.resolve().unwrap();
         assert_eq!(test_changes.unwrap().all_paths(), ["check.sh"]);
         assert_eq!(context.lintable_changed_files(), Some(Vec::new()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_validation_records_phases_on_the_command_runs() {
+        use homeboy_core::observation::{phase_context, NewRunRecordBuilder, RunListFilter};
+
+        crate::test_support::with_isolated_home(|home| {
+            let source = tempfile::tempdir().unwrap();
+            let root = source.path();
+            homeboy_test_support::git::run(root, &["init"]);
+            homeboy_test_support::git::run(root, &["config", "user.name", "Fixture"]);
+            homeboy_test_support::git::run(root, &["config", "user.email", "fixture@example.test"]);
+            std::fs::write(
+                root.join("homeboy.json"),
+                r#"{"id":"fixture","extensions":{"phase-fixture":{}}}"#,
+            )
+            .unwrap();
+            homeboy_test_support::git::commit_all(root, "Configure fixture");
+            let extension = home.path().join(".config/homeboy/extensions/phase-fixture");
+            std::fs::create_dir_all(&extension).unwrap();
+            std::fs::write(
+                extension.join("phase-fixture.json"),
+                r#"{"name":"phase-fixture","version":"1.0.0","lint":{"extension_script":"lint.sh"},"test":{"extension_script":"test.sh"},"build":{"extension_script":"build.sh","command_template":"bash {{script}}"}}"#,
+            ).unwrap();
+            homeboy_test_support::write_executable(
+                extension.join("lint.sh"),
+                "#!/bin/sh\nexit 0\n",
+                0o755,
+            )
+            .unwrap();
+            homeboy_test_support::write_executable(extension.join("test.sh"), "#!/bin/sh\nprintf '%s\\n' '{\"total\":1,\"passed\":1}' > \"$HOMEBOY_TEST_RESULTS_FILE\"\n", 0o755).unwrap();
+
+            homeboy_test_support::write_executable(
+                extension.join("build.sh"),
+                "#!/bin/sh\nexit 0\n",
+                0o755,
+            )
+            .unwrap();
+            let store = ObservationStore::open_initialized().unwrap();
+            let parent = store
+                .start_run(NewRunRecordBuilder::new("agent-task").build())
+                .unwrap();
+            for kind in ["lint", "test", "build"] {
+                let cli = TestCli::try_parse_from([
+                    "homeboy",
+                    kind,
+                    "fixture",
+                    "--path",
+                    root.to_str().unwrap(),
+                ])
+                .unwrap();
+                let (output, code) = {
+                    let _parent = phase_context::for_run(&store, &parent.id);
+                    run(cli.review).unwrap()
+                };
+                assert_eq!(code, 0, "{output}");
+                let runs = store
+                    .list_runs(RunListFilter {
+                        kind: Some(kind.into()),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                assert_eq!(runs.len(), 1);
+                let report = store.phase_spans(&runs[0].id).unwrap();
+                let phases: &[&str] = if kind == "build" {
+                    &[
+                        "build.workflow",
+                        "build.resolve_command",
+                        "build.resolve_scope",
+                        "build.pre_build",
+                        "build.execute",
+                    ]
+                } else {
+                    &[
+                        "resolve_review_scope",
+                        "resolve_component",
+                        "resolve_scope",
+                        "setup_dependencies",
+                        "extension.setup",
+                        "tool.run",
+                        "parse_results",
+                    ]
+                };
+                for phase in phases {
+                    assert!(
+                        report.span(phase).is_some(),
+                        "{kind} missing {phase}: {report:?}"
+                    );
+                }
+                let parent_report = store.phase_spans(&parent.id).unwrap();
+                assert_eq!(
+                    parent_report.span(kind).unwrap().child_run_id.as_deref(),
+                    Some(runs[0].id.as_str())
+                );
+                assert!(parent_report.span("tool.run").is_none());
+            }
+            let cli =
+                Cli::try_parse_from(["homeboy", "runs", "hotspots", "--kind", "lint"]).unwrap();
+            let Commands::Runs(args) = cli.command else {
+                unreachable!()
+            };
+            let (result, code) = crate::commands::runs::run(args).unwrap();
+            assert_eq!(code, 0);
+            let result = serde_json::to_value(result).unwrap();
+            assert!(result["payload"]["phase_hotspots"]["phases"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["phase"] == "tool.run"));
+        });
     }
 
     #[test]

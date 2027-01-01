@@ -741,7 +741,23 @@ pub(crate) fn status_for_open_connection(
 }
 
 pub(crate) fn open_connection(path: &Path) -> Result<Connection> {
-    let connection = Connection::open(path).map_err(sqlite_error(format!(
+    open_connection_with_flags(path, OpenFlags::default())
+}
+
+/// Phase contexts refer to existing runs. Reopening must not wait for schema
+/// initialization or start maintenance, which have their own lock budgets.
+pub(super) fn open_phase_connection(path: &Path) -> Result<Connection> {
+    let connection = open_connection_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    if !is_initialized(&connection, path)? {
+        return Err(unsupported_store_error(path, None));
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    skip_disk_sync(&connection)?;
+    Ok(connection)
+}
+
+fn open_connection_with_flags(path: &Path, flags: OpenFlags) -> Result<Connection> {
+    let connection = Connection::open_with_flags(path, flags).map_err(sqlite_error(format!(
         "open observation store {}",
         path.display()
     )))?;

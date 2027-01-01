@@ -480,21 +480,54 @@ pub(crate) const SQLITE_WRITE_BASE_BACKOFF_MS: u64 = 25;
 pub(crate) const SQLITE_CONTROL_PLANE_WRITE_TIMEOUT: std::time::Duration =
     crate::substrate_wait::SUBSTRATE_WAIT_DEADLINE;
 
-#[cfg(test)]
-thread_local!(static WRITE_WAIT_OVERRIDE: std::cell::Cell<Option<std::time::Duration>> = const { std::cell::Cell::new(None) });
+const PHASE_WRITE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Run `operation` with a shorter writer wait on this thread, so tests can
-/// exercise exhaustion without waiting out the production deadline.
+thread_local! {
+    static PHASE_WRITE_DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    #[cfg(test)]
+    static WRITE_WAIT_OVERRIDE: std::cell::Cell<Option<std::time::Duration>> = const { std::cell::Cell::new(None) };
+}
+
+/// Share one contention budget across the connection open and all SQLite
+/// busy episodes of a best-effort phase write.
+pub(crate) fn with_phase_write_deadline<T>(operation: impl FnOnce() -> T) -> T {
+    struct Restore(Option<std::time::Instant>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PHASE_WRITE_DEADLINE.with(|cell| cell.set(self.0));
+        }
+    }
+    let deadline = std::time::Instant::now() + PHASE_WRITE_WAIT;
+    let _restore = Restore(PHASE_WRITE_DEADLINE.with(|cell| {
+        cell.replace(Some(
+            cell.get().map_or(deadline, |outer| outer.min(deadline)),
+        ))
+    }));
+    operation()
+}
+
+pub(super) fn phase_write_deadline() -> Option<std::time::Instant> {
+    PHASE_WRITE_DEADLINE.with(std::cell::Cell::get)
+}
+
+/// Shorten the normal writer wait so tests can exercise exhaustion.
 #[cfg(test)]
 pub(crate) fn with_write_wait<T>(budget: std::time::Duration, operation: impl FnOnce() -> T) -> T {
-    WRITE_WAIT_OVERRIDE.with(|cell| cell.set(Some(budget)));
-    let outcome = operation();
-    WRITE_WAIT_OVERRIDE.with(|cell| cell.set(None));
-    outcome
+    struct Restore(Option<std::time::Duration>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WRITE_WAIT_OVERRIDE.with(|cell| cell.set(self.0));
+        }
+    }
+    let _restore = Restore(WRITE_WAIT_OVERRIDE.with(|cell| cell.replace(Some(budget))));
+    operation()
 }
 
 /// The writer wait in force on this thread.
 pub(crate) fn control_plane_write_wait() -> std::time::Duration {
+    if phase_write_deadline().is_some() {
+        return PHASE_WRITE_WAIT;
+    }
     #[cfg(test)]
     if let Some(budget) = WRITE_WAIT_OVERRIDE.with(std::cell::Cell::get) {
         return budget;
@@ -548,7 +581,9 @@ fn wall_clock_busy_wait(attempt: i32, budget: std::time::Duration) -> bool {
         }
         started.get().unwrap_or(now)
     });
-    let remaining = budget.saturating_sub(now - started);
+    let deadline = started + budget;
+    let deadline = phase_write_deadline().map_or(deadline, |bound| bound.min(deadline));
+    let remaining = deadline.saturating_duration_since(now);
     if remaining.is_zero() {
         return false;
     }

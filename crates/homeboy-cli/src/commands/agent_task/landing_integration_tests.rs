@@ -176,6 +176,9 @@ case "$1 $2" in
       echo 0 >> merges
       check=FAILURE
       if [ -f red-other ]; then name=lint; fi
+    elif [ -f pending-twice ] && [ "$(grep -c '^wait$' actions || true)" -lt 2 ]; then
+      touch seen-1
+      check=PENDING
     elif [ "$n" = 1 ] && [ -f busy ] && [ "$base" -lt 4 ]; then
       # The base moves again on every look at a pending head.
       echo 0 >> merges
@@ -304,7 +307,24 @@ esac
         else {
             unreachable!()
         };
+        use homeboy_core::observation::{run_owner_pid, ObservationStore, RunListFilter};
+        let ship_runs = || {
+            let store = ObservationStore::open_initialized().unwrap();
+            let runs = store
+                .list_runs(RunListFilter {
+                    kind: Some("ship".into()),
+                    ..Default::default()
+                })
+                .unwrap();
+            (store, runs)
+        };
         let (result, code) = super::land_with(args, |_| {
+            if files.contains(&"pending-twice") {
+                let (_, runs) = ship_runs();
+                assert_eq!(runs.len(), 1);
+                assert_eq!(runs[0].status, "running");
+                assert_eq!(run_owner_pid(&runs[0]), Some(std::process::id()));
+            }
             let mut actions = std::fs::OpenOptions::new()
                 .append(true)
                 .open(root.join("actions"))
@@ -312,9 +332,33 @@ esac
             writeln!(actions, "wait").unwrap();
         })
         .unwrap();
+        if files.contains(&"pending-twice") {
+            let (store, runs) = ship_runs();
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs[0].status, "pass");
+            let report = store.phase_spans(&runs[0].id).unwrap();
+            assert_eq!(
+                report
+                    .spans
+                    .iter()
+                    .filter(|s| s.id == "wait_for_checks")
+                    .count(),
+                1
+            );
+            assert!(report.span("merge").is_some());
+            assert!(report.span("verify_merge").is_some());
+        }
         let actions = std::fs::read_to_string(root.join("actions")).unwrap();
         (result, code, actions.lines().map(str::to_string).collect())
     })
+}
+
+#[cfg(unix)]
+#[test]
+fn ship_records_one_wait_across_multiple_pending_polls() {
+    let (_, code, actions) = run_ship(&[], &["pending-twice"], 0, 1);
+    assert_eq!(code, 0);
+    assert_eq!(actions, ["wait", "wait", "merge 1", "wait"]);
 }
 
 #[cfg(unix)]
@@ -735,6 +779,7 @@ esac
                 merged: false,
                 observed: ("waiting", String::new()),
                 timed_out: false,
+                wait_phase: None,
                 queue_feedback: |_| Ok(()),
             };
 
@@ -966,6 +1011,7 @@ esac
                 merged: false,
                 observed: ("waiting", String::new()),
                 timed_out: false,
+                wait_phase: None,
                 queue_feedback: |_| Ok(()),
             };
             advance(&mut child, &args, true, 1).unwrap();

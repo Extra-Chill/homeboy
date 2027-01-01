@@ -20,6 +20,7 @@ use homeboy_core::component::Component;
 use homeboy_core::engine::run_dir::{self, RunDir};
 use homeboy_core::finding::HomeboyFinding;
 use homeboy_core::validation_progress::{write_command_artifact, ValidationProgressRecorder};
+use homeboy_engine_primitives::phase_timing::PhaseTimer;
 use homeboy_extension_contract::ExtensionCapability;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -70,7 +71,9 @@ pub fn run_main_lint_workflow(
     run_dir: &RunDir,
 ) -> homeboy_core::Result<LintRunWorkflowResult> {
     let candidate_started = gate_phase_start(&args);
-    let scoped_plan = resolve_scoped_lint_runs(component, &args)?;
+    let scoped_plan = PhaseTimer::current().time("resolve_scope", || {
+        resolve_scoped_lint_runs(component, &args)
+    })?;
     let run_component_checks = component.has_script(ExtensionCapability::Lint)
         && extension::resolve::has_linked_extension_for_capability(
             component,
@@ -193,6 +196,7 @@ pub fn run_main_lint_workflow(
             return Err(missing_findings_evidence_error(&lint_findings_file));
         }
         let lint_producers_file = run_dir.step_file(run_dir::files::LINT_PRODUCERS);
+        let _parse = PhaseTimer::current().into_wall_guard("parse_results");
         let evidence = vec![LintRunEvidence {
             findings: lint_baseline::read_findings_evidence(&lint_findings_file)?,
             declared_producers: parse_lint_producer_summaries_file(&lint_producers_file)?,
@@ -607,6 +611,7 @@ fn run_scoped_lint_runs(
             return Err(missing_findings_evidence_error(&findings_file));
         }
         let producers_file = active_run_dir.step_file(run_dir::files::LINT_PRODUCERS);
+        let _parse = PhaseTimer::current().into_wall_guard("parse_results");
         let parsed_findings = lint_baseline::read_findings_evidence(&findings_file);
         let declared_producers = parse_lint_producer_summaries_file(&producers_file);
         let (parsed_findings, declared_producers) = match (parsed_findings, declared_producers) {

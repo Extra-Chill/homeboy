@@ -1,6 +1,10 @@
 use std::path::Path;
 
-use super::{NewFindingRecord, NewRunRecord, ObservationStore, RunRecord, RunStatus};
+use homeboy_engine_primitives::phase_timing::{PhaseGuard, PhaseTimer, PhaseTimingReport};
+
+use super::{
+    phase_context, NewFindingRecord, NewRunRecord, ObservationStore, RunRecord, RunStatus,
+};
 
 pub const RUN_OWNER_METADATA_KEY: &str = "homeboy_run_owner";
 pub const ACTIVE_RUN_ID_ENV: &str = "HOMEBOY_ACTIVE_RUN_ID";
@@ -9,6 +13,8 @@ pub struct ActiveObservation {
     store: ObservationStore,
     run: RunRecord,
     initial_metadata: serde_json::Value,
+    _phase_scope: phase_context::Scope,
+    _parent_phase: Option<PhaseGuard<'static>>,
 }
 
 impl ActiveObservation {
@@ -18,15 +24,30 @@ impl ActiveObservation {
         let run = store.start_run(record)?;
         std::env::set_var(ACTIVE_RUN_ID_ENV, &run.id);
 
-        Ok(Self {
-            store,
-            run,
-            initial_metadata,
-        })
+        Ok(Self::bind(store, run, initial_metadata))
     }
 
     pub fn start_best_effort(record: NewRunRecord) -> Option<Self> {
         Self::start(record).ok()
+    }
+
+    fn bind(store: ObservationStore, run: RunRecord, initial_metadata: serde_json::Value) -> Self {
+        // Keep only the inclusive delegation on the parent, not copies of
+        // the child's phases. Hotspots can subtract linked child coverage.
+        let parent_phase = phase_context::current()
+            .filter(|(path, id)| path == store.database_path() && id != &run.id)
+            .map(|_| {
+                PhaseTimer::current()
+                    .into_guard(run.kind.clone())
+                    .with_child_run(Some(run.id.clone()))
+            });
+        Self {
+            _phase_scope: phase_context::for_run(&store, &run.id),
+            _parent_phase: parent_phase,
+            store,
+            run,
+            initial_metadata,
+        }
     }
 
     /// Start an observation under a caller-owned, stable run id.
@@ -40,11 +61,7 @@ impl ActiveObservation {
         let run = store.restart_run_with_id(record, run_id.to_string())?;
         std::env::set_var(ACTIVE_RUN_ID_ENV, &run.id);
 
-        Ok(Self {
-            store,
-            run,
-            initial_metadata,
-        })
+        Ok(Self::bind(store, run, initial_metadata))
     }
 
     /// Reopen a durable running observation in a detached worker.
@@ -66,11 +83,8 @@ impl ActiveObservation {
                 None,
             ));
         }
-        Ok(Self {
-            initial_metadata: run.metadata_json.clone(),
-            store,
-            run,
-        })
+        let initial_metadata = run.metadata_json.clone();
+        Ok(Self::bind(store, run, initial_metadata))
     }
 
     pub fn store(&self) -> &ObservationStore {
@@ -129,6 +143,15 @@ impl ActiveObservation {
 
     pub fn finish_error_with_merged_metadata(&self, metadata: serde_json::Value) {
         self.finish_with_merged_metadata(RunStatus::Error, metadata);
+    }
+
+    /// Attach phases measured before this run could be admitted (for example,
+    /// resolving its component and preparing review dependencies).
+    pub fn record_preflight_phases(&self, report: &PhaseTimingReport) {
+        phase_context::persist_spans(|| {
+            self.store
+                .record_phase_spans(self.run_id(), "preflight", report)
+        });
     }
 
     pub fn record_findings(&self, records: &[NewFindingRecord]) {
@@ -320,6 +343,55 @@ mod tests {
             let rerun = ActiveObservation::start_with_stable_id(run_record(), "stable-run")
                 .expect("re-run the same stable id");
             assert_eq!(rerun.run().status, "running");
+        });
+    }
+
+    #[test]
+    fn lifecycle_and_phase_writes_survive_transient_writer_contention() {
+        use std::time::Duration;
+
+        // Confirm the second connection owns the slot before exercising each
+        // public write path. The timeout also bounds a failing test's wait.
+        fn while_writer_is_busy<T>(path: &Path, write: impl FnOnce() -> T) -> T {
+            std::thread::scope(|scope| {
+                let (locked, ready) = std::sync::mpsc::channel();
+                scope.spawn(move || {
+                    let blocker = rusqlite::Connection::open(path).unwrap();
+                    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+                    locked.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(500));
+                    blocker.execute_batch("ROLLBACK").unwrap();
+                });
+                ready.recv_timeout(Duration::from_secs(5)).unwrap();
+                write()
+            })
+        }
+
+        with_isolated_home(|_| {
+            let store = ObservationStore::open_initialized().unwrap();
+            let path = store.database_path();
+            let observation = active_observation();
+            let id = observation.run_id();
+            while_writer_is_busy(path, || {
+                observation.finish_with_merged_metadata(
+                    RunStatus::Fail,
+                    serde_json::json!({"outcome": "fixture failed"}),
+                );
+            });
+            let run = store.get_run(id).unwrap().unwrap();
+            assert_eq!(run.status, "fail");
+            assert_eq!(run.metadata_json["outcome"], "fixture failed");
+
+            while_writer_is_busy(path, || {
+                PhaseTimer::current().record_ok("tool", Duration::from_millis(1));
+            });
+            assert!(store.phase_spans(id).unwrap().span("tool").is_some());
+
+            drop(observation);
+            let observation =
+                while_writer_is_busy(path, || ActiveObservation::start_best_effort(run_record()))
+                    .expect("run was not dropped under contention");
+            observation.finish(RunStatus::Pass, None);
         });
     }
 

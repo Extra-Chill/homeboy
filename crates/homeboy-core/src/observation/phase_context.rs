@@ -45,11 +45,10 @@ pub fn enter(context: Option<Context>) -> Scope {
                 let report = homeboy_engine_primitives::phase_timing::PhaseTimingReport {
                     spans: vec![span],
                 };
-                if let Err(error) = ObservationStore::open_initialized_at(&path)
-                    .and_then(|store| store.record_phase_spans(&run_id, &identity, &report))
-                {
-                    crate::log_status!("observe", "phase timing persistence failed: {}", error);
-                }
+                persist_spans(|| {
+                    ObservationStore::open_for_phase_spans(&path)?
+                        .record_phase_spans(&run_id, &identity, &report)
+                });
             },
         )
             as std::sync::Arc<
@@ -138,6 +137,13 @@ fn append_materialization_event(kind: &str, key_prefix: &str, data: serde_json::
     })();
     if let Err(error) = result {
         crate::log_status!("observe", "{kind} persistence failed: {}", error);
+    }
+}
+
+/// Optional span writes can queue briefly, without borrowing the run lifecycle budget.
+pub(super) fn persist_spans(write: impl FnOnce() -> crate::Result<()>) {
+    if let Err(error) = super::store::with_phase_write_deadline(write) {
+        crate::log_status!("observe", "phase timing persistence failed: {}", error);
     }
 }
 
@@ -307,6 +313,51 @@ mod tests {
         assert_eq!(report.span("panic").unwrap().status, PhaseStatus::Failed);
         assert_eq!(report.span("bench").unwrap().status, PhaseStatus::Ok);
         assert!(report.spans.iter().all(|span| span.duration_ms.is_some()));
+    }
+
+    #[test]
+    fn phase_write_gives_up_when_writer_stays_busy() {
+        use homeboy_engine_primitives::phase_timing::PhaseTimer;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("timing.db");
+        let store = ObservationStore::open_initialized_at(&path).unwrap();
+        let run = store
+            .start_run(super::super::NewRunRecordBuilder::new("test").build())
+            .unwrap();
+        let _scope = for_run(&store, &run.id);
+        let (result, elapsed) = std::thread::scope(|scope| {
+            let (locked, ready) = std::sync::mpsc::channel();
+            let (release, done) = std::sync::mpsc::channel::<()>();
+            let path = &path;
+            scope.spawn(move || {
+                let blocker = rusqlite::Connection::open(path).unwrap();
+                blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+                locked.send(()).unwrap();
+                // If the phase writer regresses to the normal lifecycle wait,
+                // fail the test rather than holding the slot indefinitely.
+                let _ = done.recv_timeout(Duration::from_secs(6));
+                blocker.execute_batch("ROLLBACK").unwrap();
+            });
+            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            let started = Instant::now();
+            let result = PhaseTimer::current().time::<_, crate::Error>("tool", || Ok(42));
+            let elapsed = started.elapsed();
+            drop(release);
+            (result, elapsed)
+        });
+        assert_eq!(result.unwrap(), 42);
+        assert!(
+            elapsed >= Duration::from_secs(2),
+            "gave up after {elapsed:?}"
+        );
+        // Allow scheduling overhead, but distinguish the 2 s budget from the
+        // fallback release of the blocker.
+        assert!(elapsed < Duration::from_secs(4), "waited {elapsed:?}");
+        // The diagnostics store has its own lock wait, outside the 2 s bound.
+        assert!(store.write_health().unwrap().is_empty());
+        assert!(store.phase_spans(&run.id).unwrap().is_empty());
     }
 
     #[test]

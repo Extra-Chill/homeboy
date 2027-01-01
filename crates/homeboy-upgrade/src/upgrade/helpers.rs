@@ -20,7 +20,8 @@ use super::execution::{
 };
 use super::operation::{
     persist_extension_progress, persist_runner_progress, persist_upgrade_heartbeat,
-    run_with_upgrade_heartbeats, UpgradeOperation, UPGRADE_PROGRESS_HEARTBEAT_INTERVAL,
+    run_with_upgrade_heartbeats, UpgradeOperation, UpgradePhase,
+    UPGRADE_PROGRESS_HEARTBEAT_INTERVAL,
 };
 use super::release_catalog::{self, InstallableSelection, ReleaseEntry, SelectedRelease};
 use super::services;
@@ -250,7 +251,7 @@ fn complete_without_controller_replacement(
             operation.mark_extensions_durable("skipped", "extension refresh skipped")?;
             (vec![], vec![])
         } else {
-            operation.set_phase_durable("refreshing installed extensions")?;
+            operation.set_phase_durable(UpgradePhase::RefreshExtensions)?;
             let (updated, skipped) = refresh_installed_extensions(operation.id(), None)?;
             let status = extension_component_status(true, false, &updated, &skipped);
             operation.mark_extensions_durable(&status.status, &status.summary)?;
@@ -266,7 +267,7 @@ fn complete_without_controller_replacement(
         if completion.superseded {
             (vec![], vec![])
         } else {
-            operation.set_phase_durable("refreshing configured runners")?;
+            operation.set_phase_durable(UpgradePhase::RefreshRunners)?;
             // Runner refresh already acquires its own generation-checked
             // publication lease after materialization. Delegating a
             // controller lease here would hold Cook admission during Git
@@ -622,7 +623,7 @@ fn run_controller_upgrade_with_operation(
             runner_revalidation,
         ));
     }
-    operation.set_phase_durable("mutating controller")?;
+    operation.set_phase_durable(UpgradePhase::PrepareController)?;
     let runner_release = selected_release
         .as_ref()
         .filter(|_| !skip_runners)
@@ -649,20 +650,13 @@ fn run_controller_upgrade_with_operation(
                     provider.acquire_runner_release(tag, runner_targets)
                 })
             });
-        let mut join_acquisition = |operation: &mut UpgradeOperation| {
+        let mut join_acquisition = || {
             if let Some(job) = runner_acquisition.take() {
-                let (started_at, duration_ms, error, prefetched) =
-                    job.join().expect("runner release acquisition panicked");
+                let (_error, prefetched) = job.join().expect("runner release acquisition panicked");
                 for (runner, prefetched) in &prefetched {
                     eprintln!("[upgrade] runner {runner} release prefetched={prefetched}");
                 }
                 runner_prefetch.borrow_mut().extend(prefetched);
-                operation.record_concurrent_phase(
-                    "acquiring runner release",
-                    started_at,
-                    duration_ms,
-                    error,
-                );
             }
         };
         let result = (|| {
@@ -714,7 +708,7 @@ fn run_controller_upgrade_with_operation(
                     },
                     || {
                         let operation = std::cell::RefCell::new(&mut *operation);
-                        let mut report_phase = |phase: &str| {
+                        let mut report_phase = |phase| {
                             let _phase = phase_sync.lock().expect("serialize upgrade progress");
                             let result = operation.borrow_mut().set_phase_durable(phase);
                             if result.is_ok() {
@@ -834,7 +828,7 @@ fn run_controller_upgrade_with_operation(
                     )?;
                     (vec![], vec![])
                 } else if upgrade_completed && !skip_extensions {
-                    operation.set_phase_durable("refreshing installed extensions")?;
+                    operation.set_phase_durable(UpgradePhase::RefreshExtensions)?;
                     let (updated, skipped) = refresh_installed_extensions(
                         operation.id(),
                         initial_completion.build_identity.as_deref(),
@@ -854,7 +848,7 @@ fn run_controller_upgrade_with_operation(
                 };
 
             drop(selection_guard);
-            join_acquisition(operation);
+            join_acquisition();
 
             let (mut runners_updated, mut runners_skipped) = if upgrade_completed {
                 let completion = reconcile_controller_identity(
@@ -870,7 +864,7 @@ fn run_controller_upgrade_with_operation(
                     )?;
                     (vec![], vec![])
                 } else {
-                    operation.set_phase_durable("refreshing configured runners")?;
+                    operation.set_phase_durable(UpgradePhase::RefreshRunners)?;
                     refresh_configured_runners_with_progress(operation, || {
                         upgrade_configured_runners_as_installed_controller(
                             new_build_identity.as_deref(),
@@ -1024,7 +1018,7 @@ fn run_controller_upgrade_with_operation(
             finish_completed_under_selection(operation, &result, final_selection_guard)?;
             Ok(result)
         })();
-        join_acquisition(operation);
+        join_acquisition();
         result
     })
 }
@@ -1072,31 +1066,25 @@ fn source_upgrade_noop_result(
     }
 }
 
-type RunnerAcquisitionOutcome = (u64, u64, Option<String>, super::RunnerReleasePrefetch);
+type RunnerAcquisitionOutcome = (Option<String>, super::RunnerReleasePrefetch);
 
 /// Stage immutable runner slots through controller installation and extension refresh.
-/// The caller joins before runner convergence (or on an early return), recording
-/// `(started_at, duration_ms, error, prefetched)` even when acquisition fails.
+/// The worker records timing on the upgrade run, even when acquisition fails.
 fn overlap_runner_release_acquisition<'scope, 'env>(
     scope: &'scope std::thread::Scope<'scope, 'env>,
     tag: Option<&'scope str>,
     acquire: impl FnOnce(&str) -> Result<super::RunnerReleasePrefetch> + Send + 'scope,
 ) -> Option<std::thread::ScopedJoinHandle<'scope, RunnerAcquisitionOutcome>> {
     tag.map(|tag| {
-        scope.spawn(move || {
-            let started_at = homeboy_core::daemon::workflow_cadence::now_ms();
-            let clock = std::time::Instant::now();
-            let (error, prefetched) = match acquire(tag) {
-                Ok(prefetched) => (None, prefetched),
-                Err(error) => (Some(error.message), Default::default()),
-            };
-            (
-                started_at,
-                clock.elapsed().as_millis() as u64,
-                error,
-                prefetched,
-            )
-        })
+        scope.spawn(homeboy_core::observation::phase_context::inherit(
+            move || {
+                use homeboy_engine_primitives::phase_timing::PhaseTimer;
+                match PhaseTimer::current().time("acquire_runner_release", || acquire(tag)) {
+                    Ok(prefetched) => (None, prefetched),
+                    Err(error) => (Some(error.message), Default::default()),
+                }
+            },
+        ))
     })
 }
 
@@ -5042,9 +5030,9 @@ mod convergence_tests {
         let acquisition = body.find("let mut runner_acquisition =").unwrap();
         // The no-op path has its own extension refresh; use the last occurrence.
         let extension_refresh = body.rfind("refresh_installed_extensions(").unwrap();
-        let join = body.find("join_acquisition(operation);").unwrap();
+        let join = body.find("join_acquisition();").unwrap();
         let runner_refresh = body
-            .rfind("set_phase_durable(\"refreshing configured runners\")")
+            .rfind("set_phase_durable(UpgradePhase::RefreshRunners)")
             .unwrap();
         assert!(revalidation < acquisition);
         assert!(
@@ -5124,9 +5112,8 @@ mod convergence_tests {
                     "extension refresh precedes acquisition completion"
                 );
                 refreshed.send(()).unwrap();
-                let (started_at, _, error, prefetched) = job.join().unwrap();
+                let (error, prefetched) = job.join().unwrap();
                 assert!(prefetched.is_empty());
-                assert!(started_at > 0);
                 assert!(error.unwrap().contains("download failed"));
                 assert!(
                     overlap_runner_release_acquisition(scope, None, |_| unreachable!()).is_none()

@@ -11,6 +11,11 @@ fn path(database: &std::path::Path) -> PathBuf {
 }
 
 pub(crate) fn record(connection: &Connection, event: serde_json::Value) {
+    // Phase writes log failures themselves; the diagnostics database has its
+    // own busy wait, which would extend the phase write deadline.
+    if super::phase_write_deadline().is_some() {
+        return;
+    }
     let Some(database) = connection.path().filter(|path| !path.is_empty()) else {
         return;
     };

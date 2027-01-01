@@ -256,17 +256,32 @@ fn filter_homeboy_flags(args: &[String]) -> Vec<String> {
     filter_passthrough_args(PassthroughCommand::Test, args)
 }
 
+use homeboy_engine_primitives::phase_timing::{capture_spans, PhaseTimer, PhaseTimingReport};
+
 pub fn run(args: TestArgs) -> CmdResult<TestCommandOutput> {
+    run_with_preflight(args, PhaseTimingReport::default())
+}
+
+pub(super) fn run_with_preflight(
+    args: TestArgs,
+    mut preflight: PhaseTimingReport,
+) -> CmdResult<TestCommandOutput> {
     validate_differential_args(&args)?;
     // Resolve inherited policy once so every execution path and its report use
     // the same validated deadline.
     let test_execution_plan = suite_timeout_from_env();
-    let source_ctx = resolve_source_context(
-        &args.comp,
-        &args.setting_args,
-        &args.extension_override,
-        None,
-    )?;
+    let (source_ctx, phases) = capture_spans(|| {
+        PhaseTimer::current().time("resolve_component", || {
+            resolve_source_context(
+                &args.comp,
+                &args.setting_args,
+                &args.extension_override,
+                None,
+            )
+        })
+    });
+    let source_ctx = source_ctx?;
+    preflight.spans.extend(phases.spans);
     let cli_passthrough_args = filter_homeboy_flags(&args.args);
 
     if args.uses_component_script(&source_ctx.component, &cli_passthrough_args)? {
@@ -279,6 +294,9 @@ pub fn run(args: TestArgs) -> CmdResult<TestCommandOutput> {
             "self-check",
             Some(runner.run_dir()),
         );
+        if let Some(run) = &observation {
+            run.active.record_preflight_phases(&preflight);
+        }
         let run_id = observation
             .as_ref()
             .map(|observation| observation.run_id().to_string());
@@ -320,12 +338,18 @@ pub fn run(args: TestArgs) -> CmdResult<TestCommandOutput> {
         return Ok((output, exit_code));
     }
 
-    let ctx = resolve_source_context(
-        &args.comp,
-        &args.setting_args,
-        &args.extension_override,
-        Some(ExtensionCapability::Test),
-    )?;
+    let (ctx, phases) = capture_spans(|| {
+        PhaseTimer::current().time("resolve_component", || {
+            resolve_source_context(
+                &args.comp,
+                &args.setting_args,
+                &args.extension_override,
+                Some(ExtensionCapability::Test),
+            )
+        })
+    });
+    let ctx = ctx?;
+    preflight.spans.extend(phases.spans);
     if args.review_exact_test_ids.is_some() && ctx.extension_id.as_deref() != Some("rust") {
         return Err(homeboy::core::Error::validation_invalid_argument(
             "review_exact_test_ids",
@@ -346,6 +370,9 @@ pub fn run(args: TestArgs) -> CmdResult<TestCommandOutput> {
         "test",
         Some(runner.run_dir()),
     );
+    if let Some(run) = &observation {
+        run.active.record_preflight_phases(&preflight);
+    }
     let run_id = observation
         .as_ref()
         .map(|observation| observation.run_id().to_string());

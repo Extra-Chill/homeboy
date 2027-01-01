@@ -127,6 +127,7 @@ fn bind(request: &Value, record: &lifecycle::AgentTaskRunRecord) -> Result<Child
         reason: None,
         merged: false,
         timed_out: false,
+        wait_phase: None,
         queue_feedback: repair::queue_feedback,
     })
 }
