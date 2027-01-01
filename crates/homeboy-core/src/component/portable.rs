@@ -43,6 +43,40 @@ pub fn tracked_portable_extension_ids(dir: &Path) -> Vec<String> {
     ids
 }
 
+/// Resolve the repository-owned gate fields at a commit, keeping the host's
+/// registration identity and paths. Omitted fields use manifest defaults,
+/// not values from a different revision of the registration.
+pub fn component_at_commit(
+    registered: &Component,
+    repository: &Path,
+    relative_dir: &Path,
+    commit: &str,
+) -> Option<Component> {
+    let path = relative_dir.join("homeboy.json");
+    let object = format!("{commit}:{}", path.to_str()?);
+    let bytes = crate::git::run_git_bytes_with_env(
+        repository,
+        &["cat-file", "blob", &object],
+        "read committed component manifest",
+        &[("GIT_NO_LAZY_FETCH".into(), "1".into())],
+    )
+    .ok()?;
+    let portable: Value = serde_json::from_slice(&bytes).ok()?;
+    let manifest = parse_portable_component(portable, Path::new(&registered.local_path)).ok()?;
+    let portable = manifest.component;
+    if portable.id != registered.id {
+        return None;
+    }
+    let mut component = registered.clone();
+    component.default_verify_gates = portable.default_verify_gates;
+    component.default_verify_gates_cover = portable.default_verify_gates_cover;
+    component.extensions = portable.extensions;
+    component.capability_extensions = portable.capability_extensions;
+    component.scripts = portable.scripts;
+    component.agent_task.gate_timeout_seconds = portable.agent_task.gate_timeout_seconds;
+    Some(component)
+}
+
 /// Read a `homeboy.json` portable config from a repo directory.
 pub(crate) fn read_portable_config(repo_path: &Path) -> Result<Option<Value>> {
     let config_path = repo_path.join("homeboy.json");
@@ -360,6 +394,10 @@ fn read_portable_component(dir: &Path) -> Result<Option<PortableComponent>> {
         return Ok(None);
     };
 
+    parse_portable_component(portable, dir).map(Some)
+}
+
+fn parse_portable_component(portable: Value, dir: &Path) -> Result<PortableComponent> {
     let id = portable_component_id_from_value(&portable, dir)?;
     let local_path = dir.to_string_lossy().to_string();
 
@@ -373,11 +411,9 @@ fn read_portable_component(dir: &Path) -> Result<Option<PortableComponent>> {
     let declares_remote = json.get("remote_url").is_some();
 
     serde_json::from_value::<Component>(json)
-        .map(|component| {
-            Some(PortableComponent {
-                component,
-                declares_remote,
-            })
+        .map(|component| PortableComponent {
+            component,
+            declares_remote,
         })
         .map_err(|error| {
             Error::validation_invalid_json(

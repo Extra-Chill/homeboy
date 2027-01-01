@@ -1032,6 +1032,13 @@ be resolved (for example, a fresh monorepo issue with no changed paths), supply
 `--verify` or `--verify-file`.
 Explicit gates take precedence; `--no-component-test-gate` disables inference.
 
+Cook builds component gates from `homeboy.json` at its resolved base commit,
+not from edits in the registered checkout. This applies to the selected
+component and its registered siblings. If a base manifest is missing or cannot
+be read, Cook keeps the existing component resolution. Preview lists the
+commit and manifest path, or the registration's checkout path, for each
+component in `resolved.gates.component_sources`.
+
 Without a repro, `--preview` (`resolved.gates.repro_warning`) and the Cook start
 summary warn that the declared gates do not prove the issue, and the review
 evidence records `repro: none`. This is a warning, not a refusal. A repro needs a

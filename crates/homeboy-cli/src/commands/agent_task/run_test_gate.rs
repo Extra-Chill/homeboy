@@ -12,26 +12,6 @@ use homeboy_core::{extension, git};
 use homeboy_extension_contract::ExtensionCapability;
 use std::collections::BTreeSet;
 
-/// Whether Cook will infer a test gate for this request, so admission accepts
-/// a finalizing Cook without a caller gate. Asks the same owner that later
-/// registers the gate.
-pub(super) fn cook_infers_test_gate(args: &AgentTaskCookArgs) -> bool {
-    if !requests_inferred_test_gate(args) {
-        return false;
-    }
-    let Ok(Some(repository)) = resolve_cook_repository(&mut args.clone()) else {
-        return false;
-    };
-    let Ok(registered) = homeboy::core::component::inventory::registered_base() else {
-        return false;
-    };
-    let siblings = lint_components_in_checkout(&repository.component, registered);
-    let [component] = siblings.as_slice() else {
-        return false;
-    };
-    !single_component_test_gates(args, component).is_empty()
-}
-
 /// Caller gates and component `default_verify_gates` own verification; a
 /// read-only Cook needs none.
 fn requests_inferred_test_gate(args: &AgentTaskCookArgs) -> bool {

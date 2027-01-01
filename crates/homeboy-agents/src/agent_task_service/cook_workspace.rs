@@ -557,18 +557,14 @@ pub(super) fn pin_cook_workspace_base_at(
         .initial_plan
         .cook_prepared_base_sha
         .as_deref();
-    let pinned = if let Some(prepared) = prepared.filter(|_| {
-        pr_rework
-            || (!cook_uses_explicit_cwd_workspace(options)
-                && plan_targets_issue(&options.identity.initial_plan))
-    }) {
+    let pinned = if let Some(prepared) = prepared {
         CookWorkspaceBasePin {
             base: options.finalization.base.clone(),
             sha: prepared.to_string(),
             provenance: "preview_prepared",
             remote_freshness: "deferred",
         }
-    } else if cook_uses_explicit_cwd_workspace(options) && !pr_rework && prepared.is_none() {
+    } else if cook_uses_explicit_cwd_workspace(options) && !pr_rework {
         CookWorkspaceBasePin {
             base: "HEAD".to_string(),
             sha: homeboy_core::git::run_git(
@@ -653,7 +649,14 @@ pub(super) fn preflight_cook_workspace_base_ancestry_with_provider(
     };
     if let Some(pin) = readonly_pin {
         let base = &options.finalization.base;
-        let resolved = materialize_prepared_cook_base(target, base, pin)?;
+        // An explicit CWD may have pinned its own starting HEAD, which need
+        // not be on origin. PR pins are still verified against the PR base.
+        let resolved =
+            if !pr_rework && homeboy_core::git::rev_parse(target, "HEAD").as_deref() == Some(pin) {
+                pin.to_string()
+            } else {
+                materialize_prepared_cook_base(target, base, pin)?
+            };
         if pr_rework {
             if let Some(head) = options.finalization.head.as_deref() {
                 require_cook_pr_head(target, head)?;
@@ -845,59 +848,135 @@ fn resolve_cook_base(
     }))
 }
 
-/// Resolve one authoritative Cook base and classify the destination against
-/// that same immutable identity. Preview serializes the SHA into replay so
-/// execution cannot refresh the branch to a different candidate contract.
+pub struct CookBaseRequest<'a> {
+    pub target: &'a Path,
+    pub base: &'a str,
+    pub task_url: Option<&'a str>,
+    pub pr_head: Option<&'a str>,
+    pub materialized: bool,
+    pub classify_topology: bool,
+    pub prepared_sha: Option<&'a str>,
+    pub use_workspace_head: bool,
+}
+
+/// Resolve one authoritative Cook base, and let the caller inspect it before
+/// the isolated Git graph is dropped. Preview serializes the SHA into replay.
 pub fn prepare_cook_workspace_base(
-    target: &Path,
-    base: &str,
-    task_url: Option<&str>,
-    pr_head: Option<&str>,
+    request: CookBaseRequest<'_>,
+    inspect: impl FnOnce(&Path, Option<&str>) -> Result<()>,
 ) -> Result<CookBasePreparation> {
+    let CookBaseRequest {
+        target,
+        base,
+        task_url,
+        pr_head,
+        materialized,
+        classify_topology,
+        prepared_sha,
+        use_workspace_head,
+    } = request;
     let origin = homeboy_core::git::run_git_output(
         target,
         &["remote", "get-url", "origin"],
         "read workspace origin",
     )
     .map_err(|error| Error::git_command_failed(error.to_string()))?;
-    if !origin.status.success() {
-        return Ok(CookBasePreparation {
-            schema: "homeboy/cook-base-preparation/v1",
-            declared_base: base.to_string(),
-            base_sha: None,
-            provenance: "origin_unavailable",
-            remote_freshness: "deferred",
-            topology: None,
-        });
+    let mut preparation = deferred_cook_base_preparation(base);
+    if !origin.status.success() || use_workspace_head {
+        let reference = prepared_sha.unwrap_or(if materialized { "HEAD" } else { base });
+        preparation.base_sha = homeboy_core::git::output_optional(
+            target,
+            &[
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{reference}^{{commit}}"),
+            ],
+        );
+        preparation.provenance = if use_workspace_head {
+            "explicit_cwd_head"
+        } else {
+            "origin_unavailable"
+        };
+        if classify_topology && use_workspace_head && origin.status.success() {
+            if let Some(sha) = preparation.base_sha.as_deref() {
+                preparation.topology = preflight_cook_workspace_resolved_base_ancestry(
+                    target, target, base, base, sha, false, task_url,
+                )?
+                .map(|snapshot| snapshot.request_evidence());
+            }
+        }
+        inspect(target, preparation.base_sha.as_deref())?;
+        return Ok(preparation);
     }
     let origin = String::from_utf8_lossy(&origin.stdout).trim().to_string();
     let graph = isolated_cook_base_repository(target, &origin)?;
-    let Some(resolved) = tolerate_retryable_cook_base_resolution(resolve_cook_base(
-        target,
-        graph.path(),
-        base,
-        pr_head,
-    ))?
-    else {
-        return Ok(deferred_cook_base_preparation(base));
+    let resolved = if let Some(sha) = prepared_sha {
+        // Replays can inspect an existing pin without another fetch. The
+        // service still verifies it when admitting the destination.
+        if homeboy_core::git::output_optional(
+            graph.path(),
+            &[
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{sha}^{{commit}}"),
+            ],
+        )
+        .is_none()
+        {
+            crate::agent_task_promotion::materialize_declared_base_sha(graph.path(), base, sha)?;
+        }
+        Some(CookWorkspaceBasePin {
+            base: base.to_string(),
+            sha: sha.to_string(),
+            provenance: "preview_prepared",
+            remote_freshness: "deferred",
+        })
+    } else if let Some(branch) = pr_head.filter(|_| !materialized) {
+        tolerate_retryable_cook_base_resolution((|| {
+            let Some(mut pin) = resolve_cook_base(target, graph.path(), base, None)? else {
+                return Ok(None);
+            };
+            let Some(head) =
+                crate::agent_task_promotion::capture_declared_base(graph.path(), Some(branch))?
+            else {
+                return Ok(None);
+            };
+            pin.sha = homeboy_core::git::run_git_trimmed(
+                graph.path(),
+                &["merge-base", &head.sha, &pin.sha],
+            )?;
+            pin.provenance = "origin_merge_base";
+            Ok(Some(pin))
+        })())?
+    } else {
+        tolerate_retryable_cook_base_resolution(resolve_cook_base(
+            target,
+            graph.path(),
+            base,
+            pr_head,
+        ))?
     };
-    let topology = preflight_cook_workspace_resolved_base_ancestry(
-        target,
-        graph.path(),
-        base,
-        &resolved.base,
-        &resolved.sha,
-        false,
-        task_url,
-    )?;
-    Ok(CookBasePreparation {
-        schema: "homeboy/cook-base-preparation/v1",
-        declared_base: resolved.base,
-        base_sha: Some(resolved.sha),
-        provenance: resolved.provenance,
-        remote_freshness: resolved.remote_freshness,
-        topology: topology.map(|snapshot| snapshot.request_evidence()),
-    })
+    if let Some(resolved) = resolved {
+        if classify_topology && materialized {
+            preparation.topology = preflight_cook_workspace_resolved_base_ancestry(
+                target,
+                graph.path(),
+                base,
+                &resolved.base,
+                &resolved.sha,
+                false,
+                task_url,
+            )?
+            .map(|snapshot| snapshot.request_evidence());
+        }
+        preparation.base_sha = Some(resolved.sha);
+        preparation.provenance = resolved.provenance;
+        preparation.remote_freshness = resolved.remote_freshness;
+    }
+    inspect(graph.path(), preparation.base_sha.as_deref())?;
+    Ok(preparation)
 }
 
 pub(super) fn isolated_cook_base_repository(

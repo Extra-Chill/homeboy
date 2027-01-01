@@ -125,25 +125,24 @@ pub(super) fn caller_skipped_component_default_gates_warning(skipped: &[String])
 /// the Cook base the same way, so it gives CI's differential verdict instead
 /// of failing on lint debt the base already carries (#20317). The scoped gate
 /// then stands in for the default lint gate.
-pub(super) fn apply_component_gates(
+pub(super) fn apply_resolved_component_gates(
     args: &mut AgentTaskCookArgs,
     retained_gate_contract: bool,
     component: Option<&homeboy::core::component::Component>,
+    siblings: &[homeboy::core::component::Component],
+    committed: &std::collections::BTreeSet<String>,
 ) -> homeboy::core::Result<Vec<String>> {
     use homeboy::agents::agent_task_gate::{
         lint_scope::{is_lint_gate, scope_plain_lint_gates},
         AgentTaskGateExecutionPolicy,
     };
 
-    let siblings = match component.filter(|_| !retained_gate_contract) {
-        Some(component) => lint_components_in_checkout(
-            component,
-            homeboy::core::component::inventory::registered_base()?,
-        ),
-        None => Vec::new(),
-    };
     // Test inference must see the caller's gates before lint can add one.
-    let skipped_tests = apply_component_test_gate_for_siblings(args, &siblings)?;
+    let skipped_tests = if retained_gate_contract {
+        Vec::new()
+    } else {
+        apply_component_test_gate_for_siblings(args, siblings)?
+    };
     let gates = &mut args.gates;
     for (declared, scoped) in scope_plain_lint_gates(
         &mut gates.verify,
@@ -164,7 +163,7 @@ pub(super) fn apply_component_gates(
         return Ok(skipped_tests);
     }
     if let Some(component) = component {
-        add_component_lint_gate(args, component, &siblings)?;
+        add_component_lint_gate(args, component, siblings, committed)?
     }
     let gates = &mut args.gates;
     if gates.execution_policy() == AgentTaskGateExecutionPolicy::OrderedFailFast {
@@ -187,12 +186,14 @@ fn add_component_lint_gate(
     args: &mut AgentTaskCookArgs,
     component: &homeboy::core::component::Component,
     siblings: &[homeboy::core::component::Component],
+    committed: &std::collections::BTreeSet<String>,
 ) -> homeboy::core::Result<()> {
     use homeboy::agents::agent_task_gate::lint_scope::{contains_lint, COOK_BASE_SHA_PLACEHOLDER};
     let component_id = &component.id;
-    let repository_level = homeboy::core::component::resolution::is_repository_level_checkout(
-        Path::new(&component.local_path),
-    );
+    let repository_level = !committed.contains(component_id)
+        && homeboy::core::component::resolution::is_repository_level_checkout(Path::new(
+            &component.local_path,
+        ));
     if repository_level && siblings.len() == 1 {
         eprintln!(
             "cook: skipping default component lint gate for repository-level task '{}' (nested manifests, no root homeboy.json)",
@@ -212,7 +213,7 @@ fn add_component_lint_gate(
         return Ok(());
     }
     // Promotion binds this token to the harvested candidate's recorded base SHA.
-    let gate = changed_component_lint_gate(siblings, COOK_BASE_SHA_PLACEHOLDER)?;
+    let gate = changed_component_lint_gate(siblings, COOK_BASE_SHA_PLACEHOLDER, committed)?;
     let linted: Vec<_> = if let [component] = siblings {
         vec![component]
     } else {
@@ -224,6 +225,22 @@ fn add_component_lint_gate(
     let label = changed_component_gate_label("lint", linted.iter().map(|c| c.id.as_str()));
     args.gates.prepend_changed_component_lint(gate, Some(label));
     Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn apply_component_gates(
+    args: &mut AgentTaskCookArgs,
+    retained: bool,
+    component: Option<&homeboy::core::component::Component>,
+) -> homeboy::core::Result<Vec<String>> {
+    let siblings = match component {
+        Some(component) => lint_components_in_checkout(
+            component,
+            homeboy::core::component::inventory::registered_base()?,
+        ),
+        None => Vec::new(),
+    };
+    apply_resolved_component_gates(args, retained, component, &siblings, &Default::default())
 }
 
 /// Remote identity alone cannot select a component in a monorepo. Keep all
@@ -257,12 +274,20 @@ pub(super) fn lint_components_in_checkout(
 pub(super) fn changed_component_lint_gate(
     components: &[homeboy::core::component::Component],
     base: &str,
+    committed: &std::collections::BTreeSet<String>,
 ) -> homeboy::core::Result<String> {
+    let overrides = |component: &homeboy::core::component::Component| {
+        if committed.contains(&component.id) {
+            Vec::new()
+        } else {
+            gate_extension_overrides(component)
+        }
+    };
     if let [component] = components {
         return Ok(component_lint_gate(
             &component.id,
             &component_gate_cwd(component)?,
-            &gate_extension_overrides(component),
+            &overrides(component),
             base,
         ));
     }
@@ -272,12 +297,7 @@ pub(super) fn changed_component_lint_gate(
         gates.push(changed_path_guarded_gate(
             base,
             &path,
-            &component_lint_gate(
-                &component.id,
-                &path,
-                &gate_extension_overrides(component),
-                base,
-            ),
+            &component_lint_gate(&component.id, &path, &overrides(component), base),
         ));
     }
     Ok(format!("( {} )", gates.join("; ")))

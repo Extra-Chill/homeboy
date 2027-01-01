@@ -1492,6 +1492,8 @@ fn cook_preview_lists_nested_setup_with_the_argv_and_cwd_the_gate_runs() {
 
 #[path = "run_preview_admission_tests.rs"]
 mod admission;
+#[path = "run_base_manifest_tests.rs"]
+mod base_manifest;
 
 /// #20443: caller gates replace a component's `default_verify_gates`, so the
 /// preview names each default the caller's gates do not contain, in the JSON
