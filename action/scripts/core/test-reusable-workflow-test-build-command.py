@@ -107,8 +107,27 @@ assert self_built['timeout-minutes'] == prepared['timeout-minutes'] == 60
 assert self_built['env']['NEXTEST_PROFILE'] == prepared['env']['NEXTEST_PROFILE']
 assert self_built['env']['CARGO_TARGET_DIR'] == '${{ github.workspace }}/target'
 assert self_built['steps'][:2] == prepared['steps'][:2]
-assert self_built['steps'][5:] == prepared['steps'][3:]
-toolchain, nextest, build_step = self_built['steps'][2:5]
+steps = self_built['steps']
+assert steps[-5:] == prepared['steps'][3:]
+toolchain, nextest = steps[2:4]
+build_step = next(step for step in steps if step.get('id') == 'candidate-binary')
+resolve = next(step for step in steps if step.get('id') == 'source-cargo-cache')
+restore = next(step for step in steps if step.get('id') == 'restore-source-cargo')
+use_target = next(step for step in steps if step.get('name') == 'Use restored source target for candidate Test')
+assert steps.index(toolchain) < steps.index(resolve) < steps.index(restore) < steps.index(use_target) < steps.index(build_step)
+source_setup = yaml.safe_load((ROOT / 'action.yml').read_text())['runs']['steps']
+source_resolver = next(step for step in source_setup if step.get('id') == 'source-cargo-cache')
+source_restore = next(step for step in source_setup if step.get('id') == 'restore-source-cargo')
+assert resolve['env'] == source_resolver['env']
+resolver_script = 'scripts/' + source_resolver['run'].rsplit('/scripts/', 1)[1]
+assert resolve['run'].split()[-1] == f'.homeboy-action/{resolver_script}'
+assert restore['with'] == source_restore['with']
+assert restore['uses'] == source_restore['uses']
+assert [step for step in steps if step.get('uses', '').startswith('actions/cache')] == [restore]
+# Prefix matches also restore artifacts; cache-hit alone reports only exact hits.
+assert use_target['if'] == (
+    "steps.restore-source-cargo.outcome == 'success' && steps.restore-source-cargo.outputs.cache-matched-key != ''"
+)
 assert toolchain['if'] == "inputs.rust-toolchain != ''"
 assert toolchain['with']['toolchain'] == '${{ inputs.rust-toolchain }}'
 assert toolchain['uses'].startswith('dtolnay/rust-toolchain@')
@@ -117,7 +136,7 @@ assert build_step['env'] == {
     'TEST_BUILD_COMMAND': '${{ inputs.test-build-command }}',
     'TEST_BUILD_BINARY_PATH': '${{ inputs.test-build-binary-path }}',
 }
-phase, provenance, upload, terminal = self_built['steps'][6:]
+phase, provenance, upload, terminal = steps[-4:]
 assert phase['uses'] == './.homeboy-action'
 assert phase['with']['binary-path'] == '${{ steps.candidate-binary.outputs.binary-path }}'
 assert upload['uses'].startswith('actions/upload-artifact@')
@@ -145,14 +164,52 @@ with tempfile.TemporaryDirectory() as directory:
     ])
     output = work / 'outputs'
     env = dict(GITHUB_OUTPUT=str(output), CARGO_TARGET_DIR=str(work / 'target'), NEXTEST_PROFILE='pr')
+    resolver_env = dict(env, SOURCE_PATH='.', SOURCE_BUILD_PROFILE='dev', XDG_CACHE_HOME=str(work / 'cache'))
+    result = run_script(resolve['run'], work, **resolver_env)
+    assert result.returncode == 0 and output.read_text() == 'enabled=false\n', result
+    output.unlink()
+
+    # Without a restore, the build uses a normal checkout target directory.
     result = run_script(build_step['run'], work, **env, TEST_BUILD_COMMAND=command, TEST_BUILD_BINARY_PATH=binary)
     assert result.returncode == 0, result
-    outputs = dict(line.split('=', 1) for line in output.read_text().splitlines())
-    assert outputs == {
-        'binary-path': binary,
-        'binary-sha256': hashlib.sha256((work / binary).read_bytes()).hexdigest(),
-        'cli-revision': 'homeboy 1.2.3+fixture',
-    }
+    assert (work / binary).is_file()
+    (work / binary).unlink()
+    (work / 'target/debug').rmdir()
+    (work / 'target').rmdir()
+    output.unlink()
+
+    # Model the restored target and exercise the actual workflow handoff. The
+    # build must see the cached file and the Test phase can use the same target.
+    (work / 'Cargo.lock').touch()
+    result = run_script(resolve['run'], work, **resolver_env)
+    assert result.returncode == 0, result
+    resolved = output.read_text()
+    output.unlink()
+    # Run the same resolver as Prepare, with no job-level target, to prove
+    # the restore key, prefixes and cache paths are identical.
+    result = run_script(
+        f'env -u CARGO_TARGET_DIR bash .homeboy-action/{resolver_script}', work, **resolver_env,
+    )
+    assert result.returncode == 0 and output.read_text() == resolved, result
+    output.unlink()
+    source_target = Path(next(line.removeprefix('target-path=') for line in resolved.splitlines()
+                              if line.startswith('target-path=')))
+    source_target.mkdir(parents=True)
+    (source_target / 'cached-artifact').touch()
+    assert use_target['env']['SOURCE_TARGET_DIR'] == '${{ steps.source-cargo-cache.outputs.target-path }}'
+    result = run_script(use_target['run'], work, **env, SOURCE_TARGET_DIR=str(source_target))
+    assert result.returncode == 0 and not source_target.exists(), result
+    command = 'test -f "${CARGO_TARGET_DIR}/cached-artifact"\n' + command
+    for path in (binary, str(work / binary)):
+        result = run_script(build_step['run'], work, **env, TEST_BUILD_COMMAND=command, TEST_BUILD_BINARY_PATH=path)
+        assert result.returncode == 0, result
+        outputs = dict(line.split('=', 1) for line in output.read_text().splitlines())
+        assert outputs == {
+            'binary-path': path,
+            'binary-sha256': hashlib.sha256((work / binary).read_bytes()).hexdigest(),
+            'cli-revision': 'homeboy 1.2.3+fixture',
+        }
+        output.unlink()
     result = run_script(
         'bash .homeboy-action/scripts/core/write-differential-phase-manifest.sh', work,
         PHASE='candidate', PHASE_ARTIFACT_NAME='fixture', REPOSITORY='example/repo',
@@ -164,7 +221,6 @@ with tempfile.TemporaryDirectory() as directory:
     manifest = json.loads((work / 'differential-phase/candidate/manifest.json').read_text())
     assert manifest['cli_revision'] == outputs['cli-revision']
     assert manifest['binary_sha256'] == outputs['binary-sha256']
-    output.unlink()
     for bad_command, bad_path in [('false', binary), ('true', 'absent')]:
         result = run_script(build_step['run'], work, **env, TEST_BUILD_COMMAND=bad_command, TEST_BUILD_BINARY_PATH=bad_path)
         assert result.returncode != 0 and not output.exists(), result

@@ -858,6 +858,36 @@ jobs:
           toolchain: ${{ inputs.rust-toolchain }}
       - name: Install cargo-nextest for candidate Test build
         uses: taiki-e/install-action@nextest
+      - name: Resolve source Cargo cache for candidate Test
+        id: source-cargo-cache
+        if: inputs.source != '' && inputs.build-command == '' && inputs.binary-path == ''
+        continue-on-error: true
+        env:
+          SOURCE_PATH: ${{ inputs.source }}
+          SOURCE_BUILD_PROFILE: ${{ inputs.source-build-profile }}
+        # Prepare resolves the cache before setting CARGO_TARGET_DIR. The
+        # job's checkout target must not change that compatibility key.
+        run: env -u CARGO_TARGET_DIR bash .homeboy-action/scripts/setup/resolve-source-cargo-cache.sh
+      - name: Restore source Cargo cache for candidate Test
+        id: restore-source-cargo
+        if: steps.source-cargo-cache.outputs.enabled == 'true'
+        continue-on-error: true
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ steps.source-cargo-cache.outputs.paths }}
+          key: ${{ steps.source-cargo-cache.outputs.key }}
+          restore-keys: ${{ steps.source-cargo-cache.outputs.restore-keys }}
+      - name: Use restored source target for candidate Test
+        if: steps.restore-source-cargo.outcome == 'success' && steps.restore-source-cargo.outputs.cache-matched-key != ''
+        continue-on-error: true
+        env:
+          SOURCE_TARGET_DIR: ${{ steps.source-cargo-cache.outputs.target-path }}
+        # Restore at Prepare's original paths (part of the cache version),
+        # then keep the checkout target shared by the build and Test phase.
+        run: |
+          if [[ -d "${SOURCE_TARGET_DIR}" && ! -e "${CARGO_TARGET_DIR}" && ! -L "${CARGO_TARGET_DIR}" ]]; then
+            mv -T -- "${SOURCE_TARGET_DIR}" "${CARGO_TARGET_DIR}"
+          fi
       - name: Build candidate Test and Homeboy binary
         id: candidate-binary
         shell: bash

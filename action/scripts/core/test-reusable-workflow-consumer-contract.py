@@ -147,6 +147,21 @@ for job_name in NORMAL_JOBS:
     if "always()" in condition:
         fail(f"normal job {job_name!r} uses cancellation-blind always() admission")
 
+# Source caching is optional even for consumers that opt into a self-built Test.
+if inputs["source"].get("default") != "":
+    fail("Candidate Test callers must not have to opt out of a source build")
+test_build_steps = {step.get("id"): step for step in callee["jobs"]["candidate-test-build"]["steps"]}
+resolve = test_build_steps.get("source-cargo-cache", {})
+restore = test_build_steps.get("restore-source-cargo", {})
+if resolve.get("if") != "inputs.source != '' && inputs.build-command == '' && inputs.binary-path == ''":
+    fail("Candidate Test must resolve the source cache only for a configured source build")
+if restore.get("if") != "steps.source-cargo-cache.outputs.enabled == 'true'":
+    fail("Candidate Test must skip restoring when the resolver finds no Cargo cache")
+if resolve.get("continue-on-error") is not True or restore.get("continue-on-error") is not True:
+    fail("Candidate Test must still build if cache resolution or restore fails")
+if "if" in test_build_steps["candidate-binary"]:
+    fail("Candidate Test build must not require a cache hit")
+
 plan_script = callee["jobs"]["plan"]["steps"][-1]["run"]
 plan_outputs = callee["jobs"]["plan"].get("outputs", {})
 if plan_outputs.get("non-test-commands-enabled") != "${{ steps.plan.outputs.non-test-commands-enabled }}":

@@ -59,7 +59,7 @@ assert_count() {
 
 # GitHub-hosted workflow dependencies must use Node 24-capable action majors (#321).
 assert_count 'actions/checkout@v6' '21' "${CI_WORKFLOW}" "reusable CI workflow uses checkout v6 for every checkout"
-assert_count 'actions/cache/restore@v5' '1' "${CI_WORKFLOW}" "reusable CI workflow restores one candidate build cache"
+assert_count 'actions/cache/restore@v5' '2' "${CI_WORKFLOW}" "reusable CI workflow restores the cache for the prepared candidate build and the self-built Candidate Test"
 assert_count 'actions/cache/save@v5' '1' "${CI_WORKFLOW}" "reusable CI workflow saves one shared candidate build cache"
 assert_count 'actions/cache@v5' '1' "${ROOT_DIR}/action.yml" "composite action owns the extension CI cache"
 assert_count 'actions/cache/restore@v5' '3' "${ROOT_DIR}/action.yml" "composite action restores source-build, Homeboy and rolling extension caches"
