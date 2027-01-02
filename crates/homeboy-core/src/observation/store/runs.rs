@@ -2366,6 +2366,31 @@ impl ObservationStore {
         collect_rows(rows, "collect recent run records")
     }
 
+    /// Find routed Lab outcomes that may have completed between daemon polls.
+    /// Use the status/finish index to avoid walking the full run history.
+    pub(crate) fn recent_unclaimed_lab_outcomes(&self) -> Result<Vec<RunRecord>> {
+        let since = (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339();
+        let mut statement = self
+            .connection
+            .prepare(&format!(
+                "SELECT id, kind, component_id, started_at, finished_at, status, command, cwd,
+                        homeboy_version, git_sha, rig_id, metadata_json
+                 FROM runs INDEXED BY idx_runs_status_finished_at
+                 WHERE {TERMINAL_RUN_STATUS_PREDICATE} AND finished_at >= ?1
+                   AND json_type(metadata_json, ?2) = 'text'
+                   AND json_type(metadata_json, '$.notification_route') = 'object'
+                   AND json_extract(metadata_json, '$.notification_claimed') IS NULL
+                   AND json_extract(metadata_json, '$.notification_delivered') IS NULL
+                 ORDER BY finished_at, id LIMIT 1000"
+            ))
+            .map_err(sqlite_error("prepare recent Lab outcomes"))?;
+        let marker = format!("$.{}", crate::daemon::GENERIC_LAB_COMMAND_METADATA_KEY);
+        let rows = statement
+            .query_map(params![since, marker], row_to_run_record)
+            .map_err(sqlite_error("list recent Lab outcomes"))?;
+        collect_rows(rows, "collect recent Lab outcomes")
+    }
+
     /// Claim ownership of delivery without claiming that a transport delivered it.
     pub fn claim_notification(&self, run_id: &str) -> Result<bool> {
         let rows = execute_with_retry(&self.connection, "claim notification", || {

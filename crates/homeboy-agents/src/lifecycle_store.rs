@@ -3416,11 +3416,21 @@ fn observation_metadata(
             Some(format!("serialize agent-task run {}", record.run_id)),
         )
     })?;
-    Ok(json!({
+    let mut metadata = json!({
         "schema": "homeboy/agent-task-observation-record/v1",
         "agent_task_run": record_json,
         "agent_task_aggregate": aggregate,
-    }))
+    });
+    // This wrapper owns the outcome of a plain Lab command, not a Cook.
+    if let (None, Some(command), Some(route)) = (
+        record.cook_id(),
+        record.annotation(crate::agent_task_lifecycle::RunAnnotation::GenericLabCommand),
+        record.notification_route(),
+    ) {
+        metadata[homeboy_core::daemon::GENERIC_LAB_COMMAND_METADATA_KEY] = command.clone();
+        route.insert_into_metadata(&mut metadata);
+    }
+    Ok(metadata)
 }
 
 fn merge_observation_metadata(mut existing: Value, typed: Value) -> Value {
