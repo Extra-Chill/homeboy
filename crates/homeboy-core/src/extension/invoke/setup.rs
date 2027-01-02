@@ -123,14 +123,10 @@ pub(super) fn execute(
                 store.record_artifact(&run.id, &format!("extension-setup-{stream}"), log.path())?;
             diagnostic["artifacts"][stream] = json!(artifact.id);
             if succeeded {
-                // Preserve command output on success without mixing failed setup
-                // logs with a structured CLI error or echoing unredacted bytes.
+                // Keep setup diagnostics visible without contaminating the
+                // caller's structured stdout. Only replay the redacted logs.
                 let mut log = File::open(log.path()).map_err(setup_io)?;
-                if stream == "stdout" {
-                    let _ = io::copy(&mut log, &mut io::stdout().lock());
-                } else {
-                    let _ = io::copy(&mut log, &mut io::stderr().lock());
-                }
+                let _ = io::copy(&mut log, &mut io::stderr().lock());
             }
         }
         let outcome = execution.map_err(setup_io)?;

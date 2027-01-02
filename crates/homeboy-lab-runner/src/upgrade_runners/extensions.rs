@@ -5,7 +5,7 @@ use crate::extension_materialization::runner_extension_git_install_command;
 use crate::Runner;
 use crate::RunnerExecOptions;
 use homeboy_core::Result;
-use homeboy_engine_primitives::text::short_sha;
+use homeboy_engine_primitives::{shell, text::short_sha};
 use homeboy_upgrade::upgrade::ExtensionUpgradeEntry;
 use homeboy_upgrade::upgrade::RunnerExtensionSyncEntry;
 
@@ -135,6 +135,7 @@ pub(super) fn refresh_runner_release_extensions(
         updated: Vec<UpdateEntry>,
         skipped_details: Vec<UpdateSkippedEntry>,
     }
+    let command = shell::quote_args(&options.command);
     let result = exec(&runner.id, convergence_admission(options)).and_then(|(output, code)| {
         if code != 0 {
             return Err(homeboy_core::Error::invalid_argument(
@@ -144,7 +145,13 @@ pub(super) fn refresh_runner_release_extensions(
         }
         serde_json::from_str::<Response>(&output.stdout)
             .map(|response| response.data)
-            .map_err(|error| homeboy_core::Error::internal_json(error.to_string(), None))
+            .map_err(|error| {
+                let preview: String = output.stdout.chars().take(200).collect();
+                homeboy_core::Error::internal_json(
+                    format!("{error}; stdout (first 200 characters): {preview:?}"),
+                    Some(command),
+                )
+            })
     });
     let not_synced = |extension_id, reason| RunnerExtensionSyncEntry {
         extension_id,

@@ -22,6 +22,9 @@ mod daemon_serve_lifecycle;
 mod deploy_phase_timings;
 #[path = "cli_binary/extension_action_payload.rs"]
 mod extension_action_payload;
+#[cfg(unix)]
+#[path = "cli_binary/extension_setup_output.rs"]
+mod extension_setup_output;
 #[path = "cli_binary/fake_pi.rs"]
 mod fake_pi;
 #[path = "cli_binary/friction.rs"]
