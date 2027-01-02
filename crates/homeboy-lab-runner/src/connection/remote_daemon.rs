@@ -6,9 +6,6 @@ use std::io::{BufRead, BufReader};
 use std::sync::mpsc;
 use std::time::Duration;
 
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
-
 pub(super) const REMOTE_DAEMON_STATUS_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// SSH in this module is bootstrap, daemon install, forwarding, emergency
@@ -692,16 +689,7 @@ fn temporary_tunnel_exits_when_owner_pipe_closes() {
 pub(super) fn spawn_tunnel_process(
     command: &mut std::process::Command,
 ) -> std::io::Result<std::process::Child> {
-    #[cfg(unix)]
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setpgid(0, 0) == 0 {
-                Ok(())
-            } else {
-                Err(std::io::Error::last_os_error())
-            }
-        });
-    }
+    homeboy_engine_primitives::command::isolate_process_tree(command);
     command.spawn()
 }
 

@@ -249,7 +249,6 @@ fn serve_preflight_probe(listener: &std::net::TcpListener, path: &str, body: &st
 #[test]
 fn in_process_connect_authority_keeps_its_owned_tunnel_alive_through_admission_and_cleanup() {
     use std::net::TcpListener;
-    use std::os::unix::process::CommandExt;
     use std::process::Command;
     use std::sync::{Arc, Mutex};
 
@@ -319,15 +318,7 @@ fn in_process_connect_authority_keeps_its_owned_tunnel_alive_through_admission_a
         |_| {
             let mut child = Command::new("sh");
             child.args(["-c", "sleep 60"]);
-            unsafe {
-                child.pre_exec(|| {
-                    if libc::setpgid(0, 0) == 0 {
-                        Ok(())
-                    } else {
-                        Err(std::io::Error::last_os_error())
-                    }
-                });
-            }
+            homeboy_engine_primitives::command::isolate_process_tree(&mut child);
             let child = child.spawn().expect("spawn owned tunnel");
             let tunnel_pid = child.id();
             let tunnel_identity = match (0..10)
