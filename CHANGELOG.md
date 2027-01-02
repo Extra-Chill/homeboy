@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.580.18] - 2027-01-02
+
+### Changed
+- fetch recent history first for release comparisons
+
+### Fixed
+- keep setup logs off structured stdout
+
 ## [0.580.17] - 2027-01-02
 
 ### Changed
