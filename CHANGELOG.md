@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.580.11] - 2027-01-02
+
+### Changed
+- start isolated commands without forking Homeboy
+- leave debug information out of dev and test builds
+
 ## [0.580.9] - 2027-01-02
 
 ### Changed
