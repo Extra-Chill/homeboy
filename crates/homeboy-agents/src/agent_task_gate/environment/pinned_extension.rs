@@ -76,7 +76,7 @@ pub(super) fn same_installed_source(pinned: &Path, host: &Path) -> Result<bool> 
     Ok(true)
 }
 
-fn install_metadata(name: &std::ffi::OsStr) -> bool {
+pub(super) fn install_metadata(name: &std::ffi::OsStr) -> bool {
     name == ".git"
         || name == ".homeboy-extension-root.json"
         || name == ".homeboy-shared-asset-manifest.json"
@@ -149,12 +149,22 @@ fn same_source_tree(pinned: &Path, host: &Path) -> Result<bool> {
     Ok(true)
 }
 
-pub(super) fn promote_pinned_extension(staged: &Path, destination: &Path, id: &str) -> Result<()> {
-    let source = staged.join(id);
-    let mut moves = Vec::new();
-    for (name, asset) in shared_assets_for_extension_source(&source)? {
+pub(super) fn declared_assets(source: &Path) -> Result<BTreeMap<String, PathBuf>> {
+    Ok(shared_assets_for_extension_source(source)?
+        .into_iter()
+        .collect())
+}
+
+pub(super) fn place_pinned_extension(
+    source: &Path,
+    destination: &Path,
+    id: &str,
+    place: impl Fn(&Path, &Path) -> Result<()>,
+) -> Result<()> {
+    let mut placements = Vec::new();
+    for (name, asset) in declared_assets(source)? {
         // A root extension carries its own internal assets with it.
-        if asset.starts_with(&source) {
+        if asset.starts_with(source) {
             continue;
         }
         let target = destination.join(&name);
@@ -179,17 +189,24 @@ pub(super) fn promote_pinned_extension(staged: &Path, destination: &Path, id: &s
                 ));
             }
         } else {
-            moves.push((asset, target));
+            placements.push((asset, target));
         }
     }
-    for (asset, target) in moves {
-        fs::create_dir_all(target.parent().expect("shared asset parent"))?;
-        fs::rename(asset, target)?;
+    let extension_target = destination.join(id);
+    if fs::symlink_metadata(&extension_target).is_ok() {
+        return Err(Error::invalid_argument(
+            "shared_assets",
+            "pinned extension overlaps another gate extension input",
+        ));
     }
-    fs::rename(source, destination.join(id))?;
-    Ok(())
+    for (asset, target) in placements {
+        fs::create_dir_all(target.parent().expect("shared asset parent"))?;
+        place(&asset, &target)?;
+    }
+    place(source, &extension_target)
 }
 
+#[cfg(unix)]
 pub(super) fn private_extension_setup_command(id: &str) -> Result<Command> {
     #[cfg(test)]
     if let Some(path) = TEST_SETUP_BINARY.with_borrow(Clone::clone) {
@@ -207,10 +224,30 @@ thread_local! {
     pub(in super::super) static TEST_SETUP_BINARY: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(unix)]
+pub(super) fn setup_timeout_error(timeout: Duration) -> Error {
+    Error::new(
+        homeboy_core::ErrorCode::ExtensionSetupTimeout,
+        format!("setup timed out after {} s", timeout.as_secs()),
+        json!({}),
+    )
+}
+
+#[cfg(unix)]
+pub(super) fn private_setup_cancelled() -> Error {
+    Error::new(
+        homeboy_core::ErrorCode::InternalIoError,
+        "gate cancelled during extension provisioning",
+        json!({"gate_disposition": "cancelled", "stage": "extension_provisioning"}),
+    )
+}
+
+#[cfg(unix)]
 pub(super) fn run_private_extension_setup(
     mut process: Command,
     timeout: Duration,
     extensions: &Path,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<()> {
     use homeboy_core::engine::command;
     use homeboy_core::transport_json::bounded_redacted;
@@ -220,14 +257,13 @@ pub(super) fn run_private_extension_setup(
     let result_dir = tempfile::tempdir_in(extensions)?;
     let result_path = result_dir.path().join("setup.json");
     process.env("HOMEBOY_EXTENSION_SETUP_RESULT_FILE", &result_path);
-    command::isolate_process_tree(&mut process);
-    let mut child = process.spawn()?;
-    let result = command::wait_with_bounded_output_supervised(
-        &mut child,
+    let mut owner = command::ExecutionOwner::spawn(&mut process)?;
+    let result = command::wait_with_bounded_output_supervised_owned(
+        &mut owner,
         16 * 1024,
         timeout,
         timeout,
-        || false,
+        cancelled,
         |_, _| Ok(()),
     )?;
     let diagnostic: serde_json::Value = fs::read(result_path)
@@ -237,11 +273,10 @@ pub(super) fn run_private_extension_setup(
     if result.termination == command::SupervisedCommandTermination::TimedOut
         || diagnostic["status"] == "timeout"
     {
-        return Err(Error::new(
-            homeboy_core::ErrorCode::ExtensionSetupTimeout,
-            format!("setup timed out after {} s", timeout.as_secs()),
-            json!({}),
-        ));
+        return Err(setup_timeout_error(timeout));
+    }
+    if result.termination == command::SupervisedCommandTermination::Cancelled {
+        return Err(private_setup_cancelled());
     }
     if result.output.status.success() {
         return Ok(());

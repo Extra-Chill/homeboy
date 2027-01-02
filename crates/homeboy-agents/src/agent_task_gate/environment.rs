@@ -3,6 +3,8 @@ use homeboy_core::component::Component;
 use homeboy_core::extension::isolated_home::link_declared_home_paths;
 
 mod pinned_extension;
+#[cfg(unix)]
+mod prepared_extension;
 pub(super) use pinned_extension::missing_extension_diagnostic;
 #[cfg(all(test, unix))]
 pub(super) use pinned_extension::TEST_SETUP_BINARY;
@@ -33,6 +35,10 @@ pub(super) struct SelectedGateEnvironment {
     #[cfg(unix)]
     pub(super) _download_caches: Vec<homeboy_core::engine::temp::SharedRuntimeCache>,
     pub(super) _rust_overlay: Option<tempfile::TempDir>,
+    #[cfg(unix)]
+    pub(super) prepared_extension_cache_root: PathBuf,
+    #[cfg(unix)]
+    pub(super) _prepared_extensions: Vec<homeboy_core::engine::temp::SharedRuntimeCache>,
 }
 
 pub(super) struct PooledRustOverlay(PathBuf);
@@ -93,10 +99,11 @@ impl SelectedGateEnvironment {
         component: Option<&Component>,
         cwd: &Path,
         gate_argvs: &[Vec<String>],
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<Option<Error>> {
         self.register_admitted_component(cwd)?;
         let required = required_extension_ids(component, &self.named_extensions, cwd, gate_argvs);
-        self.configure_linked_extensions(cwd, &required)?;
+        self.configure_linked_extensions(cwd, &required, cancelled)?;
         self.carry_declared_secret_env(component, cwd, gate_argvs);
         Ok(self.pinned_extension_error(&required))
     }
@@ -209,7 +216,8 @@ impl SelectedGateEnvironment {
         destination_root: &Path,
         ids: &std::collections::BTreeSet<String>,
         explicit: &mut std::collections::BTreeSet<String>,
-    ) {
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<()> {
         for id in ids {
             if explicit.contains(id)
                 || id.is_empty()
@@ -222,9 +230,12 @@ impl SelectedGateEnvironment {
             let source = self
                 .extension_sources
                 .iter()
-                .find(|source| &source.id == id);
+                .find(|source| &source.id == id)
+                .cloned();
             let host = host_extensions.join(id);
-            let revision = source.and_then(|source| source.revision.as_deref());
+            let revision = source
+                .as_ref()
+                .and_then(|source| source.revision.as_deref());
             if host.is_dir()
                 && revision.is_none_or(|revision| {
                     homeboy_core::extension::lifecycle::read_recorded_source_revision(&host)
@@ -234,13 +245,21 @@ impl SelectedGateEnvironment {
             {
                 continue;
             }
-            let failure = match source {
+            let failure = match source.as_ref() {
                 Some(source) => {
-                    match self.provision_recorded_extension(destination_root, &host, source) {
+                    match self.provision_recorded_extension(
+                        destination_root,
+                        &host,
+                        source,
+                        cancelled,
+                    ) {
                         Ok(true) => continue, // Link the matching runner install below.
                         Ok(false) => {
                             explicit.insert(id.clone());
                             continue;
+                        }
+                        Err(error) if error.details["gate_disposition"] == "cancelled" => {
+                            return Err(error)
                         }
                         Err(error) => {
                             explicit.insert(id.clone()); // Never fall back for an unsatisfied pin.
@@ -253,16 +272,20 @@ impl SelectedGateEnvironment {
             self.report
                 .unprovisioned_extensions
                 .push(AgentTaskGateUnprovisionedExtension::new(
-                    id, source, failure,
+                    id,
+                    source.as_ref(),
+                    failure,
                 ));
         }
+        Ok(())
     }
 
     fn provision_recorded_extension(
-        &self,
+        &mut self,
         destination_root: &Path,
         host: &Path,
         source: &AgentTaskGateExtensionSource,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<bool> {
         use homeboy_core::extension::lifecycle::materialize_extension_input;
 
@@ -281,44 +304,61 @@ impl SelectedGateEnvironment {
         if host.is_dir() && same_installed_source(&pinned, host).unwrap_or(false) {
             return Ok(true);
         }
-        promote_pinned_extension(staged.path(), destination_root, id)?;
-        if let Err(error) = self.setup_private_extension(destination_root, id) {
-            let _ = fs::remove_dir_all(destination_root.join(id));
-            return Err(error);
+        if self._lookup_root.is_some() {
+            place_pinned_extension(&pinned, destination_root, id, |from, to| {
+                Ok(fs::rename(from, to)?)
+            })?;
+            return Ok(false);
         }
+        #[cfg(unix)]
+        self.link_prepared_extension(staged.path(), destination_root, source, cancelled)?;
+        #[cfg(not(unix))]
+        {
+            let _ = cancelled;
+            return Err(Error::invalid_argument(
+                "gate_environment.linked_extensions",
+                "linking prepared extensions requires a Unix host",
+            ));
+        }
+        #[cfg(unix)]
         Ok(false)
     }
 
-    fn setup_private_extension(&self, extensions: &Path, id: &str) -> Result<()> {
-        let path = extensions.join(id);
-        let manifest = homeboy_core::extension::catalog::load_extension_from_dir(&path)?;
-        if self._lookup_root.is_some() {
-            return Ok(());
-        }
-        let Some(runtime) = manifest
-            .runtime()
-            .filter(|runtime| runtime.setup_command.is_some())
-        else {
-            return Ok(());
-        };
-        use homeboy_core::extension::invoke::{resolve_setup_timeout, EXTENSION_SETUP_TIMEOUT_ENV};
-        let mut command = private_extension_setup_command(id)?;
-        command
-            .current_dir(&path)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        self.apply(&mut command);
-        let timeout_override = command
-            .get_envs()
-            .find(|(name, _)| *name == EXTENSION_SETUP_TIMEOUT_ENV)
-            .map(|(_, value)| value.map(|value| value.to_string_lossy().into_owned()))
-            .unwrap_or_else(|| {
-                (self.report.mode == AgentTaskGateEnvironmentMode::Inherit)
-                    .then(|| std::env::var(EXTENSION_SETUP_TIMEOUT_ENV).ok())
-                    .flatten()
+    #[cfg(unix)]
+    fn link_prepared_extension(
+        &mut self,
+        staged: &Path,
+        destination_root: &Path,
+        source: &AgentTaskGateExtensionSource,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        let id = &source.id;
+        let prepared = prepared_extension::prepare_extension(self, staged, id, cancelled)?;
+        let path = prepared.extensions.join(id);
+        let manifest = homeboy_core::extension::catalog::load_extension_from_dir(&staged.join(id))?;
+        let home = self.isolated_home.as_deref().expect("isolated gate HOME");
+        let home_paths =
+            link_declared_home_paths(&prepared.home, home, &manifest.isolated_home_paths)?;
+        place_pinned_extension(&path, destination_root, id, link_gate_extension_path)?;
+        self.report
+            .linked_extensions
+            .push(AgentTaskGateLinkedExtensionProvenance {
+                id: id.clone(),
+                source: path.display().to_string(),
+                source_revision: homeboy_core::extension::lifecycle::read_source_revision_at(
+                    &staged.join(id),
+                ),
+                destination: format!(".config/homeboy/extensions/{id}"),
+                pinned: true,
+                home_paths,
+                preparation: Some(if prepared.reused {
+                    AgentTaskGateExtensionPreparation::Reused
+                } else {
+                    AgentTaskGateExtensionPreparation::Prepared
+                }),
             });
-        let timeout = resolve_setup_timeout(runtime, timeout_override.as_deref())?;
-        run_private_extension_setup(command, timeout, extensions)
+        self._prepared_extensions.push(prepared._lease);
+        Ok(())
     }
 
     fn pinned_extension_error(
@@ -346,6 +386,7 @@ impl SelectedGateEnvironment {
         &mut self,
         cwd: &Path,
         required: &std::collections::BTreeSet<String>,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<()> {
         let Some(home) = self.isolated_home.clone() else {
             return Ok(());
@@ -362,7 +403,13 @@ impl SelectedGateEnvironment {
             .map(|input| input.id.clone())
             .collect();
         let destination_root = home.join(".config/homeboy/extensions");
-        self.provision_gate_extensions(&host_extensions, &destination_root, &ids, &mut explicit);
+        self.provision_gate_extensions(
+            &host_extensions,
+            &destination_root,
+            &ids,
+            &mut explicit,
+            cancelled,
+        )?;
         let report = link_runner_extensions(&host_extensions, &destination_root, &ids, &explicit)?;
         let host_home = std::env::var_os("HOME").map(PathBuf::from);
         for linked in report {
@@ -390,6 +437,7 @@ impl SelectedGateEnvironment {
                     source: linked.source.display().to_string(),
                     source_revision: linked.source_revision,
                     home_paths,
+                    preparation: None,
                 });
         }
         Ok(())

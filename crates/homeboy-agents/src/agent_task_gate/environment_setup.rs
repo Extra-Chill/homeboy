@@ -219,6 +219,20 @@ pub(super) fn select_gate_environment(
     #[cfg(unix)]
     let share_caches = executes_workload && !matches!(verdict::injected_data_root(), Some(None));
     #[cfg(unix)]
+    let prepared_extension_cache_root = if share_caches && policy.isolate_home {
+        match verdict::injected_data_root() {
+            Some(Some(data)) => data.join("runtime/tmp"),
+            _ => match homeboy_core::paths::hermetic_runtime_root() {
+                Some(root) => root,
+                None => homeboy_core::engine::temp::runtime_tmp_root()?,
+            },
+        }
+    } else {
+        // In-memory test stores may provision a pin for this gate, but must
+        // not populate a persistent cache on the operator's host.
+        root.join("prepared-extensions")
+    };
+    #[cfg(unix)]
     let mut download_caches = Vec::new();
     if policy.isolate_xdg {
         for &name in XDG_ENV_VARS {
@@ -299,6 +313,10 @@ pub(super) fn select_gate_environment(
     Ok(SelectedGateEnvironment {
         #[cfg(unix)]
         _download_caches: download_caches,
+        #[cfg(unix)]
+        prepared_extension_cache_root,
+        #[cfg(unix)]
+        _prepared_extensions: Vec::new(),
         report,
         values,
         hydrate_rust_cache: policy.hydrate_rust_cache,
@@ -501,20 +519,7 @@ pub(super) fn link_runner_extensions(
         if fs::symlink_metadata(destination).is_ok() {
             return Ok(());
         }
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(source, destination).map_err(|error| {
-                Error::internal_io(error.to_string(), Some(destination.display().to_string()))
-            })
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (source, destination);
-            Err(Error::invalid_argument(
-                "gate_environment.linked_extensions",
-                "linking runner extensions requires a Unix host",
-            ))
-        }
+        link_gate_extension_path(source, destination)
     };
     let mut linked = Vec::new();
     for id in wanted {
@@ -553,6 +558,23 @@ pub(super) fn link_runner_extensions(
         }
     }
     Ok(linked)
+}
+
+pub(super) fn link_gate_extension_path(source: &Path, destination: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(source, destination).map_err(|error| {
+            Error::internal_io(error.to_string(), Some(destination.display().to_string()))
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (source, destination);
+        Err(Error::invalid_argument(
+            "gate_environment.linked_extensions",
+            "linking runner extensions requires a Unix host",
+        ))
+    }
 }
 
 pub(super) fn materialize_extension_inputs(

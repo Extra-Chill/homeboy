@@ -333,6 +333,7 @@ exit 2
             resolve_gate_component(&gates.gate_environment, workspace.path()).as_ref(),
             workspace.path(),
             &[],
+            &|| false,
         )
         .unwrap();
     assert_eq!(selected.report.linked_extensions.len(), 1);
@@ -465,18 +466,18 @@ exit 2
     let revision = homeboy_core::extension::lifecycle::read_source_revision_at;
     let component = resolve_gate_component(&gates.gate_environment, workspace.path());
     let mut policy = gates.gate_environment;
-    for (expected, linked) in [(&pinned, false), (&newer, true)] {
+    for expected in [&pinned, &newer] {
         policy.extension_sources[0].revision = Some(expected.clone());
         let mut environment = selected_gate_environment(&policy, None).unwrap();
         environment
-            .configure_component_inputs(component.as_ref(), workspace.path(), &[])
+            .configure_component_inputs(component.as_ref(), workspace.path(), &[], &|| false)
             .unwrap();
         let gate_install = environment
             .isolated_home
             .as_ref()
             .unwrap()
             .join(".config/homeboy/extensions/probe-ext");
-        assert_eq!(gate_install.is_symlink(), linked);
+        assert!(gate_install.is_symlink());
         assert_eq!(revision(&gate_install).as_ref(), Some(expected));
         assert_eq!(revision(&installed.path).as_ref(), Some(&newer));
     }
@@ -514,6 +515,7 @@ impl PinnedGateFixture {
         .unwrap();
         fs::write(extension.join("pin-ext.json"), json!({
             "id": "pin-ext", "name": "Pin", "version": "1.0.0",
+            "isolated_home_paths": [".pin-tool"],
             "executable": {"runtime": {"setup_command": command, "setup_timeout_seconds": timeout}}
         }).to_string()).unwrap();
         homeboy_test_support::git::run(repo.path(), &["init"]);
@@ -578,23 +580,49 @@ impl PinnedGateFixture {
     }
 
     fn run(&self, command: &str) -> AgentTaskGateReport {
+        Self::run_gate(
+            &self.policy,
+            self.workspace.path(),
+            self.bin.path(),
+            command,
+        )
+    }
+
+    fn run_gate(
+        policy: &AgentTaskGateEnvironmentPolicy,
+        workspace: &Path,
+        bin: &Path,
+        command: &str,
+    ) -> AgentTaskGateReport {
         struct ResetSetupBinary;
         impl Drop for ResetSetupBinary {
             fn drop(&mut self) {
                 TEST_SETUP_BINARY.set(None);
             }
         }
-        TEST_SETUP_BINARY.set(Some(self.bin.path().join("setup")));
+        TEST_SETUP_BINARY.set(Some(bin.join("setup")));
         let _reset = ResetSetupBinary;
-        run_gate_command_with_policy_and_runtime_tmpdir_and_environment(
-            self.workspace.path(),
+        // Exercise one local attempt; the outer gate runner can automatically
+        // re-gate an unavailable environment before returning its report.
+        run_gate_argv_local(
+            workspace,
             1,
+            legacy_gate_argv(command),
             command,
             AgentTaskGateVisibility::Visible,
             AgentTaskGateRevealPolicy::FullEvidence,
-            None,
-            &self.policy,
+            GateExecution {
+                materialized_workspace: None,
+                runtime_tmpdir: None,
+                timeout: None,
+                supervision: None,
+                baseline_timeout_diagnostic: false,
+                queued: Duration::ZERO,
+                cpus: None,
+            },
+            policy,
             &[],
+            None,
         )
         .unwrap()
     }
@@ -602,8 +630,152 @@ impl PinnedGateFixture {
 
 #[cfg(unix)]
 #[test]
+fn gate_pin_reuses_prepared_setup_and_home() {
+    let mut fixture = PinnedGateFixture::new(
+        r#"set -eu
+printf 'setup\n' >> "$SETUP_CALLS"
+pwd > setup-ran
+mkdir -p "$HOME/.pin-tool"
+echo ready > "$HOME/.pin-tool/state""#,
+        5,
+    );
+    let calls = fixture.workspace.path().join("calls");
+    fixture
+        .policy
+        .variables
+        .insert("SETUP_CALLS".into(), calls.display().to_string());
+    use AgentTaskGateExtensionPreparation::{Prepared, Reused};
+    let command = r#"set -eu
+extension="$HOME/.config/homeboy/extensions/pin-ext"
+test -L "$extension" && test -L "$HOME/.pin-tool"
+test "$(cat "$HOME/.pin-tool/state")" = ready
+test "$(cat "$extension/setup-ran")" = "$(cd "$extension" && pwd -P)""#;
+    let mut prepared_path = None;
+    for (run, state) in [("1", Prepared), ("2", Reused)] {
+        // The Lab sets these for each job; they must not defeat reuse.
+        for name in [
+            homeboy_core::observation::LAB_OFFLOAD_METADATA_ENV,
+            homeboy_core::deps::PREPARED_DEPENDENCY_ROOTS_ENV,
+        ] {
+            fixture.policy.variables.insert(name.into(), run.into());
+        }
+        let report = fixture.run(command);
+        assert_eq!(report.status, AgentTaskGateStatus::Succeeded, "{report:?}");
+        let link = &report.environment.linked_extensions[0];
+        assert_eq!(link.preparation, Some(state));
+        assert_eq!(link.home_paths, [".pin-tool"]);
+        assert_eq!(
+            prepared_path.get_or_insert_with(|| link.source.clone()),
+            &link.source
+        );
+    }
+    assert_eq!(fs::read_to_string(&calls).unwrap(), "setup\n");
+
+    homeboy_test_support::git::run(
+        fixture.repo.path(),
+        &["commit", "--allow-empty", "-m", "same tree"],
+    );
+    fixture.policy.extension_sources[0].revision = homeboy_core::git::head_sha(fixture.repo.path());
+    let report = fixture.run(command);
+    assert_eq!(report.status, AgentTaskGateStatus::Succeeded, "{report:?}");
+    let link = &report.environment.linked_extensions[0];
+    assert_eq!(link.preparation, Some(Reused));
+    assert_eq!(
+        link.source_revision,
+        fixture.policy.extension_sources[0].revision
+    );
+    assert_eq!(Some(&link.source), prepared_path.as_ref());
+
+    fs::write(
+        fixture.repo.path().join("extensions/shared/lib/helper"),
+        "changed asset",
+    )
+    .unwrap();
+    homeboy_test_support::git::commit_all(fixture.repo.path(), "changed asset");
+    fixture.policy.extension_sources[0].revision = homeboy_core::git::head_sha(fixture.repo.path());
+    let report = fixture.run(command);
+    assert_eq!(report.status, AgentTaskGateStatus::Succeeded, "{report:?}");
+    let link = &report.environment.linked_extensions[0];
+    assert_eq!(link.preparation, Some(Prepared));
+    assert_ne!(Some(&link.source), prepared_path.as_ref());
+    assert_eq!(fs::read_to_string(&calls).unwrap(), "setup\nsetup\n");
+
+    fixture
+        .policy
+        .variables
+        .insert("SETUP_VARIANT".into(), "alternate".into());
+    let report = fixture.run(command);
+    assert_eq!(report.status, AgentTaskGateStatus::Succeeded, "{report:?}");
+    assert_eq!(
+        report.environment.linked_extensions[0].preparation,
+        Some(Prepared)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_pin_concurrent_gates_have_one_builder() {
+    let mut fixture = PinnedGateFixture::new(
+        r#"set -eu
+printf 'setup\n' >> "$SETUP_CALLS"
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    test -f "$SETUP_CALLS.release" && break
+    sleep 0.1
+done
+test -f "$SETUP_CALLS.release"
+touch setup-ran"#,
+        10,
+    );
+    let calls = fixture.workspace.path().join("calls");
+    fixture
+        .policy
+        .variables
+        .insert("SETUP_CALLS".into(), calls.display().to_string());
+    let command = r#"test -f "$HOME/.config/homeboy/extensions/pin-ext/setup-ran""#;
+    std::thread::scope(|scope| {
+        // Borrow only thread-safe fields, not the HOME guard held by this thread.
+        let run = || {
+            PinnedGateFixture::run_gate(
+                &fixture.policy,
+                fixture.workspace.path(),
+                fixture.bin.path(),
+                command,
+            )
+        };
+        let first = scope.spawn(run);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !calls.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(calls.exists(), "first builder did not start");
+        let second = scope.spawn(run);
+        fs::write(calls.with_extension("release"), "").unwrap();
+        let first = first.join().unwrap();
+        let second = second.join().unwrap();
+        for report in [&first, &second] {
+            assert_eq!(report.status, AgentTaskGateStatus::Succeeded, "{report:?}");
+        }
+        assert_eq!(
+            first.environment.linked_extensions[0].preparation,
+            Some(AgentTaskGateExtensionPreparation::Prepared)
+        );
+        assert_eq!(
+            second.environment.linked_extensions[0].preparation,
+            Some(AgentTaskGateExtensionPreparation::Reused)
+        );
+    });
+    assert_eq!(fs::read_to_string(calls).unwrap(), "setup\n");
+}
+
+#[cfg(unix)]
+#[test]
 fn gate_pin_reuses_host_only_when_source_content_matches() {
-    let fixture = PinnedGateFixture::new("touch setup-ran", 5);
+    let fixture = PinnedGateFixture::new(
+        r#"set -eu
+mkdir -p "$HOME/.pin-tool" "$XDG_CACHE_HOME" "$CARGO_HOME" "$COMPOSER_CACHE_DIR" "$npm_config_cache"
+touch setup-ran "$HOME/.pin-tool/state" "$XDG_CACHE_HOME/setup-cache" "$CARGO_HOME/setup-cache" "$COMPOSER_CACHE_DIR/setup-cache" "$npm_config_cache/setup-cache""#,
+        5,
+    );
     let source = &fixture.policy.extension_sources[0];
     fs::write(fixture.repo.path().join("unrelated.txt"), "new commit").unwrap();
     homeboy_test_support::git::commit_all(fixture.repo.path(), "unrelated change");
@@ -625,18 +797,47 @@ fn gate_pin_reuses_host_only_when_source_content_matches() {
     let report = fixture.run(r#"test -L "$HOME/.config/homeboy/extensions/pin-ext" && test -L "$HOME/.config/homeboy/extensions/shared" && test ! -e "$HOME/.config/homeboy/extensions/pin-ext/setup-ran""#);
     assert_eq!(report.status, AgentTaskGateStatus::Succeeded, "{report:?}");
     assert!(!host.join("setup-ran").exists());
+    assert!(prepared_pin_entries().is_empty());
+    assert_eq!(report.environment.linked_extensions[0].preparation, None);
 
     // Even a mode-only shared-asset difference needs the private pin and setup.
     use std::os::unix::fs::PermissionsExt;
     let host_asset = host_root.join("shared/lib/helper");
     fs::set_permissions(&host_asset, fs::Permissions::from_mode(0o644)).unwrap();
-    let report = fixture.run(r#"cd "$HOME/.config/homeboy/extensions" && test ! -L pin-ext && test ! -L shared && test -f pin-ext/setup-ran && test -x shared/lib/helper && test -L shared/lib/helper-link"#);
+    let report = fixture.run(r#"cd "$HOME/.config/homeboy/extensions" && test -L pin-ext && test -L shared/lib && test -f pin-ext/setup-ran && test -x shared/lib/helper && test -L shared/lib/helper-link"#);
     assert_eq!(report.status, AgentTaskGateStatus::Succeeded, "{report:?}");
     assert!(!host.join("setup-ran").exists());
     assert_eq!(
         fs::metadata(host_asset).unwrap().permissions().mode() & 0o777,
         0o644
     );
+    let host_home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    for path in [
+        ".pin-tool/state",
+        ".cache/setup-cache",
+        ".cargo/setup-cache",
+        ".composer-cache/setup-cache",
+        ".npm/setup-cache",
+    ] {
+        assert!(
+            !host_home.join(path).exists(),
+            "setup wrote {path} to host HOME"
+        );
+    }
+}
+
+#[cfg(unix)]
+fn prepared_pin_entries() -> Vec<PathBuf> {
+    fs::read_dir(homeboy_core::engine::temp::runtime_tmp_root().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("cache-gate-prepared-extension-")
+        })
+        .collect()
 }
 
 #[cfg(unix)]
@@ -728,6 +929,49 @@ fn a_controller_path_is_not_an_install_source_on_a_runner() {
     fixture.policy.extension_sources[0].source = fixture.repo.path().display().to_string();
     let report = fixture.run(r#"test -f "$HOME/.config/homeboy/extensions/pin-ext/setup-ran""#);
     assert_eq!(report.status, AgentTaskGateStatus::Succeeded, "{report:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_pin_setup_failure_stops_before_gate_command() {
+    let fixture = PinnedGateFixture::new(
+        r#"set -eu
+mkdir -p "$HOME/.pin-tool"
+if ! test -f "$HOME/.pin-tool/partial"; then
+    touch "$HOME/.pin-tool/partial" dirty-source
+    echo setup-broke >&2
+    exit 23
+fi
+test ! -e dirty-source
+touch setup-ran"#,
+        5,
+    );
+    let report = fixture.run("touch gate-started");
+    assert!(
+        !fixture.workspace.path().join("gate-started").exists(),
+        "{report:?}"
+    );
+    assert!(report.environment_unavailable(), "{report:?}");
+    let diagnostic = report.failure_evidence.unwrap().summary;
+    for expected in [
+        "pin-ext",
+        "exit code 23",
+        "setup-broke",
+        "homeboy extension install",
+    ] {
+        assert!(diagnostic.contains(expected), "{diagnostic}");
+    }
+    let entries = prepared_pin_entries();
+    assert_eq!(entries.len(), 1);
+    assert!(!entries[0].join("ready").exists());
+    assert!(entries[0].join("home/.pin-tool/partial").is_file());
+    let report = fixture.run(r#"test -f "$HOME/.pin-tool/partial" && test -f "$HOME/.config/homeboy/extensions/pin-ext/setup-ran""#);
+    assert_eq!(report.status, AgentTaskGateStatus::Succeeded, "{report:?}");
+    assert!(entries[0].join("ready").is_file());
+    assert_eq!(
+        report.environment.linked_extensions[0].preparation,
+        Some(AgentTaskGateExtensionPreparation::Prepared)
+    );
 }
 
 #[cfg(unix)]
