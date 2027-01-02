@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.580.5] - 2027-01-02
+
+### Fixed
+- prioritize repair after repeated gate environment failures
+
 ## [0.580.4] - 2027-01-01
 
 ### Fixed
