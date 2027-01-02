@@ -76,7 +76,7 @@ jobs:
     name: homeboy
     needs: changes
     if: needs.changes.outputs.core == 'true'
-    uses: Extra-Chill/homeboy-action/.github/workflows/ci.yml@a820e7c60eeb1267c62958c2f394c5eeef378c1c
+    uses: Extra-Chill/homeboy-action/.github/workflows/ci.yml@ef5839b23df99ae2a006cb0fa60e8b02a3f533fa
     with:
       # Lint uses the prepared candidate binary; Test builds its own.
       # Keep --skip-lint test-local; shared args would pass it to review lint.
@@ -84,8 +84,8 @@ jobs:
       # No `component`: the reusable workflow treats it as a subdirectory, and
       # the root homeboy.json already resolves the `homeboy` ID. Passing it made
       # the baseline request its Test inventory under ./homeboy/ (#17294).
-      # homeboy-action v2.32.4: source cache key ignores release version bumps (#17294).
-      action-ref: a820e7c60eeb1267c62958c2f394c5eeef378c1c
+      # homeboy-action v2.33.2: source cache key ignores release version bumps (#17294).
+      action-ref: ef5839b23df99ae2a006cb0fa60e8b02a3f533fa
       extension-ref: 5417472dc7ad50a0dc67530fccef315f4dad637a
       source: .
       # The candidate only drives `review`; its own crates rebuild on every PR,
