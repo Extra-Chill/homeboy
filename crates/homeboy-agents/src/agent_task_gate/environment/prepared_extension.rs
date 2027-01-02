@@ -37,12 +37,7 @@ pub(super) fn prepare_extension(
 
     let mut key = Sha256::default();
     hash_field(&mut key, b"homeboy/gate-prepared-extension/v1");
-    for value in [
-        id,
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-        homeboy_core::product_identity::product_version(),
-    ] {
+    for value in [id, std::env::consts::OS, std::env::consts::ARCH] {
         hash_field(&mut key, value.as_bytes());
     }
     hash_field(&mut key, &source_identity(&source)?);
@@ -52,11 +47,15 @@ pub(super) fn prepare_extension(
         hash_field(&mut key, name.as_bytes());
         hash_field(&mut key, &source_identity(asset)?);
     }
-    if let Some(command) = &command {
-        hash_field(&mut key, command.get_program().as_encoded_bytes());
+    if command.is_some() {
+        let executable = std::env::current_exe()?;
         for (name, value) in &setup_env {
             hash_field(&mut key, name.as_encoded_bytes());
-            hash_field(&mut key, value.as_encoded_bytes());
+            if name == "PATH" {
+                hash_field(&mut key, &tool_path_identity(value, &executable));
+            } else {
+                hash_field(&mut key, value.as_encoded_bytes());
+            }
         }
     }
     let key = format!("gate-prepared-extension-{:x}", key.finalize());
@@ -166,6 +165,22 @@ const PRIVATE_SETUP_PATHS: &[(&str, &str)] = &[
     ("PLAYWRIGHT_BROWSERS_PATH", ".cache/ms-playwright"),
 ];
 
+/// PATH without the directories that hold Homeboy itself. Each release runs
+/// from its own directory, and a new release must not discard the entry.
+fn tool_path_identity(path: &OsStr, executable: &Path) -> Vec<u8> {
+    let mut identity = Vec::new();
+    for directory in std::env::split_paths(path) {
+        let holds_homeboy = executable
+            .file_name()
+            .is_some_and(|name| directory.join(name).is_file());
+        if !holds_homeboy {
+            identity.extend_from_slice(directory.as_os_str().as_encoded_bytes());
+            identity.push(0);
+        }
+    }
+    identity
+}
+
 fn setup_environment(environment: &SelectedGateEnvironment) -> BTreeMap<OsString, OsString> {
     let hydration = environment.hydration_environment();
     let mut values: BTreeMap<OsString, OsString> = if hydration.clear {
@@ -196,6 +211,7 @@ fn setup_environment(environment: &SelectedGateEnvironment) -> BTreeMap<OsString
             && !matches!(
                 name,
                 "HOME"
+                    | "BASH_ENV"
                     | "PWD"
                     | "OLDPWD"
                     | "SHLVL"
@@ -208,6 +224,8 @@ fn setup_environment(environment: &SelectedGateEnvironment) -> BTreeMap<OsString
                     | "HOMEBOY_GATE_VERDICT_DATA_ROOT"
                     | homeboy_core::paths::DAEMON_STATE_DIR_ENV
                     | homeboy_core::observation::ACTIVE_RUN_ID_ENV
+                    | homeboy_core::observation::LAB_OFFLOAD_METADATA_ENV
+                    | homeboy_core::deps::PREPARED_DEPENDENCY_ROOTS_ENV
                     | homeboy_core::engine::temp::HOST_RUNTIME_TMPDIR_ENV
                     | homeboy_core::deps::DEPENDENCY_DOWNLOAD_CACHE_ROOT_ENV
             )
@@ -289,4 +307,32 @@ fn source_identity(root: &Path) -> Result<[u8; 32]> {
     let mut hash = Sha256::default();
     visit(&mut hash, root)?;
     Ok(hash.finalize().into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_path_identity_ignores_the_release_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let path = |names: &[&str]| {
+            std::env::join_paths(names.iter().map(|name| root.path().join(name))).unwrap()
+        };
+        for directory in ["release-1", "release-2", "tools"] {
+            fs::create_dir(root.path().join(directory)).unwrap();
+        }
+        for release in ["release-1", "release-2"] {
+            fs::write(root.path().join(release).join("homeboy"), "").unwrap();
+        }
+        let identity = |names: &[&str], release: &str| {
+            tool_path_identity(&path(names), &root.path().join(release).join("homeboy"))
+        };
+        let first = identity(&["release-1", "tools"], "release-1");
+        assert_eq!(first, identity(&["release-2", "tools"], "release-2"));
+        assert_ne!(
+            first,
+            identity(&["release-1", "other", "tools"], "release-1")
+        );
+    }
 }

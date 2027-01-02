@@ -651,7 +651,14 @@ test -L "$extension" && test -L "$HOME/.pin-tool"
 test "$(cat "$HOME/.pin-tool/state")" = ready
 test "$(cat "$extension/setup-ran")" = "$(cd "$extension" && pwd -P)""#;
     let mut prepared_path = None;
-    for state in [Prepared, Reused] {
+    for (run, state) in [("1", Prepared), ("2", Reused)] {
+        // The Lab sets these for each job; they must not defeat reuse.
+        for name in [
+            homeboy_core::observation::LAB_OFFLOAD_METADATA_ENV,
+            homeboy_core::deps::PREPARED_DEPENDENCY_ROOTS_ENV,
+        ] {
+            fixture.policy.variables.insert(name.into(), run.into());
+        }
         let report = fixture.run(command);
         assert_eq!(report.status, AgentTaskGateStatus::Succeeded, "{report:?}");
         let link = &report.environment.linked_extensions[0];
