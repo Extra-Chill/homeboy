@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.580.19] - 2027-01-02
+
+### Changed
+- read the installed Homeboy build from the daemon, not with a process per check
+
 ## [0.580.18] - 2027-01-02
 
 ### Changed
