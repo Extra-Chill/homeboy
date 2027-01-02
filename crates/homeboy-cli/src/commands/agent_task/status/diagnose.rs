@@ -681,7 +681,9 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
             current_lifecycle_diagnostic.is_some(),
         );
     }
-    if let Some(next_action) = agent_next_action {
+    if let Some(next_action) =
+        agent_next_action.filter(|_| value["gate_environment_repair"].is_null())
+    {
         value["next_action"] = json!({ "description": next_action });
         value["next_action_basis"] = json!(DIAGNOSE_ACTION_BASIS_DIAGNOSIS);
     }
@@ -691,11 +693,14 @@ pub(in crate::commands::agent_task) fn diagnose(args: DiagnoseArgs) -> CmdResult
     {
         lead_with_runner_job_logs(&mut value, command);
     }
-    if let Some(legal) = declared_legal.as_ref() {
+    if let Some(legal) = declared_legal
+        .as_ref()
+        .filter(|_| value["gate_environment_repair"].is_null())
+    {
         enforce_declared_legal_set(&mut value, legal, &recovery_prefix, run_id);
     }
     if let Some(step) = recovery_attempt {
-        if step["state"] == "failed" {
+        if step["state"] == "failed" && value["gate_environment_repair"].is_null() {
             value["summary"] = json!(format!(
                 "Recovery step {} failed: {}",
                 step["step"].as_str().unwrap_or("recovery"),
@@ -1332,6 +1337,18 @@ fn attach_gate_recovery_action(
     plan: &agent_task_service::CookRecoveryPlan,
     prefix: &str,
 ) {
+    if let CookRecoveryStep::RepairGateEnvironment { reason, .. } = &plan.step {
+        let action = plan.next_action(prefix, &plan.cook_id);
+        value["gate_environment_repair"] = json!({
+            "description": action.label,
+            "after_repair": action.command,
+        });
+        value["next_action"] = json!({"description": action.label});
+        value["next_commands"] = json!([]);
+        value["blocker_summary"] = json!(reason);
+        value["next_action_basis"] = json!(DIAGNOSE_ACTION_BASIS_DIAGNOSIS);
+        return;
+    }
     let candidate_regate = matches!(
         plan.step,
         CookRecoveryStep::Repair | CookRecoveryStep::Regate

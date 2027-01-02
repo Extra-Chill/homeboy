@@ -199,6 +199,9 @@ fn render_recover_summary(payload: &Value) -> String {
             None => "Gate placement: local (this controller)".to_string(),
         });
     }
+    if let Some(summary) = string_value(payload, &["component_gate_summary"]) {
+        lines.push(summary.to_string());
+    }
     // An admitted step runs as a step job on the local controller daemon; it
     // is not a fresh execution placement awaiting a decision (#18657).
     if let Some(admission) = payload.get("admission").filter(|value| value.is_object()) {
@@ -1764,7 +1767,12 @@ fn render_status_summary(payload: &Value) -> Option<String> {
         ));
     }
     let next = control_plane_next_action(payload, run_id);
-    lines.push(format!("Next: {next}"));
+    if recovery_step_in_flight(payload) || !append_gate_environment_repair(&mut lines, payload) {
+        lines.push(format!("Next: {next}"));
+    }
+    if let Some(summary) = string_value(payload, &["component_gate_summary"]) {
+        lines.push(summary.to_string());
+    }
     if let Some(external) = string_value(payload, &["external_gate_proof_command"]) {
         lines.push(format!("  Or record candidate-bound proof: {external}"));
     }
@@ -1971,6 +1979,9 @@ fn render_diagnosis(payload: &Value) -> Option<String> {
             lines.push(format!("  … {} more", chain.len() - VISIBLE_STEPS));
         }
     }
+    if append_gate_environment_repair(&mut lines, payload) {
+        return Some(lines.join("\n"));
+    }
     // The agent's own next action is prose, not a command.
     if payload["next_action"]["command"].is_null() {
         if let Some(action) = string_value(payload, &["next_action", "description"])
@@ -1988,6 +1999,41 @@ fn render_diagnosis(payload: &Value) -> Option<String> {
         lines.push(format!("Next: {command}"));
     }
     Some(lines.join("\n"))
+}
+
+fn append_gate_environment_repair(lines: &mut Vec<String>, payload: &Value) -> bool {
+    let repair = &payload["gate_environment_repair"];
+    let (Some(description), Some(after)) = (
+        string_value(repair, &["description"]),
+        string_value(repair, &["after_repair"]),
+    ) else {
+        return false;
+    };
+    lines.push(format!("Next: {description}"));
+    lines.push(format!("After repair: {after}"));
+    true
+}
+
+#[test]
+fn repeated_gate_environment_repair_renders_before_regate() {
+    let payload = serde_json::json!({
+        "schema": "homeboy/control-plane-run/v1",
+        "run": "cook-1",
+        "state": "blocked",
+        "summary": "Gate failed",
+        "gate_environment_repair": {
+            "description": "Repair the gate environment first: extension missing\nInstall it on Lab.",
+            "after_repair": "homeboy agent-task recover cook-1 --regate",
+        },
+    });
+    for kind in [
+        AgentTaskSummaryKind::StatusLine,
+        AgentTaskSummaryKind::Status,
+        AgentTaskSummaryKind::Diagnose,
+    ] {
+        let summary = render_agent_task_summary(kind, &payload).unwrap();
+        assert!(summary.contains("Next: Repair the gate environment first: extension missing\nInstall it on Lab.\nAfter repair: homeboy agent-task recover cook-1 --regate"), "{summary}");
+    }
 }
 
 /// Render the excerpt and a full output retrieval command, when recorded.
