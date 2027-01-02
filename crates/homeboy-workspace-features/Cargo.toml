@@ -1,0 +1,44 @@
+[package]
+name = "homeboy-workspace-features"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Shared Cargo feature selections for the Homeboy workspace"
+publish = false
+
+[features]
+# Opt in only from dev-dependencies, including when testing this crate itself.
+workspace-tests = [
+    "dep:chrono", "dep:clap", "dep:digest", "dep:libc", "dep:memchr",
+    "dep:num-traits", "dep:once_cell", "dep:proc-macro2", "dep:quote",
+    "dep:rustix", "dep:serde", "dep:serde_core", "dep:syn",
+]
+
+[dependencies]
+chrono = { version = "0.4", features = ["serde"], optional = true }
+clap = { version = "4.5", features = ["derive", "env", "string"], optional = true }
+digest = { version = "0.10", features = ["mac", "std"], optional = true }
+memchr = { version = "2", optional = true }
+num-traits = { version = "0.2", default-features = false, features = ["i128"], optional = true }
+once_cell = { version = "1", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_core = { version = "1", default-features = false, features = ["alloc", "std"], optional = true }
+# Parser-inventory tests use these as target libraries, not proc macros.
+proc-macro2 = { workspace = true, optional = true }
+syn = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", features = ["extra_traits"], optional = true }
+rustix = { version = "1", features = ["fs", "process"], optional = true }
+
+# Resolver 2 keeps build/proc-macro features separate from target features.
+[build-dependencies]
+proc-macro2 = { version = "1", optional = true }
+quote = { version = "1", optional = true }
+syn = { version = "2", features = ["extra-traits", "fold", "full", "visit"], optional = true }
+
+[target.'cfg(unix)'.build-dependencies]
+libc = { version = "0.2", optional = true }
+
+[dev-dependencies]
+homeboy-workspace-features = { workspace = true }

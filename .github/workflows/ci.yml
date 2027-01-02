@@ -95,8 +95,9 @@ jobs:
       # No differential gating: main is expected green, so a failing test or
       # lint finding fails the PR directly, with no base rerun (#13755).
       test-shards: '1'
+      # Fetch platform dependencies before the offline workspace feature test.
       # Nextest builds the tests and CLI together, so Test need not wait for Binary.
-      test-build-command: cargo nextest run --workspace --no-run
+      test-build-command: cargo fetch --locked && cargo nextest run --workspace --no-run
       execution-timeout-seconds: '2100'
       test-timeout-seconds: '1800'
       setup-timeout-seconds: '2400'

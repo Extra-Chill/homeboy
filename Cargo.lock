@@ -734,6 +734,7 @@ dependencies = [
  "homeboy-runner-contract",
  "homeboy-test-support",
  "homeboy-upgrade",
+ "homeboy-workspace-features",
  "libc",
  "reqwest",
  "rusqlite",
@@ -764,6 +765,7 @@ dependencies = [
  "homeboy-runner-contract",
  "homeboy-test-support",
  "homeboy-upgrade",
+ "homeboy-workspace-features",
  "libc",
  "regex",
  "reqwest",
@@ -808,6 +810,7 @@ dependencies = [
  "homeboy-test-support",
  "homeboy-upgrade",
  "homeboy-version",
+ "homeboy-workspace-features",
  "libc",
  "pulldown-cmark",
  "regex",
@@ -832,6 +835,7 @@ name = "homeboy-command-contract"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "homeboy-workspace-features",
  "serde",
  "serde_json",
 ]
@@ -842,6 +846,7 @@ version = "0.1.0"
 dependencies = [
  "homeboy-engine-primitives",
  "homeboy-lifecycle-contract",
+ "homeboy-workspace-features",
  "serde",
  "serde_json",
  "sha2",
@@ -862,6 +867,7 @@ dependencies = [
  "heck",
  "homeboy-command-contract",
  "homeboy-control-plane-contract",
+ "homeboy-core",
  "homeboy-engine-primitives",
  "homeboy-error",
  "homeboy-extension-contract",
@@ -873,6 +879,7 @@ dependencies = [
  "homeboy-redaction",
  "homeboy-runner-contract",
  "homeboy-test-support",
+ "homeboy-workspace-features",
  "jsonwebtoken",
  "keyring",
  "libc",
@@ -911,6 +918,7 @@ dependencies = [
  "homeboy-product-identity",
  "homeboy-test-support",
  "homeboy-version",
+ "homeboy-workspace-features",
  "libc",
  "regex",
  "semver",
@@ -931,6 +939,7 @@ dependencies = [
  "homeboy-paths",
  "homeboy-product-identity",
  "homeboy-test-support",
+ "homeboy-workspace-features",
  "inventory",
  "libc",
  "regex",
@@ -946,6 +955,7 @@ dependencies = [
 name = "homeboy-error"
 version = "0.1.0"
 dependencies = [
+ "homeboy-workspace-features",
  "serde",
  "serde_json",
 ]
@@ -960,6 +970,7 @@ dependencies = [
  "homeboy-finding",
  "homeboy-lifecycle-contract",
  "homeboy-product-identity",
+ "homeboy-workspace-features",
  "semver",
  "serde",
  "serde_json",
@@ -969,6 +980,7 @@ dependencies = [
 name = "homeboy-finding"
 version = "0.1.0"
 dependencies = [
+ "homeboy-workspace-features",
  "serde",
  "serde_json",
 ]
@@ -981,6 +993,7 @@ dependencies = [
  "homeboy-error",
  "homeboy-redaction",
  "homeboy-runner-contract",
+ "homeboy-workspace-features",
  "serde",
  "serde_json",
 ]
@@ -1007,6 +1020,7 @@ dependencies = [
  "homeboy-runner-contract",
  "homeboy-test-support",
  "homeboy-upgrade",
+ "homeboy-workspace-features",
  "libc",
  "regex",
  "reqwest",
@@ -1028,6 +1042,7 @@ dependencies = [
 name = "homeboy-lifecycle-contract"
 version = "0.1.0"
 dependencies = [
+ "homeboy-workspace-features",
  "serde",
  "serde_json",
 ]
@@ -1038,6 +1053,7 @@ version = "0.1.0"
 dependencies = [
  "homeboy-error",
  "homeboy-product-identity",
+ "homeboy-workspace-features",
  "proc-macro2",
  "shellexpand",
  "syn",
@@ -1047,6 +1063,7 @@ dependencies = [
 name = "homeboy-product-identity"
 version = "0.1.0"
 dependencies = [
+ "homeboy-workspace-features",
  "serde",
  "tempfile",
 ]
@@ -1056,6 +1073,7 @@ name = "homeboy-redaction"
 version = "0.1.0"
 dependencies = [
  "homeboy-engine-primitives",
+ "homeboy-workspace-features",
  "regex",
  "serde_json",
 ]
@@ -1077,6 +1095,7 @@ dependencies = [
  "homeboy-product-identity",
  "homeboy-test-support",
  "homeboy-version",
+ "homeboy-workspace-features",
  "libc",
  "regex",
  "semver",
@@ -1099,6 +1118,7 @@ dependencies = [
  "homeboy-engine-primitives",
  "homeboy-extension-contract",
  "homeboy-finding",
+ "homeboy-workspace-features",
  "serde",
  "serde_json",
  "serde_yaml_ng",
@@ -1119,6 +1139,7 @@ dependencies = [
  "homeboy-paths",
  "homeboy-product-identity",
  "homeboy-test-support",
+ "homeboy-workspace-features",
  "libc",
  "serde",
  "serde_json",
@@ -1134,6 +1155,7 @@ dependencies = [
  "homeboy-engine-primitives",
  "homeboy-error",
  "homeboy-redaction",
+ "homeboy-workspace-features",
  "serde",
  "serde_json",
 ]
@@ -1142,6 +1164,7 @@ dependencies = [
 name = "homeboy-test-support"
 version = "0.1.0"
 dependencies = [
+ "homeboy-workspace-features",
  "libc",
  "tempfile",
 ]
@@ -1155,6 +1178,7 @@ dependencies = [
  "homeboy-extension-contract",
  "homeboy-product-identity",
  "homeboy-test-support",
+ "homeboy-workspace-features",
  "libc",
  "regex",
  "reqwest",
@@ -1176,11 +1200,32 @@ dependencies = [
  "homeboy-extension-contract",
  "homeboy-product-identity",
  "homeboy-test-support",
+ "homeboy-workspace-features",
  "regex",
  "semver",
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "homeboy-workspace-features"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "clap",
+ "digest",
+ "homeboy-workspace-features",
+ "libc",
+ "memchr",
+ "num-traits",
+ "once_cell",
+ "proc-macro2",
+ "quote",
+ "rustix",
+ "serde",
+ "serde_core",
+ "syn",
 ]
 
 [[package]]

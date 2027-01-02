@@ -65,7 +65,7 @@ fn ci_lets_candidate_test_build_its_own_binary() {
     let inputs = &job["with"];
     assert_eq!(
         inputs["test-build-command"].as_str(),
-        Some("cargo nextest run --workspace --no-run")
+        Some("cargo fetch --locked && cargo nextest run --workspace --no-run")
     );
     assert_eq!(inputs["test-shards"].as_str(), Some("1"));
     assert!(
