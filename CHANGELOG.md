@@ -4,6 +4,15 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.580.13] - 2027-01-02
+
+### Changed
+- look for a run's leftover processes only when it ends
+- keep the shared SSH connection to a runner open
+
+### Fixed
+- name the calling agent in PR disclosures
+
 ## [0.580.12] - 2027-01-02
 
 ### Changed
