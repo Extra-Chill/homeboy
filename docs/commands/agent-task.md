@@ -877,9 +877,20 @@ compares source files and declared shared assets (including executable bits
 and symlink targets). Host-only dependency directories, install metadata,
 and the Composer install lock do not count as source changes. A content
 match links the runner's installation and shared assets without rerunning
-setup. Otherwise the gate uses a private copy of the pin and runs its setup
-with the manifest's `executable.runtime.setup_timeout_seconds` (or the
-`HOMEBOY_EXTENSION_SETUP_TIMEOUT_SECONDS` override in the gate environment).
+setup. Otherwise, on Unix, Homeboy prepares the pin in a shared runtime cache
+on the executing host. Entries are keyed by extension and shared asset content,
+platform, and the effective setup environment, not the Git commit. Setup runs at
+the final cache path with its own HOME and tool caches. Gates link the prepared
+extension, its shared assets, and any declared `isolated_home_paths`, and report
+whether the installation was prepared or reused. The gate holds a lease until
+it ends; the existing runtime-temp age and size policy controls retention.
+
+Only one gate builds an entry at a time. Both setup and waiting for the builder
+are bounded by `executable.runtime.setup_timeout_seconds` (or the
+`HOMEBOY_EXTENSION_SETUP_TIMEOUT_SECONDS` override). Failed setup never publishes
+a ready entry. A retry refreshes the source but keeps the private HOME so a
+partial download can resume. Resolve-only previews do not populate the cache.
+
 A failed pin stops the gate before the command starts only if the admitted
 component, a component the gate tests or lints, or the gate itself declares that
 extension. This is an environment failure; Cook keeps the candidate. For an

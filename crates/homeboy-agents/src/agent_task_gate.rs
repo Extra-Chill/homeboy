@@ -1391,11 +1391,11 @@ pub struct AgentTaskGateExtensionInputProvenance {
     pub shared_assets: Vec<AgentTaskGateSharedAssetProvenance>,
 }
 
-/// A runner-installed extension linked into an isolated gate HOME.
+/// A runner-installed or prepared extension linked into an isolated gate HOME.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentTaskGateLinkedExtensionProvenance {
     pub id: String,
-    /// Canonical installed extension directory on the executing host.
+    /// Canonical installed or prepared extension directory on the executing host.
     pub source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_revision: Option<String>,
@@ -1405,9 +1405,18 @@ pub struct AgentTaskGateLinkedExtensionProvenance {
     /// Destination relative to the isolated HOME.
     pub destination: String,
     /// Extension-declared HOME-relative runtime directories linked from the
-    /// executing host's HOME (#15836).
+    /// installation's HOME.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub home_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preparation: Option<AgentTaskGateExtensionPreparation>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentTaskGateExtensionPreparation {
+    Prepared,
+    Reused,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

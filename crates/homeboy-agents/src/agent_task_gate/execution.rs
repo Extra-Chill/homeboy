@@ -898,11 +898,34 @@ pub(super) fn run_gate_argv_local(
     selected_environment.report.host_pressure_start = Some(telemetry::host_pressure());
     let verdict_started = Instant::now();
     let component = resolve_gate_component(&gate_environment, cwd);
-    if let Some(error) = selected_environment.configure_component_inputs(
+    let foreground = homeboy_core::foreground_wait::current();
+    let cancelled = || {
+        execution
+            .supervision
+            .is_some_and(|policy| (policy.is_cancelled)())
+            || foreground
+                .as_ref()
+                .is_some_and(|scope| scope.stop_requested().is_some())
+    };
+    let pin_failure = match selected_environment.configure_component_inputs(
         component.as_ref(),
         cwd,
         std::slice::from_ref(&command_vec),
-    )? {
+        &cancelled,
+    ) {
+        Ok(failure) => failure,
+        Err(error) if error.details["gate_disposition"] == "cancelled" => {
+            return Ok(placement::gate_cancelled_before_start_report(
+                index,
+                command_vec,
+                visibility,
+                reveal_policy,
+                "extension_provisioning",
+            ));
+        }
+        Err(error) => return Err(error),
+    };
+    if let Some(error) = pin_failure {
         let message = error.message;
         let evidence = AgentTaskGateFailureEvidence {
             classification: AgentTaskGateFailureClassification::Environment,

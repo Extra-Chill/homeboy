@@ -17,7 +17,9 @@ impl SharedRuntimeCache {
         Self::acquire_in_root(&runtime_root()?, name)
     }
 
-    pub(crate) fn acquire_in_root(root: &Path, name: &str) -> Result<Self> {
+    /// Acquire a lease under an explicitly selected runtime-temp root, for
+    /// callers that must not fall back to the operator's data root.
+    pub fn acquire_in_root(root: &Path, name: &str) -> Result<Self> {
         if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
             return Err(Error::invalid_argument(
                 "cache",

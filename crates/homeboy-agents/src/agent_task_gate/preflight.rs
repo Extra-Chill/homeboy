@@ -303,9 +303,17 @@ pub(super) fn preflight_gate_toolchains_local(
     }
     let gate_argvs = preflight_gate_argvs(requirements);
     let component = resolve_gate_component(&policy, cwd);
-    if let Some(error) =
-        selected_environment.configure_component_inputs(component.as_ref(), cwd, &gate_argvs)?
-    {
+    let foreground = homeboy_core::foreground_wait::current();
+    if let Some(error) = selected_environment.configure_component_inputs(
+        component.as_ref(),
+        cwd,
+        &gate_argvs,
+        &|| {
+            foreground
+                .as_ref()
+                .is_some_and(|scope| scope.stop_requested().is_some())
+        },
+    )? {
         return Err(error);
     }
     // The deadline covers declared probe execution. Controller scheduling before
