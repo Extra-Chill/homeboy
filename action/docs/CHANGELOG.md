@@ -2,6 +2,11 @@
 
 All notable changes to Homeboy Action will be documented in this file.
 
+## [2.33.2] - 2027-01-02
+
+### Changed
+- Internal improvements
+
 ## [2.33.1] - 2026-12-29
 
 ### Fixed
