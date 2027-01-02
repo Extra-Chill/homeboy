@@ -378,7 +378,7 @@ fn gate_failing_before_job_admission_releases_its_workspace() {
 }
 
 #[test]
-fn gates_compact_the_cache_and_reuse_a_verified_base_with_private_history() {
+fn a_gate_checkout_has_its_full_history_without_alternates() {
     crate::test_support::with_isolated_home(|_| {
         let runner_root = tempfile::tempdir().unwrap();
         let controller = tempfile::tempdir().unwrap();
@@ -388,6 +388,9 @@ fn gates_compact_the_cache_and_reuse_a_verified_base_with_private_history() {
         git(&["init", "-q", "-b", "main"]);
         git(&["config", "user.name", "Homeboy Test"]);
         git(&["config", "user.email", "test@homeboy.invalid"]);
+        fs::write(repo.join("content"), "ancestor").unwrap();
+        git(&["add", "content"]);
+        git(&["commit", "-qm", "ancestor"]);
         fs::write(repo.join("content"), "baseline").unwrap();
         fs::write(repo.join("deleted"), "baseline only").unwrap();
         fs::write(repo.join(".gitignore"), "ignored\n").unwrap();
@@ -432,6 +435,11 @@ fn gates_compact_the_cache_and_reuse_a_verified_base_with_private_history() {
             request.verify_materialized_candidate(remote).unwrap();
             let remote_git = |args: &[&str]| homeboy_core::git::run_git_trimmed(remote, args);
             assert_eq!(remote_git(&["merge-base", &base, "HEAD"]).unwrap(), base);
+            let history = ["rev-list", "--objects", "HEAD", &base];
+            assert_eq!(
+                remote_git(&history).unwrap(),
+                homeboy_core::git::run_git_trimmed(repo, &history).unwrap(),
+            );
             assert!(remote_git(&["fsck", "--connectivity-only"]).is_ok());
             assert!(!remote.join(".git/objects/info/alternates").exists());
             if let Some(unrelated) = unrelated {
@@ -440,9 +448,6 @@ fn gates_compact_the_cache_and_reuse_a_verified_base_with_private_history() {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                for entry in fs::read_dir(remote.join(".git/objects/pack")).unwrap() {
-                    assert_eq!(entry.unwrap().metadata().unwrap().nlink(), 1);
-                }
                 assert_eq!(fs::metadata(remote.join("content")).unwrap().nlink(), 1);
             }
             assert!(std::process::Command::new(&request.argv[0])
@@ -455,6 +460,10 @@ fn gates_compact_the_cache_and_reuse_a_verified_base_with_private_history() {
             fs::write(remote.join("content"), "gate wrote here").unwrap();
             fs::write(remote.join("ignored"), "gate cache").unwrap();
         };
+        let base_file_bytes: u64 = ["content", "deleted", ".gitignore", "homeboy.json"]
+            .into_iter()
+            .map(|file| fs::metadata(repo.join(file)).unwrap().len())
+            .sum();
         run(&request(0, "baseline"), "gate_base_created", None);
         let cache_root = runner_root
             .path()
@@ -542,16 +551,26 @@ fn gates_compact_the_cache_and_reuse_a_verified_base_with_private_history() {
             let id = format!("gate.lab.materialize.{phase}");
             assert_eq!(spans.iter().filter(|span| span.id == id).count(), 3, "{id}");
         }
-        for span in spans
+        let checkout_bytes: Vec<_> = spans
             .iter()
             .filter(|span| span.id == "gate.lab.materialize.checkout")
-        {
-            let usage = span.usage.as_ref().unwrap();
-            assert_eq!(usage.source, "gate_checkout_logical_copy");
-            assert!(usage.io_write_bytes.unwrap() > 8);
-        }
+            .map(|span| {
+                let usage = span.usage.as_ref().unwrap();
+                assert_eq!(usage.source, "gate_checkout_logical_copy");
+                usage.io_write_bytes.unwrap()
+            })
+            .collect();
+        assert_eq!(
+            checkout_bytes[0], base_file_bytes,
+            "linked pack costs zero bytes"
+        );
+        assert!(
+            checkout_bytes[1] > base_file_bytes,
+            "candidate pack is counted"
+        );
+        assert_eq!(checkout_bytes[2], checkout_bytes[1]);
 
-        let cached_base = cache.with_extension("gate-base");
+        let cached_base = cache.with_extension("gate-base").join("tree");
         for file in ["ignored", "content"] {
             fs::write(cached_base.join(file), "mutation").unwrap();
             let error = materialize_gate_candidate(
@@ -571,6 +590,191 @@ fn gates_compact_the_cache_and_reuse_a_verified_base_with_private_history() {
             if file == "ignored" {
                 fs::remove_file(cached_base.join(file)).unwrap();
             }
+        }
+    });
+}
+
+#[cfg(unix)]
+struct GateHistoryFixture {
+    repo: tempfile::TempDir,
+    runner: tempfile::TempDir,
+    base: String,
+}
+
+#[cfg(unix)]
+impl GateHistoryFixture {
+    fn new() -> Self {
+        let repo = tempfile::tempdir().unwrap();
+        let runner = tempfile::tempdir().unwrap();
+        local_runner(runner.path());
+        let git = |args: &[&str]| homeboy_test_support::git::run(repo.path(), args);
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "Homeboy Test"]);
+        git(&["config", "user.email", "test@homeboy.invalid"]);
+        for content in ["ancestor", "base"] {
+            fs::write(repo.path().join("content"), content).unwrap();
+            git(&["add", "content"]);
+            git(&["commit", "-qm", content]);
+        }
+        let base = homeboy_core::git::run_git_trimmed(repo.path(), &["rev-parse", "HEAD"]).unwrap();
+        Self { repo, runner, base }
+    }
+
+    fn cache(&self) -> std::path::PathBuf {
+        fs::read_dir(
+            self.runner
+                .path()
+                .join("_lab_workspaces/.homeboy-git-cache"),
+        )
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "git"))
+        .unwrap()
+    }
+
+    fn checkout(&self, name: &str, base: &str) -> GateWorkspace {
+        let repo = self.repo.path();
+        fs::write(repo.join("content"), name).unwrap();
+        homeboy_test_support::git::run(repo, &["commit", "-qam", name]);
+        let candidate =
+            homeboy_agents::agent_task_promotion::candidate_fingerprint(repo.to_str().unwrap())
+                .unwrap();
+        let request = serde_json::from_value(serde_json::json!({
+            "schema": "homeboy/agent-task-lab-gate-request/v2",
+            "runner_id": RUNNER, "candidate": candidate, "index": 0,
+            "argv": ["true"], "label": "fixture gate", "visibility": "visible",
+            "reveal_policy": "full_evidence", "package_artifacts": [],
+            "environment": {"base_ref": {"branch": "main", "sha": base}},
+            "timeout_seconds": 30, "no_progress_timeout_seconds": 30,
+        }))
+        .unwrap();
+        let checkout =
+            materialize_gate_candidate(&request, repo, RUN_ID, &crate::WorkspaceControl::default())
+                .unwrap();
+        request
+            .verify_materialized_candidate(Path::new(&checkout.sync.remote_path))
+            .unwrap();
+        checkout
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_checkouts_of_one_base_pack_its_history_once() {
+    use std::os::unix::fs::PermissionsExt;
+
+    crate::test_support::with_isolated_home(|home| {
+        let fixture = GateHistoryFixture::new();
+        let bin = home.path().join("pack-trace-bin");
+        fs::create_dir(&bin).unwrap();
+        let git = bin.join("git");
+        // Count actual full-history writes, not just the number of packs left
+        // in the cache. Bundle export uses --stdout, unlike checkout packing.
+        fs::write(
+            &git,
+            r#"#!/bin/sh
+if [ "$1" = pack-objects ] && [ "$2" = --quiet ] && [ "$3" = --revs ]; then
+    revisions=$(cat)
+    printf '%s\n' "$revisions" >> "$PACK_TRACE"
+    printf '%s\n' "$revisions" | PATH="$REAL_GIT_PATH" git "$@"
+else
+    PATH="$REAL_GIT_PATH" exec git "$@"
+fi
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(git, fs::Permissions::from_mode(0o700)).unwrap();
+        let trace = home.path().join("pack-trace");
+        let path = std::env::var_os("PATH").unwrap();
+        std::env::set_var("REAL_GIT_PATH", &path);
+        std::env::set_var("PACK_TRACE", &trace);
+        std::env::set_var(
+            "PATH",
+            std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap(),
+        );
+
+        // Reverting to the ancestor's tree should pack only the new commit.
+        let first = fixture.checkout("ancestor", &fixture.base);
+        let second = fixture.checkout("second", &fixture.base);
+        let head = |checkout: &GateWorkspace| {
+            homeboy_core::git::run_git_trimmed(
+                Path::new(&checkout.sync.remote_path),
+                &["rev-parse", "HEAD"],
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            fs::read_to_string(&trace).unwrap(),
+            format!(
+                "{}\n{}\n^{}\n{}\n^{}\n",
+                fixture.base,
+                head(&first),
+                fixture.base,
+                head(&second),
+                fixture.base
+            ),
+        );
+
+        let packs = fixture
+            .cache()
+            .with_extension("gate-base")
+            .join("history.git/objects/pack");
+        let old_pack = fs::read_dir(&packs)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "pack"))
+            .unwrap();
+        let first_path = Path::new(&first.sync.remote_path);
+        let private_index = fs::read_dir(first_path.join(".git/objects/pack"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.extension().is_some_and(|ext| ext == "idx")
+                    && !packs.join(path.file_name().unwrap()).exists()
+            })
+            .unwrap();
+        let contents = homeboy_core::git::run_git_trimmed(
+            first_path,
+            &["verify-pack", "-v", private_index.to_str().unwrap()],
+        )
+        .unwrap();
+        assert!(contents.starts_with(&head(&first)));
+        assert!(contents.lines().any(|line| line == "non delta: 1 object"));
+        let _next = fixture.checkout("third", &head(&second));
+        assert!(!old_pack.exists(), "the replaced base's pack is retired");
+        homeboy_test_support::git::run(Path::new(&first.sync.remote_path), &["fsck", "--full"]);
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_gate_cannot_change_history_shared_with_other_checkouts() {
+    use std::os::unix::fs::MetadataExt;
+
+    crate::test_support::with_isolated_home(|_| {
+        let fixture = GateHistoryFixture::new();
+        let first = fixture.checkout("first", &fixture.base);
+        let second = fixture.checkout("second", &fixture.base);
+        let first = Path::new(&first.sync.remote_path);
+        let second = Path::new(&second.sync.remote_path);
+        let cache = fixture.cache();
+        let base = cache.with_extension("gate-base").join("history.git");
+        for entry in fs::read_dir(base.join("objects/pack")).unwrap() {
+            let entry = entry.unwrap();
+            let cached = entry.metadata().unwrap();
+            assert!(cached.permissions().readonly());
+            for checkout in [first, second] {
+                let pack = fs::metadata(checkout.join(".git/objects/pack").join(entry.file_name()))
+                    .unwrap();
+                assert_eq!((pack.dev(), pack.ino()), (cached.dev(), cached.ino()));
+            }
+        }
+        let git = |args: &[&str]| homeboy_test_support::git::run(first, args);
+        git(&["repack", "-a", "-d"]);
+        git(&["gc", "--prune=now"]);
+        fs::remove_dir_all(first.join(".git")).unwrap();
+        for repo in [second, &*cache, &*base] {
+            homeboy_test_support::git::run(repo, &["fsck", "--full"]);
         }
     });
 }
