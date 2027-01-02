@@ -236,8 +236,11 @@ pub(crate) fn publish_linked_pull_requests_guarded<B: AgentTaskPrFinalizationBac
             head_sha: Some(head_sha.clone()),
         };
         if head_sha != component.base_sha {
-            let expected = backend.publication_head_sha(&component.path, &component.branch)?;
+            let mut connection = backend.publication_connection(&component.path, true)?;
+            let expected =
+                backend.publication_head_sha(&connection, &component.path, &component.branch)?;
             let existing = backend.find_open_pr(
+                &connection,
                 Some(&component.component),
                 &component.path,
                 &component.base,
@@ -250,6 +253,7 @@ pub(crate) fn publish_linked_pull_requests_guarded<B: AgentTaskPrFinalizationBac
                 )?;
             }
             backend.push_branch(
+                &mut connection,
                 &component.path,
                 &head_sha,
                 &component.branch,
@@ -260,6 +264,7 @@ pub(crate) fn publish_linked_pull_requests_guarded<B: AgentTaskPrFinalizationBac
                 None => (
                     "created",
                     backend.create_pr(
+                        &connection,
                         Some(&component.component),
                         &component.path,
                         &component.base,
@@ -273,13 +278,14 @@ pub(crate) fn publish_linked_pull_requests_guarded<B: AgentTaskPrFinalizationBac
             entry.status = status.to_string();
             entry.pr_number = Some(pr.number);
             entry.pr_url = Some(pr.url.clone());
-            published.push((component, pr));
+            published.push((component, pr, connection));
         }
         merge_order.push(entry);
     }
-    for (component, pr) in &published {
+    for (component, pr, connection) in &published {
         let body = with_linked_section(&linked_pr_intro(&primary.pr.url), &merge_order, &pr.url);
         backend.update_pr(
+            connection,
             Some(&component.component),
             &component.path,
             pr.number,
@@ -287,10 +293,18 @@ pub(crate) fn publish_linked_pull_requests_guarded<B: AgentTaskPrFinalizationBac
             &body,
         )?;
     }
+    let connection = backend.publication_connection(primary.path, true)?;
     let primary_body = backend
-        .open_pr_body(Some(&components.primary), primary.path, primary.pr.number)?
+        .open_pr_text(
+            &connection,
+            Some(&components.primary),
+            primary.path,
+            primary.pr.number,
+        )?
+        .body
         .unwrap_or_default();
     backend.update_pr(
+        &connection,
         Some(&components.primary),
         primary.path,
         primary.pr.number,

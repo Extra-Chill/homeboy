@@ -260,7 +260,10 @@ fn finalization_on_a_target_containing_the_candidate_supersedes_without_an_alert
                         ahead: None,
                     };
                     let gated = promotion.candidate.clone().unwrap();
+                    let connection =
+                        RealAgentTaskPrFinalizationBackend.publication_connection(&path, false)?;
                     let verdict = RealAgentTaskPrFinalizationBackend.reconcile_with_target(
+                        &connection,
                         &finalization,
                         &target,
                         &gated,

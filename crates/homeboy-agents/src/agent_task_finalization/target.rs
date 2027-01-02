@@ -6,7 +6,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent_task_service::CookDeliveryBlockerCode;
 
-use super::{AgentTaskPrFinalizationBackend, AgentTaskPrFinalizationOptions, PublicationPush};
+use super::{
+    AgentTaskPrFinalizationBackend, AgentTaskPrFinalizationOptions, AgentTaskPrRef,
+    PublicationConnection, PublicationPush,
+};
+
+pub type PublicationReads = (Result<Option<AgentTaskPrRef>>, Result<ObservedPublication>);
 use crate::agent_task::AgentTaskCandidate;
 
 /// Which ref a candidate publishes onto.
@@ -44,7 +49,7 @@ impl PublicationTarget {
 }
 
 /// The publication target with the state of the head branch it was read from.
-pub(crate) struct ObservedPublication {
+pub struct ObservedPublication {
     pub(crate) target: PublicationTarget,
     /// The head branch's live tip: the only tip the push may replace.
     pub(crate) head_sha: Option<String>,
@@ -68,14 +73,15 @@ pub(crate) struct ObservedPublication {
 /// that cannot be measured from the gated base refuses too.
 pub(crate) fn observe_publication_target<B: AgentTaskPrFinalizationBackend + ?Sized>(
     backend: &mut B,
+    connection: &PublicationConnection,
     options: &AgentTaskPrFinalizationOptions,
     head: &str,
     verified_base: &str,
     candidate: &AgentTaskCandidate,
-    open_pr: bool,
+    open_pr: impl FnOnce() -> bool,
 ) -> Result<ObservedPublication> {
     let path = options.path.as_str();
-    let head_sha = backend.publication_head_sha(path, head)?;
+    let head_sha = backend.publication_head_sha(connection, path, head)?;
     let own_head = head_sha
         .as_deref()
         .is_some_and(|head_tip| options.owns_head(head_tip));
@@ -101,7 +107,7 @@ pub(crate) fn observe_publication_target<B: AgentTaskPrFinalizationBackend + ?Si
             match backend.publication_divergence(path, head, verified_base, head_tip) {
                 // A pull request that already holds the candidate settles it.
                 Some((0, behind_by))
-                    if open_pr
+                    if open_pr()
                         && (options.pushed.is_none()
                             || backend.publication_contains(
                                 path,

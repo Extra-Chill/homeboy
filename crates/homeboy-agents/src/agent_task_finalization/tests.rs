@@ -103,14 +103,10 @@ pub(super) struct MockBackend {
     publication_head_sha: Option<String>,
     publication_base_behind_by: Option<u64>,
     candidate_base_sha: Option<String>,
-    pr_lookup_complete: bool,
-    publication_observed_after_pr_lookup: bool,
     pub(super) existing_pr: Option<AgentTaskPrRef>,
     existing_title: Option<String>,
     existing_body: Option<String>,
     last_title: Option<String>,
-    merged_pr: Option<AgentTaskPrRef>,
-    merged_pr_head_sha: Option<String>,
     create_error: bool,
     /// A PR a concurrent publication opens between our lookup and create:
     /// `create_pr` reports GitHub's conflict and the PR becomes findable.
@@ -135,7 +131,6 @@ pub(super) struct MockBackend {
     last_body: String,
     publication_binding: Option<AgentTaskPublicationBinding>,
     publication_binding_calls: u8,
-    binding_io_failures: u8,
     component_ids: Vec<Option<String>>,
     /// Classify the candidate against the real worktree, so a
     /// test observes exactly what finalization would do to the destination.
@@ -192,6 +187,7 @@ impl AgentTaskPrFinalizationBackend for MockBackend {
     }
     fn publish_tree(
         &mut self,
+        connection: &PublicationConnection,
         _path: &str,
         _candidate: &crate::agent_task::AgentTaskCandidate,
         _parent: &str,
@@ -200,8 +196,9 @@ impl AgentTaskPrFinalizationBackend for MockBackend {
         _dates: &(String, String),
     ) -> Result<String> {
         if self.real_git {
-            return RealAgentTaskPrFinalizationBackend
-                .publish_tree(_path, _candidate, _parent, _head, _message, _dates);
+            return RealAgentTaskPrFinalizationBackend.publish_tree(
+                connection, _path, _candidate, _parent, _head, _message, _dates,
+            );
         }
         self.committed = true;
         self.commit_calls += 1;
@@ -282,16 +279,21 @@ impl AgentTaskPrFinalizationBackend for MockBackend {
     }
 
     fn publication_base_sha(&mut self, _path: &str, _base: &str) -> Result<Option<String>> {
-        self.publication_observed_after_pr_lookup = self.pr_lookup_complete;
         if self.real_git {
             return RealAgentTaskPrFinalizationBackend.publication_base_sha(_path, _base);
         }
         Ok(self.publication_base_sha.clone())
     }
 
-    fn publication_head_sha(&mut self, _path: &str, _head: &str) -> Result<Option<String>> {
+    fn publication_head_sha(
+        &mut self,
+        connection: &PublicationConnection,
+        _path: &str,
+        _head: &str,
+    ) -> Result<Option<String>> {
         if self.real_git {
-            return RealAgentTaskPrFinalizationBackend.publication_head_sha(_path, _head);
+            return RealAgentTaskPrFinalizationBackend
+                .publication_head_sha(connection, _path, _head);
         }
         Ok(self.publication_head_sha.clone())
     }
@@ -316,6 +318,7 @@ impl AgentTaskPrFinalizationBackend for MockBackend {
 
     fn reconcile_with_target(
         &mut self,
+        connection: &PublicationConnection,
         options: &AgentTaskPrFinalizationOptions,
         target: &PublicationTarget,
         candidate: &crate::agent_task::AgentTaskCandidate,
@@ -328,6 +331,7 @@ impl AgentTaskPrFinalizationBackend for MockBackend {
         if self.real_git {
             let injected = self.reverified_gates.take();
             return super::reverification::reconcile_with_target(
+                connection,
                 options,
                 target,
                 candidate,
@@ -385,6 +389,7 @@ impl AgentTaskPrFinalizationBackend for MockBackend {
 
     fn push_branch(
         &mut self,
+        connection: &mut PublicationConnection,
         _path: &str,
         commit_sha: &str,
         head: &str,
@@ -392,7 +397,7 @@ impl AgentTaskPrFinalizationBackend for MockBackend {
     ) -> Result<AgentTaskPublicationGitTracking> {
         if self.real_git {
             return RealAgentTaskPrFinalizationBackend
-                .push_branch(_path, commit_sha, head, expected);
+                .push_branch(connection, _path, commit_sha, head, expected);
         }
         if self.push_error {
             return Err(Error::git_command_failed("git push failed"));
@@ -415,48 +420,32 @@ impl AgentTaskPrFinalizationBackend for MockBackend {
 
     fn find_open_pr(
         &mut self,
+        _connection: &PublicationConnection,
         _component_id: Option<&str>,
         _path: &str,
         _base: &str,
         _head: &str,
     ) -> Result<Option<AgentTaskPrRef>> {
         self.component_ids.push(_component_id.map(str::to_string));
-        self.pr_lookup_complete = true;
         Ok(self.existing_pr.clone())
     }
 
-    fn find_merged_pr(
+    fn open_pr_text(
         &mut self,
-        _component_id: Option<&str>,
-        _path: &str,
-        _base: &str,
-        _head: &str,
-    ) -> Result<Option<AgentTaskPrRef>> {
-        self.component_ids.push(_component_id.map(str::to_string));
-        Ok(self.merged_pr.clone())
-    }
-
-    fn open_pr_title(
-        &mut self,
+        _connection: &PublicationConnection,
         _component_id: Option<&str>,
         _path: &str,
         _number: u64,
-    ) -> Result<Option<String>> {
-        self.component_ids.push(_component_id.map(str::to_string));
-        Ok(self.existing_title.clone())
-    }
-
-    fn open_pr_body(
-        &mut self,
-        _component_id: Option<&str>,
-        _path: &str,
-        _number: u64,
-    ) -> Result<Option<String>> {
-        Ok(self.existing_body.clone())
+    ) -> Result<PublicationPrText> {
+        Ok(PublicationPrText {
+            title: self.existing_title.clone(),
+            body: self.existing_body.clone(),
+        })
     }
 
     fn create_pr(
         &mut self,
+        _connection: &PublicationConnection,
         _component_id: Option<&str>,
         _path: &str,
         _base: &str,
@@ -490,6 +479,7 @@ impl AgentTaskPrFinalizationBackend for MockBackend {
 
     fn update_pr(
         &mut self,
+        _connection: &PublicationConnection,
         _component_id: Option<&str>,
         _path: &str,
         number: u64,
@@ -509,6 +499,7 @@ impl AgentTaskPrFinalizationBackend for MockBackend {
 
     fn mark_pr_ready(
         &mut self,
+        _connection: &PublicationConnection,
         _component_id: Option<&str>,
         _path: &str,
         number: u64,
@@ -519,9 +510,9 @@ impl AgentTaskPrFinalizationBackend for MockBackend {
 
     fn verify_publication_binding(
         &mut self,
+        _connection: &PublicationConnection,
         _path: &str,
-        _base: &str,
-        _head: &str,
+        remote_sha: &str,
         candidate_sha: &str,
         changed_files: &[String],
         _pr: &AgentTaskPrRef,
@@ -531,26 +522,14 @@ impl AgentTaskPrFinalizationBackend for MockBackend {
         if self.read_failure {
             return Err(Error::git_command_failed("gh read unavailable"));
         }
-        if self.binding_io_failures > 0 {
-            self.binding_io_failures -= 1;
-            return Err(Error::internal_io(
-                "read temporarily unavailable",
-                Some("binding config read".into()),
-            ));
-        }
         Ok(self
             .publication_binding
             .clone()
             .unwrap_or_else(|| AgentTaskPublicationBinding {
                 candidate_sha: candidate_sha.to_string(),
                 candidate_tree: "candidate-tree".to_string(),
-                remote_sha: candidate_sha.to_string(),
-                pr_head_sha: self
-                    .merged_pr
-                    .as_ref()
-                    .filter(|merged| merged.number == _pr.number)
-                    .and(self.merged_pr_head_sha.clone())
-                    .unwrap_or_else(|| candidate_sha.to_string()),
+                remote_sha: remote_sha.to_string(),
+                pr_head_sha: candidate_sha.to_string(),
                 repository: "Extra-Chill/homeboy".to_string(),
                 head_repository: "Extra-Chill/homeboy".to_string(),
                 changed_files: changed_files.to_vec(),
@@ -926,7 +905,6 @@ fn finalization_pins_verified_base_and_reports_live_base_observation() {
 
         assert_eq!(backend.candidate_base_sha.as_deref(), Some("verified-base"));
         assert!(backend.created);
-        assert!(backend.publication_observed_after_pr_lookup);
         let target = &report.publication_intent.target;
         assert_eq!(target.verified_base_sha.as_deref(), Some("verified-base"));
         assert_eq!(target.publication_base_sha.as_deref(), live);

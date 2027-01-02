@@ -7520,7 +7520,6 @@ fn run_feedback_recovery_fixture_child(test_name: &str) -> bool {
             r#"#!/bin/sh
 case "$1 $2" in
   '--version '|'auth status') exit 0 ;;
-  'repo view') echo '{"nameWithOwner":"example/fixture"}' ;;
   'pr view')
     case "$*" in
       *'--json state') echo '{"state":"OPEN"}' ;;
@@ -11298,7 +11297,6 @@ struct CaptureBackend {
     create_count: usize,
     updated: bool,
     existing_pr: Option<AgentTaskPrRef>,
-    merged_pr: Option<AgentTaskPrRef>,
     committed_sha: Option<String>,
     hydrate_run_id: Option<String>,
     hydrate_gate_proof_run_id: Option<String>,
@@ -11333,6 +11331,7 @@ impl AgentTaskPrFinalizationBackend for CaptureBackend {
     }
     fn publish_tree(
         &mut self,
+        connection: &crate::agent_task_finalization::PublicationConnection,
         _path: &str,
         _candidate: &crate::agent_task::AgentTaskCandidate,
         _parent: &str,
@@ -11346,8 +11345,9 @@ impl AgentTaskPrFinalizationBackend for CaptureBackend {
         self.committed = true;
         self.commit_message = _message.to_string();
         if self.commit_real {
-            let sha = RealAgentTaskPrFinalizationBackend
-                .publish_tree(_path, _candidate, _parent, _head, _message, _dates)?;
+            let sha = RealAgentTaskPrFinalizationBackend.publish_tree(
+                connection, _path, _candidate, _parent, _head, _message, _dates,
+            )?;
             if !self.push_real {
                 homeboy_core::git::run_git(
                     std::path::Path::new(_path),
@@ -11427,9 +11427,14 @@ impl AgentTaskPrFinalizationBackend for CaptureBackend {
         }
         Ok(self.live_base.clone())
     }
-    fn publication_head_sha(&mut self, path: &str, head: &str) -> Result<Option<String>> {
+    fn publication_head_sha(
+        &mut self,
+        connection: &crate::agent_task_finalization::PublicationConnection,
+        path: &str,
+        head: &str,
+    ) -> Result<Option<String>> {
         if self.push_real {
-            return RealAgentTaskPrFinalizationBackend.publication_head_sha(path, head);
+            return RealAgentTaskPrFinalizationBackend.publication_head_sha(connection, path, head);
         }
         Ok(None)
     }
@@ -11453,6 +11458,7 @@ impl AgentTaskPrFinalizationBackend for CaptureBackend {
     }
     fn reconcile_with_target(
         &mut self,
+        connection: &crate::agent_task_finalization::PublicationConnection,
         options: &crate::agent_task_finalization::AgentTaskPrFinalizationOptions,
         target: &crate::agent_task_finalization::PublicationTarget,
         candidate: &crate::agent_task::AgentTaskCandidate,
@@ -11462,6 +11468,7 @@ impl AgentTaskPrFinalizationBackend for CaptureBackend {
         store: &AgentTaskLifecycleStore,
     ) -> Result<crate::agent_task_finalization::TargetMove> {
         RealAgentTaskPrFinalizationBackend.reconcile_with_target(
+            connection,
             options,
             target,
             candidate,
@@ -11490,6 +11497,7 @@ impl AgentTaskPrFinalizationBackend for CaptureBackend {
     }
     fn push_branch(
         &mut self,
+        connection: &mut crate::agent_task_finalization::PublicationConnection,
         _path: &str,
         _commit_sha: &str,
         head: &str,
@@ -11499,6 +11507,7 @@ impl AgentTaskPrFinalizationBackend for CaptureBackend {
         self.pushed_sha = Some(_commit_sha.to_string());
         if self.push_real {
             let tracking = RealAgentTaskPrFinalizationBackend.push_branch(
+                connection,
                 _path,
                 _commit_sha,
                 head,
@@ -11519,6 +11528,7 @@ impl AgentTaskPrFinalizationBackend for CaptureBackend {
     }
     fn find_open_pr(
         &mut self,
+        _connection: &crate::agent_task_finalization::PublicationConnection,
         _component_id: Option<&str>,
         _path: &str,
         _base: &str,
@@ -11526,17 +11536,9 @@ impl AgentTaskPrFinalizationBackend for CaptureBackend {
     ) -> Result<Option<AgentTaskPrRef>> {
         Ok(self.existing_pr.clone())
     }
-    fn find_merged_pr(
-        &mut self,
-        _component_id: Option<&str>,
-        _path: &str,
-        _base: &str,
-        _head: &str,
-    ) -> Result<Option<AgentTaskPrRef>> {
-        Ok(self.merged_pr.clone())
-    }
     fn create_pr(
         &mut self,
+        _connection: &crate::agent_task_finalization::PublicationConnection,
         _component_id: Option<&str>,
         _path: &str,
         _base: &str,
@@ -11561,6 +11563,7 @@ impl AgentTaskPrFinalizationBackend for CaptureBackend {
     }
     fn update_pr(
         &mut self,
+        _connection: &crate::agent_task_finalization::PublicationConnection,
         _component_id: Option<&str>,
         _path: &str,
         number: u64,
@@ -11577,9 +11580,9 @@ impl AgentTaskPrFinalizationBackend for CaptureBackend {
     }
     fn verify_publication_binding(
         &mut self,
+        _connection: &crate::agent_task_finalization::PublicationConnection,
         _path: &str,
-        _base: &str,
-        _head: &str,
+        remote_sha: &str,
         candidate_sha: &str,
         changed_files: &[String],
         _pr: &AgentTaskPrRef,
@@ -11594,18 +11597,7 @@ impl AgentTaskPrFinalizationBackend for CaptureBackend {
                     "candidate-tree".to_string()
                 }
             },
-            remote_sha: if self.push_real {
-                homeboy_core::git::run_git_trimmed(
-                    Path::new(_path),
-                    &["ls-remote", "origin", &format!("refs/heads/{_head}")],
-                )?
-                .split_whitespace()
-                .next()
-                .unwrap_or_default()
-                .to_string()
-            } else {
-                candidate_sha.to_string()
-            },
+            remote_sha: remote_sha.to_string(),
             pr_head_sha: candidate_sha.to_string(),
             repository: "Extra-Chill/homeboy".to_string(),
             head_repository: "Extra-Chill/homeboy".to_string(),
@@ -19669,12 +19661,9 @@ fn incomplete_draft_publication_preserves_candidates_but_still_fails() {
                 &bin.join("gh"),
                 r#"#!/bin/sh
 printf '%s\n' "$*" >> "$HOMEBOY_FAKE_GH_LOG"
-if [ "$1 $2" = "repo view" ]; then
-  echo '{"nameWithOwner":"example/fixture"}'; exit 0
-fi
 if [ "$1 $2" = "pr view" ]; then
   sha=$(git rev-parse HEAD)
-  printf '{"baseRefName":"main","headRefName":"candidate","headRefOid":"%s","headRepository":{"name":"fixture"},"headRepositoryOwner":{"login":"example"}}\n' "$sha"
+  printf '{"url":"https://github.com/example/fixture/pull/1","baseRefName":"main","headRefName":"candidate","headRefOid":"%s","headRepository":{"name":"fixture"},"headRepositoryOwner":{"login":"example"}}\n' "$sha"
   exit 0
 fi
 if [ "$1 $2" = "pr list" ]; then

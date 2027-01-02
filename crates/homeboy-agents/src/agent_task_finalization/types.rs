@@ -503,9 +503,75 @@ impl AgentTaskPrDurableRun {
     }
 }
 
+/// Routing and authentication for one publication, passed by reference to its operations.
+#[derive(Default)]
+pub struct PublicationConnection {
+    pub(super) route: Option<AgentTaskPublicationRoute>,
+    pub(super) base_repo: Option<homeboy_core::git::release_download::GitHubRepo>,
+    pub(super) app_auth: Option<super::backend::PublicationAppAuth>,
+}
+
+impl PublicationConnection {
+    pub(super) fn push_remote(&self) -> &str {
+        self.route
+            .as_ref()
+            .map_or("origin", |route| route.push_remote.as_str())
+    }
+
+    pub(super) fn own_remote_ref(&self, head: Option<&str>) -> Option<String> {
+        head.map(|head| format!("refs/remotes/{}/{head}", self.push_remote()))
+    }
+
+    pub(super) fn pr_head(&self, head: &str) -> String {
+        self.route
+            .as_ref()
+            .map_or_else(|| head.to_string(), |route| route.pr_head(head))
+    }
+
+    pub(super) fn token(&self) -> Option<&str> {
+        self.app_auth.as_ref().map(|auth| auth.token())
+    }
+}
+
+#[derive(Default)]
+pub struct PublicationPrText {
+    pub title: Option<String>,
+    pub body: Option<String>,
+}
+
 pub trait AgentTaskPrFinalizationBackend {
-    fn publication_route(&mut self, _path: &str) -> Result<Option<AgentTaskPublicationRoute>> {
-        Ok(None)
+    fn publication_connection(
+        &mut self,
+        _path: &str,
+        _authenticate: bool,
+    ) -> Result<PublicationConnection> {
+        Ok(PublicationConnection::default())
+    }
+    fn read_publication_target_and_pr(
+        &mut self,
+        connection: &PublicationConnection,
+        options: &AgentTaskPrFinalizationOptions,
+        head: &str,
+        verified_base: &str,
+        candidate: &crate::agent_task::AgentTaskCandidate,
+    ) -> super::target::PublicationReads {
+        let pr = self.find_open_pr(
+            connection,
+            options.component_id.as_deref(),
+            &options.path,
+            &options.base,
+            head,
+        );
+        let target = super::target::observe_publication_target(
+            self,
+            connection,
+            options,
+            head,
+            verified_base,
+            candidate,
+            || pr.as_ref().is_ok_and(Option::is_some),
+        );
+        (pr, target)
     }
     fn hydrate_run_in_store(
         &mut self,
@@ -552,6 +618,7 @@ pub trait AgentTaskPrFinalizationBackend {
     /// to the publication branch `head` are the candidate's own (#20406).
     fn publish_tree(
         &mut self,
+        connection: &PublicationConnection,
         path: &str,
         candidate: &crate::agent_task::AgentTaskCandidate,
         parent: &str,
@@ -581,7 +648,12 @@ pub trait AgentTaskPrFinalizationBackend {
     }
     /// Observes the live tip of the publication head branch on its push
     /// remote; `None` when the branch does not exist there yet.
-    fn publication_head_sha(&mut self, _path: &str, _head: &str) -> Result<Option<String>> {
+    fn publication_head_sha(
+        &mut self,
+        _connection: &PublicationConnection,
+        _path: &str,
+        _head: &str,
+    ) -> Result<Option<String>> {
         Ok(None)
     }
     /// Counts `(only in verified_base_sha, only in live_sha)`, where `live_sha`
@@ -612,6 +684,7 @@ pub trait AgentTaskPrFinalizationBackend {
     #[allow(clippy::too_many_arguments)]
     fn reconcile_with_target(
         &mut self,
+        _connection: &PublicationConnection,
         _options: &AgentTaskPrFinalizationOptions,
         target: &super::PublicationTarget,
         _candidate: &crate::agent_task::AgentTaskCandidate,
@@ -635,6 +708,7 @@ pub trait AgentTaskPrFinalizationBackend {
     /// Pushes nothing when `expected` already is the commit.
     fn push_branch(
         &mut self,
+        connection: &mut PublicationConnection,
         path: &str,
         commit_sha: &str,
         head: &str,
@@ -642,41 +716,26 @@ pub trait AgentTaskPrFinalizationBackend {
     ) -> Result<AgentTaskPublicationGitTracking>;
     fn find_open_pr(
         &mut self,
+        connection: &PublicationConnection,
         component_id: Option<&str>,
         path: &str,
         base: &str,
         head: &str,
     ) -> Result<Option<AgentTaskPrRef>>;
-    /// Live title of an existing PR, used to preserve operator edits on Cook reuse.
-    fn open_pr_title(
+    /// Existing title and body, used to preserve operator edits and issue relationships.
+    fn open_pr_text(
         &mut self,
+        _connection: &PublicationConnection,
         _component_id: Option<&str>,
         _path: &str,
         _number: u64,
-    ) -> Result<Option<String>> {
-        Ok(None)
+    ) -> Result<PublicationPrText> {
+        Ok(PublicationPrText::default())
     }
-    /// Existing body, used to preserve closing relationships when regenerating a PR.
-    fn open_pr_body(
-        &mut self,
-        _component_id: Option<&str>,
-        _path: &str,
-        _number: u64,
-    ) -> Result<Option<String>> {
-        Ok(None)
-    }
-    /// Finds a prior merged publication for this exact base/head tuple.
-    fn find_merged_pr(
-        &mut self,
-        _component_id: Option<&str>,
-        _path: &str,
-        _base: &str,
-        _head: &str,
-    ) -> Result<Option<AgentTaskPrRef>> {
-        Ok(None)
-    }
+    #[allow(clippy::too_many_arguments)]
     fn create_pr(
         &mut self,
+        connection: &PublicationConnection,
         component_id: Option<&str>,
         path: &str,
         base: &str,
@@ -687,6 +746,7 @@ pub trait AgentTaskPrFinalizationBackend {
     ) -> Result<AgentTaskPrRef>;
     fn update_pr(
         &mut self,
+        connection: &PublicationConnection,
         component_id: Option<&str>,
         path: &str,
         number: u64,
@@ -697,6 +757,7 @@ pub trait AgentTaskPrFinalizationBackend {
     /// observed the PR head at the pushed candidate commit (#20636).
     fn mark_pr_ready(
         &mut self,
+        _connection: &PublicationConnection,
         _component_id: Option<&str>,
         _path: &str,
         _number: u64,
@@ -708,9 +769,9 @@ pub trait AgentTaskPrFinalizationBackend {
     }
     fn verify_publication_binding(
         &mut self,
+        connection: &PublicationConnection,
         path: &str,
-        base: &str,
-        head: &str,
+        remote_sha: &str,
         candidate_sha: &str,
         changed_files: &[String],
         pr: &AgentTaskPrRef,

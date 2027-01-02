@@ -222,7 +222,16 @@ mod tests {
         let path = repo.to_str().unwrap();
         let mut backend = super::super::RealAgentTaskPrFinalizationBackend;
         let dates = backend.candidate_dates(path, &candidate.candidate_sha)?;
-        backend.publish_tree(path, candidate, parent, Some("feature"), "publish", &dates)
+        let connection = backend.publication_connection(path, false)?;
+        backend.publish_tree(
+            &connection,
+            path,
+            candidate,
+            parent,
+            Some("feature"),
+            "publish",
+            &dates,
+        )
     }
 
     /// #19861: a gated candidate whose parent is a descendant of the base,
