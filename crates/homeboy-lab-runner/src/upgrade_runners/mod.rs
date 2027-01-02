@@ -24,7 +24,8 @@ pub(super) use version::*;
 
 use homeboy_core::error::Result;
 use homeboy_upgrade::upgrade::{
-    ExtensionUpgradeEntry, RunnerCheckEntry, RunnerUpgradeEntry, RunnerUpgradeProvider,
+    ExtensionUpgradeEntry, RunnerCheckEntry, RunnerReleaseAcquisition, RunnerUpgradeEntry,
+    RunnerUpgradeProvider,
 };
 
 /// The runner layer's `RunnerUpgradeProvider`, delegating to this cluster's
@@ -59,36 +60,48 @@ impl RunnerUpgradeProvider for RunnerUpgrade {
         &self,
         tag: &str,
         runner_targets: &[String],
-    ) -> Result<homeboy_upgrade::upgrade::RunnerReleasePrefetch> {
-        let runners: Vec<_> = runner_upgrade_targets(runner_targets)?
-            .into_iter()
-            .collect();
-        std::thread::scope(|scope| {
-            runners
+    ) -> Result<RunnerReleaseAcquisition> {
+        let mut outcome = RunnerReleaseAcquisition::default();
+        let runners = if runner_targets.is_empty() {
+            implicit_runner_upgrade_targets()?
+        } else {
+            runner_targets
                 .iter()
-                .map(|runner| {
-                    scope.spawn(|| {
-                        let Some(pin) = configured_binary_pin(runner) else {
-                            return Ok(None);
-                        };
-                        if runner.kind != crate::RunnerKind::Ssh
-                            || runner_binary_is_current(runner, pin, tag)
-                        {
-                            return Ok(None);
-                        }
-                        crate::homeboy_refresh::acquire_release_slot(&runner.id, tag)
-                            .map(|prefetched| Some((runner.id.clone(), prefetched)))
-                    })
-                })
-                .collect::<Vec<_>>()
-                .into_iter()
-                .filter_map(|job| {
-                    job.join()
-                        .expect("runner release acquisition panicked")
-                        .transpose()
+                .filter_map(|id| match crate::load(id) {
+                    Ok(runner) => Some(runner),
+                    Err(error) => {
+                        outcome.failures.push((id.clone(), error));
+                        None
+                    }
                 })
                 .collect()
-        })
+        };
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = runners
+                .iter()
+                .filter(|runner| runner.kind == crate::RunnerKind::Ssh)
+                .filter_map(|runner| {
+                    let pin = configured_binary_pin(runner)?;
+                    let job = scope.spawn(move || {
+                        if runner_binary_is_current(runner, pin, tag) {
+                            return Ok(None);
+                        }
+                        crate::homeboy_refresh::acquire_release_slot(&runner.id, tag).map(Some)
+                    });
+                    Some((&runner.id, job))
+                })
+                .collect();
+            for (id, job) in jobs {
+                match job.join().expect("runner release acquisition panicked") {
+                    Ok(Some(prefetched)) => {
+                        outcome.prefetched.insert(id.clone(), prefetched);
+                    }
+                    Ok(None) => (),
+                    Err(error) => outcome.failures.push((id.clone(), error)),
+                }
+            }
+        });
+        Ok(outcome)
     }
 
     fn upgrade_configured_runners(

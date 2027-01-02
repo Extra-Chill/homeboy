@@ -456,7 +456,19 @@ impl ReleasePrefetcher {
         let runners_ok = match super::runner_upgrade_provider::with_runner_upgrade(|provider| {
             provider.acquire_runner_release(&tag, &[])
         }) {
-            Ok(_) => true,
+            Ok(outcome) => {
+                let ok = outcome.failures.is_empty();
+                for (runner, error) in outcome.failures {
+                    homeboy_core::log_status!(
+                        "update",
+                        "Runner {} release prefetch failed for {}: {}",
+                        runner,
+                        tag,
+                        error.attributed_message()
+                    );
+                }
+                ok
+            }
             Err(error) => {
                 homeboy_core::log_status!(
                     "update",
@@ -611,7 +623,7 @@ mod tests {
                 &self,
                 tag: &str,
                 targets: &[String],
-            ) -> homeboy_core::Result<super::super::RunnerReleasePrefetch> {
+            ) -> homeboy_core::Result<super::super::RunnerReleaseAcquisition> {
                 if self.acquisition.as_os_str().is_empty() {
                     return Ok(Default::default());
                 }

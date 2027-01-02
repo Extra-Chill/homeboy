@@ -24,7 +24,17 @@ pub(super) fn clone_extensions(
     revision: Option<&str>,
     ids: &[&str],
 ) -> Result<()> {
-    clone_ids_with_runner(url, target, revision, ids, |cwd, args| {
+    clone_with_history(url, target, revision, ids, &[])
+}
+
+pub(super) fn clone_with_history(
+    url: &str,
+    target: &Path,
+    revision: Option<&str>,
+    ids: &[&str],
+    previous: &[&str],
+) -> Result<()> {
+    clone_ids_with_history(url, target, revision, ids, previous, |cwd, args| {
         git::run_git_with_env_timeout(
             cwd,
             args,
@@ -46,11 +56,23 @@ pub(super) fn clone_with_runner(
     clone_ids_with_runner(url, target, revision, &[id], run)
 }
 
+#[cfg(test)]
 pub(super) fn clone_ids_with_runner(
     url: &str,
     target: &Path,
     revision: Option<&str>,
     ids: &[&str],
+    run: impl FnMut(&Path, &[&str]) -> Result<String>,
+) -> Result<()> {
+    clone_ids_with_history(url, target, revision, ids, &[], run)
+}
+
+fn clone_ids_with_history(
+    url: &str,
+    target: &Path,
+    revision: Option<&str>,
+    ids: &[&str],
+    previous: &[&str],
     mut run: impl FnMut(&Path, &[&str]) -> Result<String>,
 ) -> Result<()> {
     let sparse = (|| {
@@ -66,11 +88,31 @@ pub(super) fn clone_ids_with_runner(
             args.push(&target_path);
             run(Path::new("."), &args)?;
             run(target, &["remote", "add", "origin", url])?;
-            run(
-                target,
-                &["fetch", "--depth=1", "--filter=blob:none", "origin", commit],
-            )?;
-            "FETCH_HEAD"
+            let mut fetch = vec!["fetch", "--depth=1", "--filter=blob:none", "origin", commit];
+            let target_only = fetch.len();
+            let previous: std::collections::BTreeSet<_> = previous
+                .iter()
+                .copied()
+                .filter(|rev| {
+                    *rev != commit
+                        && rev.len() == commit.len()
+                        && super::release_revision::is_object_id(rev)
+                })
+                .collect();
+            fetch.extend(previous);
+            if let Err(error) = run(target, &fetch) {
+                if fetch.len() == target_only {
+                    return Err(error);
+                }
+                // Old trees only enable a no-op. Never let a vanished old
+                // commit stop us materializing the selected target.
+                run(target, &fetch[..target_only])?;
+            }
+            if fetch.len() == target_only {
+                "FETCH_HEAD"
+            } else {
+                commit
+            }
         } else {
             let mut args = vec![
                 "clone",
@@ -90,13 +132,14 @@ pub(super) fn clone_ids_with_runner(
         let revision = resolved.trim();
         let tree = run(target, &["ls-tree", "-r", "--name-only", "-z", revision])?;
         let files: Vec<_> = tree.split('\0').filter(|s| !s.is_empty()).collect();
-        if let [id] = ids {
-            if files.contains(&format!("{id}.json").as_str()) {
-                // A root extension owns its whole repository (including runtime files).
-                run(target, &["sparse-checkout", "disable"])?;
-                run(target, &["checkout", "--quiet", revision])?;
-                return Ok(());
-            }
+        if ids
+            .iter()
+            .any(|id| files.contains(&format!("{id}.json").as_str()))
+        {
+            // A root extension owns its whole repository (including runtime files).
+            run(target, &["sparse-checkout", "disable"])?;
+            run(target, &["checkout", "--quiet", revision])?;
+            return Ok(());
         }
         let mut roots = vec![String::new()];
         let mut nested: Vec<_> = files
