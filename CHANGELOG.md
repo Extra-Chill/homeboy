@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.580.23] - 2027-01-02
+
+### Changed
+- don't check out the candidate on the controller for Lab gates
+
 ## [0.580.22] - 2027-01-02
 
 ### Changed
