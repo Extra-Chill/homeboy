@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const EXEC_ENV_RETRY_BUDGET: Duration = Duration::from_millis(20);
+// Exec normally ends within a few milliseconds and the scan stops waiting as
+// soon as it does. A heavily loaded host can hold a process there far longer.
+const EXEC_ENV_RETRY_BUDGET: Duration = Duration::from_secs(1);
 const EXEC_ENV_RETRY_INTERVAL: Duration = Duration::from_millis(1);
 
 #[derive(Default)]
