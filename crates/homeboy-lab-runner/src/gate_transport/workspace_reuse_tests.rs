@@ -234,6 +234,97 @@ fn gates_of_one_attempt_share_one_setup() {
 }
 
 #[test]
+fn a_pnpm_workspace_is_reused_by_the_next_gate() {
+    crate::test_support::with_isolated_home(|home| {
+        let mut fixture = Fixture::new(home.path());
+        let root = fixture.repo.path();
+        fs::remove_file(root.join("project.json")).unwrap();
+        fs::create_dir_all(root.join("packages/a")).unwrap();
+        let adapter: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../extensions/dependency-adapters/examples/nodejs.json"
+        ))
+        .unwrap();
+        fs::write(
+            root.join("homeboy.json"),
+            serde_json::json!({"id":"fixture", "deps":adapter}).to_string(),
+        )
+        .unwrap();
+        for (file, contents) in [
+            (".gitignore", "node_modules/\n/generated/\n"),
+            (
+                "package.json",
+                r#"{"name":"fixture","dependencies":{"dep":"1.0.0"},"scripts":{"postinstall":"generate"}}"#,
+            ),
+            ("packages/a/package.json", r#"{"name":"a"}"#),
+            ("pnpm-workspace.yaml", "packages: ['packages/*']\n"),
+            ("pnpm-lock.yaml", "lockfileVersion: '9.0'\n"),
+        ] {
+            fs::write(root.join(file), contents).unwrap();
+        }
+        let bin = tempfile::tempdir().unwrap();
+        for (name, script) in [
+            ("node", "#!/bin/sh\necho v24.0.0\n"),
+            (
+                "pnpm",
+                r#"#!/bin/sh
+set -eu
+case "$*" in
+    --version) echo 10.0.0 ;;
+    'install --frozen-lockfile')
+        mkdir -p node_modules packages/a/node_modules generated
+        printf installed > node_modules/dep
+        ln -s ../../../node_modules/dep packages/a/node_modules/dep
+        printf generated > generated/client
+        ;;
+    *) exit 64 ;;
+esac
+"#,
+            ),
+        ] {
+            homeboy_test_support::write_executable(bin.path().join(name), script, 0o755).unwrap();
+        }
+        let _path = homeboy_core::test_support::EnvVarGuard::set(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin.path().display(),
+                std::env::var("PATH").unwrap()
+            ),
+        );
+        homeboy_test_support::git::run(root, &["add", "-A"]);
+        homeboy_test_support::git::run(root, &["commit", "-qm", "pnpm workspace"]);
+        fixture.request.candidate =
+            homeboy_agents::agent_task_promotion::candidate_fingerprint(root.to_str().unwrap())
+                .unwrap();
+
+        let store = observe_reuse();
+        let _observations = homeboy_core::observation::phase_context::for_run(&store, COOK);
+        let _owner = NativeLabGateTransport.setup_scope();
+        let command = "test -f packages/a/node_modules/dep && test -f generated/client";
+        let (_, candidate, first) = fixture.gate(1, command);
+        assert_eq!(
+            first.report.status,
+            AgentTaskGateStatus::Succeeded,
+            "{first:?}"
+        );
+        assert_eq!(first.setup.len(), 1);
+        assert_eq!(first.setup[0].provider_id, "pnpm");
+        let (_, next_candidate, second) = fixture.gate(2, command);
+        assert_eq!(
+            second.report.status,
+            AgentTaskGateStatus::Succeeded,
+            "{second:?}"
+        );
+        assert_eq!(candidate, next_candidate);
+        assert!(second.setup.is_empty(), "the second gate hydrated again");
+        assert_last_reuse(
+            &store,
+            serde_json::json!({"gate":"gate-2","outcome":"reused"}),
+        );
+    });
+}
+
+#[test]
 fn gates_of_one_attempt_resolve_each_dependency_root_once() {
     use homeboy_agents::agent_task_promotion::candidate_fingerprint;
     use homeboy_core::deps::dependency_install_plan_resolutions;

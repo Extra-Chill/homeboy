@@ -44,9 +44,18 @@ without one, an install could resolve new dependencies. Composer uses this to
 refresh its checkout-specific root metadata and run root lifecycle scripts
 before setup completes. A failed replay fails setup.
 
-Alternatively, npm and Yarn Berry can declare `after_restore_scripts` to rerun
-only the listed root lifecycle scripts that the project defines, in install
-order, on an output-cache hit.
+Alternatively, npm, pnpm, and Yarn Berry can declare `after_restore_scripts`
+to rerun only the listed lifecycle scripts that a package defines, in install
+order, on an output-cache hit. npm and Yarn Berry replay the root scripts.
+pnpm replays member scripts in workspace dependency order before replaying the
+root scripts. A failed script fails setup. Gates sharing the same prepared
+checkout do not replay these scripts.
+
+For pnpm workspaces, the cache includes the workspace definition, member
+manifests, local pnpm configuration, and referenced patches as inputs. In
+addition to the root `node_modules`, it preserves member `node_modules`
+directories when present. Unresolved layouts and virtual stores outside the
+declared outputs are not cached.
 
 ## Download cache variables
 
