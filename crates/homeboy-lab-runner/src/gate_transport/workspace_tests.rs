@@ -1031,7 +1031,14 @@ fn gate_tree_seeds_pushed_commits_and_falls_back_for_an_unavailable_origin() {
                 .unwrap();
             workspace.sync.materialization_plan.clone()
         };
-        let thin = run(origin);
+        let git_trace = home.path().join("gate-bundle-git-trace");
+        let thin = {
+            let _trace = homeboy_core::test_support::EnvVarGuard::set("GIT_TRACE", &git_trace);
+            run(origin)
+        };
+        let commands = fs::read_to_string(git_trace).unwrap();
+        assert!(commands.contains(" bundle create "), "{commands}");
+        assert!(!commands.contains(" worktree add "), "{commands}");
         assert!(
             homeboy_core::git::run_git_trimmed(
                 &upstream,

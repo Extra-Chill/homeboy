@@ -1720,6 +1720,7 @@ fn cook_cargo_gates_skip_fmt_and_reuse_check_without_seeding() {
                     AgentTaskGateVisibility::Visible,
                     AgentTaskGateRevealPolicy::FullEvidence,
                     super::super::GateExecution {
+                        promotion_source: None,
                         materialized_workspace: Some(&cwd),
                         runtime_tmpdir: None,
                         timeout: None,
@@ -1751,6 +1752,7 @@ fn cook_cargo_gates_skip_fmt_and_reuse_check_without_seeding() {
                     AgentTaskGateVisibility::Visible,
                     AgentTaskGateRevealPolicy::FullEvidence,
                     super::super::GateExecution {
+                        promotion_source: None,
                         materialized_workspace: Some(&cwd),
                         runtime_tmpdir: None,
                         timeout: None,
@@ -1852,6 +1854,7 @@ fn a_failed_gate_keeps_unchanged_crates_fresh() {
                 AgentTaskGateVisibility::Visible,
                 AgentTaskGateRevealPolicy::FullEvidence,
                 super::super::GateExecution {
+                    promotion_source: None,
                     materialized_workspace: Some(&cwd),
                     runtime_tmpdir: None,
                     timeout: None,

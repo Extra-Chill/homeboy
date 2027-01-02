@@ -39,7 +39,6 @@ pub(super) fn fix_and_verify(
         "{invocation} --fix --recorded-findings {}",
         homeboy_engine_primitives::shell::quote_args(&[serde_json::to_string(&findings)?])
     );
-    // Local gates still execute in the destination, with its ordinary setup.
     // Start the speculative round without writes from the original gates or
     // their setup. If it fails, resume the interrupted round where it left off.
     let snapshot = GateWorkspaceSnapshot::capture(root)?;
@@ -62,7 +61,10 @@ pub(super) fn fix_and_verify(
                 &candidate.tree_sha,
             ],
         )?;
-        let fingerprint = super::super::candidate_fingerprint(&root.display().to_string())?;
+        let fingerprint = super::super::fingerprint::applied_candidate(
+            &root.display().to_string(),
+            &candidate.tree_sha,
+        )?;
         let changed_files = candidate_changed_files(root, &candidate)?;
         let mut rerun = options.clone();
         // A red lint recheck cannot validate the formatted tree. Leave the
@@ -104,19 +106,16 @@ fn format_candidate(
     command: &str,
     store: &homeboy_core::observation::ObservationStore,
 ) -> Result<Option<(AgentTaskCandidate, Vec<String>)>> {
-    let Some(checkout) = CandidateGateCheckout::materialize(
-        root,
-        options
-            .source_run_id
-            .as_deref()
-            .unwrap_or("unrecorded-promotion"),
-        None,
-        Some(original),
-        store,
-    )?
+    let run_id = options
+        .source_run_id
+        .as_deref()
+        .unwrap_or("unrecorded-promotion");
+    let destination = observe_gate_destination(root, None)?;
+    let Some(identity) = gate_candidate_identity(root, run_id, Some(&destination), Some(original))?
     else {
         return Ok(None);
     };
+    let checkout = CandidateGateCheckout::materialize(root, run_id, &identity, store)?;
     // Lab verification may be remote: a mutating command must run locally
     // in this disposable checkout, never as a remotely attested gate.
     let mut local = options.clone();
@@ -141,6 +140,7 @@ fn format_candidate(
                     AgentTaskGateVisibility::Visible,
                     AgentTaskGateRevealPolicy::FullEvidence,
                     store,
+                    None,
                 )
             })
         })

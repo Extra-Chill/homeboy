@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::agent_task_promotion::{candidate_fingerprint, AgentTaskPromotionCandidate};
+pub use crate::candidate_bundling::lock_candidate_bundling;
 
 pub const LAB_GATE_RECEIPT_SCHEMA: &str = "homeboy/admitted-lab-gate-receipt/v1";
 pub const LAB_GATE_DISPOSITION_SCHEMA: &str = "homeboy/lab-gate-disposition/v1";
@@ -428,28 +429,6 @@ impl LabGateRequest {
         checkpoint: Option<&dyn Fn() -> Result<()>>,
         git: impl Fn(&Path, &[&str], &str) -> Result<String>,
     ) -> Result<PinnedCandidateCheckout> {
-        let checkout = self.pinned_candidate_repository_with(cwd, checkpoint, &git)?;
-        let crate::agent_task_promotion::AgentTaskPromotionCandidate::Git { fingerprint } =
-            &self.candidate
-        else {
-            unreachable!("pinned repository requires a Git candidate");
-        };
-        git(
-            &checkout.root,
-            &["read-tree", "--reset", "-u", &fingerprint.tree],
-            "check out pinned Lab gate candidate tree",
-        )
-        .map_err(|error| pinned_checkout_fault(fingerprint, error))?;
-        Ok(checkout)
-    }
-
-    /// Pin HEAD for bundle creation without writing a controller worktree.
-    pub fn pinned_candidate_repository_with(
-        &self,
-        cwd: &Path,
-        checkpoint: Option<&dyn Fn() -> Result<()>>,
-        git: impl Fn(&Path, &[&str], &str) -> Result<String>,
-    ) -> Result<PinnedCandidateCheckout> {
         let AgentTaskPromotionCandidate::Git { fingerprint } = &self.candidate else {
             return Err(non_git_gate_candidate(&self.candidate, None));
         };
@@ -481,12 +460,19 @@ impl LabGateRequest {
             "create pinned Lab gate candidate checkout",
         )
         .map_err(|error| pinned_checkout_fault(fingerprint, error))?;
-        Ok(PinnedCandidateCheckout {
+        let checkout = PinnedCandidateCheckout {
             repository: cwd.to_path_buf(),
             root,
             _scratch: scratch,
             _bundling: bundling,
-        })
+        };
+        git(
+            &checkout.root,
+            &["read-tree", "--reset", "-u", &fingerprint.tree],
+            "check out pinned Lab gate candidate tree",
+        )
+        .map_err(|error| pinned_checkout_fault(fingerprint, error))?;
+        Ok(checkout)
     }
 
     /// Runner side: the gate's working directory inside the materialized
@@ -1386,6 +1372,7 @@ pub(super) fn dispatch(
     cwd: &Path,
     request: &LabGateRequest,
     supervision: Option<&GateSupervision>,
+    destination: Option<&AgentTaskPromotionCandidate>,
 ) -> Result<AgentTaskGateReport> {
     let mut setup_attempts = Vec::new();
     let mut receipt = None;
@@ -1499,7 +1486,7 @@ pub(super) fn dispatch(
     }
     let receipt = receipt.expect("setup always has an initial attempt");
     // A runner receipt cannot authorize a destination edited during transport.
-    verify_controller_candidate_unchanged(cwd, &request.candidate)?;
+    verify_controller_candidate_unchanged(cwd, destination.unwrap_or(&request.candidate))?;
     // The runner owns dependency setup for its gates: a failed setup never ran
     // the gate, so it is unavailable verification, not candidate code (#16262).
     if let Some(failed) = receipt
@@ -2292,6 +2279,7 @@ fn execute_with_context_and_resources(
                 request.visibility,
                 request.reveal_policy,
                 GateExecution {
+                    promotion_source: None,
                     materialized_workspace: materialized.then_some(root),
                     runtime_tmpdir: Some(&invocation.context().tmp_dir),
                     timeout: Some(budget.limit),
@@ -2863,6 +2851,7 @@ mod tests {
                     AgentTaskGateVisibility::Visible,
                     AgentTaskGateRevealPolicy::FullEvidence,
                     GateExecution {
+                        promotion_source: None,
                         materialized_workspace: None,
                         runtime_tmpdir: None,
                         timeout: Some(Duration::from_secs(30)),
@@ -3441,7 +3430,7 @@ mod tests {
         homeboy_core::test_support::with_isolated_home(|_| {
             let root = tempfile::tempdir().unwrap();
             let (transport, request) = outage_runner(root.path(), true);
-            let report = dispatch(root.path(), &request, None).unwrap();
+            let report = dispatch(root.path(), &request, None, None).unwrap();
             assert_eq!(report.status, AgentTaskGateStatus::Succeeded, "{report:?}");
             assert_eq!(
                 transport
@@ -3706,7 +3695,7 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let request = converging_request(root.path());
 
-            let report = dispatch(root.path(), &request, None).unwrap();
+            let report = dispatch(root.path(), &request, None, None).unwrap();
 
             assert_eq!(report.status, AgentTaskGateStatus::Succeeded, "{report:?}");
             assert_eq!(
@@ -3802,7 +3791,7 @@ mod tests {
         let mut request = request(root.path());
         request.runner_id = "touching-runner".to_string();
         request.argv = vec!["true".to_string()];
-        dispatch(root.path(), &request, None)
+        dispatch(root.path(), &request, None, None)
     }
 
     /// #18812: the gate verdict binds HEAD and the content tree. An index
@@ -3911,7 +3900,7 @@ mod tests {
             repository(root.path());
             let mut request = request(root.path());
             request.runner_id = runner_id.to_string();
-            let report = dispatch(root.path(), &request, None).unwrap();
+            let report = dispatch(root.path(), &request, None, None).unwrap();
             (
                 report,
                 transport
@@ -4862,7 +4851,7 @@ sys.exit(1)' \"$FIXTURE_DOWNLOAD_CACHE\" && printf gate-local > deps/marker",
                 format!("touch '{}'", marker.display()),
             ];
 
-            let report = dispatch(temp.path(), &request, None)
+            let report = dispatch(temp.path(), &request, None, None)
                 .expect("a spent setup budget is unavailable, not a candidate verdict");
             assert_eq!(report.status, AgentTaskGateStatus::Unavailable);
             assert_eq!(report.setup.len(), 2);
@@ -5532,7 +5521,7 @@ sys.exit(1)' \"$FIXTURE_DOWNLOAD_CACHE\" && printf gate-local > deps/marker",
         let temp = tempfile::tempdir().unwrap();
         repository(temp.path());
         let request = mutating_gate(temp.path(), &format!("tamper-{mode}"), script);
-        let report = dispatch(temp.path(), &request, None).unwrap();
+        let report = dispatch(temp.path(), &request, None, None).unwrap();
         (request, report)
     }
 
