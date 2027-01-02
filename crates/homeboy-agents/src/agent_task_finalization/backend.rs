@@ -14,6 +14,7 @@ use homeboy_core::git::{
     PrState, PushOptions, DEFAULT_NON_INTERACTIVE_PUSH_TIMEOUT,
 };
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use homeboy_core::git::release_download::{parse_github_url, GitHubRepo};
 
@@ -106,26 +107,78 @@ fn resolve_publication_route(
     Ok(route)
 }
 
+/// An installation token and its issuer, scoped to the already resolved route.
+pub(super) struct PublicationAppAuth {
+    mint: Box<dyn Fn() -> Result<String> + Send + Sync>,
+    token: String,
+    issued_at: Instant,
+}
+
+impl PublicationAppAuth {
+    fn new(mint: impl Fn() -> Result<String> + Send + Sync + 'static) -> Result<Self> {
+        let issued_at = Instant::now();
+        let token = mint()?;
+        Ok(Self {
+            mint: Box::new(mint),
+            token,
+            issued_at,
+        })
+    }
+
+    pub(super) fn token(&self) -> &str {
+        &self.token
+    }
+
+    fn refresh_before_push(&mut self) -> Result<()> {
+        // Installation tokens last one hour. Leave time for the push, its
+        // observation, and the PR operations that reuse this credential.
+        const REFRESH_AFTER: Duration = Duration::from_secs(45 * 60);
+        if self.issued_at.elapsed() >= REFRESH_AFTER {
+            let issued_at = Instant::now();
+            self.token = (self.mint)()?;
+            self.issued_at = issued_at;
+        }
+        Ok(())
+    }
+}
+
 fn publication_connection(path: &str, authenticate: bool) -> Result<PublicationConnection> {
     let config = homeboy_core::defaults::load_config_for_read().map_err(|error| {
         publication_observation_context(error, "publication route: read config")
     })?;
     let base_repo = origin_repository(path);
     let route = resolve_publication_route(path, base_repo.as_ref(), &config.git_hosts)?;
-    let credential = if authenticate && config.github_app.is_some() && route.route != "fork" {
-        let repo = base_repo
-            .as_ref()
-            .ok_or_else(|| Error::git_command_failed("Cannot resolve publication repository"))?;
-        homeboy_core::git::github_app::mint(config.github_app.as_ref(), repo).map_err(|error| {
-            publication_observation_context(error, "publication credential: mint GitHub App token")
-        })?
+    let app_auth = if authenticate && route.route != "fork" {
+        config
+            .github_app
+            .map(|app| {
+                let repo = base_repo.clone().ok_or_else(|| {
+                    Error::git_command_failed("Cannot resolve publication repository")
+                })?;
+                PublicationAppAuth::new(move || {
+                    homeboy_core::git::github_app::mint(Some(&app), &repo)
+                        .map(|credential| {
+                            credential
+                                .expect("configured GitHub App")
+                                .token()
+                                .to_owned()
+                        })
+                        .map_err(|error| {
+                            publication_observation_context(
+                                error,
+                                "publication credential: mint GitHub App token",
+                            )
+                        })
+                })
+            })
+            .transpose()?
     } else {
         None
     };
     Ok(PublicationConnection {
         route: base_repo.as_ref().map(|_| route),
         base_repo,
-        credential,
+        app_auth,
     })
 }
 
@@ -675,12 +728,16 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
 
     fn push_branch(
         &mut self,
-        connection: &PublicationConnection,
+        connection: &mut PublicationConnection,
         path: &str,
         commit_sha: &str,
         head: &str,
         expected: Option<&str>,
     ) -> Result<AgentTaskPublicationGitTracking> {
+        // Re-verification on a moved target may have outlived the original token.
+        if let Some(auth) = &mut connection.app_auth {
+            auth.refresh_before_push()?;
+        }
         // Resolve the transport the push will actually use (pushurl beats a
         // pushInsteadOf rewrite) before mutating anything, so a classified
         // failure can report it (#10734).
@@ -906,15 +963,13 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
             Error::git_command_failed("binding: publication route has no GitHub repository")
         })?;
         let url = pr_value["url"].as_str().unwrap_or_default();
-        let expected_url = format!(
-            "https://{}/{}/{}/pull/{}",
-            base.host, base.owner, base.repo, pr.number
-        );
-        if !url.eq_ignore_ascii_case(&expected_url) {
-            return Err(Error::git_command_failed(format!(
-                "binding: expected PR URL {expected_url}, observed {url:?}"
-            )));
-        }
+        // GitHub can redirect an old origin to a renamed or transferred repo.
+        let repository = publication_repository(url, &base.host, pr.number).ok_or_else(|| {
+            Error::git_command_failed(format!(
+                "binding: expected PR #{} URL on {}, observed {url:?}",
+                pr.number, base.host
+            ))
+        })?;
         // Incomplete JSON is unavailable evidence, not an observed ref mismatch.
         if pr_head_sha.is_empty()
             || pr_value["baseRefName"].as_str().is_none()
@@ -935,11 +990,29 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
             candidate_tree,
             remote_sha: remote_sha.to_string(),
             pr_head_sha,
-            repository: format!("{}/{}", base.owner, base.repo),
+            repository,
             head_repository,
             changed_files: super::normalize_changed_files(changed_files),
         })
     }
+}
+
+fn publication_repository(url: &str, expected_host: &str, number: u64) -> Option<String> {
+    let url = reqwest::Url::parse(url).ok()?;
+    if url.scheme() != "https" || !url.authority().eq_ignore_ascii_case(expected_host) {
+        return None;
+    }
+    let mut parts = url.path_segments()?;
+    let (owner, repo) = (parts.next()?, parts.next()?);
+    if owner.is_empty()
+        || repo.is_empty()
+        || parts.next()? != "pull"
+        || parts.next()?.parse::<u64>().ok()? != number
+        || parts.next().is_some()
+    {
+        return None;
+    }
+    Some(format!("{owner}/{repo}"))
 }
 
 fn configure_publication_upstream(
@@ -1365,9 +1438,68 @@ pub(super) mod remote_base_tests {
     }
 
     #[test]
+    fn an_expired_publication_token_is_replaced_before_the_push() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        homeboy_core::test_support::with_isolated_home(|_| {
+            for expired in [false, true] {
+                let (repo, origin) = publication_repo();
+                let path = repo.path().to_str().unwrap();
+                let remote = "github.enterprise.test/example/fixture.git";
+                git(
+                    repo.path(),
+                    &["remote", "set-url", "origin", &format!("https://{remote}")],
+                );
+                let expected = if expired { "token-2" } else { "token-1" };
+                // Only the correct token can reach the real push destination.
+                let rejected = origin.path().join("missing-repository");
+                for token in ["token-1", "token-2"] {
+                    let destination = if token == expected {
+                        origin.path()
+                    } else {
+                        &rejected
+                    };
+                    git(
+                        repo.path(),
+                        &[
+                            "config",
+                            "--add",
+                            &format!("url.{}.insteadOf", destination.display()),
+                            &format!("https://x-access-token:{token}@{remote}"),
+                        ],
+                    );
+                }
+                let mut connection = publication_connection(path, false).unwrap();
+                let mints = std::sync::Arc::new(AtomicUsize::new(0));
+                let mut auth = PublicationAppAuth::new({
+                    let mints = mints.clone();
+                    move || {
+                        Ok(format!(
+                            "token-{}",
+                            mints.fetch_add(1, Ordering::Relaxed) + 1
+                        ))
+                    }
+                })
+                .unwrap();
+                if expired {
+                    auth.issued_at -= Duration::from_secs(60 * 60);
+                }
+                connection.app_auth = Some(auth);
+                let sha = homeboy_test_support::git::head(repo.path());
+                let tracking = RealAgentTaskPrFinalizationBackend
+                    .push_branch(&mut connection, path, &sha, "feature", None)
+                    .unwrap();
+                assert_eq!(tracking.verified_remote_sha, sha);
+                assert_eq!(connection.token(), Some(expected));
+                assert_eq!(mints.load(Ordering::Relaxed), if expired { 2 } else { 1 });
+            }
+        });
+    }
+
+    #[test]
     fn a_publication_observes_the_remote_head_once() {
         for existing in [false, true] {
-            let commands = exercise_publication(existing, false, false);
+            let commands = exercise_publication(existing, false, false, "example/fixture");
             let mut expected = vec![
                 "git ls-remote head",
                 "gh pr list",
@@ -1387,7 +1519,7 @@ pub(super) mod remote_base_tests {
 
     #[test]
     fn a_pr_that_shows_an_older_head_is_read_again() {
-        let commands = exercise_publication(false, true, false);
+        let commands = exercise_publication(false, true, false, "example/fixture");
         assert_eq!(
             commands
                 .iter()
@@ -1406,14 +1538,24 @@ pub(super) mod remote_base_tests {
 
     #[test]
     fn a_failed_target_check_writes_nothing() {
-        let commands = exercise_publication(false, false, true);
+        let commands = exercise_publication(false, false, true, "example/fixture");
         assert_eq!(
             commands,
             ["gh pr list", "git ls-remote base", "git ls-remote head"]
         );
     }
 
-    fn exercise_publication(existing: bool, stale: bool, fail_target: bool) -> Vec<String> {
+    #[test]
+    fn a_renamed_repository_still_publishes() {
+        exercise_publication(false, false, false, "new-owner/new-name");
+    }
+
+    fn exercise_publication(
+        existing: bool,
+        stale: bool,
+        fail_target: bool,
+        pr_repository: &str,
+    ) -> Vec<String> {
         use homeboy_core::test_support::EnvVarGuard;
         homeboy_core::test_support::with_isolated_home(|home| {
             let (repo, origin) = publication_repo();
@@ -1465,7 +1607,7 @@ exec "$REAL_GIT" "$@"
             .unwrap();
             homeboy_test_support::write_executable(&bin.join("gh"), r#"#!/bin/sh
 set -eu
-url=https://github.enterprise.test/example/fixture/pull/1
+url=https://github.enterprise.test/$PR_REPOSITORY/pull/1
 case "$1 ${2:-}" in
   '--version '|'auth status') ;;
   'pr list')
@@ -1495,7 +1637,7 @@ case "$1 ${2:-}" in
           touch "$TRACE/stale-returned"; ref=main
         fi
         sha=$("$REAL_GIT" --git-dir="$ORIGIN" rev-parse "refs/heads/$ref")
-        printf '{"url":"%s","baseRefName":"main","headRefName":"feature","headRefOid":"%s","headRepository":{"name":"fixture"},"headRepositoryOwner":{"login":"example"}}\n' "$url" "$sha" ;;
+        printf '{"url":"%s","baseRefName":"main","headRefName":"feature","headRefOid":"%s","headRepository":{"name":"%s"},"headRepositoryOwner":{"login":"%s"}}\n' "$url" "$sha" "${PR_REPOSITORY#*/}" "${PR_REPOSITORY%/*}" ;;
       *)
         echo 'gh pr view text' >> "$TRACE/commands"
         printf '{"url":"%s","title":"Operator title","body":"Operator body"}\n' "$url" ;;
@@ -1517,6 +1659,7 @@ esac
             let _existing = EnvVarGuard::set("EXISTING", existing.to_string());
             let _stale = EnvVarGuard::set("STALE", stale.to_string());
             let _fail = EnvVarGuard::set("FAIL_TARGET", fail_target.to_string());
+            let _pr_repository = EnvVarGuard::set("PR_REPOSITORY", pr_repository);
             let before = homeboy_test_support::git::head(path);
             let mut options = super::super::tests::options();
             options.path = path.display().to_string();
@@ -1538,7 +1681,7 @@ esac
                 let report = result.unwrap();
                 let binding = report.publication_proof.binding.unwrap();
                 assert_eq!(binding.remote_sha, binding.pr_head_sha);
-                assert_eq!(binding.repository, "example/fixture");
+                assert_eq!(binding.repository, pr_repository);
             }
             let mut commands: Vec<_> = std::fs::read_to_string(home.path().join("commands"))
                 .unwrap()
@@ -1591,14 +1734,14 @@ esac
                 })
                 .unwrap();
                 let path = repo.path().to_str().unwrap();
-                let connection = publication_connection(path, true).unwrap();
-                let route = connection.route.as_ref().unwrap();
+                let mut connection = publication_connection(path, true).unwrap();
+                let route = connection.route.clone().unwrap();
                 assert_eq!(route.route, expected_route);
                 assert_eq!(route.push_remote, expected_remote);
                 assert_eq!(route.pr_head("feature"), expected_head);
                 let sha = homeboy_test_support::git::output(path, &["rev-parse", "HEAD"]);
                 let tracking = RealAgentTaskPrFinalizationBackend
-                    .push_branch(&connection, path, &sha, "feature", None)
+                    .push_branch(&mut connection, path, &sha, "feature", None)
                     .unwrap();
                 assert_eq!(tracking.remote, expected_remote);
                 assert_eq!(
@@ -2837,7 +2980,7 @@ esac
             .unwrap();
         let tracking = backend
             .push_branch(
-                &publication_connection(path, true).unwrap(),
+                &mut publication_connection(path, true).unwrap(),
                 path,
                 &published,
                 "feature",
@@ -2936,7 +3079,7 @@ esac
 
             let tracking = RealAgentTaskPrFinalizationBackend
                 .push_branch(
-                    &publication_connection(path, true).unwrap(),
+                    &mut publication_connection(path, true).unwrap(),
                     path,
                     &published,
                     "feature",
@@ -2996,7 +3139,7 @@ esac
                 .unwrap();
             let tracking = RealAgentTaskPrFinalizationBackend
                 .push_branch(
-                    &publication_connection(&path, true).unwrap(),
+                    &mut publication_connection(&path, true).unwrap(),
                     &path,
                     &commit_sha,
                     "feature",
@@ -3116,7 +3259,7 @@ esac
 
         let tracking = RealAgentTaskPrFinalizationBackend
             .push_branch(
-                &publication_connection(&path, true).unwrap(),
+                &mut publication_connection(&path, true).unwrap(),
                 &path,
                 &commit_sha,
                 "fix/cook",
@@ -3176,7 +3319,7 @@ esac
             .unwrap();
         let tracking = RealAgentTaskPrFinalizationBackend
             .push_branch(
-                &publication_connection(&path, true).unwrap(),
+                &mut publication_connection(&path, true).unwrap(),
                 &path,
                 &commit_sha,
                 "feature",
@@ -3303,7 +3446,7 @@ esac
 
         let error = RealAgentTaskPrFinalizationBackend
             .push_branch(
-                &publication_connection(repo.path().to_str().unwrap(), true).unwrap(),
+                &mut publication_connection(repo.path().to_str().unwrap(), true).unwrap(),
                 repo.path().to_str().unwrap(),
                 &commit_sha,
                 "feature",
@@ -3331,7 +3474,7 @@ esac
 
         let error = RealAgentTaskPrFinalizationBackend
             .push_branch(
-                &publication_connection(path, true).unwrap(),
+                &mut publication_connection(path, true).unwrap(),
                 path,
                 &commit_sha,
                 "feature",

@@ -236,7 +236,7 @@ pub(crate) fn publish_linked_pull_requests_guarded<B: AgentTaskPrFinalizationBac
             head_sha: Some(head_sha.clone()),
         };
         if head_sha != component.base_sha {
-            let connection = backend.publication_connection(&component.path, true)?;
+            let mut connection = backend.publication_connection(&component.path, true)?;
             let expected =
                 backend.publication_head_sha(&connection, &component.path, &component.branch)?;
             let existing = backend.find_open_pr(
@@ -253,7 +253,7 @@ pub(crate) fn publish_linked_pull_requests_guarded<B: AgentTaskPrFinalizationBac
                 )?;
             }
             backend.push_branch(
-                &connection,
+                &mut connection,
                 &component.path,
                 &head_sha,
                 &component.branch,

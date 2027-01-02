@@ -11497,7 +11497,7 @@ impl AgentTaskPrFinalizationBackend for CaptureBackend {
     }
     fn push_branch(
         &mut self,
-        connection: &crate::agent_task_finalization::PublicationConnection,
+        connection: &mut crate::agent_task_finalization::PublicationConnection,
         _path: &str,
         _commit_sha: &str,
         head: &str,

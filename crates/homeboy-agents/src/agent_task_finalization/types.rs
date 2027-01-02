@@ -508,7 +508,7 @@ impl AgentTaskPrDurableRun {
 pub struct PublicationConnection {
     pub(super) route: Option<AgentTaskPublicationRoute>,
     pub(super) base_repo: Option<homeboy_core::git::release_download::GitHubRepo>,
-    pub(super) credential: Option<homeboy_core::git::github_app::PublicationCredential>,
+    pub(super) app_auth: Option<super::backend::PublicationAppAuth>,
 }
 
 impl PublicationConnection {
@@ -529,9 +529,7 @@ impl PublicationConnection {
     }
 
     pub(super) fn token(&self) -> Option<&str> {
-        self.credential
-            .as_ref()
-            .map(|credential| credential.token())
+        self.app_auth.as_ref().map(|auth| auth.token())
     }
 }
 
@@ -710,7 +708,7 @@ pub trait AgentTaskPrFinalizationBackend {
     /// Pushes nothing when `expected` already is the commit.
     fn push_branch(
         &mut self,
-        connection: &PublicationConnection,
+        connection: &mut PublicationConnection,
         path: &str,
         commit_sha: &str,
         head: &str,

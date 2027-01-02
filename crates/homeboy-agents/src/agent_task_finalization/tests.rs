@@ -389,7 +389,7 @@ impl AgentTaskPrFinalizationBackend for MockBackend {
 
     fn push_branch(
         &mut self,
-        connection: &PublicationConnection,
+        connection: &mut PublicationConnection,
         _path: &str,
         commit_sha: &str,
         head: &str,

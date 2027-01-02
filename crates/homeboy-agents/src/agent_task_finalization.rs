@@ -478,7 +478,7 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
         .review_dossier
         .validate_for_publication(&options.review_profile, options.draft_pr)?;
     let mut intent = build_pr_publication_intent(&options, &head, &changed_files, &base);
-    let connection =
+    let mut connection =
         backend.publication_connection(&options.path, publish && !changed_files.is_empty())?;
     intent.target.publication_route = connection.route.clone();
     validate_publication_intent(&intent)?;
@@ -714,7 +714,7 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
     checkpoint(push)?;
     let tracking = timing.time("publish.finalization.push", || {
         backend.push_branch(
-            &connection,
+            &mut connection,
             &options.path,
             commit_sha,
             &head,
