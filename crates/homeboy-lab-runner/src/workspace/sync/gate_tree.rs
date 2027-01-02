@@ -572,6 +572,7 @@ fn compact_object_cache(cache: &Path, control: &WorkspaceControl) -> Result<()> 
 }
 
 const PACK_DIR: &str = "objects/pack";
+const BASE_PACK_LIMIT: usize = 4;
 
 /// Pack just the requested closure or range, without external delta bases.
 /// Git writes an indexed, read-only pack directly into the destination.
@@ -598,8 +599,9 @@ fn pack_objects(
     );
     if let Some((base, base_packs)) = incremental {
         writeln!(revisions, "^{base}").map_err(io)?;
+        command.arg("--non-empty");
         // A revert can reuse objects from older ancestors that revision
-        // exclusion alone still selects. Skip those already in the base pack.
+        // exclusion alone still selects. Skip those already in the base packs.
         // Only this packing process sees the cache as an alternate.
         let cache_objects = cache.join("objects");
         let path = cache_objects
@@ -624,7 +626,7 @@ fn pack_objects(
     )
 }
 
-fn install_base_pack(
+fn install_base_history(
     base_git: &Path,
     source_git: &Path,
     control: &WorkspaceControl,
@@ -656,6 +658,80 @@ fn install_base_pack(
         }
     }
     Ok((linked, base_packs))
+}
+
+/// Under the cache lock, move an updatable base out of the published name
+/// before changing either its files or its packs. An interrupted update leaves
+/// no published base; the next checkout uses the ordinary cold path.
+fn update_base(cache: &Path, base: &Path, tip: &str, control: &WorkspaceControl) -> Result<bool> {
+    let present = match base.symlink_metadata() {
+        Ok(metadata) if metadata.is_dir() => true,
+        Ok(_) => return Err(io("cached gate base is not a directory")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(io(error)),
+    };
+    let old_head = fs::read_to_string(base.join("history.git/HEAD")).ok();
+    let old_tip = old_head.as_deref().map(str::trim);
+    if old_tip == Some(tip) {
+        return Ok(false);
+    }
+    let incremental = if let Some(old_tip) = old_tip.filter(|sha| super::origin::valid_sha(sha)) {
+        let mut packs = Vec::new();
+        for entry in fs::read_dir(base.join("history.git").join(PACK_DIR)).map_err(io)? {
+            let entry = entry.map_err(io)?;
+            if entry.path().extension().is_some_and(|ext| ext == "pack") {
+                packs.push(entry.file_name());
+            }
+        }
+        if packs.len() < BASE_PACK_LIMIT {
+            let action = "check shared gate base history";
+            let result = control.output(
+                &mut homeboy_core::git::git_command(cache, &["merge-base", old_tip, tip], &[]),
+                action,
+            )?;
+            match result.status.code() {
+                Some(0) => Some((old_tip, packs)),
+                Some(1) => None,
+                _ => return child_output(result, action).map(|()| unreachable!()),
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let stage = tempfile::tempdir_in(
+        base.parent()
+            .ok_or_else(|| io("gate cache has no parent"))?,
+    )
+    .map_err(io)?;
+    let staged = stage.path().join("base");
+    let history = staged.join("history.git");
+    if let Some((old_tip, packs)) = incremental {
+        fs::rename(base, &staged).map_err(io)?;
+        pack_objects(cache, &history, tip, Some((old_tip, &packs)), control)?;
+        control.read_git_evidence(
+            &history,
+            &["--work-tree=../tree", "read-tree", "-m", "-u", old_tip, tip],
+        )?;
+    } else {
+        fs::create_dir_all(&history).map_err(io)?;
+        control.read_git_evidence(&history, &["init", "--bare", "-q"])?;
+        pack_objects(cache, &history, tip, None, control)?;
+        fs::create_dir(staged.join("tree")).map_err(io)?;
+        control.read_git_evidence(
+            &history,
+            &["--work-tree=../tree", "read-tree", "--reset", "-u", tip],
+        )?;
+        if present {
+            fs::rename(base, stage.path().join("retired")).map_err(io)?;
+        }
+    }
+    control.checkpoint()?;
+    fs::write(history.join("HEAD"), format!("{tip}\n")).map_err(io)?;
+    fs::rename(&staged, base).map_err(io)?;
+    Ok(true)
 }
 
 // Count apparent file lengths; the filesystem may reflink the working tree.
@@ -725,53 +801,14 @@ pub(super) fn assemble(
     let base = cache.with_extension("gate-base");
     let git = |path: &Path, args: &[&str]| control.read_git_evidence(path, args);
     let base_tree = git(cache, &["rev-parse", &format!("{}^{{tree}}", gate.base)])?;
-    let mut base_created = false;
-    if base
-        .symlink_metadata()
-        .is_ok_and(|metadata| !metadata.is_dir())
-    {
-        return Err(io("cached gate base is not a directory"));
-    }
-    let base_git = base.join("history.git");
-    if fs::read_to_string(base_git.join("HEAD"))
-        .ok()
-        .as_deref()
-        .map(str::trim)
-        != Some(&gate.base)
-    {
-        let cache_parent = cache
-            .parent()
-            .ok_or_else(|| io("gate cache has no parent"))?;
-        let stage = tempfile::tempdir_in(cache_parent).map_err(io)?;
-        let staged_base = stage.path().join("base");
-        let staged_git = staged_base.join("history.git");
-        fs::create_dir_all(&staged_git).map_err(io)?;
-        git(&staged_git, &["init", "--bare", "-q"])?;
-        fs::write(staged_git.join("HEAD"), format!("{}\n", gate.base)).map_err(io)?;
-        pack_objects(cache, &staged_git, &gate.base, None, control)?;
-        fs::create_dir(staged_base.join("tree")).map_err(io)?;
-        git(
-            &staged_git,
-            &[
-                "--work-tree=../tree",
-                "read-tree",
-                "--reset",
-                "-u",
-                &gate.base,
-            ],
-        )?;
-        if base.exists() {
-            fs::remove_dir_all(&base).map_err(io)?;
-        }
-        fs::rename(&staged_base, &base).map_err(io)?;
-        base_created = true;
-    }
+    let base_created = update_base(cache, &base, &gate.base, control)?;
     // The lock keeps the replaceable base stable while copying its working
     // tree and acquiring links to its history. Nothing below needs that base
     // directory once both are installed.
     copy_tree(&base.join("tree"), &source, control)?;
     let source_git = source.join(".git");
-    let (linked_bytes, base_packs) = install_base_pack(&base_git, &source_git, control)?;
+    let (linked_bytes, base_packs) =
+        install_base_history(&base.join("history.git"), &source_git, control)?;
     drop(lock);
 
     let base_bytes = logical_file_bytes(&source, control)?;

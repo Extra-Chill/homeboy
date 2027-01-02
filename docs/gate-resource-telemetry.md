@@ -25,12 +25,14 @@ separate sample count because gates need not acquire a Cargo target.
 
 ## Lab checkout copy volume
 
-Git-backed Lab gate checkouts reuse a read-only pack of the cached base's
-history. A checkout hard-links its own copy of the pack files (or copies them
-if linking fails) and writes a private pack for objects reachable only from
-its pinned head, not from its base. The checkout needs no alternates or cache
-access. Replacing the cached base retires its pack without affecting checkouts
-that already use it. The runner still compacts its separate object cache when
+Git-backed Lab gate checkouts reuse the cached base's read-only history packs.
+A checkout hard-links the pack files (or copies them if linking fails) and
+writes a private pack for pinned-head objects not already in those packs. The
+checkout needs no alternates or cache access. When bases share history, the
+runner adds only missing objects and updates changed files before publishing
+the new base. At four cached base packs or when bases share no history, a base
+change repacks from scratch. Existing checkouts keep their private files and
+pack links. The runner still compacts its separate object cache when
 it accumulates four packs or when the second-largest pack is at least half the
 size of the largest. Compaction retains objects for in-flight thin bundles
 and gate checkouts.
