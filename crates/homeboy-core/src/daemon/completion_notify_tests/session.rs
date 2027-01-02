@@ -92,6 +92,54 @@ fn session_command_delivers_each_originating_thread_once() {
     });
 }
 
+#[cfg(unix)]
+#[test]
+fn detached_lab_review_delivers_one_session_outcome_between_polls() {
+    with_isolated_home(|home| {
+        let _url = EnvVarGuard::unset(URL);
+        let _delivering = EnvVarGuard::set(THREAD, "different-session");
+        let script = home.path().join("sender");
+        let log = home.path().join("sender-log");
+        std::fs::write(
+            &script,
+            "printf '%s\\n' \"$2\" >> \"$HOME/sender-log\"\nprintf '%s' \"$4\" > \"$HOME/prompt\"\n",
+        )
+        .unwrap();
+        let _sender = EnvVarGuard::set(COMMAND, format!("sh {}", script.display()));
+        let route = resolve(Some("session"), Some(THREADS[0]))
+            .unwrap()
+            .route
+            .unwrap();
+        let store = ObservationStore::open_initialized().unwrap();
+        let mut tracker = CompletionTracker::default();
+        completion_notify_pass(&mut tracker, || false);
+
+        // The detached controller's lifecycle row is an agent-task wrapper,
+        // even though the actual job is a plain review lint, not a Cook.
+        let run = store
+            .start_run(NewRunRecordBuilder::new("agent-task").build())
+            .unwrap();
+        let mut metadata = json!({super::super::GENERIC_LAB_COMMAND_METADATA_KEY: "review lint"});
+        route.insert_into_metadata(&mut metadata);
+        store
+            .finish_run(&run.id, RunStatus::Pass, Some(metadata))
+            .unwrap();
+
+        completion_notify_pass(&mut tracker, || false);
+        completion_notify_pass(&mut tracker, || false);
+        assert_eq!(
+            std::fs::read_to_string(log).unwrap(),
+            format!("{}\n", THREADS[0])
+        );
+        let prompt = std::fs::read_to_string(home.path().join("prompt")).unwrap();
+        assert!(
+            prompt.contains("Status: pass") && prompt.contains(&run.id),
+            "{prompt}"
+        );
+        assert!(store.is_notification_delivered(&run.id).unwrap());
+    });
+}
+
 #[test]
 fn session_http_delivers_outcomes_and_retries_the_stored_thread() {
     with_isolated_home(|home| {

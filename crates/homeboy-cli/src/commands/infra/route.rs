@@ -87,6 +87,22 @@ pub(crate) fn route_after_parse_with_provenance(
     // letting one through means cook executes a request it already knows it
     // cannot honor (#10917).
     reject_contradictory_cook_arguments(cli)?;
+    if cli
+        .command
+        .portability_contract()
+        .lab_command()
+        .is_some_and(|contract| contract.routing_policy.read_only_polling)
+        // Only a route typed for this command. One inherited from the job that
+        // runs it belongs to that job, and polling from a job is normal.
+        && (cli.notification_transport.is_some() || cli.notification_route.is_some())
+    {
+        return Err(Error::validation_invalid_argument(
+            "notification_route",
+            "Polling commands do not send outcome notifications",
+            None,
+            None,
+        ));
+    }
     if let Commands::Rig(args) = &cli.command {
         args.validate_source_placement(cli.runner.as_deref(), cli.placement)?;
     }

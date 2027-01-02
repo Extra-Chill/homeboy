@@ -2398,6 +2398,9 @@ fn completion_notify_loop(interval: Duration, shutdown: mpsc::Receiver<()>) {
     }
 }
 
+/// Identifies a lifecycle wrapper that owns completion of a plain Lab command.
+pub const GENERIC_LAB_COMMAND_METADATA_KEY: &str = "generic_lab_command";
+
 /// One completion-notification pass.
 fn completion_notify_pass(
     tracker: &mut completion_tracker::CompletionTracker,
@@ -2435,20 +2438,19 @@ fn completion_notify_pass(
         // A transient store error is not evidence of completion.
         Err(_) => completion_tracker::RunTerminality::Unresolved,
     });
+    // Detached commands can start and finish between polls. Use terminal
+    // records as well as departures from the running set for routed handoffs.
+    let mut completed: std::collections::BTreeSet<_> = completed.into_iter().collect();
+    for run in store.recent_unclaimed_lab_outcomes().unwrap_or_default() {
+        completed.insert(run.id.clone());
+        terminal_runs.insert(run.id.clone(), run);
+    }
     // Claim delivery ownership, not transport success. The outbox records
     // the receipt only after a successful send.
     let mut claimed: Vec<(String, Option<crate::observation::RunRecord>)> = Vec::new();
     for completed_id in completed {
-        let already_delivered = store
-            .is_notification_delivered(&completed_id)
-            .unwrap_or(false);
-        if already_delivered {
-            continue;
-        }
-        // Loaded by the terminality resolver above; no second read.
         let run = terminal_runs.remove(&completed_id);
-        let won_race = store.claim_notification(&completed_id).unwrap_or(false);
-        if won_race {
+        if store.claim_notification(&completed_id).unwrap_or(false) {
             claimed.push((completed_id, run));
         }
     }
@@ -2477,6 +2479,8 @@ fn completion_notifications(
         run.as_ref().is_some_and(|run| {
             crate::observation::RunStatus::from_label(&run.status)
                 == Some(crate::observation::RunStatus::Stale)
+                // A routed Lab handoff owns its own outcome, not a sweep.
+                && run.metadata_json.get(GENERIC_LAB_COMMAND_METADATA_KEY).is_none()
                 // A session owns only its own outcomes, not a sweep from
                 // potentially unrelated threads.
                 && crate::notification_route::NotificationRoute::from_metadata(&run.metadata_json)
@@ -2493,11 +2497,15 @@ fn completion_notifications(
             continue;
         }
         // Cook announces its own outcome once, through the Cook lifecycle, so
-        // an agent-task row (the Cook, an attempt, a transport retry) gets no
-        // second generic event. Its marker was consumed by the claim. A stale
-        // row still notifies: its controller died before Cook could announce.
+        // its lifecycle rows get no second generic event. A plain Lab command
+        // has no Cook announcer even though it uses the same lifecycle record.
+        // A stale row still notifies if its controller died before announcing.
         if run.as_ref().is_some_and(|run| {
             run.kind == "agent-task"
+                && run
+                    .metadata_json
+                    .get(GENERIC_LAB_COMMAND_METADATA_KEY)
+                    .is_none()
                 && crate::observation::RunStatus::from_label(&run.status)
                     != Some(crate::observation::RunStatus::Stale)
         }) {

@@ -39,6 +39,7 @@ run_annotations! {
     CookResourceTimeline => "cook_resource_timeline",
     CookSupervisionEvents => "cook_supervision_events",
     FinalizationError => "finalization_error",
+    GenericLabCommand => homeboy_core::daemon::GENERIC_LAB_COMMAND_METADATA_KEY,
     LabHostTelemetry => homeboy_lab_contract::LAB_HOST_TELEMETRY_KEY,
     LabIdentityFallback => "lab_identity_fallback",
     LabStagingControllerFailure => "lab_staging_controller_failure",

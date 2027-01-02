@@ -212,6 +212,30 @@ impl LabStagingRecipe {
             job_override_env.remove(name);
         }
         let source = LabStagingSource::from_request(request, command, request.source_path)?;
+        let mut normalized_args = request.normalized_args.to_vec();
+        if request.durable_agent_task_plan.is_some_and(|plan| {
+            plan.metadata["generic_lab_command_replay"]["schema"] == GENERIC_LAB_REPLAY_SCHEMA
+        }) {
+            // The controller's durable wrapper owns notification. Do not ask
+            // the inner command to resolve or deliver the same explicit route.
+            let mut args = request.normalized_args.iter();
+            normalized_args.clear();
+            while let Some(arg) = args.next() {
+                if arg == "--" {
+                    normalized_args.push(arg.clone());
+                    normalized_args.extend(args.cloned());
+                    break;
+                }
+                let flag = arg.split('=').next().unwrap_or(arg);
+                if matches!(flag, "--notification-transport" | "--notification-route") {
+                    if flag == arg {
+                        args.next();
+                    }
+                } else {
+                    normalized_args.push(arg.clone());
+                }
+            }
+        }
         let recipe = Self {
             schema: LAB_STAGING_RECIPE_SCHEMA.to_string(),
             run_id: run_id.into(),
@@ -220,7 +244,7 @@ impl LabStagingRecipe {
             required_homeboy_build_identity: homeboy_product_identity::build_identity().display,
             tunnel_mode,
             command: command.clone(),
-            normalized_args: request.normalized_args.to_vec(),
+            normalized_args,
             placement: request.placement_decision.requested,
             allow_local_fallback: request.placement_decision.fallback.local_allowed,
             allow_dirty_lab_workspace: request.allow_dirty_lab_workspace,

@@ -1364,6 +1364,46 @@ fn ambient_resolved_marker_cannot_bypass_explicit_lab_placement() {
 }
 
 #[test]
+fn polling_refuses_a_typed_route_but_not_an_inherited_one() {
+    use homeboy::core::notification_route::{
+        with_current, with_current_resolution, NotificationRoute, NotificationRouteResolution,
+    };
+
+    crate::test_support::with_isolated_home(|_| {
+        let _env = EnvGuard::set_many(&[
+            (homeboy::core::observation::LAB_OFFLOAD_METADATA_ENV, None),
+            (homeboy::runner::RUNNER_HOSTED_EXEC_ENV, Some("1")),
+        ]);
+        let poll = |extra: &[&str]| {
+            let normalized = ["homeboy"]
+                .iter()
+                .chain(extra)
+                .chain(&["agent-task", "status", "agent-task-123"])
+                .map(|arg| arg.to_string())
+                .collect::<Vec<_>>();
+            let cli = Cli::parse_from(&normalized);
+            let route = NotificationRoute::new("session", "example-thread").unwrap();
+            let mut resolution = NotificationRouteResolution::new("explicit");
+            resolution.transport = Some("session".to_string());
+            with_current_resolution(Some(resolution), || {
+                with_current(Some(route), || {
+                    route_after_parse_with_provenance(&cli, &normalized, None, None, None)
+                })
+            })
+            .is_err_and(|error| error.message.contains("Polling commands"))
+        };
+
+        assert!(!poll(&[]), "a route inherited from the job is not refused");
+        assert!(poll(&[
+            "--notification-transport",
+            "session",
+            "--notification-route",
+            "example-thread",
+        ]));
+    });
+}
+
+#[test]
 fn explicit_local_cook_skips_the_second_interception_pass() {
     let local = Cli::parse_from([
         "homeboy",

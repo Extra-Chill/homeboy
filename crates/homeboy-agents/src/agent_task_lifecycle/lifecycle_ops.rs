@@ -2437,6 +2437,11 @@ where
     if let Some(resolution) = homeboy_core::notification_route::current_resolution() {
         annotations.push((RunAnnotation::NotificationResolution, json!(resolution)));
     }
+    if let Some(command) =
+        plan.metadata["generic_lab_command_replay"]["lab_command"]["hot_label"].as_str()
+    {
+        annotations.push((RunAnnotation::GenericLabCommand, json!(command)));
+    }
     // A submission only needs `run_id`'s own row to merge forward, whether
     // it is brand new or a resubmission of a record this same write path
     // already committed to SQLite.
