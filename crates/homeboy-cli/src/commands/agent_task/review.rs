@@ -3225,7 +3225,7 @@ case "$1 $2" in
       *) printf '%s\n' '[]' ;;
     esac ;;
   "pr create") printf '%s\n' 'https://github.com/example/manual-finalization/pull/1' ;;
-  "pr view") sha=$(git rev-parse HEAD); printf '{"baseRefName":"main","headRefName":"feature","headRefOid":"%s","headRepository":{"name":"manual-finalization"},"headRepositoryOwner":{"login":"example"}}\n' "$sha" ;;
+  "pr view") sha=$(git rev-parse HEAD); printf '{"url":"https://github.com/example/manual-finalization/pull/1","baseRefName":"main","headRefName":"feature","headRefOid":"%s","headRepository":{"name":"manual-finalization"},"headRepositoryOwner":{"login":"example"}}\n' "$sha" ;;
   "api -X") printf '%s\n' '{"number":1,"html_url":"https://github.com/example/manual-finalization/pull/1"}' ;;
   *) [ "$1" = "--version" ] || exit 2 ;;
 esac
