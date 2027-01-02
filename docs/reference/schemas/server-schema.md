@@ -205,7 +205,7 @@ Servers that accept a key and then require an operator-entered password can opt 
 }
 ```
 
-Homeboy never stores the password. Run `homeboy server connect <server_id>` to establish the interactive session, then later `homeboy ssh`, file transfer, deploy, logs, and other server-backed commands reuse the active SSH control master.
+Homeboy never stores the password. When authentication requires interaction, run `homeboy server connect <server_id>`; later SSH commands and file transfers reuse the active master. See [`server connect`](../../commands/server.md#connect) for automatic opening on runner-backed servers.
 
 `auth.persist` is required for every managed-session policy; a server record whose `auth` omits it does not load. It is an OpenSSH `ControlPersist` value such as `4h`, `1h30m`, `yes`, or `no`; colon-form values are not accepted. This is the local control-socket idle lifetime, not a policy imposed by the remote server. A shorter lifetime reduces the time an authenticated socket remains usable; a longer lifetime avoids repeated interactive authentication.
 

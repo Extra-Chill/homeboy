@@ -87,7 +87,7 @@ The default keeps `entities` as a bounded summary of `id`, `host`, `port`, `user
 homeboy server connect <server_id>
 ```
 
-Opens an operator-authenticated SSH control-master session for servers configured with `auth.mode = "key_plus_password_controlmaster"`. New managed-session policies require an explicit `auth.persist` OpenSSH `ControlPersist` value. Homeboy reuses the session for later server-backed commands without storing the password.
+Opens an operator-authenticated SSH control-master session for servers with managed SSH authentication. Homeboy reuses the session without storing passwords. For runner-backed servers, Homeboy also tries to open the configured master on demand without prompting. If that fails, commands use individual connections and automatic master creation pauses for five minutes. Use `server connect` when authentication needs operator input.
 
 ### `status`
 
@@ -103,7 +103,7 @@ Checks whether the configured control-master session is live. Its `persist` valu
 homeboy server disconnect <server_id>
 ```
 
-Closes the configured control-master session.
+Closes the configured control-master session. For a runner-backed server, this also suppresses automatic reopening until the next `server connect` or controller daemon restart.
 
 ### `key`
 

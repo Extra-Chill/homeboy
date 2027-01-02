@@ -20,7 +20,8 @@ pub fn report(
     );
     let ssh_execution = client.execute("printf ok");
     if !ssh_execution.success || ssh_execution.stdout.trim() != "ok" {
-        return unreachable_report(runner_id, runner, server, ssh_execution);
+        let report = unreachable_report(runner_id, runner, server, ssh_execution);
+        return with_shared_ssh_check(report, client);
     }
     let mut ssh_details = common::detail_map(&[]);
     if homeboy::core::server::client::used_clean_ssh_session(&ssh_execution) {
@@ -53,7 +54,9 @@ pub fn report(
         )
     });
     let mut checks = match disconnected {
-        Some(report) if scoped => return with_unit_check(report, client),
+        Some(report) if scoped => {
+            return with_unit_check(with_shared_ssh_check(report, client), client)
+        }
         Some(report) => report.checks,
         None => Vec::new(),
     };
@@ -100,6 +103,7 @@ pub fn report(
     }
     let mut tools = BTreeMap::new();
 
+    checks.push(shared_ssh_check(client));
     checks.push(checks::ok_with_details(
         "ssh.execution",
         format!("SSH runner {} is reachable", runner_id),
@@ -587,6 +591,32 @@ pub(super) fn unreachable_report(
         pressure: None,
         repairs: Vec::new(),
     }
+}
+
+fn with_shared_ssh_check(mut report: RunnerDoctorOutput, client: &SshClient) -> RunnerDoctorOutput {
+    report.checks.push(shared_ssh_check(client));
+    if let Some(diagnostics) = &mut report.diagnostics {
+        diagnostics.completed_checks += 1;
+    }
+    report
+}
+
+fn shared_ssh_check(client: &SshClient) -> RunnerCheck {
+    let state = if client.is_local || client.auth.is_none() {
+        "not configured"
+    } else if client
+        .check_managed_session()
+        .is_ok_and(|status| status.live)
+    {
+        "live"
+    } else {
+        "not live"
+    };
+    checks::ok(
+        "ssh.shared_connection",
+        format!("Shared SSH connection: {state}"),
+        None,
+    )
 }
 
 /// A disconnected SSH runner also reports why its unit is down.
