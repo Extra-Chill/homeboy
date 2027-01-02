@@ -4,6 +4,15 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.580.12] - 2027-01-02
+
+### Changed
+- keep the shared SSH connection to a runner open
+- start isolated commands without forking Homeboy
+
+### Fixed
+- name the calling agent in PR disclosures
+
 ## [0.580.10] - 2027-01-02
 
 ### Changed
