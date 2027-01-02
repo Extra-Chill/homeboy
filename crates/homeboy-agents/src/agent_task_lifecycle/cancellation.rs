@@ -234,10 +234,11 @@ pub(crate) fn stop_run_processes_in_store(
     run_id: &str,
 ) -> Result<()> {
     let record = store.read_record(run_id)?;
-    request_cook_continuation_cancel(store, run_id)?;
     if !record.state().is_terminal() {
+        request_cook_continuation_cancel(store, run_id)?;
         return Ok(());
     }
+    stop_cook_continuation(store, run_id)?;
     for (pid, _) in super::run_owner::surviving_run_processes(&record) {
         let termination = homeboy_core::process::terminate_process_tree(
             pid,
@@ -252,6 +253,8 @@ pub(crate) fn stop_run_processes_in_store(
             },
         )?;
     }
+    // Cancellation can leave orphans even when the agent result was already terminal.
+    super::run_processes::release(run_id);
     // Replay the terminal projection to release the workspace lease.
     store.project_terminal_record_after_unlock(run_id)?;
     Ok(())
@@ -280,6 +283,16 @@ pub(crate) fn request_cook_continuation_cancel(
     store: &AgentTaskLifecycleStore,
     run_id: &str,
 ) -> Result<bool> {
+    let (accepted, settled) = stop_cook_continuation(store, run_id)?;
+    if settled {
+        super::run_processes::release(run_id);
+    }
+    Ok(accepted)
+}
+
+/// Stop or request a stop, leaving process release to the enclosing cancel
+/// boundary (which may still need to stop the other owners of the run).
+fn stop_cook_continuation(store: &AgentTaskLifecycleStore, run_id: &str) -> Result<(bool, bool)> {
     let requested = store.advance_cook_continuation(run_id, |_, continuation, _| {
         if let Some(CookContinuationStage::Claimed {
             cancel_requested, ..
@@ -318,6 +331,7 @@ pub(crate) fn request_cook_continuation_cancel(
         None => None,
     };
     let mut accepted = requested.is_some() || terminated.is_some();
+    let mut settled = false;
     store.advance_cook_continuation(run_id, |_, continuation, _| {
         let Some(work) = continuation.work.as_mut() else {
             return false;
@@ -329,6 +343,7 @@ pub(crate) fn request_cook_continuation_cancel(
             ) if claim_identity == terminated_claim => Some(termination),
             _ => None,
         };
+        settled = false;
         let live = killed.is_none() && work.live_claim();
         match &mut work.stage {
             CookContinuationStage::Claimed {
@@ -339,6 +354,7 @@ pub(crate) fn request_cook_continuation_cancel(
             }
             CookContinuationStage::Claimed { .. } | CookContinuationStage::Pending { .. } => {
                 accepted = true;
+                settled = matches!(work.stage, CookContinuationStage::Claimed { .. });
                 work.stage = CookContinuationStage::Cancelled {
                     stopped_worker: killed.map(|termination| CookContinuationStoppedWorker {
                         pid: termination.owner_pid,
@@ -350,7 +366,7 @@ pub(crate) fn request_cook_continuation_cancel(
             _ => false,
         }
     })?;
-    Ok(accepted)
+    Ok((accepted, settled))
 }
 
 /// The candidates a fenced Cook mission keeps reachable, each with the command

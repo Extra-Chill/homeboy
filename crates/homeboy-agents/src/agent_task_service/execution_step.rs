@@ -1056,7 +1056,7 @@ pub(super) fn consume_execution_terminal_in_store(
                 delivery.error.clone()
             };
             let kind = AgentTaskAdvance::ProviderExecution;
-            store.advance_when(subject, kind, |record, write| {
+            let settled = store.advance_when(subject, kind, |record, write| {
                 if record.current_execution_intent_id() != Some(delivery.key.as_str())
                     || recovery_step_delivered(record, &delivery.key)
                 {
@@ -1072,6 +1072,9 @@ pub(super) fn consume_execution_terminal_in_store(
                     });
                 true
             })?;
+            if settled.is_some() {
+                crate::agent_task_lifecycle::run_processes::release(subject);
+            }
             return Ok(json!({"acknowledged": true, "disposition": "recovery_completed"}));
         }
     }
@@ -1080,6 +1083,11 @@ pub(super) fn consume_execution_terminal_in_store(
         // child. Its crash-released lock still owns the side-effect boundary.
         return Ok(json!({"acknowledged": true, "disposition": "active_owner"}));
     };
+    // The execution child has exited. The attempt can have recorded its
+    // outcome before leaving execution custody, or be requeued below.
+    if delivery.child.is_some() {
+        crate::agent_task_lifecycle::run_processes::release(subject);
+    }
     // A diagnostic emitted by the parsing adapter is deterministic unless it
     // explicitly reports a retryable pre-execution failure. Missing output is
     // never proof of zero execution; that proof comes from the durable records.

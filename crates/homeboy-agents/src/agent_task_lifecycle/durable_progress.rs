@@ -232,6 +232,10 @@ pub(crate) fn end_promotion_progress_in_store(
             true
         },
     )?;
+    if closed.is_some() {
+        // The gate round ended, or reconciliation closed it after its owner died.
+        super::run_processes::release(run_id);
+    }
     Ok(closed.is_some())
 }
 

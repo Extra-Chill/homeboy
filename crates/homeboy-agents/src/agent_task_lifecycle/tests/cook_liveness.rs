@@ -580,6 +580,125 @@ fn settle(
         .expect("settle the run");
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn annotating_a_finished_run_does_not_scan_processes() {
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    let run_id = "annotated-finished-run";
+    running_run(&store, run_id);
+    settle(&store, run_id, RunExecutionState::Succeeded);
+    let before = super::super::run_processes::release_checks();
+    for i in 0..3 {
+        assert!(store
+            .mutate_record(run_id, |record| {
+                record.annotate(RunAnnotation::FinalizationError, json!(i));
+                true
+            })
+            .unwrap()
+            .is_some());
+    }
+    assert_eq!(super::super::run_processes::release_checks(), before);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct MarkedOrphan(u32, homeboy_core::process::ProcessStartIdentity);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl MarkedOrphan {
+    fn spawn(run_id: &str) -> Self {
+        let output = std::process::Command::new("sh")
+            .args(["-c", "sleep 30 </dev/null >/dev/null 2>&1 & echo $!"])
+            .env("HOMEBOY_RUN_ID", run_id)
+            .output()
+            .expect("spawn run-owned background process");
+        assert!(output.status.success());
+        let pid = String::from_utf8(output.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let identity = homeboy_core::process::process_start_identity(pid)
+            .unwrap()
+            .expect("background process identity");
+        let orphan = Self(pid, identity);
+        assert!(orphan.is_live());
+        super::super::run_processes::FIXTURE_ORPHAN_PID.set(Some(pid));
+        orphan
+    }
+
+    fn is_live(&self) -> bool {
+        homeboy_core::process::process_identity_state_with_start_identity(
+            self.0,
+            None,
+            Some(&self.1),
+        ) == homeboy_core::process::ProcessIdentityState::Live
+    }
+
+    fn assert_released(&self) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while self.is_live() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!self.is_live(), "run process {} was not released", self.0);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for MarkedOrphan {
+    fn drop(&mut self) {
+        super::super::run_processes::FIXTURE_ORPHAN_PID.set(None);
+        if self.is_live() {
+            unsafe { libc::kill(self.0 as libc::pid_t, libc::SIGKILL) };
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_run_that_finishes_releases_its_processes_once() {
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    let run_id = format!("finished-run-{}", uuid::Uuid::new_v4());
+    running_run(&store, &run_id);
+    let orphan = MarkedOrphan::spawn(&run_id);
+    let before = super::super::run_processes::release_checks();
+    // The terminal edge may be committed inside an outer lifecycle transaction.
+    store
+        .with_store_lock(|| {
+            settle(&store, &run_id, RunExecutionState::Succeeded);
+            Ok(())
+        })
+        .unwrap();
+    orphan.assert_released();
+    assert_eq!(super::super::run_processes::release_checks() - before, 1);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_process_orphaned_by_a_later_gate_is_released() {
+    let context = homeboy_core::test_support::HermeticTestContext::new();
+    let store = AgentTaskLifecycleStore::new(context.path_roots());
+    let run_id = format!("later-gate-{}", uuid::Uuid::new_v4());
+    running_run(&store, &run_id);
+    settle(&store, &run_id, RunExecutionState::Succeeded);
+    let before = super::super::run_processes::release_checks();
+    let gates = crate::agent_task_gate::VerifyGateOptions::default();
+    let orphan = with_durable_promotion_progress(
+        &store,
+        &run_id,
+        durable_progress_gate_supervision(&store, &gates, &run_id),
+        || {
+            let supervision = crate::agent_task_promotion::active_gate_supervision().unwrap();
+            (supervision.on_spawn)(std::process::id(), "background test gate")?;
+            Ok(MarkedOrphan::spawn(&run_id))
+        },
+    )
+    .unwrap();
+    orphan.assert_released();
+    assert_eq!(super::super::run_processes::release_checks() - before, 1);
+}
+
 /// A process id nothing holds any more.
 fn dead_pid() -> u32 {
     let mut child = std::process::Command::new("true")

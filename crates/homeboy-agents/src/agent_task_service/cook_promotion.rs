@@ -1694,6 +1694,9 @@ pub(crate) fn regate_candidate_gates(
                 AgentTaskAdvance::ReplacementGate,
                 finish_replacement_gate_execution,
             );
+            if matches!(finished, Ok(Some(_))) {
+                agent_task_lifecycle::run_processes::release(&run_id);
+            }
             match result.and_then(|report| finished.map(|_| report)) {
                 // A regate that ran but did not pass is persisted evidence, not
                 // a completed proof: fail the claim so the next regate runs
@@ -2053,7 +2056,7 @@ fn supersede_interrupted_replacement_gate_fence(
 ) -> Result<Value> {
     let mut superseded = Value::Null;
     let kind = AgentTaskAdvance::ReplacementGate;
-    lifecycle_store.advance_when(run_id, kind, |record, write| {
+    let settled = lifecycle_store.advance_when(run_id, kind, |record, write| {
         superseded = Value::Null;
         let owner = record.run_owner(ReplacementGate).cloned();
         let execution = record.replacement_gate_execution_mut(write);
@@ -2078,6 +2081,9 @@ fn supersede_interrupted_replacement_gate_fence(
         record.release_run_owner(write, ReplacementGate);
         true
     })?;
+    if settled.is_some() {
+        agent_task_lifecycle::run_processes::release(run_id);
+    }
     Ok(superseded)
 }
 
