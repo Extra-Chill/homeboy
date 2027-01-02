@@ -2,6 +2,7 @@ use super::AgentTaskPrDurableRun;
 use super::{
     AgentTaskPrDurableGateProof, AgentTaskPrFinalizationBackend, AgentTaskPrRef,
     AgentTaskPrResolvedBase, AgentTaskPublicationBinding, AgentTaskPublicationGitTracking,
+    PublicationConnection, PublicationPrText,
 };
 use homeboy_core::error::{Error, Result};
 use homeboy_core::git::run_git_trimmed;
@@ -14,36 +15,33 @@ use homeboy_core::git::{
 };
 use std::path::Path;
 
-fn publication_route(path: &str) -> Result<super::AgentTaskPublicationRoute> {
-    let config = homeboy_core::defaults::load_config_for_read().map_err(|error| {
-        publication_observation_context(error, "publication route: read config")
-    })?;
-    resolve_publication_route(path, &config.git_hosts)
+use homeboy_core::git::release_download::{parse_github_url, GitHubRepo};
+
+fn origin_repository(path: &str) -> Option<GitHubRepo> {
+    // A Git URL rewrite can change the transport without changing the PR repository.
+    run_git_trimmed(Path::new(path), &["config", "--get", "remote.origin.url"])
+        .ok()
+        .and_then(|url| parse_github_url(&url))
 }
 
 /// The remote-tracking ref of the publication branch `head` on its push
 /// remote: commits already pushed there are the candidate's own (#20406).
 pub(crate) fn own_remote_ref(path: &str, head: Option<&str>) -> Result<Option<String>> {
     match head {
-        Some(head) => Ok(Some(format!(
-            "refs/remotes/{}/{head}",
-            publication_route(path)?.push_remote
-        ))),
+        Some(head) => Ok(publication_connection(path, false)?.own_remote_ref(Some(head))),
         None => Ok(None),
     }
 }
 
 fn resolve_publication_route(
     path: &str,
+    base: Option<&GitHubRepo>,
     hosts: &std::collections::HashMap<String, homeboy_core::defaults::GitHostConfig>,
 ) -> Result<super::AgentTaskPublicationRoute> {
-    use homeboy_core::git::release_download::{detect_remote_url, parse_github_url};
-    let base = detect_remote_url(Path::new(path)).and_then(|url| parse_github_url(&url));
     let mut route = super::AgentTaskPublicationRoute {
         route: "direct".into(),
         push_remote: "origin".into(),
         head_repository: base
-            .as_ref()
             .map(|repo| format!("{}/{}", repo.owner, repo.repo))
             .unwrap_or_default(),
     };
@@ -108,28 +106,27 @@ fn resolve_publication_route(
     Ok(route)
 }
 
-fn publication_credential(
-    path: &str,
-) -> Result<
-    Option<(
-        homeboy_core::git::release_download::GitHubRepo,
-        homeboy_core::git::github_app::PublicationCredential,
-    )>,
-> {
+fn publication_connection(path: &str, authenticate: bool) -> Result<PublicationConnection> {
     let config = homeboy_core::defaults::load_config_for_read().map_err(|error| {
-        publication_observation_context(error, "publication credential: read config")
+        publication_observation_context(error, "publication route: read config")
     })?;
-    if config.github_app.is_none() || publication_route(path)?.route == "fork" {
-        return Ok(None);
-    }
-    let remote = homeboy_core::git::release_download::detect_remote_url(Path::new(path))
-        .and_then(|url| homeboy_core::git::release_download::parse_github_url(&url))
-        .ok_or_else(|| Error::git_command_failed("Cannot resolve publication repository"))?;
-    let credential = homeboy_core::git::github_app::mint(config.github_app.as_ref(), &remote)
-        .map_err(|error| {
+    let base_repo = origin_repository(path);
+    let route = resolve_publication_route(path, base_repo.as_ref(), &config.git_hosts)?;
+    let credential = if authenticate && config.github_app.is_some() && route.route != "fork" {
+        let repo = base_repo
+            .as_ref()
+            .ok_or_else(|| Error::git_command_failed("Cannot resolve publication repository"))?;
+        homeboy_core::git::github_app::mint(config.github_app.as_ref(), repo).map_err(|error| {
             publication_observation_context(error, "publication credential: mint GitHub App token")
-        })?;
-    Ok(credential.map(|credential| (remote, credential)))
+        })?
+    } else {
+        None
+    };
+    Ok(PublicationConnection {
+        route: base_repo.as_ref().map(|_| route),
+        base_repo,
+        credential,
+    })
 }
 
 pub struct RealAgentTaskPrFinalizationBackend;
@@ -156,12 +153,64 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
             .map(str::to_owned)
             .collect())
     }
-    fn publication_route(
+    fn publication_connection(
         &mut self,
         path: &str,
-    ) -> Result<Option<super::AgentTaskPublicationRoute>> {
-        let route = publication_route(path)?;
-        Ok((!route.head_repository.is_empty()).then_some(route))
+        authenticate: bool,
+    ) -> Result<PublicationConnection> {
+        publication_connection(path, authenticate)
+    }
+
+    fn read_publication_target_and_pr(
+        &mut self,
+        connection: &PublicationConnection,
+        options: &super::AgentTaskPrFinalizationOptions,
+        head: &str,
+        verified_base: &str,
+        candidate: &crate::agent_task::AgentTaskCandidate,
+    ) -> super::target::PublicationReads {
+        use homeboy_engine_primitives::phase_timing::PhaseTimer;
+        std::thread::scope(|scope| {
+            let mut lookup =
+                PhaseTimer::current().into_wall_guard("publish.finalization.prepare.lookup_pr");
+            let lookup = scope.spawn(move || {
+                let result = Self.find_open_pr(
+                    connection,
+                    options.component_id.as_deref(),
+                    &options.path,
+                    &options.base,
+                    head,
+                );
+                lookup.complete(result.is_err());
+                result
+            });
+            let mut lookup = Some(lookup);
+            let mut pr = None;
+            let mut join_lookup = || {
+                if let Some(lookup) = lookup.take() {
+                    pr = Some(
+                        lookup
+                            .join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                    );
+                }
+                pr.as_ref()
+                    .is_some_and(|result| result.as_ref().is_ok_and(Option::is_some))
+            };
+            let target = PhaseTimer::current().time("publish.finalization.prepare.target", || {
+                super::target::observe_publication_target(
+                    self,
+                    connection,
+                    options,
+                    head,
+                    verified_base,
+                    candidate,
+                    &mut join_lookup,
+                )
+            });
+            join_lookup();
+            (pr.expect("PR lookup was joined"), target)
+        })
     }
     fn publication_context(
         &mut self,
@@ -379,8 +428,13 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
         Ok(Some(sha))
     }
 
-    fn publication_head_sha(&mut self, path: &str, head: &str) -> Result<Option<String>> {
-        remote_branch_head(path, head)
+    fn publication_head_sha(
+        &mut self,
+        connection: &PublicationConnection,
+        path: &str,
+        head: &str,
+    ) -> Result<Option<String>> {
+        remote_branch_head(connection, path, head)
     }
 
     fn publication_divergence(
@@ -448,6 +502,7 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
 
     fn reconcile_with_target(
         &mut self,
+        connection: &PublicationConnection,
         options: &super::AgentTaskPrFinalizationOptions,
         target: &super::PublicationTarget,
         candidate: &crate::agent_task::AgentTaskCandidate,
@@ -457,6 +512,7 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
         lifecycle_store: &crate::agent_task_lifecycle::AgentTaskLifecycleStore,
     ) -> Result<super::TargetMove> {
         super::reverification::reconcile_with_target(
+            connection,
             options,
             target,
             candidate,
@@ -566,6 +622,7 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
 
     fn publish_tree(
         &mut self,
+        connection: &PublicationConnection,
         path: &str,
         candidate: &crate::agent_task::AgentTaskCandidate,
         parent: &str,
@@ -611,13 +668,14 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
             root,
             candidate,
             &published,
-            own_remote_ref(path, head)?.as_deref(),
+            connection.own_remote_ref(head).as_deref(),
         )?;
         Ok(published)
     }
 
     fn push_branch(
         &mut self,
+        connection: &PublicationConnection,
         path: &str,
         commit_sha: &str,
         head: &str,
@@ -626,10 +684,8 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
         // Resolve the transport the push will actually use (pushurl beats a
         // pushInsteadOf rewrite) before mutating anything, so a classified
         // failure can report it (#10734).
-        let route = publication_route(path)?;
-        let push_remote = route.push_remote.clone();
-        let effective_remote = resolve_effective_push_url(Path::new(path), &push_remote).ok();
-        let credential = publication_credential(path)?;
+        let push_remote = connection.push_remote();
+        let effective_remote = resolve_effective_push_url(Path::new(path), push_remote).ok();
         // A push that already landed only leaves the local tracking to set up.
         if expected != Some(commit_sha) {
             let expected = expected.unwrap_or_default();
@@ -638,17 +694,10 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
                 path,
                 PushOptions {
                     remote_url: Some(
-                        credential
-                            .as_ref()
-                            .map(|(repo, _)| {
-                                format!("https://{}/{}/{}.git", repo.host, repo.owner, repo.repo)
-                            })
-                            .unwrap_or_else(|| push_remote.clone()),
+                        app_push_url(connection).unwrap_or_else(|| push_remote.to_string()),
                     ),
-                    token: credential
-                        .as_ref()
-                        .map(|(_, credential)| credential.token().to_string()),
-                    strip_extraheader: credential.is_some(),
+                    token: connection.token().map(str::to_string),
+                    strip_extraheader: connection.token().is_some(),
                     refspec: Some(format!("{commit_sha}:refs/heads/{head}")),
                     lease: Some(format!("refs/heads/{head}:{expected}")),
                     non_interactive: true,
@@ -661,7 +710,7 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
                 if classification != GitPushTransportClass::Other {
                     return Err(blocked_publication_push_error(
                         effective_remote.as_ref().unwrap_or(&GitPushRemote {
-                            remote: push_remote.clone(),
+                            remote: push_remote.to_string(),
                             effective_push_url: String::new(),
                             transport_kind: GitPushTransportKind::Unknown,
                             host: None,
@@ -677,9 +726,9 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
                 )));
             }
         }
-        let observed = remote_branch_head(path, head)?;
+        let observed = remote_branch_head(connection, path, head)?;
         super::ensure_published_on_remote(head, commit_sha, observed.as_deref())?;
-        let verified_remote_sha = commit_sha.to_string();
+        let verified_remote_sha = observed.expect("verified remote SHA is present");
 
         let worktree_warning =
             super::publication_write::advance_publication_branch(Path::new(path), head, commit_sha);
@@ -691,7 +740,7 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
         // PR publication uses the explicit remote and head, not Git's local
         // upstream configuration. The shared config may be locked by another worktree.
         if let Err(error) =
-            configure_publication_upstream(Path::new(path), &push_remote, head, &upstream_ref)
+            configure_publication_upstream(Path::new(path), push_remote, head, &upstream_ref)
         {
             eprintln!(
                 "Cook publication warning: could not configure upstream for `{head}`: {error}"
@@ -700,7 +749,7 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
 
         Ok(AgentTaskPublicationGitTracking {
             local_branch: head.to_string(),
-            remote: push_remote,
+            remote: push_remote.to_string(),
             upstream_ref,
             verified_remote_sha,
             worktree_warning,
@@ -709,24 +758,22 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
 
     fn find_open_pr(
         &mut self,
+        connection: &PublicationConnection,
         component_id: Option<&str>,
         path: &str,
         base: &str,
         head: &str,
     ) -> Result<Option<AgentTaskPrRef>> {
-        let credential = publication_credential(path)?;
         let output = pr_find_with_token(
             component_id,
             PrFindOptions {
                 base: Some(base.to_string()),
-                head: Some(publication_route(path)?.pr_head(head)),
+                head: Some(connection.pr_head(head)),
                 state: PrState::Open,
                 limit: 10,
                 path: Some(path.to_string()),
             },
-            credential
-                .as_ref()
-                .map(|(_, credential)| credential.token()),
+            connection.token(),
         )?;
         Ok(output.items.into_iter().next().map(|item| AgentTaskPrRef {
             number: item.number,
@@ -735,72 +782,28 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
         }))
     }
 
-    fn find_merged_pr(
+    fn open_pr_text(
         &mut self,
+        connection: &PublicationConnection,
         component_id: Option<&str>,
         path: &str,
-        base: &str,
-        head: &str,
-    ) -> Result<Option<AgentTaskPrRef>> {
-        let credential = publication_credential(path)?;
-        let output = pr_find_with_token(
+        number: u64,
+    ) -> Result<PublicationPrText> {
+        let view = pr_view_with_token(
             component_id,
-            PrFindOptions {
-                base: Some(base.to_string()),
-                head: Some(publication_route(path)?.pr_head(head)),
-                state: PrState::Merged,
-                limit: 10,
-                path: Some(path.to_string()),
-            },
-            credential
-                .as_ref()
-                .map(|(_, credential)| credential.token()),
+            number,
+            Some(path.to_string()),
+            connection.token(),
         )?;
-        Ok(output.items.into_iter().next().map(|item| AgentTaskPrRef {
-            number: item.number,
-            url: item.url,
-            is_draft: item.is_draft,
-        }))
-    }
-
-    fn open_pr_title(
-        &mut self,
-        component_id: Option<&str>,
-        path: &str,
-        number: u64,
-    ) -> Result<Option<String>> {
-        let credential = publication_credential(path)?;
-        Ok(pr_view_with_token(
-            component_id,
-            number,
-            Some(path.to_string()),
-            credential
-                .as_ref()
-                .map(|(_, credential)| credential.token()),
-        )?
-        .title)
-    }
-
-    fn open_pr_body(
-        &mut self,
-        component_id: Option<&str>,
-        path: &str,
-        number: u64,
-    ) -> Result<Option<String>> {
-        let credential = publication_credential(path)?;
-        Ok(pr_view_with_token(
-            component_id,
-            number,
-            Some(path.to_string()),
-            credential
-                .as_ref()
-                .map(|(_, credential)| credential.token()),
-        )?
-        .body)
+        Ok(PublicationPrText {
+            title: view.title,
+            body: view.body,
+        })
     }
 
     fn create_pr(
         &mut self,
+        connection: &PublicationConnection,
         component_id: Option<&str>,
         path: &str,
         base: &str,
@@ -809,20 +812,17 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
         body: &str,
         draft: bool,
     ) -> Result<AgentTaskPrRef> {
-        let credential = publication_credential(path)?;
         let output = pr_create_with_token(
             component_id,
             PrCreateOptions {
                 base: base.to_string(),
-                head: publication_route(path)?.pr_head(head),
+                head: connection.pr_head(head),
                 title: title.to_string(),
                 body: body.to_string(),
                 draft,
                 path: Some(path.to_string()),
             },
-            credential
-                .as_ref()
-                .map(|(_, credential)| credential.token()),
+            connection.token(),
         )?;
         Ok(AgentTaskPrRef {
             number: output.number.unwrap_or_default(),
@@ -833,13 +833,13 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
 
     fn update_pr(
         &mut self,
+        connection: &PublicationConnection,
         component_id: Option<&str>,
         path: &str,
         number: u64,
         title: &str,
         body: &str,
     ) -> Result<AgentTaskPrRef> {
-        let credential = publication_credential(path)?;
         let output = pr_edit_with_token(
             component_id,
             PrEditOptions {
@@ -848,9 +848,7 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
                 body: Some(body.to_string()),
                 path: Some(path.to_string()),
             },
-            credential
-                .as_ref()
-                .map(|(_, credential)| credential.token()),
+            connection.token(),
         )?;
         Ok(AgentTaskPrRef {
             number,
@@ -860,56 +858,65 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
         })
     }
 
-    fn mark_pr_ready(&mut self, component_id: Option<&str>, path: &str, number: u64) -> Result<()> {
-        let credential = publication_credential(path)?;
+    fn mark_pr_ready(
+        &mut self,
+        connection: &PublicationConnection,
+        component_id: Option<&str>,
+        path: &str,
+        number: u64,
+    ) -> Result<()> {
         pr_ready_with_token(
             component_id,
             number,
             Some(path.to_string()),
-            credential
-                .as_ref()
-                .map(|(_, credential)| credential.token()),
+            connection.token(),
         )?;
         Ok(())
     }
 
     fn verify_publication_binding(
         &mut self,
+        connection: &PublicationConnection,
         path: &str,
-        _base: &str,
-        head: &str,
+        remote_sha: &str,
         candidate_sha: &str,
         changed_files: &[String],
         pr: &AgentTaskPrRef,
     ) -> Result<AgentTaskPublicationBinding> {
-        // Observed, not assumed: finalization compares it to the published commit.
-        let remote_sha = remote_branch_head(path, head)?.unwrap_or_default();
         let candidate_tree = run_git_trimmed(
             Path::new(path),
             &["rev-parse", &format!("{candidate_sha}^{{tree}}")],
         )?;
-        let repository = gh_json(path, &["repo", "view", "--json", "nameWithOwner"])?
-            ["nameWithOwner"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string();
         let pr_value = gh_json(
+            connection,
             path,
             &[
                 "pr",
                 "view",
                 &pr.number.to_string(),
                 "--json",
-                "baseRefName,headRefName,headRefOid,headRepository,headRepositoryOwner",
+                "url,baseRefName,headRefName,headRefOid,headRepository,headRepositoryOwner",
             ],
         )?;
         let pr_head_sha = pr_value["headRefOid"]
             .as_str()
             .unwrap_or_default()
             .to_string();
+        let base = connection.base_repo.as_ref().ok_or_else(|| {
+            Error::git_command_failed("binding: publication route has no GitHub repository")
+        })?;
+        let url = pr_value["url"].as_str().unwrap_or_default();
+        let expected_url = format!(
+            "https://{}/{}/{}/pull/{}",
+            base.host, base.owner, base.repo, pr.number
+        );
+        if !url.eq_ignore_ascii_case(&expected_url) {
+            return Err(Error::git_command_failed(format!(
+                "binding: expected PR URL {expected_url}, observed {url:?}"
+            )));
+        }
         // Incomplete JSON is unavailable evidence, not an observed ref mismatch.
-        if repository.is_empty()
-            || pr_head_sha.is_empty()
+        if pr_head_sha.is_empty()
             || pr_value["baseRefName"].as_str().is_none()
             || pr_value["headRefName"].as_str().is_none()
         {
@@ -926,9 +933,9 @@ impl AgentTaskPrFinalizationBackend for RealAgentTaskPrFinalizationBackend {
         Ok(AgentTaskPublicationBinding {
             candidate_sha: candidate_sha.to_string(),
             candidate_tree,
-            remote_sha,
+            remote_sha: remote_sha.to_string(),
             pr_head_sha,
-            repository,
+            repository: format!("{}/{}", base.owner, base.repo),
             head_repository,
             changed_files: super::normalize_changed_files(changed_files),
         })
@@ -1012,16 +1019,14 @@ fn missing_promotion() -> Error {
 /// so a read that cannot reach the push destination classifies as the same
 /// recoverable blocked operator action as the push instead of an
 /// unclassified failure.
-fn remote_branch_head(path: &str, head: &str) -> Result<Option<String>> {
+fn remote_branch_head(
+    connection: &PublicationConnection,
+    path: &str,
+    head: &str,
+) -> Result<Option<String>> {
     let git_root = Path::new(path);
-    if let Some((repo, credential)) = publication_credential(path)? {
-        let url = format!(
-            "https://x-access-token:{}@{}/{}/{}.git",
-            credential.token(),
-            repo.host,
-            repo.owner,
-            repo.repo
-        );
+    if let (Some(token), Some(url)) = (connection.token(), app_push_url(connection)) {
+        let url = url.replacen("https://", &format!("https://x-access-token:{token}@"), 1);
         let output = homeboy_core::git::run_git_output_with_env_timeout(
             git_root,
             &[
@@ -1048,8 +1053,8 @@ fn remote_branch_head(path: &str, head: &str) -> Result<Option<String>> {
             .next()
             .map(str::to_owned));
     }
-    let remote = publication_route(path)?.push_remote;
-    let read = remote_branch_head_over_push_transport(git_root, &remote, head)?;
+    let remote = connection.push_remote();
+    let read = remote_branch_head_over_push_transport(git_root, remote, head)?;
     if !read.success {
         let classification = classify_git_push_failure(&read.stderr);
         if classification != GitPushTransportClass::Other {
@@ -1183,34 +1188,49 @@ fn publication_observation_context(mut error: Error, stage: &str) -> Error {
     error
 }
 
-fn publication_gh_output(path: &str, args: &[&str]) -> Result<std::process::Output> {
-    let credential = publication_credential(path)?;
+fn app_push_url(connection: &PublicationConnection) -> Option<String> {
+    connection.token()?;
+    let repo = connection.base_repo.as_ref()?;
+    Some(format!(
+        "https://{}/{}/{}.git",
+        repo.host, repo.owner, repo.repo
+    ))
+}
+
+fn publication_gh_output(
+    connection: &PublicationConnection,
+    path: &str,
+    args: &[&str],
+) -> Result<std::process::Output> {
     let path = Path::new(path);
-    let repo = homeboy_core::git::release_download::detect_remote_url(path)
-        .and_then(|url| homeboy_core::git::release_download::parse_github_url(&url));
-    let mut client = repo
+    let mut client = connection
+        .base_repo
         .as_ref()
         .map(homeboy_core::git::GhClient::for_repo)
         .unwrap_or_else(homeboy_core::git::GhClient::ambient);
-    if let Some((_, credential)) = &credential {
-        client = client.with_token(credential.token());
+    if let Some(token) = connection.token() {
+        client = client.with_token(token);
     }
     let mut output = client
         .output_in_checkout(args, path)
         .map_err(|_| Error::git_command_failed("Could not invoke gh"))?;
-    if let Some((_, credential)) = credential {
+    if let Some(token) = connection.token() {
         output.stdout = String::from_utf8_lossy(&output.stdout)
-            .replace(credential.token(), "[REDACTED]")
+            .replace(token, "[REDACTED]")
             .into_bytes();
         output.stderr = String::from_utf8_lossy(&output.stderr)
-            .replace(credential.token(), "[REDACTED]")
+            .replace(token, "[REDACTED]")
             .into_bytes();
     }
     Ok(output)
 }
 
-fn gh_json(path: &str, args: &[&str]) -> Result<serde_json::Value> {
-    let output = publication_gh_output(path, args).map_err(|error| {
+fn gh_json(
+    connection: &PublicationConnection,
+    path: &str,
+    args: &[&str],
+) -> Result<serde_json::Value> {
+    let output = publication_gh_output(connection, path, args).map_err(|error| {
         publication_observation_context(error, &format!("gh {}", args.join(" ")))
     })?;
     if !output.status.success() {
@@ -1344,6 +1364,192 @@ pub(super) mod remote_base_tests {
         (repo, origin)
     }
 
+    #[test]
+    fn a_publication_observes_the_remote_head_once() {
+        for existing in [false, true] {
+            let commands = exercise_publication(existing, false, false);
+            let mut expected = vec![
+                "git ls-remote head",
+                "gh pr list",
+                "git push",
+                "git ls-remote head",
+                "gh pr view binding",
+            ];
+            if existing {
+                expected.extend(["gh pr view text", "gh api PATCH"]);
+            } else {
+                expected.extend(["git ls-remote base", "gh pr create"]);
+            }
+            expected.sort_unstable();
+            assert_eq!(commands, expected, "existing PR: {existing}");
+        }
+    }
+
+    #[test]
+    fn a_pr_that_shows_an_older_head_is_read_again() {
+        let commands = exercise_publication(false, true, false);
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|cmd| *cmd == "git ls-remote head")
+                .count(),
+            3
+        );
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|cmd| *cmd == "gh pr view binding")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn a_failed_target_check_writes_nothing() {
+        let commands = exercise_publication(false, false, true);
+        assert_eq!(
+            commands,
+            ["gh pr list", "git ls-remote base", "git ls-remote head"]
+        );
+    }
+
+    fn exercise_publication(existing: bool, stale: bool, fail_target: bool) -> Vec<String> {
+        use homeboy_core::test_support::EnvVarGuard;
+        homeboy_core::test_support::with_isolated_home(|home| {
+            let (repo, origin) = publication_repo();
+            let path = repo.path();
+            let base = homeboy_test_support::git::output(path, &["rev-parse", "main"]);
+            if existing {
+                git(path, &["push", "origin", "main:refs/heads/feature"]);
+            }
+            let remote = "https://github.enterprise.test/example/fixture.git";
+            git(path, &["remote", "set-url", "origin", remote]);
+            git(
+                path,
+                &[
+                    "config",
+                    &format!("url.{}.insteadOf", origin.path().display()),
+                    remote,
+                ],
+            );
+            std::fs::write(
+                path.join("homeboy.json"),
+                format!(r#"{{"id":"fixture","remote_url":"{remote}"}}"#),
+            )
+            .unwrap();
+            std::fs::write(path.join(".git/info/exclude"), "homeboy.json\n").unwrap();
+            let bin = home.path().join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            let real_git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+                .map(|dir| dir.join("git"))
+                .find(|path| path.is_file())
+                .unwrap();
+            homeboy_test_support::write_executable(
+                &bin.join("git"),
+                r#"#!/bin/sh
+case " $* " in
+  *' ls-remote '*' refs/heads/feature ')
+    printf '%s\n' 'git ls-remote head' >> "$TRACE/commands"
+    touch "$TRACE/head-started" ;;
+  *' ls-remote '*' refs/heads/main ')
+    printf '%s\n' 'git ls-remote base' >> "$TRACE/commands"
+    if [ "$FAIL_TARGET" = true ]; then
+      echo 'fixture target unavailable' >&2; exit 1
+    fi ;;
+  *' push '*) printf '%s\n' 'git push' >> "$TRACE/commands" ;;
+esac
+exec "$REAL_GIT" "$@"
+"#,
+                0o755,
+            )
+            .unwrap();
+            homeboy_test_support::write_executable(&bin.join("gh"), r#"#!/bin/sh
+set -eu
+url=https://github.enterprise.test/example/fixture/pull/1
+case "$1 ${2:-}" in
+  '--version '|'auth status') ;;
+  'pr list')
+    echo 'gh pr list' >> "$TRACE/commands"
+    # Require the target read to start even while lookup is blocked.
+    for i in $(seq 100); do
+      [ ! -f "$TRACE/head-started" ] || break
+      sleep .05
+    done
+    test -f "$TRACE/head-started"
+    if [ "$EXISTING" = true ]; then
+      printf '[{"number":1,"title":"Operator title","url":"%s","state":"OPEN","isDraft":false,"baseRefName":"main","headRefName":"feature"}]\n' "$url"
+    else
+      echo '[]'
+    fi ;;
+  'pr create') echo 'gh pr create' >> "$TRACE/commands"; echo "$url" ;;
+  'api -X')
+    test "$3" = PATCH
+    echo 'gh api PATCH' >> "$TRACE/commands"
+    printf '{"html_url":"%s"}\n' "$url" ;;
+  'pr view')
+    case "$*" in
+      *headRefOid,headRepository,headRepositoryOwner)
+        echo 'gh pr view binding' >> "$TRACE/commands"
+        ref=feature
+        if [ "$STALE" = true ] && [ ! -f "$TRACE/stale-returned" ]; then
+          touch "$TRACE/stale-returned"; ref=main
+        fi
+        sha=$("$REAL_GIT" --git-dir="$ORIGIN" rev-parse "refs/heads/$ref")
+        printf '{"url":"%s","baseRefName":"main","headRefName":"feature","headRefOid":"%s","headRepository":{"name":"fixture"},"headRepositoryOwner":{"login":"example"}}\n' "$url" "$sha" ;;
+      *)
+        echo 'gh pr view text' >> "$TRACE/commands"
+        printf '{"url":"%s","title":"Operator title","body":"Operator body"}\n' "$url" ;;
+    esac ;;
+  *) echo "unexpected gh command: $*" >&2; exit 1 ;;
+esac
+"#, 0o755).unwrap();
+            let _path = EnvVarGuard::set(
+                "PATH",
+                std::env::join_paths(
+                    std::iter::once(bin)
+                        .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+                )
+                .unwrap(),
+            );
+            let _real_git = EnvVarGuard::set("REAL_GIT", real_git);
+            let _trace = EnvVarGuard::set("TRACE", home.path());
+            let _origin = EnvVarGuard::set("ORIGIN", origin.path());
+            let _existing = EnvVarGuard::set("EXISTING", existing.to_string());
+            let _stale = EnvVarGuard::set("STALE", stale.to_string());
+            let _fail = EnvVarGuard::set("FAIL_TARGET", fail_target.to_string());
+            let before = homeboy_test_support::git::head(path);
+            let mut options = super::super::tests::options();
+            options.path = path.display().to_string();
+            options.verified_base_sha = Some(base);
+            options.cook_form_title = Some("Proposed title".into());
+            let result = super::super::finalize_pr(options);
+            if fail_target {
+                let error = result.unwrap_err();
+                assert!(
+                    error.message.contains("fixture target unavailable"),
+                    "{error:?}"
+                );
+                assert_eq!(homeboy_test_support::git::head(path), before);
+                assert!(!homeboy_test_support::git::GitFixture::new(origin.path())
+                    .execute(&["show-ref", "--verify", "refs/heads/feature"])
+                    .status
+                    .success());
+            } else {
+                let report = result.unwrap();
+                let binding = report.publication_proof.binding.unwrap();
+                assert_eq!(binding.remote_sha, binding.pr_head_sha);
+                assert_eq!(binding.repository, "example/fixture");
+            }
+            let mut commands: Vec<_> = std::fs::read_to_string(home.path().join("commands"))
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            commands.sort_unstable();
+            commands
+        })
+    }
+
     fn upstream(path: &std::path::Path) -> Result<String> {
         run_git_trimmed(path, &["rev-parse", "--symbolic-full-name", "@{upstream}"])
     }
@@ -1385,17 +1591,20 @@ pub(super) mod remote_base_tests {
                 })
                 .unwrap();
                 let path = repo.path().to_str().unwrap();
-                let route = publication_route(path).unwrap();
+                let connection = publication_connection(path, true).unwrap();
+                let route = connection.route.as_ref().unwrap();
                 assert_eq!(route.route, expected_route);
                 assert_eq!(route.push_remote, expected_remote);
                 assert_eq!(route.pr_head("feature"), expected_head);
                 let sha = homeboy_test_support::git::output(path, &["rev-parse", "HEAD"]);
                 let tracking = RealAgentTaskPrFinalizationBackend
-                    .push_branch(path, &sha, "feature", None)
+                    .push_branch(&connection, path, &sha, "feature", None)
                     .unwrap();
                 assert_eq!(tracking.remote, expected_remote);
                 assert_eq!(
-                    remote_branch_head(path, "feature").unwrap().as_deref(),
+                    remote_branch_head(&connection, path, "feature")
+                        .unwrap()
+                        .as_deref(),
                     Some(sha.as_str())
                 );
                 assert_eq!(
@@ -1485,6 +1694,7 @@ pub(super) mod remote_base_tests {
             let expected = homeboy_test_support::git::head(origin.path());
             let target = super::super::target::observe_publication_target(
                 &mut RealAgentTaskPrFinalizationBackend,
+                &publication_connection(&options.path, false).unwrap(),
                 &options,
                 "feature",
                 "",
@@ -1494,7 +1704,7 @@ pub(super) mod remote_base_tests {
                     candidate_sha: String::new(),
                     tree_sha: String::new(),
                 },
-                false,
+                || false,
             )
             .unwrap()
             .target;
@@ -1531,8 +1741,9 @@ pub(super) mod remote_base_tests {
             .unwrap();
             let _path = homeboy_core::test_support::EnvVarGuard::set("PATH", path);
             let path = repo.path().to_str().unwrap();
-            assert_eq!(publication_route(path).unwrap().route, "direct");
-            let output = publication_gh_output(path, &["pr", "view", "139"]).unwrap();
+            let connection = publication_connection(path, false).unwrap();
+            assert_eq!(connection.route.as_ref().unwrap().route, "direct");
+            let output = publication_gh_output(&connection, path, &["pr", "view", "139"]).unwrap();
             assert_eq!(
                 String::from_utf8_lossy(&output.stdout),
                 "github.enterprise.test github.enterprise.test/Extra-Chill/blocks-everywhere"
@@ -1560,12 +1771,13 @@ pub(super) mod remote_base_tests {
                 ..Default::default()
             },
         )]);
-        let error = resolve_publication_route(path, &hosts).unwrap_err();
+        let base_repo = origin_repository(path).unwrap();
+        let error = resolve_publication_route(path, Some(&base_repo), &hosts).unwrap_err();
         assert!(error
             .message
             .contains("set git_hosts.github.com.fork_owner"));
         hosts.get_mut("github.com").unwrap().fork_owner = Some("chubes4".into());
-        let error = resolve_publication_route(path, &hosts).unwrap_err();
+        let error = resolve_publication_route(path, Some(&base_repo), &hosts).unwrap_err();
         assert!(error
             .message
             .contains("gh repo fork WordPress/reprint --clone=false"));
@@ -1583,7 +1795,7 @@ pub(super) mod remote_base_tests {
                 ],
             );
         }
-        let error = resolve_publication_route(path, &hosts).unwrap_err();
+        let error = resolve_publication_route(path, Some(&base_repo), &hosts).unwrap_err();
         assert!(error.message.contains("observed 2"));
         assert!(error.message.contains("git remote remove <duplicate>"));
         assert!(!homeboy_test_support::git::GitFixture::new(origin.path())
@@ -2613,10 +2825,24 @@ pub(super) mod remote_base_tests {
         let (candidate, _) = backend.prepare_manual_candidate(path, &base).unwrap();
         let dates = backend.candidate_dates(path, &base).unwrap();
         let published = backend
-            .publish_tree(path, &candidate, &base, Some("feature"), "publish", &dates)
+            .publish_tree(
+                &PublicationConnection::default(),
+                path,
+                &candidate,
+                &base,
+                Some("feature"),
+                "publish",
+                &dates,
+            )
             .unwrap();
         let tracking = backend
-            .push_branch(path, &published, "feature", None)
+            .push_branch(
+                &publication_connection(path, true).unwrap(),
+                path,
+                &published,
+                "feature",
+                None,
+            )
             .unwrap();
 
         assert_eq!(
@@ -2709,7 +2935,13 @@ pub(super) mod remote_base_tests {
             let before = state();
 
             let tracking = RealAgentTaskPrFinalizationBackend
-                .push_branch(path, &published, "feature", None)
+                .push_branch(
+                    &publication_connection(path, true).unwrap(),
+                    path,
+                    &published,
+                    "feature",
+                    None,
+                )
                 .unwrap();
 
             assert_eq!(tracking.verified_remote_sha, published);
@@ -2756,10 +2988,20 @@ pub(super) mod remote_base_tests {
             let commit_sha = homeboy_test_support::git::output(&path, &["rev-parse", "HEAD"]);
 
             let live = RealAgentTaskPrFinalizationBackend
-                .publication_head_sha(&path, "feature")
+                .publication_head_sha(
+                    &publication_connection(&path, true).unwrap(),
+                    &path,
+                    "feature",
+                )
                 .unwrap();
             let tracking = RealAgentTaskPrFinalizationBackend
-                .push_branch(&path, &commit_sha, "feature", live.as_deref())
+                .push_branch(
+                    &publication_connection(&path, true).unwrap(),
+                    &path,
+                    &commit_sha,
+                    "feature",
+                    live.as_deref(),
+                )
                 .expect("branch published");
 
             assert_eq!(
@@ -2873,7 +3115,13 @@ pub(super) mod remote_base_tests {
         let detached_at = homeboy_test_support::git::output(&path, &["rev-parse", "HEAD"]);
 
         let tracking = RealAgentTaskPrFinalizationBackend
-            .push_branch(&path, &commit_sha, "fix/cook", None)
+            .push_branch(
+                &publication_connection(&path, true).unwrap(),
+                &path,
+                &commit_sha,
+                "fix/cook",
+                None,
+            )
             .expect("detached worktree publishes");
 
         assert_eq!(tracking.verified_remote_sha, commit_sha);
@@ -2920,10 +3168,20 @@ pub(super) mod remote_base_tests {
         );
 
         let live = RealAgentTaskPrFinalizationBackend
-            .publication_head_sha(&path, "feature")
+            .publication_head_sha(
+                &publication_connection(&path, true).unwrap(),
+                &path,
+                "feature",
+            )
             .unwrap();
         let tracking = RealAgentTaskPrFinalizationBackend
-            .push_branch(&path, &commit_sha, "feature", live.as_deref())
+            .push_branch(
+                &publication_connection(&path, true).unwrap(),
+                &path,
+                &commit_sha,
+                "feature",
+                live.as_deref(),
+            )
             .expect("a branch checked out in another worktree still publishes");
 
         assert_eq!(tracking.verified_remote_sha, commit_sha);
@@ -2983,11 +3241,12 @@ pub(super) mod remote_base_tests {
         let observe = |options: &super::super::AgentTaskPrFinalizationOptions, open_pr| {
             super::super::target::observe_publication_target(
                 &mut RealAgentTaskPrFinalizationBackend,
+                &publication_connection(&options.path, false).unwrap(),
                 options,
                 "feature",
                 &verified,
                 &candidate,
-                open_pr,
+                || open_pr,
             )
             .map(|observed| observed.target)
         };
@@ -3043,7 +3302,13 @@ pub(super) mod remote_base_tests {
         .unwrap();
 
         let error = RealAgentTaskPrFinalizationBackend
-            .push_branch(repo.path().to_str().unwrap(), &commit_sha, "feature", None)
+            .push_branch(
+                &publication_connection(repo.path().to_str().unwrap(), true).unwrap(),
+                repo.path().to_str().unwrap(),
+                &commit_sha,
+                "feature",
+                None,
+            )
             .expect_err("push fails");
 
         assert!(error.message.contains("git push failed"));
@@ -3065,7 +3330,13 @@ pub(super) mod remote_base_tests {
         .unwrap();
 
         let error = RealAgentTaskPrFinalizationBackend
-            .push_branch(path, &commit_sha, "feature", None)
+            .push_branch(
+                &publication_connection(path, true).unwrap(),
+                path,
+                &commit_sha,
+                "feature",
+                None,
+            )
             .expect_err("unpublished commit must fail");
 
         assert_eq!(error.details["field"], "publication_not_on_remote");
@@ -3114,7 +3385,9 @@ pub(super) mod remote_base_tests {
         // While the fetch URL's transport is down, the read fails with the
         // same classified, retryable blocked action the push reports, with a
         // phase distinguishing the remote-head read from the push.
-        let error = remote_branch_head(&path, "main").expect_err("fetch URL transport is down");
+        let error =
+            remote_branch_head(&publication_connection(&path, true).unwrap(), &path, "main")
+                .expect_err("fetch URL transport is down");
         assert_eq!(error.retryable, Some(true));
         let preflight = &error.details["git_push_preflight"];
         assert_eq!(preflight["schema"], "homeboy/git-push-preflight/v1");
@@ -3148,7 +3421,8 @@ pub(super) mod remote_base_tests {
         );
 
         assert_eq!(
-            remote_branch_head(&path, "main").expect("reads the effective push destination"),
+            remote_branch_head(&publication_connection(&path, true).unwrap(), &path, "main")
+                .expect("reads the effective push destination"),
             Some(main_sha)
         );
     }

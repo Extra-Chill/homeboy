@@ -111,22 +111,17 @@ pub fn preflight_pr_with_backend<B: AgentTaskPrFinalizationBackend + ?Sized>(
 
 /// Read an existing PR's body and carry its issue relationships into the
 /// dossier. Returns the body so the update can keep it.
-fn reconcile_existing_pr_body<B: AgentTaskPrFinalizationBackend + ?Sized>(
-    backend: &mut B,
+fn reconcile_existing_pr_body(
     options: &mut AgentTaskPrFinalizationOptions,
     existing: &AgentTaskPrRef,
-) -> Result<Option<String>> {
-    let existing_body = backend.open_pr_body(
-        options.component_id.as_deref(),
-        &options.path,
-        existing.number,
-    )?;
+    existing_body: Option<String>,
+) -> Option<String> {
     let revised_body = crate::agent_task_review_dossier::reconcile_existing_pr_relationships(
         &mut options.review_dossier.source_relationships,
         &existing.url,
         existing_body.as_deref().unwrap_or_default(),
     );
-    Ok(revised_body.or(existing_body))
+    revised_body.or(existing_body)
 }
 
 const MANAGED_BODY_START: &str = "<!-- homeboy:publication:start -->";
@@ -160,11 +155,13 @@ fn managed_pr_body(existing: Option<&str>, rendered: &str) -> String {
 /// Update the body and title without changing the existing PR's review state.
 fn update_existing_pr<B: AgentTaskPrFinalizationBackend + ?Sized>(
     backend: &mut B,
+    connection: &PublicationConnection,
     options: &AgentTaskPrFinalizationOptions,
     existing: &AgentTaskPrRef,
     body: &str,
 ) -> Result<(&'static str, AgentTaskPrRef)> {
     let updated = backend.update_pr(
+        connection,
         options.component_id.as_deref(),
         &options.path,
         existing.number,
@@ -237,6 +234,7 @@ fn is_existing_pr_conflict(message: &str) -> bool {
 /// moment to catch up with a PR created seconds ago.
 fn find_open_pr_after_create_conflict<B: AgentTaskPrFinalizationBackend + ?Sized>(
     backend: &mut B,
+    connection: &PublicationConnection,
     component_id: Option<&str>,
     path: &str,
     base: &str,
@@ -244,7 +242,7 @@ fn find_open_pr_after_create_conflict<B: AgentTaskPrFinalizationBackend + ?Sized
 ) -> Result<Option<AgentTaskPrRef>> {
     const ATTEMPTS: u32 = 5;
     for attempt in 0..ATTEMPTS {
-        if let Some(pr) = backend.find_open_pr(component_id, path, base, head)? {
+        if let Some(pr) = backend.find_open_pr(connection, component_id, path, base, head)? {
             return Ok(Some(pr));
         }
         if attempt + 1 < ATTEMPTS {
@@ -480,7 +478,9 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
         .review_dossier
         .validate_for_publication(&options.review_profile, options.draft_pr)?;
     let mut intent = build_pr_publication_intent(&options, &head, &changed_files, &base);
-    intent.target.publication_route = backend.publication_route(&options.path)?;
+    let connection =
+        backend.publication_connection(&options.path, publish && !changed_files.is_empty())?;
+    intent.target.publication_route = connection.route.clone();
     validate_publication_intent(&intent)?;
 
     if changed_files.is_empty() {
@@ -532,48 +532,37 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
             durable_acceptance,
         ));
     }
-    let lookup = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
-        .into_guard("publish.finalization.prepare.lookup_pr");
-    let existing = backend.find_open_pr(
-        options.component_id.as_deref(),
-        &options.path,
-        &options.base,
-        &head,
-    )?;
-    if let Some(pr) = &existing {
-        guard_incomplete_draft_target(incomplete_draft_prs, pr)?;
-    }
-    if let (Some(form_title), Some(pr)) = (&options.cook_form_title, &existing) {
-        if let Some(existing_title) =
-            backend.open_pr_title(options.component_id.as_deref(), &options.path, pr.number)?
+    let (existing, observed) =
+        backend.read_publication_target_and_pr(&connection, &options, &head, &base.sha, &candidate);
+    let existing = existing?;
+    let existing_text = match &existing {
+        Some(pr) => {
+            guard_incomplete_draft_target(incomplete_draft_prs, pr)?;
+            backend.open_pr_text(
+                &connection,
+                options.component_id.as_deref(),
+                &options.path,
+                pr.number,
+            )?
+        }
+        None => PublicationPrText::default(),
+    };
+    if let (Some(form_title), Some(existing_title)) =
+        (&options.cook_form_title, existing_text.title)
+    {
+        if !existing_title.trim().is_empty()
+            && !existing_title.starts_with("Cook ")
+            && existing_title != *form_title
         {
-            if !existing_title.trim().is_empty()
-                && !existing_title.starts_with("Cook ")
-                && existing_title != *form_title
-            {
-                options.title = existing_title;
-            }
+            options.title = existing_title;
         }
     }
-    drop(lookup);
     let target::ObservedPublication {
         target,
         head_sha,
         own_head,
         landed,
-    } = homeboy_engine_primitives::phase_timing::PhaseTimer::current().time(
-        "publish.finalization.prepare.target",
-        || {
-            target::observe_publication_target(
-                backend,
-                &options,
-                &head,
-                &base.sha,
-                &candidate,
-                existing.is_some(),
-            )
-        },
-    )?;
+    } = observed?;
     intent.target.publication_base_sha = target.live_sha.clone();
     intent.target.publication_base_behind_by = target.behind_by;
     if let Some(verified_base) = options.review_dossier.verified_base.as_mut() {
@@ -591,6 +580,7 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
         Some(landed) => landed.commit.clone(),
         None => timing.time("publish.finalization.commit", || {
             backend.publish_tree(
+                &connection,
                 &options.path,
                 &candidate,
                 &base.sha,
@@ -615,6 +605,7 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
         }
     } else if target.live_sha.is_some() {
         let verdict = backend.reconcile_with_target(
+            &connection,
             &options,
             &target,
             &candidate,
@@ -688,7 +679,7 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
         }
     }
     let existing_body = match &existing {
-        Some(pr) => reconcile_existing_pr_body(backend, &mut options, pr)?,
+        Some(pr) => reconcile_existing_pr_body(&mut options, pr, existing_text.body),
         None => None,
     };
     let body = managed_pr_body(
@@ -722,15 +713,21 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
     }
     checkpoint(push)?;
     let tracking = timing.time("publish.finalization.push", || {
-        backend.push_branch(&options.path, commit_sha, &head, head_sha.as_deref())
+        backend.push_branch(
+            &connection,
+            &options.path,
+            commit_sha,
+            &head,
+            head_sha.as_deref(),
+        )
     })?;
     ensure_published_on_remote(&head, commit_sha, Some(&tracking.verified_remote_sha))?;
-    let git_tracking = Some(tracking);
     let mut newly_created = existing.is_none();
     let mut draft = existing.as_ref().map_or(options.draft_pr, |pr| pr.is_draft);
     let (action, pr) = timing.time("publish.finalization.pr", || match existing {
-        Some(existing) => update_existing_pr(backend, &options, &existing, &body),
+        Some(existing) => update_existing_pr(backend, &connection, &options, &existing, &body),
         None => match backend.create_pr(
+            &connection,
             options.component_id.as_deref(),
             &options.path,
             &options.base,
@@ -749,6 +746,7 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
             Err(error) if is_existing_pr_conflict(&error.message) => {
                 let Some(adopted) = find_open_pr_after_create_conflict(
                     backend,
+                    &connection,
                     options.component_id.as_deref(),
                     &options.path,
                     &options.base,
@@ -760,7 +758,13 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
                 guard_incomplete_draft_target(incomplete_draft_prs, &adopted)?;
                 newly_created = false;
                 draft = adopted.is_draft;
-                let adopted_body = reconcile_existing_pr_body(backend, &mut options, &adopted)?;
+                let text = backend.open_pr_text(
+                    &connection,
+                    options.component_id.as_deref(),
+                    &options.path,
+                    adopted.number,
+                )?;
+                let adopted_body = reconcile_existing_pr_body(&mut options, &adopted, text.body);
                 let body = managed_pr_body(
                     adopted_body.as_deref(),
                     &render_review_dossier_for_worktree(
@@ -769,7 +773,7 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
                         std::path::Path::new(&options.path),
                     ),
                 );
-                update_existing_pr(backend, &options, &adopted, &body)
+                update_existing_pr(backend, &connection, &options, &adopted, &body)
             }
             Err(error) => Err(error),
         },
@@ -781,11 +785,15 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
     };
 
     let binding = timing.time("publish.finalization.verify_pr", || {
-        read_publication_head(&options.run_id, &head, commit_sha, || {
+        read_publication_head(&options.run_id, &head, commit_sha, |refresh_remote| {
+            if refresh_remote {
+                let sha = backend.publication_head_sha(&connection, &options.path, &head)?;
+                ensure_published_on_remote(&head, commit_sha, sha.as_deref())?;
+            }
             backend.verify_publication_binding(
+                &connection,
                 &options.path,
-                &options.base,
-                &head,
+                &tracking.verified_remote_sha,
                 commit_sha,
                 &changed_files,
                 &pr,
@@ -794,7 +802,7 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
     })?;
     let published_draft = if published_draft && marks_ready(&options) {
         timing.time("publish.finalization.ready", || {
-            mark_ready_on_candidate_head(backend, &options, &pr, &binding, commit_sha)
+            mark_ready_on_candidate_head(backend, &connection, &options, &pr, &binding, commit_sha)
         })?;
         false
     } else {
@@ -818,7 +826,7 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
         true,
         true,
         Some(git_identity),
-        git_tracking,
+        Some(tracking),
         Some(binding),
         durable_acceptance,
     );
@@ -863,6 +871,7 @@ fn marks_ready(options: &AgentTaskPrFinalizationOptions) -> bool {
 /// the ready transition starts CI once, on this commit (#20636).
 fn mark_ready_on_candidate_head<B: AgentTaskPrFinalizationBackend + ?Sized>(
     backend: &mut B,
+    connection: &PublicationConnection,
     options: &AgentTaskPrFinalizationOptions,
     pr: &AgentTaskPrRef,
     binding: &AgentTaskPublicationBinding,
@@ -881,7 +890,12 @@ fn mark_ready_on_candidate_head<B: AgentTaskPrFinalizationBackend + ?Sized>(
         error.retryable = Some(true);
         return Err(error);
     }
-    backend.mark_pr_ready(options.component_id.as_deref(), &options.path, pr.number)
+    backend.mark_pr_ready(
+        connection,
+        options.component_id.as_deref(),
+        &options.path,
+        pr.number,
+    )
 }
 
 /// The branch a finalization publishes to.
@@ -1597,11 +1611,12 @@ fn read_publication_head(
     run_id: &str,
     head: &str,
     published_sha: &str,
-    mut observe: impl FnMut() -> Result<AgentTaskPublicationBinding>,
+    mut observe: impl FnMut(bool) -> Result<AgentTaskPublicationBinding>,
 ) -> Result<AgentTaskPublicationBinding> {
     let mut diagnostic = String::new();
+    let mut refresh_remote = false;
     for attempt in 0..3 {
-        match observe() {
+        match observe(refresh_remote) {
             Ok(binding) => {
                 // GitHub's PR head may lag; a mismatched remote ref is not PR lag.
                 ensure_published_on_remote(head, published_sha, Some(&binding.remote_sha))?;
@@ -1609,8 +1624,15 @@ fn read_publication_head(
                     return Ok(binding);
                 }
                 diagnostic = format!("expected {published_sha}, observed {}", binding.pr_head_sha);
+                refresh_remote = true;
             }
-            Err(error) => diagnostic = error.message,
+            Err(error) if error.details["blocker"]["kind"] == "publication_not_on_remote" => {
+                return Err(error)
+            }
+            Err(error) => {
+                diagnostic = error.message;
+                break;
+            }
         }
         if attempt < 2 {
             std::thread::sleep(std::time::Duration::from_millis(100));

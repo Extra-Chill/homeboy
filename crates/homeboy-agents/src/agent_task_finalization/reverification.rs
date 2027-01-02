@@ -231,7 +231,12 @@ fn unverifiable(blocked: &[HomeboyGateResult], branch: &str, tip: &str, run_id: 
 /// rejected reaches here only to publish its opt-in draft: it runs no gate and
 /// keeps its red verdict (#21229). A manual finalization (no `promotion`) has
 /// no contract to re-run, so that is `Unverifiable`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "replay uses the publication route and the gated candidate's contract"
+)]
 pub(super) fn reconcile_with_target(
+    connection: &super::PublicationConnection,
     options: &AgentTaskPrFinalizationOptions,
     target: &PublicationTarget,
     candidate: &AgentTaskCandidate,
@@ -280,6 +285,7 @@ pub(super) fn reconcile_with_target(
     let dates =
         RealAgentTaskPrFinalizationBackend.candidate_dates(&options.path, original_commit)?;
     let commit = RealAgentTaskPrFinalizationBackend.publish_tree(
+        connection,
         &options.path,
         &replayed,
         live,
@@ -293,7 +299,9 @@ pub(super) fn reconcile_with_target(
         root,
         candidate,
         &commit,
-        super::backend::own_remote_ref(&options.path, options.head.as_deref())?.as_deref(),
+        connection
+            .own_remote_ref(options.head.as_deref())
+            .as_deref(),
     )?;
     let changed_files = changed_paths(root, live, &commit)?;
     let promotion = match (disjoint, promotion) {
