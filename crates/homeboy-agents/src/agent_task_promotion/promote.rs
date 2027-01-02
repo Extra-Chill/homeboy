@@ -47,7 +47,7 @@ use homeboy_core::gate::HomeboyGateResult;
 use homeboy_core::git::GitPushTransportClass;
 use homeboy_core::{Error, Result};
 
-use super::apply::{verify_with_runtime_tmpdir, TrustedUnpushedCandidateDestination};
+use super::apply::TrustedUnpushedCandidateDestination;
 use super::committed_changes::{adopted_commit, AdoptionAdmission};
 #[cfg(test)]
 #[cfg(test)]
@@ -59,6 +59,7 @@ use super::types::{
     AgentTaskPromotionRequest, AgentTaskPromotionSource, AgentTaskPromotionStatus,
     AgentTaskPromotionTarget, AgentTaskPromotionVerifiedBase, AGENT_TASK_PROMOTION_REPORT_SCHEMA,
 };
+use super::AgentTaskPromotionCandidate;
 
 mod gate_run;
 mod lint_fix;
@@ -798,9 +799,10 @@ fn materialized_promotion_workspace_in_context(runner_id: Option<&str>) -> Resul
     })
 }
 
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "gate execution requires explicit runtime isolation inputs"
+    reason = "test gate injection mirrors runtime isolation inputs"
 )]
 fn verify_promotion_gate(
     cwd: &Path,
@@ -812,34 +814,21 @@ fn verify_promotion_gate(
     gate_environment: &crate::agent_task_gate::AgentTaskGateEnvironmentPolicy,
     package_artifacts: &[crate::agent_task_gate::AgentTaskGatePackageArtifactRequirement],
 ) -> Result<crate::agent_task_gate::AgentTaskGateReport> {
-    #[cfg(test)]
-    if TEST_PROMOTION_OPERATIONS.with(|slot| slot.borrow().is_some()) {
-        return TEST_PROMOTION_OPERATIONS.with(|slot| {
-            slot.borrow_mut()
-                .as_mut()
-                .expect("promotion test provider")
-                .verify_with_runtime_tmpdir(
-                    cwd,
-                    index,
-                    command,
-                    visibility,
-                    reveal_policy,
-                    runtime_tmpdir,
-                    gate_environment,
-                    package_artifacts,
-                )
-        });
-    }
-    verify_with_runtime_tmpdir(
-        cwd,
-        index,
-        command,
-        visibility,
-        reveal_policy,
-        runtime_tmpdir,
-        gate_environment,
-        package_artifacts,
-    )
+    TEST_PROMOTION_OPERATIONS.with(|slot| {
+        slot.borrow_mut()
+            .as_mut()
+            .expect("promotion test provider")
+            .verify_with_runtime_tmpdir(
+                cwd,
+                index,
+                command,
+                visibility,
+                reveal_policy,
+                runtime_tmpdir,
+                gate_environment,
+                package_artifacts,
+            )
+    })
 }
 
 pub(crate) fn promotion_accepts_outcome_status(status: AgentTaskOutcomeStatus) -> bool {
@@ -1077,6 +1066,12 @@ fn promote_candidate(
         options.to_worktree.clone(),
         applied_worktree_path.as_deref(),
     );
+    let checkpoint_candidate = applied_worktree_path
+        .as_deref()
+        .map(|path| {
+            super::fingerprint::applied_candidate(&path.display().to_string(), &commit.tree_sha)
+        })
+        .transpose()?;
     let post_apply = if let Some(worktree_path) = applied_worktree_path.as_deref() {
         let report = post_apply_report(
             options,
@@ -1086,7 +1081,7 @@ fn promote_candidate(
             command_evidence.clone(),
             target.clone(),
             worktree_path,
-            &outcome.schema,
+            checkpoint_candidate.as_ref().expect("applied candidate"),
             json!({"candidate_commit": commit, "safety_baseline": {"head": commit.base_sha, "tree": base_tree}, "destination_head_alignment": destination_head_alignment, "destination_residue": destination_residue}),
             pre_apply_verified_base.clone(),
         )?;
@@ -1102,25 +1097,7 @@ fn promote_candidate(
             run_promotion_gate_round(
                 options,
                 worktree_path,
-                (
-                    post_apply
-                        .as_ref()
-                        .and_then(|report| report.provenance.get("candidate"))
-                        .filter(|candidate| !candidate.is_null())
-                        .cloned()
-                        .map(serde_json::from_value)
-                        .transpose()
-                        .map_err(|_| {
-                            Error::validation_invalid_argument(
-                                "promotion.provenance.candidate",
-                                "post-apply promotion candidate fingerprint is invalid",
-                                None,
-                                None,
-                            )
-                        })?
-                        .as_ref(),
-                    outcome.candidate.as_ref(),
-                ),
+                (checkpoint_candidate.as_ref(), outcome.candidate.as_ref()),
                 observation_store,
                 &[],
                 Some(&mut formatted),
@@ -1141,10 +1118,7 @@ fn promote_candidate(
         )
     } else {
         // Gate feedback retains the original pre-gate identity.
-        let candidate = post_apply
-            .as_ref()
-            .and_then(|report| report.provenance.get("candidate").cloned())
-            .and_then(|value| serde_json::from_value(value).ok());
+        let candidate = checkpoint_candidate;
         let baseline = match &post_apply {
             Some(report) => report.recorded_gate_feedback_baseline()?.cloned(),
             None => None,
@@ -2204,6 +2178,15 @@ fn promote_committed_changes(
         options.to_worktree.clone(),
         applied_worktree_path.as_deref(),
     );
+    let checkpoint_candidate = applied_worktree_path
+        .as_deref()
+        .map(|path| {
+            super::fingerprint::applied_candidate(
+                &path.display().to_string(),
+                &committed_patch.tree_sha,
+            )
+        })
+        .transpose()?;
     let post_apply = if let Some(path) = applied_worktree_path.as_deref() {
         let report = post_apply_report(
             options,
@@ -2213,7 +2196,7 @@ fn promote_committed_changes(
             command_evidence.clone(),
             target.clone(),
             path,
-            &outcome.schema,
+            checkpoint_candidate.as_ref().expect("applied candidate"),
             artifact
                 .map(|artifact| artifact.metadata.clone())
                 .unwrap_or(Value::Null),
@@ -2234,22 +2217,7 @@ fn promote_committed_changes(
             run_promotion_gates(
                 options,
                 path,
-                post_apply
-                    .as_ref()
-                    .and_then(|report| report.provenance.get("candidate"))
-                    .filter(|candidate| !candidate.is_null())
-                    .cloned()
-                    .map(serde_json::from_value)
-                    .transpose()
-                    .map_err(|_| {
-                        Error::validation_invalid_argument(
-                            "promotion.provenance.candidate",
-                            "post-apply promotion candidate fingerprint is invalid",
-                            None,
-                            None,
-                        )
-                    })?
-                    .as_ref(),
+                checkpoint_candidate.as_ref(),
                 outcome.candidate.as_ref(),
                 observation_store,
             )?,
@@ -2261,10 +2229,7 @@ fn promote_committed_changes(
     let (gates, verified_base) = verified_base;
     let operator_notification =
         promotion_notification_with_gate_summary(gates.status, &target, &gates.deterministic_gates);
-    let candidate: Option<super::AgentTaskPromotionCandidate> = post_apply
-        .as_ref()
-        .and_then(|report| report.provenance.get("candidate").cloned())
-        .and_then(|value| serde_json::from_value(value).ok());
+    let candidate = checkpoint_candidate;
     let gate_feedback_baseline = match &post_apply {
         Some(report) => report.recorded_gate_feedback_baseline()?.cloned(),
         None => None,
@@ -2512,22 +2477,29 @@ fn run_promotion_gate_round(
     let root = homeboy_core::git::repo_root(worktree_path);
     let worktree_path = root.as_deref().unwrap_or(worktree_path);
     let mut operation = || {
-        // Gates and their dependency setup run in the destination, but their
-        // writes belong to the gate round, not the candidate. Every round,
-        // passing or failing, leaves the destination as it found it so a
-        // later Cook reusing this worktree is not refused at admission
-        // (#20217).
-        let snapshot = if !options.dry_run && worktree_path.is_dir() {
-            Some(GateWorkspaceSnapshot::capture(worktree_path)?)
-        } else {
-            None
+        if let Some(candidate) = committed_candidate {
+            homeboy_core::repository_integrity::verify_candidate_symlink_portability(
+                worktree_path,
+                &candidate.base_sha,
+                &candidate.candidate_sha,
+                options.repository_integrity_evidence.as_ref(),
+            )?;
+        }
+        let destination = (!options.dry_run && worktree_path.is_dir())
+            .then(|| observe_gate_destination(worktree_path, expected_candidate))
+            .transpose()?;
+        let snapshot = match &destination {
+            Some(AgentTaskPromotionCandidate::Git { fingerprint }) => Some(
+                GateWorkspaceSnapshot::from_tree(worktree_path, fingerprint.tree.clone()),
+            ),
+            _ => None,
         };
         let result =
             crate::agent_task_gate::verdict::with_data_root(observation_store.data_root(), || {
                 run_promotion_gates_inner(
                     options,
                     worktree_path,
-                    (expected_candidate, committed_candidate),
+                    (destination.as_ref(), committed_candidate),
                     observation_store,
                     passes,
                     snapshot.as_ref().zip(formatted.as_deref_mut()),
@@ -2536,6 +2508,8 @@ fn run_promotion_gate_round(
         if let Some(snapshot) =
             snapshot.filter(|_| !formatted.as_deref().is_some_and(Option::is_some))
         {
+            let _timing = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+                .into_guard("gate.destination_restore");
             snapshot.restore(worktree_path)?;
         }
         result
@@ -2555,6 +2529,25 @@ fn run_promotion_gate_round(
     result
 }
 
+fn observe_gate_destination(
+    root: &Path,
+    expected: Option<&AgentTaskPromotionCandidate>,
+) -> Result<AgentTaskPromotionCandidate> {
+    let _timing = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+        .into_guard("gate.destination_fingerprint");
+    let path = root.display().to_string();
+    let candidate = super::candidate_fingerprint(&path)?;
+    if expected.is_some_and(|expected| expected != &candidate) {
+        return Err(Error::validation_invalid_argument(
+            "promotion.provenance.candidate",
+            "promotion destination differs from the checkpointed candidate before deterministic verification",
+            Some(path),
+            None,
+        ));
+    }
+    Ok(candidate)
+}
+
 /// The destination as a gate round found it: its working tree and its index.
 struct GateWorkspaceSnapshot {
     tree: String,
@@ -2563,12 +2556,17 @@ struct GateWorkspaceSnapshot {
 
 impl GateWorkspaceSnapshot {
     fn capture(root: &Path) -> Result<Self> {
-        Ok(Self {
-            tree: crate::agent_task_candidate_tree::workspace_tree(root)?,
-            // An index Git cannot write as a tree (unmerged entries) was not
-            // staged by a gate round; leave it alone.
+        Ok(Self::from_tree(
+            root,
+            crate::agent_task_candidate_tree::workspace_tree(root)?,
+        ))
+    }
+
+    fn from_tree(root: &Path, tree: String) -> Self {
+        Self {
+            tree,
             index: run_git_trimmed(root, &["write-tree"]).ok(),
-        })
+        }
     }
 
     /// Undo every gate-written change, including paths a gate staged.
@@ -2727,8 +2725,8 @@ pub(crate) fn promotion_gate_commands(
 fn run_promotion_gates_inner(
     options: &AgentTaskPromotionRequest,
     worktree_path: &Path,
-    (expected_candidate, committed_candidate): (
-        Option<&crate::agent_task_promotion::AgentTaskPromotionCandidate>,
+    (destination, committed_candidate): (
+        Option<&AgentTaskPromotionCandidate>,
         Option<&crate::agent_task::AgentTaskCandidate>,
     ),
     observation_store: &homeboy_core::observation::ObservationStore,
@@ -2825,16 +2823,7 @@ fn run_promotion_gates_inner(
         None,
         Some("preparing candidate and dependencies".to_string()),
     );
-    if let Some(candidate) = committed_candidate {
-        // Applying the candidate can leave HEAD at the base with the candidate
-        // in the index. Verify the recorded Git objects, not that checkout ref.
-        homeboy_core::repository_integrity::verify_candidate_symlink_portability(
-            worktree_path,
-            &candidate.base_sha,
-            &candidate.candidate_sha,
-            options.repository_integrity_evidence.as_ref(),
-        )?;
-    } else if worktree_path.is_dir() {
+    if committed_candidate.is_none() && worktree_path.is_dir() {
         homeboy_core::repository_integrity::verify_tracked_symlink_portability(
             worktree_path,
             "HEAD",
@@ -2849,6 +2838,24 @@ fn run_promotion_gates_inner(
         return Ok(PromotionGateRun::without_gates(options.dry_run));
     }
 
+    let run_id = options
+        .source_run_id
+        .as_deref()
+        .unwrap_or("unrecorded-promotion");
+    let identity =
+        gate_candidate_identity(worktree_path, run_id, destination, committed_candidate)?;
+    let lab_candidate = identity
+        .as_ref()
+        .map(|identity| {
+            super::fingerprint::git_candidate(
+                &worktree_path.display().to_string(),
+                identity.commit.clone(),
+                Vec::new(),
+                identity.tree.clone(),
+            )
+        })
+        .transpose()?;
+    let tree = identity.as_ref().map(|identity| identity.tree.as_str());
     // Resolve exact passes at the candidate tree before materialization or
     // dependency hydration. Retain reports so partial retries set up only misses.
     let mut cached = passes
@@ -2872,6 +2879,7 @@ fn run_promotion_gates_inner(
                 &options.gates,
                 AgentTaskGateVisibility::Visible,
                 AgentTaskGateRevealPolicy::FullEvidence,
+                tree,
             ) {
                 cached.insert(1, report);
             }
@@ -2906,14 +2914,21 @@ fn run_promotion_gates_inner(
             &options.gates,
             visibility,
             reveal,
+            tree,
         ) {
             cached.insert(index, report);
         }
     }
     if cached.len() == offset + options.gates.verify.len() + options.gates.private_verify.len() {
-        let deterministic_gates: Vec<_> = cached.into_values().collect();
+        let mut deterministic_gates: Vec<_> = cached.into_values().collect();
+        if let Some(identity) = &identity {
+            for gate in &mut deterministic_gates {
+                bind_lab_gate_candidate_checkout(gate, identity)?;
+            }
+        }
         let mut run = PromotionGateRun {
             deterministic_gates,
+            candidate_checkout: identity,
             ..PromotionGateRun::without_gates(false)
         };
         run.apply_input_source_labels(&options.gates.input_sources);
@@ -2925,139 +2940,17 @@ fn run_promotion_gates_inner(
         .filter(|(i, _)| !cached.contains_key(&(i + 1)))
         .map(|(_, command)| command)
         .collect();
-    emit_promotion_progress(
-        "gate_materialization",
-        None,
-        Some("materializing gate workspace".to_string()),
-    );
-    let candidate_checkout = CandidateGateCheckout::materialize(
-        worktree_path,
-        options
-            .source_run_id
-            .as_deref()
-            .unwrap_or("unrecorded-promotion"),
-        expected_candidate,
-        committed_candidate,
-        observation_store,
-    )?;
-    // The immutable candidate establishes source identity only. Dependency
-    // setup is intentionally destination-only: gates must consume the exact
-    // executable projection this report describes.
-    let candidate_setup = Vec::new();
     let lab_placement = options.gates.gate_environment.lab_runner.is_some();
-    // A Lab gate hydrates its own workspace, so it materializes the immutable
-    // candidate commit rather than the destination. Its HEAD is then the
-    // candidate, and `--changed-since <base>` sees base..candidate instead of
-    // a rebased candidate staged on top of the old PR head.
-    let gate_root = candidate_checkout
-        .as_ref()
-        .filter(|_| lab_placement)
-        .map_or(worktree_path, |checkout| checkout.path.as_path());
-    let mut setup_attempts = Vec::new();
-    let mut run_setup = || {
-        homeboy_engine_primitives::phase_timing::PhaseTimer::current()
-            .time::<_, homeboy_core::Error>("gate.destination_setup", || {
-                Ok(if lab_placement {
-                    // A Lab gate runs in the runner's materialized workspace, so the
-                    // controller checkout is never hydrated for Lab placement: the runner
-                    // hydrates that workspace before the gate command, and its receipts
-                    // carry the setup evidence that this report projects (#16262).
-                    Vec::new()
-                } else if worktree_path.is_dir() {
-                    // Local setup runs under the gates' environment (#16024).
-                    let gate_hydration =
-                        Some(crate::agent_task_gate::GateHydrationEnvironment::prepare(
-                            &options.gates.gate_environment,
-                        ))
-                        .transpose()?;
-                    let hydration_policy = homeboy_core::deps::DependencyHydrationPolicy {
-                        timeout: options.gates.gate_timeout(),
-                        no_progress_timeout: options.gates.gate_no_progress_timeout(),
-                        heartbeat_interval: options.gates.gate_heartbeat_interval(),
-                        is_cancelled: promotion_cancellation(),
-                        on_progress: Arc::new(|progress| {
-                            emit_promotion_progress(
-                                "hydration",
-                                None,
-                                Some(format!(
-                                    "provider={} phase={} last-progress={}ms",
-                                    progress.provider_id,
-                                    progress.phase,
-                                    progress.last_progress_ms_ago.unwrap_or_default(),
-                                )),
-                            );
-                        }),
-                        environment: gate_hydration
-                            .as_ref()
-                            .map(|hydration| hydration.environment())
-                            .unwrap_or_default(),
-                        ..Default::default()
-                    };
-                    // Detached gate workspaces have no submodules until initialized
-                    // (#15355). Recorded with the setup evidence; a failure here does not
-                    // fail setup on its own, since gates that need a missing submodule
-                    // fail with their own diagnostics.
-                    let submodule_setup = options
-                        .gates
-                        .hydrate_dependencies
-                        .then(|| {
-                            homeboy_core::deps::hydrate_git_submodules(
-                                worktree_path,
-                                None,
-                                "destination_gate_workspace",
-                                homeboy_core::deps::SUBMODULE_HYDRATION_TIMEOUT,
-                            )
-                        })
-                        .flatten();
-                    let setup = crate::agent_task_gate::hydrate_gate_dependencies(
-                        worktree_path,
-                        options.gates.hydrate_dependencies,
-                        "destination_gate_workspace",
-                        &hydration_policy,
-                        &options.gates.gate_environment,
-                        &setup_commands,
-                    )
-                    .map_err(|error| {
-                        gate_setup_failure(
-                            "destination_gate_setup",
-                            "destination_gate_workspace",
-                            error,
-                        )
-                    });
-                    if let Some(gate_hydration) = gate_hydration {
-                        gate_hydration.finish(setup.as_ref().is_ok_and(|(setup, _)| {
-                            setup.iter().all(|outcome| {
-                                outcome.status
-                                    != homeboy_core::deps::DependencyHydrationStatus::Failed
-                            })
-                        }));
-                    }
-                    let (setup, _leases) = setup?;
-                    setup_attempts.extend(setup.iter().cloned());
-                    if let Some(failed) = setup.iter().find(|outcome| {
-                        outcome.status == homeboy_core::deps::DependencyHydrationStatus::Failed
-                    }) {
-                        return Err(gate_setup_outcome_failure("destination_gate_setup", failed));
-                    }
-                    submodule_setup.into_iter().chain(setup).collect()
-                } else {
-                    // An opaque provider destination cannot be hydrated locally. Its gate
-                    // provider remains the authority, and the report makes no local
-                    // materialization claim.
-                    Vec::new()
-                })
-            })
-    };
-    // Setup has no candidate verdict. Give transient infrastructure one warm
-    // retry in this attempt, then project non-execution through the same gate
-    // status used for an unavailable runner (never differential baseline red).
-    let setup_result = match run_setup() {
-        Err(error) if error.retryable != Some(false) && !promotion_cancellation()() => run_setup(),
-        result => result,
-    };
-    let (destination_gate_setup, setup_error) = match setup_result {
-        Ok(setup) => (setup, None),
-        Err(error) => (setup_attempts, Some(error)),
+    let (mut destination_gate_setup, setup_error) = if lab_placement {
+        // Lab setup belongs to the runner unless a waiting gate moves here.
+        (Vec::new(), None)
+    } else {
+        setup_promotion_gates(
+            options,
+            worktree_path,
+            &options.gates.gate_environment,
+            &setup_commands,
+        )
     };
     let _execution = homeboy_engine_primitives::phase_timing::PhaseTimer::current().into_guard(
         if lab_placement {
@@ -3066,6 +2959,63 @@ fn run_promotion_gates_inner(
             "gate.destination_execute"
         },
     );
+    let local_checkout = std::cell::OnceCell::new();
+    let local_setup = std::cell::OnceCell::new();
+    let prepare_local = |environment: &crate::agent_task_gate::AgentTaskGateEnvironmentPolicy| {
+        if local_checkout.get().is_none() {
+            if let Some(identity) = &identity {
+                let checkout = CandidateGateCheckout::materialize(
+                    worktree_path,
+                    run_id,
+                    identity,
+                    observation_store,
+                )?;
+                let _ = local_checkout.set(checkout);
+            }
+        }
+        let root = local_checkout
+            .get()
+            .map_or(worktree_path, |checkout: &CandidateGateCheckout| {
+                checkout.path.as_path()
+            });
+        let (_, error) = local_setup
+            .get_or_init(|| setup_promotion_gates(options, root, environment, &setup_commands));
+        match error {
+            Some(error) => {
+                let mut error = error.clone();
+                error.details["gate_disposition"] = json!("unavailable");
+                Err(error)
+            }
+            None => {
+                crate::agent_task_gate::preflight_gate_toolchains(
+                    root,
+                    environment,
+                    &options.gates.required_toolchains(),
+                    &options.gates.gate_package_artifacts,
+                    None,
+                    options.gates.gate_timeout(),
+                )
+                .map_err(|error| {
+                    gate_setup_failure(
+                        "destination_gate_toolchain",
+                        "destination_gate_workspace",
+                        error,
+                    )
+                })?;
+                Ok(root.to_path_buf())
+            }
+        }
+    };
+    let source = lab_candidate
+        .as_ref()
+        .zip(destination)
+        .map(
+            |(candidate, destination)| crate::agent_task_gate::PromotionGateSource {
+                candidate,
+                destination,
+                prepare_local: &prepare_local,
+            },
+        );
     let declared_gates = options
         .gates
         .verify
@@ -3130,7 +3080,7 @@ fn run_promotion_gates_inner(
             )
         } else {
             gate_dispatch_outcome(
-                run_declared_promotion_test(options, gate_root, 1, plan),
+                run_declared_promotion_test(options, worktree_path, 1, plan, source.as_ref()),
                 1,
                 vec!["declared-test-plan".to_string()],
                 AgentTaskGateVisibility::Visible,
@@ -3138,11 +3088,20 @@ fn run_promotion_gates_inner(
             )?
         };
         if setup_error.is_some() {
-            gate.setup = destination_gate_setup.clone();
+            gate.setup.clone_from(&destination_gate_setup);
+        } else if let Some((setup, Some(_))) = local_setup.get() {
+            if gate.status == AgentTaskGateStatus::Unavailable && gate.setup.is_empty() {
+                gate.setup.clone_from(setup);
+            }
         }
         if blocks_successors(&mut gate, false) {
             blocking_gate_id = Some(gate.id.clone());
         }
+        gate.cwd
+            .get_or_insert_with(|| crate::agent_task_gate::AgentTaskGateCwdEvidence {
+                requested: worktree_path.display().to_string(),
+                effective: worktree_path.display().to_string(),
+            });
         deterministic_gates.push(gate);
     }
     let legacy_gate_offset = deterministic_gates.len();
@@ -3189,12 +3148,13 @@ fn run_promotion_gates_inner(
             let run = || {
                 run_promotion_gate(
                     options,
-                    gate_root,
+                    worktree_path,
                     index,
                     command,
                     visibility,
                     reveal_policy,
                     observation_store,
+                    source.as_ref(),
                 )
             };
             use crate::agent_task_service::cook_test_baseline as test_base;
@@ -3232,7 +3192,11 @@ fn run_promotion_gates_inner(
             )?
         };
         if setup_error.is_some() {
-            gate.setup = destination_gate_setup.clone();
+            gate.setup.clone_from(&destination_gate_setup);
+        } else if let Some((setup, Some(_))) = local_setup.get() {
+            if gate.status == AgentTaskGateStatus::Unavailable && gate.setup.is_empty() {
+                gate.setup.clone_from(setup);
+            }
         }
         if formatting
             .as_ref()
@@ -3257,10 +3221,11 @@ fn run_promotion_gates_inner(
         if blocks_successors(&mut gate, lint) && blocking_gate_id.is_none() {
             blocking_gate_id = Some(gate.id.clone());
         }
-        gate.cwd = Some(crate::agent_task_gate::AgentTaskGateCwdEvidence {
-            requested: worktree_path.display().to_string(),
-            effective: gate_root.display().to_string(),
-        });
+        gate.cwd
+            .get_or_insert_with(|| crate::agent_task_gate::AgentTaskGateCwdEvidence {
+                requested: worktree_path.display().to_string(),
+                effective: worktree_path.display().to_string(),
+            });
         deterministic_gates.push(gate);
     }
     emit_promotion_progress(
@@ -3276,16 +3241,17 @@ fn run_promotion_gates_inner(
     // The runner owns dependency setup for Lab placement: project the setup
     // evidence its gate receipts recorded so the promotion report still names
     // where dependencies were materialized — the runner workspace (#16262).
-    let destination_gate_setup = if lab_placement {
+    if let Some((setup, _)) = local_setup.into_inner() {
+        destination_gate_setup.extend(setup);
+    }
+    destination_gate_setup.extend(
         deterministic_gates
             .iter()
-            .flat_map(|gate| gate.setup.iter().cloned())
-            .collect()
-    } else {
-        destination_gate_setup
-    };
+            .filter(|gate| gate.lab_receipt.is_some())
+            .flat_map(|gate| gate.setup.iter().cloned()),
+    );
 
-    let candidate_checkout = candidate_checkout.map(|checkout| checkout.identity());
+    let candidate_checkout = identity;
     if let Some(candidate_checkout) = &candidate_checkout {
         for gate in &mut deterministic_gates {
             bind_lab_gate_candidate_checkout(gate, candidate_checkout)?;
@@ -3298,13 +3264,123 @@ fn run_promotion_gates_inner(
         dependencies_materialized: destination_gate_setup
             .iter()
             .any(|setup| setup.status == homeboy_core::deps::DependencyHydrationStatus::Succeeded),
-        candidate_setup,
+        candidate_setup: Vec::new(),
         destination_gate_setup,
         candidate_checkout,
     };
     // Label against the bound programs the gates actually ran.
     run.apply_input_source_labels(&options.gates.input_sources);
     Ok(run)
+}
+
+fn setup_promotion_gates(
+    options: &AgentTaskPromotionRequest,
+    root: &Path,
+    environment: &crate::agent_task_gate::AgentTaskGateEnvironmentPolicy,
+    setup_commands: &[String],
+) -> (
+    Vec<homeboy_core::deps::DependencyHydrationOutcome>,
+    Option<Error>,
+) {
+    let mut setup_attempts = Vec::new();
+    let mut run_setup = || {
+        homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+            .time::<_, homeboy_core::Error>("gate.destination_setup", || {
+                Ok(if root.is_dir() {
+                    // Local setup runs under the gates' environment (#16024).
+                    let gate_hydration = Some(
+                        crate::agent_task_gate::GateHydrationEnvironment::prepare(environment),
+                    )
+                    .transpose()?;
+                    let hydration_policy = homeboy_core::deps::DependencyHydrationPolicy {
+                        timeout: options.gates.gate_timeout(),
+                        no_progress_timeout: options.gates.gate_no_progress_timeout(),
+                        heartbeat_interval: options.gates.gate_heartbeat_interval(),
+                        is_cancelled: promotion_cancellation(),
+                        on_progress: Arc::new(|progress| {
+                            emit_promotion_progress(
+                                "hydration",
+                                None,
+                                Some(format!(
+                                    "provider={} phase={} last-progress={}ms",
+                                    progress.provider_id,
+                                    progress.phase,
+                                    progress.last_progress_ms_ago.unwrap_or_default(),
+                                )),
+                            );
+                        }),
+                        environment: gate_hydration
+                            .as_ref()
+                            .map(|hydration| hydration.environment())
+                            .unwrap_or_default(),
+                        ..Default::default()
+                    };
+                    // Detached gate workspaces have no submodules until initialized
+                    // (#15355). Recorded with the setup evidence; a failure here does not
+                    // fail setup on its own, since gates that need a missing submodule
+                    // fail with their own diagnostics.
+                    let submodule_setup = options
+                        .gates
+                        .hydrate_dependencies
+                        .then(|| {
+                            homeboy_core::deps::hydrate_git_submodules(
+                                root,
+                                None,
+                                "destination_gate_workspace",
+                                homeboy_core::deps::SUBMODULE_HYDRATION_TIMEOUT,
+                            )
+                        })
+                        .flatten();
+                    let setup = crate::agent_task_gate::hydrate_gate_dependencies(
+                        root,
+                        options.gates.hydrate_dependencies,
+                        "destination_gate_workspace",
+                        &hydration_policy,
+                        environment,
+                        setup_commands,
+                    )
+                    .map_err(|error| {
+                        gate_setup_failure(
+                            "destination_gate_setup",
+                            "destination_gate_workspace",
+                            error,
+                        )
+                    });
+                    if let Some(gate_hydration) = gate_hydration {
+                        gate_hydration.finish(setup.as_ref().is_ok_and(|(setup, _)| {
+                            setup.iter().all(|outcome| {
+                                outcome.status
+                                    != homeboy_core::deps::DependencyHydrationStatus::Failed
+                            })
+                        }));
+                    }
+                    let (setup, _leases) = setup?;
+                    setup_attempts.extend(setup.iter().cloned());
+                    if let Some(failed) = setup.iter().find(|outcome| {
+                        outcome.status == homeboy_core::deps::DependencyHydrationStatus::Failed
+                    }) {
+                        return Err(gate_setup_outcome_failure("destination_gate_setup", failed));
+                    }
+                    submodule_setup.into_iter().chain(setup).collect()
+                } else {
+                    // An opaque provider destination cannot be hydrated locally. Its gate
+                    // provider remains the authority, and the report makes no local
+                    // materialization claim.
+                    Vec::new()
+                })
+            })
+    };
+    // Setup has no candidate verdict. Give transient infrastructure one warm
+    // retry in this attempt, then project non-execution through the same gate
+    // status used for an unavailable runner (never differential baseline red).
+    let setup_result = match run_setup() {
+        Err(error) if error.retryable != Some(false) && !promotion_cancellation()() => run_setup(),
+        result => result,
+    };
+    match setup_result {
+        Ok(setup) => (setup, None),
+        Err(error) => (setup_attempts, Some(error)),
+    }
 }
 
 /// Whether a gate execution error is a dispatch, transport or setup failure
@@ -3637,7 +3713,7 @@ mod lab_gate_binding_tests {
             // diffs base..candidate rather than the old HEAD plus the index.
             let cwd = unavailable.cwd.as_ref().unwrap();
             assert_eq!(cwd.requested, repo.display().to_string());
-            assert_ne!(cwd.effective, cwd.requested);
+            assert_eq!(cwd.effective, cwd.requested);
             assert_eq!(
                 report.gate_results[0].status,
                 homeboy_core::gate::HomeboyGateStatus::Blocked
@@ -3766,7 +3842,13 @@ mod lab_gate_binding_tests {
             .expect("local gates run against the destination workspace");
 
             let spans = store.phase_spans(&run.id).unwrap();
-            for phase in ["gate", "gate.destination_setup", "gate.destination_execute"] {
+            for phase in [
+                "gate",
+                "gate.destination_setup",
+                "gate.destination_execute",
+                "gate.destination_fingerprint",
+                "gate.destination_restore",
+            ] {
                 assert!(spans.span(phase).is_some(), "missing {phase}");
             }
             // The gate saw the package's hydration output; the round then
@@ -3853,22 +3935,24 @@ mod lab_gate_binding_tests {
             let candidate = harvested_candidate(repo);
             let commits_before = commit_objects(repo);
 
-            let checkout = CandidateGateCheckout::materialize(
+            let checkout = gate_candidate_identity(
                 repo,
                 "candidate-fixture",
-                None,
+                Some(&observe_gate_destination(repo, None).unwrap()),
                 Some(&candidate),
-                store,
             )
             .unwrap()
             .expect("Git destination materializes a gate checkout");
 
+            let local =
+                CandidateGateCheckout::materialize(repo, "candidate-fixture", &checkout, store)
+                    .unwrap();
             assert_eq!(
-                run_git_trimmed(&checkout.path, &["rev-parse", "HEAD"]).unwrap(),
+                run_git_trimmed(&local.path, &["rev-parse", "HEAD"]).unwrap(),
                 candidate.candidate_sha
             );
-            assert_eq!(checkout.identity().commit, candidate.candidate_sha);
-            assert_eq!(checkout.identity().tree, candidate.tree_sha);
+            assert_eq!(checkout.commit, candidate.candidate_sha);
+            assert_eq!(checkout.tree, candidate.tree_sha);
             assert_eq!(commit_objects(repo), commits_before);
         });
     }
@@ -3934,7 +4018,7 @@ mod lab_gate_binding_tests {
     #[test]
     fn diverged_destination_tree_is_a_typed_candidate_tree_mismatch() {
         for hand_committed in [false, true] {
-            with_git_candidate(|repo, store| {
+            with_git_candidate(|repo, _store| {
                 let candidate = if hand_committed {
                     hand_commit_candidate(repo)
                 } else {
@@ -3943,12 +4027,11 @@ mod lab_gate_binding_tests {
                 };
                 std::fs::write(repo.join("candidate.txt"), "diverged\n").unwrap();
 
-                let error = CandidateGateCheckout::materialize(
+                let error = gate_candidate_identity(
                     repo,
                     "candidate-fixture",
-                    None,
+                    Some(&observe_gate_destination(repo, None).unwrap()),
                     Some(&candidate),
-                    store,
                 )
                 .err()
                 .expect("a diverged destination tree must not be gated");
@@ -3967,14 +4050,18 @@ mod lab_gate_binding_tests {
 
     #[test]
     fn missing_candidate_commit_names_it_and_the_recover_command() {
-        with_git_candidate(|repo, store| {
+        with_git_candidate(|repo, _store| {
             let mut candidate = hand_commit_candidate(repo);
             candidate.candidate_sha = "0".repeat(40);
 
-            let error =
-                CandidateGateCheckout::materialize(repo, "run-7", None, Some(&candidate), store)
-                    .err()
-                    .expect("an absent candidate commit cannot be gated");
+            let error = gate_candidate_identity(
+                repo,
+                "run-7",
+                Some(&observe_gate_destination(repo, None).unwrap()),
+                Some(&candidate),
+            )
+            .err()
+            .expect("an absent candidate commit cannot be gated");
 
             assert!(error.message.contains(&candidate.candidate_sha));
             assert!(error.message.contains("homeboy agent-task recover run-7"));
@@ -3984,11 +4071,11 @@ mod lab_gate_binding_tests {
 
     #[test]
     fn executed_lab_tree_mismatch_is_rejected_at_real_checkout_binding_boundary() {
-        with_git_candidate(|repo, store| {
-            let checkout = CandidateGateCheckout::materialize(
+        with_git_candidate(|repo, _store| {
+            let checkout = gate_candidate_identity(
                 repo,
                 "lab-binding-fixture",
-                None,
+                Some(&observe_gate_destination(repo, None).unwrap()),
                 Some(
                     &crate::agent_task_promotion::tests::candidate_snapshot::snapshot(
                         repo,
@@ -3996,7 +4083,6 @@ mod lab_gate_binding_tests {
                         "gate-test",
                     ),
                 ),
-                store,
             )
             .unwrap()
             .unwrap();
@@ -4023,14 +4109,13 @@ mod lab_gate_binding_tests {
                 json!({"schema":crate::agent_task_gate::placement::LAB_GATE_RECEIPT_SCHEMA,
                 "candidate":{"fingerprint":{"tree":"mismatched-executed-tree"}}}),
             );
-            let error =
-                bind_lab_gate_candidate_checkout(&mut gate, &checkout.identity()).unwrap_err();
+            let error = bind_lab_gate_candidate_checkout(&mut gate, &checkout).unwrap_err();
             assert_eq!(error.details["field"], "gate.candidate");
             gate.lab_receipt = Some(
                 json!({"schema":crate::agent_task_gate::placement::LAB_GATE_DISPOSITION_SCHEMA, "executed":false}),
             );
             assert!(
-                bind_lab_gate_candidate_checkout(&mut gate, &checkout.identity()).is_err(),
+                bind_lab_gate_candidate_checkout(&mut gate, &checkout).is_err(),
                 "non-execution evidence cannot make an executed passing gate green"
             );
         });
@@ -4410,6 +4495,7 @@ fn run_declared_promotion_test(
     worktree_path: &Path,
     index: usize,
     plan: &homeboy_engine_primitives::test_execution::TestExecutionPlan,
+    source: Option<&crate::agent_task_gate::PromotionGateSource<'_>>,
 ) -> Result<crate::agent_task_gate::AgentTaskGateReport> {
     let run_dir = homeboy_core::engine::run_dir::RunDir::create()?;
     let runtime_tmpdir = homeboy_core::engine::invocation::InvocationGuard::acquire(
@@ -4439,7 +4525,7 @@ fn run_declared_promotion_test(
         placement_override: Arc::new(|| None),
         is_cancelled: Arc::new(|| false),
     };
-    let result = crate::agent_task_gate::run_declared_test_with_supervision(
+    let result = crate::agent_task_gate::run_declared_test_with_source(
         worktree_path,
         index,
         plan,
@@ -4449,6 +4535,7 @@ fn run_declared_promotion_test(
         supervision.as_ref().or(Some(&fallback_supervision)),
         &gate_environment,
         &options.gates.gate_package_artifacts,
+        source,
     );
     finish_promotion_gate_run_dir(&run_dir, result.is_ok());
     result
@@ -4690,88 +4777,77 @@ struct CandidateGateCheckout {
     identity: AgentTaskGateCandidateCheckout,
 }
 
-impl CandidateGateCheckout {
-    fn materialize(
-        source_root: &Path,
-        run_id: &str,
-        expected_candidate: Option<&crate::agent_task_promotion::AgentTaskPromotionCandidate>,
-        committed_candidate: Option<&crate::agent_task::AgentTaskCandidate>,
-        observation_store: &homeboy_core::observation::ObservationStore,
-    ) -> Result<Option<Self>> {
-        if !source_root.is_dir() {
-            // An external provider can report an opaque or not-yet-mounted
-            // destination. Preserve its existing direct verification path.
-            return Ok(None);
-        }
-        let head = homeboy_core::git::run_git_output(
+fn gate_candidate_identity(
+    source_root: &Path,
+    run_id: &str,
+    destination: Option<&AgentTaskPromotionCandidate>,
+    committed_candidate: Option<&crate::agent_task::AgentTaskCandidate>,
+) -> Result<Option<AgentTaskGateCandidateCheckout>> {
+    let Some(AgentTaskPromotionCandidate::Git { fingerprint }) = destination else {
+        return Ok(None);
+    };
+    // The candidate's identity is its tree: the harvested commit is this
+    // destination's candidate whenever its tree is the destination tree,
+    // whether HEAD is the base or an operator's commit of that tree.
+    let reachable = committed_candidate.filter(|committed| {
+        run_git_trimmed(
             source_root,
-            &["rev-parse", "--verify", "HEAD^{commit}"],
-            "inspect promotion worktree",
+            &[
+                "cat-file",
+                "-e",
+                &format!("{}^{{commit}}", committed.candidate_sha),
+            ],
         )
-        .map_err(|error| Error::git_command_failed(error.to_string()))?;
-        if !head.status.success() {
-            // Provider-owned and bootstrap destinations can still be verified,
-            // but have no committed Git candidate to materialize.
-            return Ok(None);
+        .is_ok()
+    });
+    let commit = match reachable {
+        // The harvested candidate commit is the gated identity (#16303).
+        Some(committed) if committed.tree_sha == fingerprint.tree => {
+            committed.candidate_sha.clone()
         }
-        let candidate =
-            crate::agent_task_promotion::candidate_fingerprint(&source_root.display().to_string())?;
-        if let Some(expected_candidate) = expected_candidate {
-            if &candidate != expected_candidate {
-                return Err(Error::validation_invalid_argument(
-                    "promotion.provenance.candidate",
-                    "promotion destination differs from the checkpointed candidate before deterministic verification",
-                    Some(source_root.display().to_string()),
-                    None,
-                ));
+        Some(committed) => {
+            return Err(CandidateTreeMismatch {
+                candidate_sha: committed.candidate_sha.clone(),
+                candidate_tree: committed.tree_sha.clone(),
+                destination_tree: fingerprint.tree.clone(),
+                left_by: None,
             }
+            .into())
         }
-        let crate::agent_task_promotion::AgentTaskPromotionCandidate::Git { fingerprint } =
-            candidate
-        else {
-            return Ok(None);
-        };
-        // The candidate's identity is its tree: the harvested commit is this
-        // destination's candidate whenever its tree is the destination tree,
-        // whether HEAD is the base or an operator's commit of that tree.
-        let reachable = committed_candidate.filter(|committed| {
-            run_git_trimmed(
-                source_root,
-                &[
-                    "cat-file",
-                    "-e",
-                    &format!("{}^{{commit}}", committed.candidate_sha),
-                ],
-            )
-            .is_ok()
-        });
-        let commit = match reachable {
-            // The harvested candidate commit is the gated identity (#16303).
-            Some(committed) if committed.tree_sha == fingerprint.tree => {
-                committed.candidate_sha.clone()
-            }
-            Some(committed) => {
-                return Err(CandidateTreeMismatch {
-                    candidate_sha: committed.candidate_sha.clone(),
-                    candidate_tree: committed.tree_sha.clone(),
-                    destination_tree: fingerprint.tree.clone(),
-                    left_by: None,
-                }
-                .into())
-            }
-            None => {
-                let missing = committed_candidate.map_or_else(
-                    || format!("candidate ref refs/homeboy/candidates/{run_id}"),
-                    |committed| format!("candidate commit {}", committed.candidate_sha),
-                );
-                return Err(Error::validation_invalid_argument(
+        None => {
+            let missing = committed_candidate.map_or_else(
+                || format!("candidate ref refs/homeboy/candidates/{run_id}"),
+                |committed| format!("candidate commit {}", committed.candidate_sha),
+            );
+            return Err(Error::validation_invalid_argument(
                     "candidate",
                     format!("{missing} is missing from the destination repository; restore it, then run `homeboy agent-task recover {run_id}`"),
                     Some(source_root.display().to_string()),
                     None,
                 ));
-            }
-        };
+        }
+    };
+    Ok(Some(AgentTaskGateCandidateCheckout {
+        schema: "homeboy/agent-task-gate-candidate-checkout/v2".to_string(),
+        commit,
+        tree: fingerprint.tree.clone(),
+    }))
+}
+
+impl CandidateGateCheckout {
+    fn materialize(
+        source_root: &Path,
+        run_id: &str,
+        identity: &AgentTaskGateCandidateCheckout,
+        observation_store: &homeboy_core::observation::ObservationStore,
+    ) -> Result<Self> {
+        let _timing = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+            .into_guard("gate.local_checkout");
+        emit_promotion_progress(
+            "gate_materialization",
+            None,
+            Some("materializing local gate workspace".into()),
+        );
         let data_root = observation_store.data_root().ok_or_else(|| {
             Error::internal_unexpected("promotion observation store has no data root")
         })?;
@@ -4791,18 +4867,14 @@ impl CandidateGateCheckout {
                 "add",
                 "--detach",
                 &path.display().to_string(),
-                &commit,
+                &identity.commit,
             ],
         )?;
         let checkout = Self {
             source_root: source_root.to_path_buf(),
             path,
             allocation,
-            identity: AgentTaskGateCandidateCheckout {
-                schema: "homeboy/agent-task-gate-candidate-checkout/v2".to_string(),
-                commit,
-                tree: fingerprint.tree,
-            },
+            identity: identity.clone(),
         };
         let status = run_git_trimmed(
             &checkout.path,
@@ -4816,16 +4888,14 @@ impl CandidateGateCheckout {
                 None,
             ));
         }
-        Ok(Some(checkout))
-    }
-
-    fn identity(&self) -> AgentTaskGateCandidateCheckout {
-        self.identity.clone()
+        Ok(checkout)
     }
 }
 
 impl Drop for CandidateGateCheckout {
     fn drop(&mut self) {
+        let _timing = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+            .into_guard("gate.local_checkout_cleanup");
         let _ = homeboy_core::git::run_git_output(
             &self.source_root,
             &[
@@ -4859,6 +4929,7 @@ fn run_promotion_gate(
     visibility: AgentTaskGateVisibility,
     reveal_policy: AgentTaskGateRevealPolicy,
     observation_store: &homeboy_core::observation::ObservationStore,
+    source: Option<&crate::agent_task_gate::PromotionGateSource<'_>>,
 ) -> Result<crate::agent_task_gate::AgentTaskGateReport> {
     let run_id = options
         .source_run_id
@@ -4932,29 +5003,40 @@ fn run_promotion_gate(
             "destination_gate_workspace",
             error,
         ))
-    } else if let Some(supervision) = supervision.as_deref() {
-        crate::agent_task_gate::run_gate_command_with_supervision(
-            worktree_path,
-            index,
-            command,
-            visibility,
-            reveal_policy,
-            Some(&runtime_tmpdir.context().tmp_dir),
-            Some(supervision),
-            &gate_environment,
-            &options.gates.gate_package_artifacts,
-        )
     } else {
-        verify_promotion_gate(
-            worktree_path,
-            index,
-            command,
-            visibility,
-            reveal_policy,
-            &runtime_tmpdir.context().tmp_dir,
-            &gate_environment,
-            &options.gates.gate_package_artifacts,
-        )
+        let execute = || {
+            crate::agent_task_gate::run_gate_command_with_source(
+                worktree_path,
+                index,
+                command,
+                visibility,
+                reveal_policy,
+                Some(&runtime_tmpdir.context().tmp_dir),
+                supervision.as_deref(),
+                &gate_environment,
+                &options.gates.gate_package_artifacts,
+                source,
+            )
+        };
+        #[cfg(test)]
+        let execute = || {
+            if supervision.is_some()
+                || !TEST_PROMOTION_OPERATIONS.with(|slot| slot.borrow().is_some())
+            {
+                return execute();
+            }
+            verify_promotion_gate(
+                worktree_path,
+                index,
+                command,
+                visibility,
+                reveal_policy,
+                &runtime_tmpdir.context().tmp_dir,
+                &gate_environment,
+                &options.gates.gate_package_artifacts,
+            )
+        };
+        execute()
     };
     let mut result = result;
     if let Ok(report) = &mut result {
@@ -4962,8 +5044,9 @@ fn run_promotion_gate(
             "homeboy://agent-task/run/{run_id}/promotion/gates/{}",
             report.id
         );
+        let effective = report.cwd.as_ref().map(|cwd| PathBuf::from(&cwd.effective));
         crate::agent_task_gate::ingest_gate_diagnostic_sidecars(
-            worktree_path,
+            effective.as_deref().unwrap_or(worktree_path),
             &options.gates.gate_diagnostic_sidecars,
             report,
             &full_evidence_ref,
@@ -5918,25 +6001,21 @@ fn post_apply_report(
     command_evidence: Vec<AgentTaskPromotionCommandReport>,
     target: AgentTaskPromotionTarget,
     worktree_path: &Path,
-    source_schema: &str,
+    candidate: &AgentTaskPromotionCandidate,
     artifact_metadata: Value,
     verified_base: Option<AgentTaskPromotionVerifiedBase>,
 ) -> Result<AgentTaskPromotionReport> {
     let status = AgentTaskPromotionStatus::VerificationPending;
     let operator_notification = promotion_notification(status, &target);
-    let candidate =
-        crate::agent_task_promotion::candidate_fingerprint(&worktree_path.display().to_string())
-            .ok();
-    let gate_feedback_baseline = match candidate.as_ref() {
-        Some(crate::agent_task_promotion::AgentTaskPromotionCandidate::Git { .. }) => {
-            Some(super::GateFeedbackBaseline {
-                current_diff: candidate_current_diff(
-                    worktree_path,
-                    outcome.candidate.as_ref(),
-                    options.base_ref.as_deref(),
-                )?,
-            })
-        }
+    let gate_feedback_baseline = match candidate {
+        AgentTaskPromotionCandidate::Git { fingerprint } => Some(super::GateFeedbackBaseline {
+            current_diff: candidate_current_diff(
+                worktree_path,
+                outcome.candidate.as_ref(),
+                options.base_ref.as_deref(),
+                &fingerprint.tree,
+            )?,
+        }),
         _ => None,
     };
     // Managed targets pass their pre-apply snapshot. Unmanaged targets may not
@@ -5962,7 +6041,7 @@ fn post_apply_report(
         repository_integrity_evidence: options.repository_integrity_evidence.clone(),
         gate_feedback_baseline,
         provenance: json!({
-            "source_schema": source_schema,
+            "source_schema": outcome.schema,
             "destination_head_alignment": artifact_metadata.get("destination_head_alignment"),
             "artifact_metadata": artifact_metadata,
             "worktree_path": worktree_path,
@@ -5991,6 +6070,7 @@ fn candidate_current_diff(
     worktree_path: &Path,
     candidate: Option<&crate::agent_task::AgentTaskCandidate>,
     target_branch: Option<&str>,
+    tree: &str,
 ) -> Result<String> {
     let merged_target = candidate
         .map(|candidate| {
@@ -6003,27 +6083,10 @@ fn candidate_current_diff(
         })
         .filter(|base| candidate.is_some_and(|candidate| *base != candidate.base_sha));
     let diff_base = merged_target.as_deref().unwrap_or("HEAD");
-    let index = homeboy_core::git::private_index(worktree_path)?;
-    let index_path = index.path().display().to_string();
-    for arguments in [vec!["read-tree", "HEAD"], vec!["add", "--all"]] {
-        let output = homeboy_core::git::run_git_output_with_env(
-            worktree_path,
-            &arguments,
-            "inspect promotion worktree",
-            &[("GIT_INDEX_FILE".into(), index_path.clone())],
-        )
-        .map_err(|error| Error::git_command_failed(error.to_string()))?;
-        if !output.status.success() {
-            return Err(Error::git_command_failed(
-                String::from_utf8_lossy(&output.stderr).trim().to_string(),
-            ));
-        }
-    }
-    let output = homeboy_core::git::run_git_output_with_env(
+    let output = homeboy_core::git::run_git_output(
         worktree_path,
-        &["diff", "--cached", "--binary", "--full-index", diff_base],
-        "inspect promotion worktree",
-        &[("GIT_INDEX_FILE".into(), index_path.clone())],
+        &["diff", "--binary", "--full-index", diff_base, tree],
+        "inspect promotion candidate delta",
     )
     .map_err(|error| Error::git_command_failed(error.to_string()))?;
     if !output.status.success() {

@@ -71,6 +71,7 @@ impl GateVerdict {
         environment: &AgentTaskGateEnvironment,
         plan: Option<&homeboy_engine_primitives::test_execution::TestExecutionPlan>,
         original_argv: Option<&[String]>,
+        verified_tree: Option<&str>,
     ) -> Option<Self> {
         if BYPASS.with(std::cell::Cell::get) {
             return None;
@@ -85,7 +86,7 @@ impl GateVerdict {
         {
             return None;
         }
-        let tree = tree(cwd)?;
+        let tree = verified_tree.map(str::to_owned).or_else(|| tree(cwd))?;
         let mut env: BTreeMap<String, String> =
             if policy.mode == AgentTaskGateEnvironmentMode::Inherit {
                 std::env::vars().collect()

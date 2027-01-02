@@ -100,6 +100,7 @@ pub(crate) fn run_gate_command_with_policy_and_runtime_tmpdir(
     )
 }
 
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "gate execution inputs remain explicit across lifecycle and provider boundaries"
@@ -142,6 +143,36 @@ pub fn run_gate_command_with_supervision(
     gate_environment: &AgentTaskGateEnvironmentPolicy,
     package_artifacts: &[AgentTaskGatePackageArtifactRequirement],
 ) -> Result<AgentTaskGateReport> {
+    run_gate_command_with_source(
+        cwd,
+        index,
+        command,
+        visibility,
+        reveal_policy,
+        runtime_tmpdir,
+        supervision,
+        gate_environment,
+        package_artifacts,
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "promotion supplies its verified source to the shared executor"
+)]
+pub(crate) fn run_gate_command_with_source(
+    cwd: &Path,
+    index: usize,
+    command: &str,
+    visibility: AgentTaskGateVisibility,
+    reveal_policy: AgentTaskGateRevealPolicy,
+    runtime_tmpdir: Option<&Path>,
+    supervision: Option<&GateSupervision>,
+    gate_environment: &AgentTaskGateEnvironmentPolicy,
+    package_artifacts: &[AgentTaskGatePackageArtifactRequirement],
+    source: Option<&PromotionGateSource<'_>>,
+) -> Result<AgentTaskGateReport> {
     run_gate_argv_with_supervision(
         cwd,
         index,
@@ -154,6 +185,7 @@ pub fn run_gate_command_with_supervision(
         gate_environment,
         package_artifacts,
         None,
+        source,
     )
     .map(|mut report| {
         report.invocation = Some(AgentTaskGateInvocation::LegacyShell {
@@ -182,6 +214,36 @@ pub fn run_declared_test_with_supervision(
     gate_environment: &AgentTaskGateEnvironmentPolicy,
     package_artifacts: &[AgentTaskGatePackageArtifactRequirement],
 ) -> Result<AgentTaskGateReport> {
+    run_declared_test_with_source(
+        cwd,
+        index,
+        plan,
+        visibility,
+        reveal_policy,
+        runtime_tmpdir,
+        supervision,
+        gate_environment,
+        package_artifacts,
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "promotion supplies its verified source to the shared executor"
+)]
+pub(crate) fn run_declared_test_with_source(
+    cwd: &Path,
+    index: usize,
+    plan: &homeboy_engine_primitives::test_execution::TestExecutionPlan,
+    visibility: AgentTaskGateVisibility,
+    reveal_policy: AgentTaskGateRevealPolicy,
+    runtime_tmpdir: Option<&Path>,
+    supervision: Option<&GateSupervision>,
+    gate_environment: &AgentTaskGateEnvironmentPolicy,
+    package_artifacts: &[AgentTaskGatePackageArtifactRequirement],
+    source: Option<&PromotionGateSource<'_>>,
+) -> Result<AgentTaskGateReport> {
     let argv = plan
         .declared_command()
         .map_err(|message| Error::invalid_argument("test_execution_plan", message))?
@@ -199,6 +261,7 @@ pub fn run_declared_test_with_supervision(
         gate_environment,
         package_artifacts,
         Some(plan),
+        source,
     )
     .map(|mut report| {
         report.invocation = Some(AgentTaskGateInvocation::DeclaredTest { plan: plan.clone() });
@@ -271,6 +334,7 @@ pub(super) fn run_gate_argv_with_supervision(
     gate_environment: &AgentTaskGateEnvironmentPolicy,
     package_artifacts: &[AgentTaskGatePackageArtifactRequirement],
     declared_plan: Option<&homeboy_engine_primitives::test_execution::TestExecutionPlan>,
+    promotion_source: Option<&PromotionGateSource<'_>>,
 ) -> Result<AgentTaskGateReport> {
     let demand_key = super::gate_weight::demand_key(&command_vec, declared_plan, gate_environment);
     let run = || {
@@ -286,6 +350,7 @@ pub(super) fn run_gate_argv_with_supervision(
             visibility,
             reveal_policy,
             GateExecution {
+                promotion_source,
                 materialized_workspace: None,
                 runtime_tmpdir,
                 timeout: supervision.map(|supervision| supervision.timeout),
@@ -434,6 +499,7 @@ pub(crate) fn cached_gate(
     gates: &VerifyGateOptions,
     visibility: AgentTaskGateVisibility,
     reveal: AgentTaskGateRevealPolicy,
+    verified_tree: Option<&str>,
 ) -> Option<AgentTaskGateReport> {
     if !gates.gate_package_artifacts.is_empty() || gates.gate_environment.lab_runner.is_some() {
         return None;
@@ -454,8 +520,16 @@ pub(crate) fn cached_gate(
         plan,
         true,
     );
-    verdict::GateVerdict::prepare(cwd, &process, &policy, &selected.report, plan, None)?
-        .passed(index, visibility, reveal)
+    verdict::GateVerdict::prepare(
+        cwd,
+        &process,
+        &policy,
+        &selected.report,
+        plan,
+        None,
+        verified_tree,
+    )?
+    .passed(index, visibility, reveal)
 }
 
 /// The literal revision a gate program pins with `HOMEBOY_LINT_BASE=<rev>`.
@@ -529,6 +603,7 @@ pub(super) fn run_gate_argv(
             .or(scope.as_deref())
             .and_then(|policy| (policy.placement_override)())
     };
+    let declared_lab = !runner_id.is_empty();
     let mut replaced_local = false;
     let runner_id = match placement_override() {
         Some(homeboy_control_plane_contract::ControlPlaneGatePlacement::Local) => {
@@ -542,8 +617,10 @@ pub(super) fn run_gate_argv(
     };
     let dispatch_lab = |runner_id: String, command_vec: Vec<String>| {
         let supervision = execution.supervision.or(scope.as_deref());
-        let candidate =
-            crate::agent_task_promotion::candidate_fingerprint(&cwd.display().to_string())?;
+        let candidate = match execution.promotion_source {
+            Some(source) => source.candidate.clone(),
+            None => crate::agent_task_promotion::candidate_fingerprint(&cwd.display().to_string())?,
+        };
         let timeout_seconds = execution
             .timeout
             .or_else(|| supervision.map(|policy| policy.timeout))
@@ -583,7 +660,12 @@ pub(super) fn run_gate_argv(
                 seconds => seconds,
             },
         };
-        placement::dispatch(cwd, &request, supervision)
+        placement::dispatch(
+            cwd,
+            &request,
+            supervision,
+            execution.promotion_source.map(|source| source.destination),
+        )
     };
     if !runner_id.is_empty() {
         // A job withdrawn from the Lab queue for a re-placement never ran:
@@ -735,6 +817,15 @@ pub(super) fn run_gate_argv(
             return Ok(report);
         }
     };
+    let checkout = if replaced_local && declared_lab {
+        execution
+            .promotion_source
+            .map(|source| (source.prepare_local)(gate_environment))
+            .transpose()?
+    } else {
+        None
+    };
+    let local_cwd = checkout.as_deref().unwrap_or(cwd);
     // The admitted host slot owns a disjoint CPU share; the gate tree is
     // pinned to it so tooling that sizes itself by `nproc` fits the slot.
     let cpus = permit.as_ref().and_then(|permit| permit.cpus());
@@ -748,7 +839,7 @@ pub(super) fn run_gate_argv(
     let mut timing = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
         .into_guard(gate_phase_name(None, command, index));
     let result = run_gate_argv_local(
-        cwd,
+        local_cwd,
         index,
         command_vec,
         command,
@@ -780,6 +871,12 @@ pub(super) fn run_gate_argv(
         })),
     }
     let mut report = result?;
+    if checkout.is_some() {
+        report.cwd = Some(AgentTaskGateCwdEvidence {
+            requested: cwd.display().to_string(),
+            effective: local_cwd.display().to_string(),
+        });
+    }
     if !wait.is_zero() {
         report.environment.admission_wait_ms = Some(wait.as_millis());
     }
@@ -887,6 +984,14 @@ pub(super) fn run_gate_argv_local(
         &selected_environment.report,
         declared_plan,
         statement_trace.as_ref().map(|_| command_vec.as_slice()),
+        execution
+            .promotion_source
+            .and_then(|source| match source.candidate {
+                crate::agent_task_promotion::AgentTaskPromotionCandidate::Git { fingerprint } => {
+                    Some(fingerprint.tree.as_str())
+                }
+                _ => None,
+            }),
     );
     if let Some(report) = verdict
         .as_ref()
@@ -1434,6 +1539,7 @@ pub(crate) fn run_gate_command_with_timeout(
         visibility,
         reveal_policy,
         GateExecution {
+            promotion_source: None,
             materialized_workspace: None,
             runtime_tmpdir: Some(runtime_tmpdir),
             timeout: Some(timeout),

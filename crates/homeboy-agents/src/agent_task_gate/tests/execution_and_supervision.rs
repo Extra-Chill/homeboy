@@ -36,6 +36,7 @@ fn declared_test_executor_reports_its_suite_deadline() {
         &AgentTaskGateEnvironmentPolicy::default(),
         &[],
         Some(&plan),
+        None,
     )
     .expect("timed execution report");
 
@@ -321,6 +322,7 @@ fn explicit_login_shell_argv_is_executed_and_recorded_verbatim() {
             None,
             &AgentTaskGateEnvironmentPolicy::default(),
             &[],
+            None,
             None,
         )
         .unwrap();
@@ -1501,6 +1503,7 @@ os._exit({code})
             AgentTaskGateVisibility::Visible,
             AgentTaskGateRevealPolicy::FullEvidence,
             GateExecution {
+                promotion_source: None,
                 materialized_workspace: None,
                 runtime_tmpdir: None,
                 timeout: None,

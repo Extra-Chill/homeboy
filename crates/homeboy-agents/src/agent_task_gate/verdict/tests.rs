@@ -88,6 +88,7 @@ fn retry_executes_failed_gate_but_reuses_agent_pass() {
         &gates,
         AgentTaskGateVisibility::Visible,
         AgentTaskGateRevealPolicy::FullEvidence,
+        None,
     )
     .unwrap();
     assert_eq!(first.verdict.unwrap().key, preflight.verdict.unwrap().key);
@@ -157,8 +158,16 @@ fn exact_tree_command_and_environment_reuse_only_passes() {
     let mut process = Command::new("sh");
     process.args(["-c", "true"]).env_clear().env("INPUT", "one");
     let prepare = |process: &Command| {
-        let mut verdict =
-            GateVerdict::prepare(repo.path(), process, &policy, &environment, None, None).unwrap();
+        let mut verdict = GateVerdict::prepare(
+            repo.path(),
+            process,
+            &policy,
+            &environment,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         verdict.root = storage.path().to_path_buf();
         verdict
     };

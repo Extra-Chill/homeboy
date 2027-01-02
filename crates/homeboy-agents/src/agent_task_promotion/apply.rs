@@ -4,9 +4,6 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
-use crate::agent_task_gate::{
-    AgentTaskGateReport, AgentTaskGateRevealPolicy, AgentTaskGateVisibility,
-};
 use homeboy_core::git::output_allow_empty;
 use homeboy_core::worktree_provider;
 use homeboy_core::{Error, Result};
@@ -336,32 +333,6 @@ struct AgentTaskPromotionApplyResponse {
     workspace_path: String,
     #[serde(default)]
     command_evidence: Vec<AgentTaskPromotionCommandReport>,
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "gate execution requires explicit runtime isolation inputs"
-)]
-pub(crate) fn verify_with_runtime_tmpdir(
-    cwd: &Path,
-    index: usize,
-    command: &str,
-    visibility: AgentTaskGateVisibility,
-    reveal_policy: AgentTaskGateRevealPolicy,
-    runtime_tmpdir: &Path,
-    gate_environment: &crate::agent_task_gate::AgentTaskGateEnvironmentPolicy,
-    package_artifacts: &[crate::agent_task_gate::AgentTaskGatePackageArtifactRequirement],
-) -> Result<AgentTaskGateReport> {
-    crate::agent_task_gate::run_gate_command_with_policy_and_runtime_tmpdir_and_environment(
-        cwd,
-        index,
-        command,
-        visibility,
-        reveal_policy,
-        Some(runtime_tmpdir),
-        gate_environment,
-        package_artifacts,
-    )
 }
 
 fn validate_provider_workspace_path(path: &Path) -> Result<()> {
