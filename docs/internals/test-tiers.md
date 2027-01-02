@@ -23,6 +23,14 @@ For local edit loops, use the quick profile with the module or test filter you a
 cargo nextest run --profile quick --lib <filter>
 ```
 
+Dev and test builds omit debug information by default. Panic messages still
+show their file and line. To restore file and line information in backtrace
+frames for a focused test run, use:
+
+```sh
+CARGO_PROFILE_DEV_DEBUG=line-tables-only RUST_BACKTRACE=1 cargo nextest run -p <crate> <filter>
+```
+
 The profile timeouts are guardrails for hangs, not performance targets. When doing
 test-suite speed work, capture before/after wall time and the slowest tests from
 the nextest summary so lock contention and fixture setup costs stay visible.
