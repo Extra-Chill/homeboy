@@ -241,6 +241,12 @@ impl ScopeScan {
         evidence: &mut ScopeEvidence,
         read: &impl Fn(&ScopeTarget, &CStr) -> io::Result<Vec<u8>>,
     ) -> Result<()> {
+        // Until exec replaces it, a just-spawned child uses this process's
+        // memory, and `environ` shows our environment instead of its own.
+        if shares_our_memory(target.pid) {
+            self.pending.push_back(target);
+            return Ok(());
+        }
         let mut environment = read(&target, c"environ");
         if environment.as_ref().is_ok_and(Vec::is_empty) && same_owner(target.directory.metadata())
         {
@@ -291,6 +297,18 @@ impl ScopeScan {
     }
 }
 
+/// Whether another process still runs in this process's address space, as a
+/// `vfork`-style child does until exec. `spawn()` can return just before the
+/// kernel switches the child to its new memory. Forked helpers have their own
+/// copy, so they never match. Where `kcmp` is unavailable this is false and
+/// the environment is read as usual.
+fn shares_our_memory(pid: u32) -> bool {
+    const KCMP_VM: libc::c_int = 1;
+    let own = std::process::id();
+    // SAFETY: kcmp takes integers only and reports errors as -1.
+    pid != own && unsafe { libc::syscall(libc::SYS_kcmp, own, pid, KCMP_VM, 0_usize, 0_usize) } == 0
+}
+
 enum ExecEnvironment {
     Absent,
     Pending,
@@ -309,9 +327,12 @@ fn exec_environment_from_stat(stat: &[u8]) -> Option<ExecEnvironment> {
     if flags & PF_KTHREAD != 0 {
         return Some(ExecEnvironment::Absent);
     }
-    let env_start: u64 = fields.nth(40)?.parse().ok()?; // Field 50.
-    let env_end: u64 = fields.next()?.parse().ok()?; // Field 51.
-    Some(if env_start == 0 || env_end == 0 {
+    // Exec fills these in late: first an empty environment range, then the
+    // real one, then the code range. Until the code range is set, an empty
+    // environment says nothing about the final one.
+    let start_code: u64 = fields.nth(16)?.parse().ok()?; // Field 26.
+    let env_end: u64 = fields.nth(24)?.parse().ok()?; // Field 51.
+    Some(if start_code == 0 || env_end == 0 {
         ExecEnvironment::Pending
     } else {
         ExecEnvironment::Ready

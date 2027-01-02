@@ -98,10 +98,11 @@ fn scope_discovery_finds_just_spawned_members_on_first_scan() {
     }
 }
 
-fn fake_stat(state: &str, flags: u32, env: u64) -> Vec<u8> {
+fn fake_stat(state: &str, flags: u32, start_code: u64, env: u64) -> Vec<u8> {
     let mut fields = vec!["0".to_string(); 49];
     fields[0] = state.to_string(); // Field 3.
     fields[6] = flags.to_string(); // Field 9.
+    fields[23] = start_code.to_string(); // Field 26.
     fields[47] = env.to_string(); // Field 50.
     fields[48] = env.to_string(); // Field 51 (equal for an empty environment).
     format!("1 (a name ) with spaces) {}", fields.join(" ")).into_bytes()
@@ -126,7 +127,7 @@ fn scope_discovery_retries_after_scanning_other_entries() {
         &mut evidence,
         |target, name| {
             if name == c"stat" {
-                return Ok(fake_stat("S", 0, 0));
+                return Ok(fake_stat("S", 0, 0, 0));
             }
             let mut reads = reads.borrow_mut();
             let seen = reads.contains(&target.pid);
@@ -154,10 +155,10 @@ fn scope_discovery_resolves_empty_reads_without_wait_when_not_mid_exec() {
     // A zero wait budget makes accidental deferral show up as unreadable,
     // without relying on wall-clock timing.
     for (stat, marker_on_reread, expected_reads) in [
-        (Ok(fake_stat("S", 0, 123)), false, 2),
-        (Ok(fake_stat("S", 0, 123)), true, 2),
-        (Ok(fake_stat("Z", 0, 0)), false, 1),
-        (Ok(fake_stat("S", 0x0020_0000, 0)), false, 1),
+        (Ok(fake_stat("S", 0, 1, 123)), false, 2),
+        (Ok(fake_stat("S", 0, 1, 123)), true, 2),
+        (Ok(fake_stat("Z", 0, 0, 0)), false, 1),
+        (Ok(fake_stat("S", 0x0020_0000, 0, 0)), false, 1),
         (Err(libc::ESRCH), false, 1),
     ] {
         let root = fake_proc(&[1]);
@@ -190,6 +191,54 @@ fn scope_discovery_resolves_empty_reads_without_wait_when_not_mid_exec() {
 }
 
 #[test]
+fn scope_discovery_defers_children_still_using_our_memory() {
+    extern "C" fn wait_for_signal(_: *mut libc::c_void) -> libc::c_int {
+        loop {
+            // SAFETY: pause takes no arguments and only waits for a signal.
+            unsafe { libc::pause() };
+        }
+    }
+    let mut stack = vec![0_u128; 4096];
+    // SAFETY: the stack outlives the child, which only waits and is killed and
+    // reaped below. CLONE_VM without exec holds it in the pre-exec state.
+    let pid = unsafe {
+        libc::clone(
+            wait_for_signal,
+            stack.as_mut_ptr_range().end.cast(),
+            libc::CLONE_VM | libc::SIGCHLD,
+            std::ptr::null_mut(),
+        )
+    };
+    assert!(pid > 0, "{}", io::Error::last_os_error());
+    let proc_root = tempfile::tempdir().expect("temp proc root");
+    symlink(
+        format!("/proc/{pid}"),
+        proc_root.path().join(pid.to_string()),
+    )
+    .expect("point slot at child");
+    let mut evidence = ScopeEvidence::default();
+    let targets = discover_scope_with(
+        proc_root.path(),
+        "test",
+        &mut evidence,
+        ScopeTarget::read_metadata_file,
+        Duration::ZERO,
+    );
+    // SAFETY: pid is our unreaped child.
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+        libc::waitpid(pid, std::ptr::null_mut(), 0);
+    }
+    assert!(targets.expect("discover scope").is_empty());
+    assert_eq!(evidence.unreadable_environments, 1);
+
+    let executed = TestChild(Command::new("sleep").arg("30").spawn().expect("spawn"));
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(!shares_our_memory(executed.0.id()));
+    assert!(!shares_our_memory(std::process::id()));
+}
+
+#[test]
 fn scope_discovery_counts_expired_exec_candidates_as_unreadable() {
     let root = fake_proc(&[1, 2]);
     let mut evidence = ScopeEvidence::default();
@@ -197,9 +246,11 @@ fn scope_discovery_counts_expired_exec_candidates_as_unreadable() {
         root.path(),
         "test",
         &mut evidence,
-        |_, name| {
+        |target, name| {
             Ok(if name == c"stat" {
-                fake_stat("S", 0, 0)
+                // Exec first has no environment range, then an empty one.
+                let env = if target.pid == 1 { 0 } else { 123 };
+                fake_stat("S", 0, 0, env)
             } else {
                 Vec::new()
             })
