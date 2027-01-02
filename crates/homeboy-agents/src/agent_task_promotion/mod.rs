@@ -41,7 +41,9 @@ pub(crate) use promote::TEST_DECLARED_BASE_RETRY_WINDOW_MS_ENV;
 pub(crate) use promote::{
     active_gate_supervision, verify_publication_candidate, with_gate_supervision,
 };
-pub(crate) use promote::{capture_declared_base, materialize_declared_base_sha};
+pub(crate) use promote::{
+    capture_declared_base, materialize_declared_base_sha, verify_declared_base_on_origin,
+};
 pub(crate) use promote::{emit_promotion_progress, emit_promotion_progress_with_output};
 pub(crate) use promote::{gate_setup_outcome_failure, promotion_gate_commands};
 pub use promote::{

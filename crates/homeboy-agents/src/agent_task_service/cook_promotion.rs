@@ -553,6 +553,12 @@ pub(crate) fn promote_attempt_in_store(
     let artifact_id = None;
     let repository_integrity_evidence =
         admitted_repository_integrity_evidence(lifecycle_store, run_id)?;
+    let declared_pin = record
+        .cook_workspace_binding()
+        .and_then(|binding| binding.pinned_base.as_ref())
+        .or(options.identity.initial_plan.cook_workspace_base.as_ref())
+        .filter(|pin| pin.base == options.finalization.base)
+        .map(|pin| pin.sha.as_str());
     let observation_store = lifecycle_store.open_observation_initialized()?;
     snapshot_promotion_deadline(lifecycle_store, options, run_id)?;
     agent_task_lifecycle::with_durable_promotion_progress(
@@ -578,6 +584,7 @@ pub(crate) fn promote_attempt_in_store(
                     repository_integrity_evidence,
                 },
                 &observation_store,
+                declared_pin,
                 |checkpoint| {
                     lifecycle_store.record_promotion(
                         run_id,

@@ -124,6 +124,7 @@ pub(super) fn validate_cook_workspace(
         &AgentTaskLifecycleStore::from_environment()?,
         options,
         false,
+        &mut None,
     )
 }
 
@@ -131,6 +132,7 @@ pub(super) fn validate_cook_workspace_with_adopted_candidate(
     lifecycle_store: &AgentTaskLifecycleStore,
     options: &CookRequest,
     adopted_dirty_candidate: bool,
+    upstream: &mut Option<String>,
 ) -> Result<Option<CookWorkspaceBaseSnapshot>> {
     let native_record = native_cook_destination_record(options)?;
     let adopted_dirty_candidate = adopted_dirty_candidate
@@ -194,6 +196,7 @@ pub(super) fn validate_cook_workspace_with_adopted_candidate(
         options,
         adopted_dirty_candidate,
         tracked_candidate,
+        upstream,
     )
     .map_err(|error| with_pre_execution_phase(error, "workspace_base_ancestry_preflight"))
 }
@@ -333,7 +336,7 @@ pub(super) fn pin_and_persist_initial_cook_workspace_base(
     store: &CookRecipeStore,
     lifecycle_store: &AgentTaskLifecycleStore,
     options: &mut CookRequest,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let workspace = cook_startup_workspace(options).map(Path::to_path_buf);
     pin_and_persist_cook_base_at(store, lifecycle_store, options, workspace.as_deref())
 }
@@ -343,7 +346,7 @@ fn pin_and_persist_cook_base_at(
     lifecycle_store: &AgentTaskLifecycleStore,
     options: &mut CookRequest,
     workspace: Option<&Path>,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let cook_id = options.identity.cook_id.clone();
     store.with_workspace_base_capture_lock(&cook_id, || {
         let mut recipe = store.load_recipe(&options.identity.cook_id)?;
@@ -362,14 +365,16 @@ fn pin_and_persist_cook_base_at(
                 || cook_has_provider_execution_in_store(lifecycle_store, &cook_id)?)
         {
             apply_persisted_task_base(options, &recipe)?;
-            return reconcile_persisted_task_base_plan(lifecycle_store, options, &recipe);
+            reconcile_persisted_task_base_plan(lifecycle_store, options, &recipe)?;
+            return Ok(None);
         }
 
-        if let Some(workspace) = workspace {
-            pin_cook_workspace_base_at(options, workspace)?;
-        }
+        let upstream = match workspace {
+            Some(workspace) => pin_cook_workspace_base_at(options, workspace)?,
+            None => None,
+        };
         let Some(task_base_sha) = options.workspace.task_base_sha.as_ref() else {
-            return Ok(());
+            return Ok(None);
         };
         let attempt = recipe
             .attempts
@@ -411,7 +416,8 @@ fn pin_and_persist_cook_base_at(
             ));
         }
         apply_persisted_task_base(options, &recipe)?;
-        reconcile_persisted_task_base_plan(lifecycle_store, options, &recipe)
+        reconcile_persisted_task_base_plan(lifecycle_store, options, &recipe)?;
+        Ok(upstream)
     })
 }
 
@@ -523,7 +529,7 @@ pub fn is_cook_pr_rework(issue_resolution: &Value) -> bool {
 pub(super) fn pin_cook_workspace_base_at(
     options: &mut CookRequest,
     workspace: &Path,
-) -> Result<()> {
+) -> Result<Option<String>> {
     if let Some(sha) = options.identity.initial_plan.pinned_workspace_base_sha() {
         // A deferred destination can already have a controller-plan pin
         // when the Cook first resumes with a materialized workspace.
@@ -531,12 +537,12 @@ pub(super) fn pin_cook_workspace_base_at(
             .workspace
             .task_base_sha
             .get_or_insert_with(|| sha.to_string());
-        return Ok(());
+        return Ok(None);
     }
     // No configured origin means there is no remote base to resolve (a purely
     // local repository). An unreachable origin still fails closed below.
     if !workspace_has_origin_remote(workspace) {
-        return Ok(());
+        return Ok(None);
     }
     #[cfg(test)]
     if let Some(counter) = WORKSPACE_BASE_CAPTURE_HOOK
@@ -557,33 +563,56 @@ pub(super) fn pin_cook_workspace_base_at(
         .initial_plan
         .cook_prepared_base_sha
         .as_deref();
-    let pinned = if let Some(prepared) = prepared {
-        CookWorkspaceBasePin {
-            base: options.finalization.base.clone(),
-            sha: prepared.to_string(),
-            provenance: "preview_prepared",
-            remote_freshness: "deferred",
-        }
-    } else if cook_uses_explicit_cwd_workspace(options) && !pr_rework {
-        CookWorkspaceBasePin {
-            base: "HEAD".to_string(),
-            sha: homeboy_core::git::run_git(
-                workspace,
-                &["rev-parse", "--verify", "HEAD^{commit}"],
-                "resolve explicit Cook workspace HEAD",
-            )?
-            .trim()
-            .to_string(),
-            provenance: "explicit_cwd_head",
-            remote_freshness: "not_applicable",
-        }
-    } else {
-        let Some(pin) =
-            resolve_cook_base(workspace, workspace, &options.finalization.base, pr_head)?
-        else {
-            return Ok(());
+    let explicit_head = cook_uses_explicit_cwd_workspace(options) && !pr_rework;
+    let base = &options.finalization.base;
+    let (pinned, upstream) = if let Some(prepared) = prepared {
+        let caller_head = explicit_head
+            && homeboy_core::git::rev_parse(workspace, "HEAD").as_deref() == Some(prepared);
+        let upstream = if caller_head {
+            None
+        } else {
+            Some(crate::agent_task_promotion::verify_declared_base_on_origin(
+                workspace, base, prepared,
+            )?)
         };
-        pin
+        (
+            CookWorkspaceBasePin {
+                base: if caller_head {
+                    "HEAD".into()
+                } else {
+                    base.clone()
+                },
+                sha: prepared.to_string(),
+                provenance: "preview_prepared",
+                remote_freshness: if caller_head {
+                    "not_applicable"
+                } else {
+                    "checked"
+                },
+            },
+            upstream,
+        )
+    } else if explicit_head {
+        (
+            CookWorkspaceBasePin {
+                base: "HEAD".to_string(),
+                sha: homeboy_core::git::run_git(
+                    workspace,
+                    &["rev-parse", "--verify", "HEAD^{commit}"],
+                    "resolve explicit Cook workspace HEAD",
+                )?
+                .trim()
+                .to_string(),
+                provenance: "explicit_cwd_head",
+                remote_freshness: "not_applicable",
+            },
+            None,
+        )
+    } else {
+        let Some((pin, upstream)) = resolve_cook_base(workspace, workspace, base, pr_head)? else {
+            return Ok(None);
+        };
+        (pin, Some(upstream))
     };
     options.workspace.task_base_sha = Some(pinned.sha.clone());
     options.identity.initial_plan.cook_workspace_base = Some(CookWorkspaceBase {
@@ -592,7 +621,7 @@ pub(super) fn pin_cook_workspace_base_at(
         provenance: pinned.provenance.to_owned(),
         remote_freshness: pinned.remote_freshness.to_owned(),
     });
-    Ok(())
+    Ok(upstream)
 }
 
 /// Whether the checkout declares an `origin` remote. This reads local config
@@ -629,6 +658,7 @@ pub(super) fn preflight_cook_workspace_base_ancestry_with_provider(
     options: &CookRequest,
     adopted_dirty_candidate: bool,
     tracked_candidate: bool,
+    upstream: &mut Option<String>,
 ) -> Result<Option<CookWorkspaceBaseSnapshot>> {
     crate::agent_task_promotion::destination::check(target, Some(&options.identity.cook_id))?;
     let plan = &options.identity.initial_plan;
@@ -651,12 +681,13 @@ pub(super) fn preflight_cook_workspace_base_ancestry_with_provider(
         let base = &options.finalization.base;
         // An explicit CWD may have pinned its own starting HEAD, which need
         // not be on origin. PR pins are still verified against the PR base.
-        let resolved =
-            if !pr_rework && homeboy_core::git::rev_parse(target, "HEAD").as_deref() == Some(pin) {
-                pin.to_string()
-            } else {
-                materialize_prepared_cook_base(target, base, pin)?
-            };
+        let resolved = if upstream.is_some()
+            || (!pr_rework && homeboy_core::git::rev_parse(target, "HEAD").as_deref() == Some(pin))
+        {
+            pin.to_string()
+        } else {
+            materialize_prepared_cook_base(target, base, pin)?
+        };
         if pr_rework {
             if let Some(head) = options.finalization.head.as_deref() {
                 require_cook_pr_head(target, head)?;
@@ -702,19 +733,25 @@ pub(super) fn preflight_cook_workspace_base_ancestry_with_provider(
             return Ok(None);
         };
         crate::agent_task_promotion::destination::before_reset(target, &options.identity.cook_id)?;
-        // Materialization verifies the pin and supplies the advertised tip even
-        // when a fast-forward left the local tracking ref stale.
-        let upstream = crate::agent_task_promotion::materialize_declared_base_sha(
-            target,
-            &options.finalization.base,
-            pin,
-        )?;
-        let resolved = verify_prepared_cook_base(target, pin)?;
         let issue_owned = plan_targets_issue(plan);
+        // Issue convergence classifies unique work against the advertised tip,
+        // not the pin or a potentially stale tracking ref.
+        if issue_owned && upstream.is_none() {
+            *upstream = Some(crate::agent_task_promotion::verify_declared_base_on_origin(
+                target,
+                &options.finalization.base,
+                pin,
+            )?);
+        }
+        let resolved = if upstream.is_some() {
+            verify_prepared_cook_base(target, pin)?
+        } else {
+            materialize_prepared_cook_base(target, &options.finalization.base, pin)?
+        };
         homeboy_core::worktree::convergence::converge_destination(
             target,
             &resolved,
-            Some(&upstream),
+            upstream.as_deref(),
             adopted_dirty_candidate,
             issue_owned,
             task_url,
@@ -725,6 +762,17 @@ pub(super) fn preflight_cook_workspace_base_ancestry_with_provider(
             super::cook_attempt_workspace::assert_attempt_workspace_at_base(target, &resolved)?;
         }
         return Ok(None);
+    }
+    if let Some(pin) = pin.filter(|_| upstream.is_some()) {
+        return preflight_cook_workspace_resolved_base_ancestry(
+            target,
+            target,
+            pin,
+            &options.finalization.base,
+            pin,
+            adopted_dirty_candidate,
+            task_url,
+        );
     }
     preflight_cook_workspace_base_ancestry(
         target,
@@ -826,7 +874,7 @@ fn resolve_cook_base(
     graph: &Path,
     base: &str,
     pr_head: Option<&str>,
-) -> Result<Option<CookWorkspaceBasePin>> {
+) -> Result<Option<(CookWorkspaceBasePin, String)>> {
     let Some(resolved) = crate::agent_task_promotion::capture_declared_base(graph, Some(base))?
     else {
         return Ok(None);
@@ -838,14 +886,17 @@ fn resolve_cook_base(
             homeboy_core::git::run_git_trimmed(graph, &["merge-base", &head, &resolved.sha])?;
         (fork, "origin_merge_base")
     } else {
-        (resolved.sha, "origin_ls_remote")
+        (resolved.sha.clone(), "origin_ls_remote")
     };
-    Ok(Some(CookWorkspaceBasePin {
-        base: resolved.base,
-        sha,
-        provenance,
-        remote_freshness: "checked",
-    }))
+    Ok(Some((
+        CookWorkspaceBasePin {
+            base: resolved.base,
+            sha,
+            provenance,
+            remote_freshness: "checked",
+        },
+        resolved.sha,
+    )))
 }
 
 pub struct CookBaseRequest<'a> {
@@ -935,7 +986,7 @@ pub fn prepare_cook_workspace_base(
         })
     } else if let Some(branch) = pr_head.filter(|_| !materialized) {
         tolerate_retryable_cook_base_resolution((|| {
-            let Some(mut pin) = resolve_cook_base(target, graph.path(), base, None)? else {
+            let Some((mut pin, _)) = resolve_cook_base(target, graph.path(), base, None)? else {
                 return Ok(None);
             };
             let Some(head) =
@@ -957,6 +1008,7 @@ pub fn prepare_cook_workspace_base(
             base,
             pr_head,
         ))?
+        .map(|(pin, _)| pin)
     };
     if let Some(resolved) = resolved {
         if classify_topology && materialized {
@@ -1321,7 +1373,7 @@ pub(super) fn materialize_pending_cook_workspace(
     store: &CookRecipeStore,
     lifecycle_store: &AgentTaskLifecycleStore,
     options: &mut CookRequest,
-) -> Result<()> {
+) -> Result<Option<String>> {
     if options.workspace.task_base_sha.is_none() {
         options.workspace.task_base_sha = options
             .identity
@@ -1330,14 +1382,16 @@ pub(super) fn materialize_pending_cook_workspace(
             .map(str::to_string);
     }
     let provider = homeboy_core::worktree_provider::NativeWorktreeProvider;
-    let (destination, orphan) = match provider.resolve(&options.workspace.to_worktree)? {
+    let (destination, orphan, upstream) = match provider.resolve(&options.workspace.to_worktree)? {
         Some(ownership) => (
             homeboy_core::worktree_provider::WorktreeProvisionDestination { ownership },
             None,
+            None,
         ),
         None => {
-            let provision = provision_pending_cook_workspace(store, lifecycle_store, options)?;
-            (provision.destination, provision.orphan)
+            let (provision, upstream) =
+                provision_pending_cook_workspace(store, lifecycle_store, options)?;
+            (provision.destination, provision.orphan, upstream)
         }
     };
     if destination.ownership.handle != options.workspace.to_worktree {
@@ -1365,7 +1419,7 @@ pub(super) fn materialize_pending_cook_workspace(
     // Deferred provider materialization has no checkout at initial recipe
     // persistence. Capture and persist this immutable boundary before Cook can
     // admit or dispatch the materialized destination.
-    pin_cook_workspace_base_at(options, &target)?;
+    let upstream = pin_cook_workspace_base_at(options, &target)?.or(upstream);
     record_cook_candidate_commit(
         &mut options.identity.initial_plan,
         &target,
@@ -1394,7 +1448,8 @@ pub(super) fn materialize_pending_cook_workspace(
         lifecycle_store,
         &options.identity.initial_run_id,
         &options.identity.initial_plan,
-    )
+    )?;
+    Ok(upstream)
 }
 
 /// Check tools for local gate hydration before any provider runs (#15364).
@@ -1725,7 +1780,10 @@ fn provision_pending_cook_workspace(
     store: &CookRecipeStore,
     lifecycle_store: &AgentTaskLifecycleStore,
     options: &mut CookRequest,
-) -> Result<homeboy_core::worktree_provider::WorktreeProvision> {
+) -> Result<(
+    homeboy_core::worktree_provider::WorktreeProvision,
+    Option<String>,
+)> {
     let intent = &options.identity.initial_plan.metadata["cook_provision"]["provision_intent"];
     let required = |field: &str| {
         intent.get(field).and_then(Value::as_str).filter(|value| !value.trim().is_empty()).ok_or_else(|| {
@@ -1785,16 +1843,26 @@ fn provision_pending_cook_workspace(
     // A fresh issue branch and its gates must use the same base snapshot.
     // Resolve it in the source repository before native creation can consult
     // a moving tracking ref, and persist it before mutating the destination.
+    let mut upstream = None;
     let pinned_start = if plan_targets_issue(&options.identity.initial_plan)
         && !is_cook_pr_rework(&options.identity.initial_plan.metadata["cook_issue_resolution"])
     {
         let source = homeboy_core::worktree::create_source_checkout(&create_intent.repo)?;
         if workspace_has_origin_remote(&source) {
-            pin_and_persist_cook_base_at(store, lifecycle_store, options, Some(&source))?;
+            upstream =
+                pin_and_persist_cook_base_at(store, lifecycle_store, options, Some(&source))?;
             let pin = options.identity.initial_plan.pinned_workspace_base_sha();
-            // A prepared or resumed pin might not be present in this clone.
-            pin.map(|sha| materialize_prepared_cook_base(&source, &create_intent.base, sha))
-                .transpose()?
+            pin.map(|sha| {
+                if upstream.is_none() {
+                    upstream = Some(crate::agent_task_promotion::verify_declared_base_on_origin(
+                        &source,
+                        &create_intent.base,
+                        sha,
+                    )?);
+                }
+                verify_prepared_cook_base(&source, sha)
+            })
+            .transpose()?
         } else {
             None
         }
@@ -1829,7 +1897,7 @@ fn provision_pending_cook_workspace(
         Path::new(&provision.destination.ownership.path),
         &options.identity.cook_id,
     )?;
-    Ok(provision)
+    Ok((provision, upstream))
 }
 
 pub(super) fn validate_pending_cook_repository_identity(

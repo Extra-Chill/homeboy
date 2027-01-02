@@ -177,12 +177,13 @@ pub fn promote_with_checkpoint(
     // resolves once here and is passed down; the interior never re-resolves
     // the environment (#7505).
     let observation_store = homeboy_core::observation::ObservationStore::open_initialized()?;
-    promote_with_checkpoint_in_observation_store(options, &observation_store, &mut checkpoint)
+    promote_with_checkpoint_in_observation_store(options, &observation_store, None, &mut checkpoint)
 }
 
 pub(crate) fn promote_with_checkpoint_in_observation_store(
     options: AgentTaskPromotionRequest,
     observation_store: &homeboy_core::observation::ObservationStore,
+    pinned_declared_base: Option<&str>,
     mut checkpoint: impl FnMut(&AgentTaskPromotionReport) -> Result<()>,
 ) -> Result<AgentTaskPromotionReport> {
     let mut report = if let Some(run_id) = options.source_run_id.clone() {
@@ -195,12 +196,18 @@ pub(crate) fn promote_with_checkpoint_in_observation_store(
                         options,
                         &mut checkpoint,
                         observation_store,
+                        pinned_declared_base,
                     )
                 },
                 |report| report.status.gate_failed(),
             )?
     } else {
-        promote_with_provider_and_checkpoint_internal(options, &mut checkpoint, observation_store)?
+        promote_with_provider_and_checkpoint_internal(
+            options,
+            &mut checkpoint,
+            observation_store,
+            pinned_declared_base,
+        )?
     };
     if let Some(runner_id) = crate::agent_task_lifecycle::execution_runner_id() {
         report.provenance["lab_offload"] = json!({
@@ -748,7 +755,7 @@ pub(super) fn promote_with_provider_and_checkpoint_in_observation_store(
     observation_store: &homeboy_core::observation::ObservationStore,
 ) -> Result<AgentTaskPromotionReport> {
     with_test_promotion_operations(provider, || {
-        promote_with_checkpoint_in_observation_store(options, observation_store, checkpoint)
+        promote_with_checkpoint_in_observation_store(options, observation_store, None, checkpoint)
     })
 }
 
@@ -848,6 +855,7 @@ fn promote_with_provider_and_checkpoint_internal(
     options: AgentTaskPromotionRequest,
     checkpoint: &mut impl FnMut(&AgentTaskPromotionReport) -> Result<()>,
     observation_store: &homeboy_core::observation::ObservationStore,
+    pinned_declared_base: Option<&str>,
 ) -> Result<AgentTaskPromotionReport> {
     let _git = homeboy_core::git::fixed_read_scope();
     emit_promotion_progress(
@@ -892,6 +900,7 @@ fn promote_with_provider_and_checkpoint_internal(
             observation_store,
             &source_kind,
             &outcome,
+            pinned_declared_base,
         );
     }
 
@@ -952,6 +961,7 @@ fn promote_candidate(
     observation_store: &homeboy_core::observation::ObservationStore,
     source_kind: &str,
     outcome: &AgentTaskOutcome,
+    pinned_declared_base: Option<&str>,
 ) -> Result<AgentTaskPromotionReport> {
     let candidate = outcome.candidate.as_ref();
     if candidate.is_none()
@@ -1050,7 +1060,14 @@ fn promote_candidate(
         sha: commit.base_sha.clone(),
     });
     if !options.dry_run {
-        capture_gate_verified_base(&path, options.base_ref.as_deref())?;
+        match options.base_ref.as_deref().zip(pinned_declared_base) {
+            Some((base, pin)) => {
+                verify_declared_base_on_origin(&path, base, pin)?;
+            }
+            None => {
+                capture_gate_verified_base(&path, options.base_ref.as_deref())?;
+            }
+        }
         super::candidate_bundle::materialize_candidate_tree_with_feedback(&path, commit, feedback)?;
     }
     let applied_worktree_path = (!options.dry_run).then_some(path);
@@ -1570,6 +1587,72 @@ mod declared_base_tests {
         (origin, repo, real_git)
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn resolving_a_declared_base_asks_origin_once() {
+        let (origin, repo, real_git) = origin_with_clone_and_real_git();
+        let fixture = tempfile::tempdir().unwrap();
+        let reads = fixture.path().join("reads");
+        let git_bin = write_git_fixture(
+            fixture.path(),
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = ls-remote ]; then echo read >> \"{}\"; fi\nexec \"{}\" \"$@\"\n",
+                reads.display(), real_git.trim(),
+            ),
+        );
+        let base = capture_declared_base_with_git_and_timeout(
+            repo.path(),
+            Some("main"),
+            git_bin.to_str().unwrap(),
+            &[],
+            Duration::from_secs(10),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(base.sha, homeboy_test_support::git::head(origin.path()));
+        assert_eq!(std::fs::read_to_string(reads).unwrap(), "read\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pinned_base_in_the_repository_needs_no_network() {
+        let (origin, repo, real_git) = origin_with_clone_and_real_git();
+        let pin = homeboy_test_support::git::head(origin.path());
+        git(
+            origin.path(),
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "advance",
+            ],
+        );
+        git(repo.path(), &["fetch", "origin"]);
+        let fixture = tempfile::tempdir().unwrap();
+        let calls = fixture.path().join("network");
+        write_git_fixture(fixture.path(), &format!(
+            "#!/bin/sh\ncase \"$1\" in ls-remote|fetch) echo \"$1\" >> \"{}\"; exit 1 ;; esac\nexec \"{}\" \"$@\"\n",
+            calls.display(), real_git.trim(),
+        ));
+        let _path = homeboy_core::test_support::EnvVarGuard::set(
+            "PATH",
+            format!(
+                "{}:{}",
+                fixture.path().display(),
+                std::env::var("PATH").unwrap()
+            ),
+        );
+        materialize_declared_base_sha(repo.path(), "main", &pin).unwrap();
+        assert!(
+            !calls.exists(),
+            "materializing an ancestor of the tracking ref contacted origin"
+        );
+    }
+
     /// A resolver outage outlasts a sub-second retry burst. The preflight keeps
     /// retrying within its window, so the Cook resolves its base once DNS is
     /// back instead of failing the terminal continuation.
@@ -1654,7 +1737,7 @@ if [ \"$1\" = ls-remote ] && [ $(wc -c < {failures} 2>/dev/null || echo 0) -lt 3
             write_git_fixture(
                 &dir,
                 &format!(
-                    "#!/bin/sh\ncase \"$1\" in\nls-remote) printf '%s\\trefs/heads/main\\n' {sha} ;;\nfetch) {fetch} ;;\nrev-parse) case \"$*\" in *--quiet*) exit 1 ;; esac; printf '%s\\n' {sha} ;;\n*) exit 2 ;;\nesac\n"
+                    "#!/bin/sh\ncase \"$1\" in\nls-remote) printf '%s\\trefs/heads/main\\n' {sha} ;;\nfetch) {fetch} ;;\nmerge-base) exit 1 ;;\nrev-parse) printf '%s\\n' {sha} ;;\n*) exit 2 ;;\nesac\n"
                 ),
             )
         };
@@ -5063,36 +5146,7 @@ fn capture_declared_base_with_git_and_timeout(
     let Some(base_ref) = base_ref.filter(|value| !value.trim().is_empty()) else {
         return Ok(None);
     };
-    let observed = run_declared_base_git(
-        worktree_path,
-        git,
-        &[
-            "ls-remote",
-            "--heads",
-            "origin",
-            &format!("refs/heads/{base_ref}"),
-        ],
-        environment,
-        base_ref,
-        "resolve",
-        timeout,
-    )?;
-    if !observed.status.success() {
-        return Err(declared_base_git_failure(
-            worktree_path,
-            base_ref,
-            "resolve",
-            "ls-remote",
-            &observed.stderr,
-            environment,
-            timeout,
-        ));
-    }
-    let reference = format!("refs/heads/{base_ref}");
-    let sha = String::from_utf8_lossy(&observed.stdout)
-        .lines()
-        .filter_map(|line| line.split_once('\t'))
-        .find_map(|(sha, name)| (name == reference && !sha.is_empty()).then_some(sha))
+    let sha = observe_declared_base(worktree_path, base_ref, git, environment, timeout)?
         .ok_or_else(|| {
             let mut error = Error::validation_invalid_argument(
                 "base_ref",
@@ -5104,9 +5158,16 @@ fn capture_declared_base_with_git_and_timeout(
             );
             error.details["reason"] = serde_json::json!("origin_branch_missing");
             error
-        })?
-        .to_string();
-    fetch_declared_base_sha(worktree_path, base_ref, &sha, git, environment, timeout)?;
+        })?;
+    fetch_declared_base_sha(
+        worktree_path,
+        base_ref,
+        &sha,
+        &sha,
+        git,
+        environment,
+        timeout,
+    )?;
     let output = run_declared_base_git(
         worktree_path,
         git,
@@ -5130,41 +5191,60 @@ fn capture_declared_base_with_git_and_timeout(
     }))
 }
 
-/// Materialize the pinned base and return the upstream tip used to verify it.
+/// Materialize a pin without requiring a fresh upstream observation.
 pub(crate) fn materialize_declared_base_sha(
     worktree_path: &Path,
     base_ref: &str,
     sha: &str,
+) -> Result<()> {
+    if tracking_contains(
+        worktree_path,
+        "git",
+        &[],
+        &format!("refs/remotes/origin/{base_ref}"),
+        sha,
+    ) {
+        return Ok(());
+    }
+    verify_declared_base_on_origin(worktree_path, base_ref, sha).map(|_| ())
+}
+
+/// Verify the immutable pin against a fresh advertised tip, returning that tip
+/// for callers making upstream-dependent decisions.
+pub(crate) fn verify_declared_base_on_origin(
+    worktree_path: &Path,
+    base_ref: &str,
+    sha: &str,
 ) -> Result<String> {
+    let git = "git";
+    let environment = transport_environment(worktree_path);
+    let timeout = declared_base_git_timeout();
+    let advertised = observe_declared_base(worktree_path, base_ref, git, &environment, timeout)?;
+    let advertised = advertised.as_deref().unwrap_or("<not advertised>");
     fetch_declared_base_sha(
         worktree_path,
         base_ref,
         sha,
-        "git",
-        &transport_environment(worktree_path),
-        declared_base_git_timeout(),
-    )
+        advertised,
+        git,
+        &environment,
+        timeout,
+    )?;
+    Ok(advertised.to_string())
 }
 
-fn fetch_declared_base_sha(
+fn observe_declared_base(
     worktree_path: &Path,
     base_ref: &str,
-    sha: &str,
     git: &str,
     environment: &[(String, String)],
     timeout: Duration,
-) -> Result<String> {
-    // Never let a destination/diff boundary masquerade as origin's base tip.
-    // Validate before any fetch can mutate the shared remote-tracking ref.
+) -> Result<Option<String>> {
+    let reference = format!("refs/heads/{base_ref}");
     let observed = run_declared_base_git(
         worktree_path,
         git,
-        &[
-            "ls-remote",
-            "--heads",
-            "origin",
-            &format!("refs/heads/{base_ref}"),
-        ],
+        &["ls-remote", "--heads", "origin", &reference],
         environment,
         base_ref,
         "resolve",
@@ -5181,15 +5261,21 @@ fn fetch_declared_base_sha(
             timeout,
         ));
     }
-    let remote_ref = format!("refs/heads/{base_ref}");
-    let advertised = String::from_utf8_lossy(&observed.stdout);
-    let advertised_sha = advertised
+    Ok(String::from_utf8_lossy(&observed.stdout)
         .lines()
-        .find_map(|line| {
-            let (value, reference) = line.split_once('\t')?;
-            (reference == remote_ref).then_some(value)
-        })
-        .unwrap_or("<not advertised>");
+        .filter_map(|line| line.split_once('\t'))
+        .find_map(|(sha, name)| (name == reference && !sha.is_empty()).then(|| sha.to_string())))
+}
+
+fn fetch_declared_base_sha(
+    worktree_path: &Path,
+    base_ref: &str,
+    sha: &str,
+    advertised_sha: &str,
+    git: &str,
+    environment: &[(String, String)],
+    timeout: Duration,
+) -> Result<()> {
     if advertised_sha != sha {
         // Preserve the immutable prepared boundary when origin fast-forwards.
         // Delivery owns rebasing and re-verifying the candidate; never write
@@ -5235,10 +5321,11 @@ fn fetch_declared_base_sha(
                     timeout,
                 )?;
                 if ancestor.status.success() {
-                    return Ok(advertised_sha.to_string());
+                    return Ok(());
                 }
             }
         }
+        let remote_ref = format!("refs/heads/{base_ref}");
         return Err(Error::validation_invalid_argument(
             "base_ref",
             format!("refusing to write declared base `{base_ref}` SHA {sha}: origin advertises {advertised_sha} for {remote_ref}; recorded base is not an ancestor of the advertised tip; start a fresh Cook"),
@@ -5262,7 +5349,7 @@ fn fetch_declared_base_sha(
         "fetch declared promotion base",
         Instant::now() + declared_base_authority_wait(timeout),
         |_| {
-            if tracking_ref_at(worktree_path, git, environment, &tracking_ref, sha) {
+            if tracking_contains(worktree_path, git, environment, &tracking_ref, sha) {
                 return Ok(None);
             }
             run_declared_base_git(
@@ -5285,7 +5372,7 @@ fn fetch_declared_base_sha(
         },
     )?;
     let Some(fetch) = fetch else {
-        return Ok(sha.to_string());
+        return Ok(());
     };
     if !fetch.status.success() {
         return Err(declared_base_git_failure(
@@ -5298,7 +5385,7 @@ fn fetch_declared_base_sha(
             timeout,
         ));
     }
-    Ok(sha.to_string())
+    Ok(())
 }
 
 /// How long a base fetch waits for remote-tracking authority held by a live
@@ -5315,9 +5402,9 @@ fn declared_base_git_ceiling(stall_timeout: Duration) -> Duration {
     DECLARED_BASE_GIT_CEILING.max(stall_timeout)
 }
 
-/// Whether the remote-tracking ref already names the verified commit and that
-/// commit is present locally, so a fetch would change nothing.
-fn tracking_ref_at(
+/// A local-only proof that origin's tracking branch contains this commit.
+/// Also prevents an older observation from undoing a sibling's newer fetch.
+fn tracking_contains(
     worktree_path: &Path,
     git: &str,
     environment: &[(String, String)],
@@ -5325,20 +5412,15 @@ fn tracking_ref_at(
     sha: &str,
 ) -> bool {
     Command::new(git)
-        .args([
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("{tracking_ref}^{{commit}}"),
-        ])
+        .args(["merge-base", "--is-ancestor", "--", sha, tracking_ref])
         .current_dir(worktree_path)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
+        .stdout(Stdio::null())
         .envs(environment.iter().map(|(key, value)| (key, value)))
-        .output()
-        .is_ok_and(|output| {
-            output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == sha
-        })
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 fn transport_environment(worktree_path: &Path) -> Vec<(String, String)> {

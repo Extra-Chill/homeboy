@@ -3632,9 +3632,14 @@ fn explicit_cwd_behind_origin_pins_its_head_and_passes_destination_validation() 
             head.as_str()
         );
         assert!(
-            validate_cook_workspace_with_adopted_candidate(&lifecycle_store, &options, false)
-                .expect("admit explicit destination")
-                .is_none(),
+            validate_cook_workspace_with_adopted_candidate(
+                &lifecycle_store,
+                &options,
+                false,
+                &mut None
+            )
+            .expect("admit explicit destination")
+            .is_none(),
             "the caller's checkout is the base; no origin-tip snapshot"
         );
 
@@ -3722,10 +3727,16 @@ fn pr_rework_pins_the_preview_merge_base_and_keeps_the_pr_head() {
                 .expect("persist Cook recipe");
             materialize_initial_cook_attempt_with_stores(&store, &lifecycle_store, &options)
                 .expect("materialize initial attempt");
-            pin_and_persist_initial_cook_workspace_base(&store, &lifecycle_store, &mut options)
-                .expect("pin Cook base");
             let preflight =
-                validate_cook_workspace_with_adopted_candidate(&lifecycle_store, &options, false);
+                pin_and_persist_initial_cook_workspace_base(&store, &lifecycle_store, &mut options)
+                    .and_then(|mut upstream| {
+                        validate_cook_workspace_with_adopted_candidate(
+                            &lifecycle_store,
+                            &options,
+                            false,
+                            &mut upstream,
+                        )
+                    });
             if prepared == Some(head.as_str()) {
                 let error = preflight.expect_err("the PR head is not a valid main base");
                 assert!(
@@ -18590,6 +18601,7 @@ fn tracked_candidate_destination_is_not_converged_to_a_newer_pinned_base() {
             &options,
             false,
             true,
+            &mut None,
         )
         .expect("a tracked candidate's verified destination is accepted");
         assert!(tracked.is_none());
@@ -18604,6 +18616,7 @@ fn tracked_candidate_destination_is_not_converged_to_a_newer_pinned_base() {
             &options,
             false,
             false,
+            &mut None,
         );
         assert!(
             matches!(untracked, Ok(Some(_))),
@@ -20335,6 +20348,104 @@ impl AgentTaskExecutorAdapter for TestDeltaCandidate {
         std::fs::write(root.join("tracked.txt"), self.0).unwrap();
         ImmediateSuccessExecutor.execute(request, context)
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cook_asks_origin_for_its_base_once_before_the_agent() {
+    let (events, report) = cook_with_counted_base_reads(false);
+    assert_eq!(events, "base\nagent\nbase\ngate\n", "{report:#?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_rewritten_base_is_refused_after_the_agent() {
+    let (events, report) = cook_with_counted_base_reads(true);
+    assert_eq!(events, "base\nagent\nbase\n", "{report:#?}");
+    assert!(
+        format!("{report:#?}").contains("recorded base is not an ancestor of the advertised tip"),
+        "{report:#?}"
+    );
+}
+
+#[cfg(unix)]
+fn cook_with_counted_base_reads(
+    rewrite: bool,
+) -> (String, AgentTaskRunResult<AgentTaskCookReport>) {
+    struct Agent {
+        rewrite: bool,
+        repository: PathBuf,
+        events: PathBuf,
+    }
+
+    impl AgentTaskExecutorAdapter for Agent {
+        fn execute(
+            &self,
+            request: AgentTaskRequest,
+            context: crate::agent_task_schedule::AgentTaskExecutionContext,
+        ) -> crate::agent_task::AgentTaskOutcome {
+            use std::io::Write;
+            writeln!(
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&self.events)
+                    .unwrap(),
+                "agent"
+            )
+            .unwrap();
+            if self.rewrite {
+                let git = |args: &[&str]| homeboy_test_support::git::output(&self.repository, args);
+                let tree = git(&["rev-parse", "HEAD^{tree}"]);
+                let replacement = git(&["commit-tree", &tree, "-m", "unrelated base"]);
+                git(&["update-ref", "refs/heads/main", &replacement]);
+            }
+            TestDeltaCandidate("candidate\n").execute(request, context)
+        }
+    }
+
+    homeboy_core::test_support::with_isolated_home(|home| {
+        use homeboy_core::test_support::EnvVarGuard;
+        let (repository, mut options, _) = repro_cook_fixture("cook-count-base-reads", "exit 1");
+        options.gates.repro.clear();
+        options.provider_transport.attempt_dispatcher = None;
+        options.gates.hydrate_dependencies = false;
+        options.retry_policy.max_attempts = 1;
+        let events = home.path().join("base-events");
+        std::fs::write(&events, "").unwrap();
+        options
+            .gates
+            .gate_environment
+            .variables
+            .insert("BASE_EVENTS".into(), events.display().to_string());
+        options.gates.verify =
+            vec!["echo gate >> \"$BASE_EVENTS\"; grep -qx candidate tracked.txt".into()];
+
+        let path = std::env::var("PATH").unwrap();
+        let real_git = std::env::split_paths(&path)
+            .map(|path| path.join("git"))
+            .find(|path| path.is_file())
+            .unwrap();
+        let bin = home.path().join("count-base");
+        std::fs::create_dir(&bin).unwrap();
+        homeboy_test_support::write_executable(
+            &bin.join("git"),
+            "#!/bin/sh\nif [ \"$1\" = ls-remote ] && [ \"$4\" = refs/heads/main ]; then echo base >> \"$BASE_EVENTS\"; fi\nexec \"$COOK_REAL_GIT\" \"$@\"\n",
+            0o755,
+        ).unwrap();
+        let _events = EnvVarGuard::set("BASE_EVENTS", events.to_str().unwrap());
+        let _real_git = EnvVarGuard::set("COOK_REAL_GIT", real_git.to_str().unwrap());
+        let _path = EnvVarGuard::set("PATH", format!("{}:{path}", bin.display()));
+        let report = run_cook(CookContext::new(
+            options,
+            Arc::new(Agent {
+                rewrite,
+                repository: repository.path().to_path_buf(),
+                events: events.clone(),
+            }),
+        ))
+        .unwrap();
+        (std::fs::read_to_string(events).unwrap(), report)
+    })
 }
 
 #[cfg(unix)]

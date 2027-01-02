@@ -12,6 +12,7 @@ struct CookSpineAdmission {
     recipe: super::cook_recipe::AgentTaskCookRecipe,
     verification_pending_continuation: bool,
     notify_component: Option<String>,
+    upstream: Option<String>,
     _materialization_capacity: Option<homeboy_core::capacity::CapacityReservation>,
     _runtime_generation: homeboy_core::runtime_promotion::RuntimeGenerationPinGuard,
 }
@@ -461,7 +462,7 @@ fn admit_cook_spine(
         "workspace_base_capture",
         || pin_and_persist_initial_cook_workspace_base(store, lifecycle_store, &mut options),
     );
-    base_capture.map_err(|error| {
+    let mut upstream = base_capture.map_err(|error| {
         let mut error = error;
         error.details["cook_materialized_by_invocation"] = Value::Bool(true);
         error
@@ -494,6 +495,7 @@ fn admit_cook_spine(
                     verification_pending_continuation
                         || (options.workspace.source_worktree_path.is_some()
                             && !cook_uses_explicit_cwd_workspace(&options)),
+                    &mut upstream,
                 )
             },
         )
@@ -670,59 +672,64 @@ fn admit_cook_spine(
                 return Ok(ControlFlow::Break(report));
             }
         }
-        if let Err(error) = lookup_result {
-            if lifecycle_store
-                .read_record(&options.identity.initial_run_id)
-                .ok()
-                .is_some_and(|record| {
-                    record.state() == homeboy_lifecycle_contract::RunExecutionState::Cancelled
-                })
-            {
-                return Ok(ControlFlow::Break(stores.report(CookReportInput {
-                    cook_id: options.identity.cook_id.clone(),
-                    status: CookStatus::Cancelled,
-                    disposition: CookDisposition::Terminal,
-                    attempts: Vec::new(),
-                    finalization: None,
-                    stop_reason: Some(cook_stop_reason(
-                        "Cook cancelled before the agent started",
-                        &refusal_message(&error),
-                        "No recovery is needed unless you want to restart the task",
-                    )),
-                    exit_code: 1,
-                    invocation_latest_run_id: Some(&options.identity.initial_run_id),
-                })));
+        let observed = match lookup_result {
+            Ok(observed) => observed,
+            Err(error) => {
+                if lifecycle_store
+                    .read_record(&options.identity.initial_run_id)
+                    .ok()
+                    .is_some_and(|record| {
+                        record.state() == homeboy_lifecycle_contract::RunExecutionState::Cancelled
+                    })
+                {
+                    return Ok(ControlFlow::Break(stores.report(CookReportInput {
+                        cook_id: options.identity.cook_id.clone(),
+                        status: CookStatus::Cancelled,
+                        disposition: CookDisposition::Terminal,
+                        attempts: Vec::new(),
+                        finalization: None,
+                        stop_reason: Some(cook_stop_reason(
+                            "Cook cancelled before the agent started",
+                            &refusal_message(&error),
+                            "No recovery is needed unless you want to restart the task",
+                        )),
+                        exit_code: 1,
+                        invocation_latest_run_id: Some(&options.identity.initial_run_id),
+                    })));
+                }
+                let mut error = with_pre_execution_phase(error, "worktree_provider_lookup");
+                if let Some(report) = super::cook_pre_execution::defer_transient_transport_failure(
+                    stores,
+                    &options.identity.cook_id,
+                    &options.identity.initial_run_id,
+                    &mut error,
+                )? {
+                    return Ok(ControlFlow::Break(report));
+                }
+                CookExecutionPreparation::new(store, lifecycle_store)
+                    .record_pre_execution_failure(
+                        &options.identity.cook_id,
+                        &options.identity.initial_run_id,
+                        "worktree_provider_lookup",
+                        &error,
+                    )?;
+                return Ok(ControlFlow::Break(pre_execution_failure_report(
+                    stores,
+                    options.identity.cook_id.clone(),
+                    Vec::new(),
+                    pre_execution_failure_details(
+                        lifecycle_store
+                            .read_record(&options.identity.initial_run_id)
+                            .ok()
+                            .as_ref(),
+                        &error,
+                    ),
+                    error,
+                    Some(&options.identity.initial_run_id),
+                )));
             }
-            let mut error = with_pre_execution_phase(error, "worktree_provider_lookup");
-            if let Some(report) = super::cook_pre_execution::defer_transient_transport_failure(
-                stores,
-                &options.identity.cook_id,
-                &options.identity.initial_run_id,
-                &mut error,
-            )? {
-                return Ok(ControlFlow::Break(report));
-            }
-            CookExecutionPreparation::new(store, lifecycle_store).record_pre_execution_failure(
-                &options.identity.cook_id,
-                &options.identity.initial_run_id,
-                "worktree_provider_lookup",
-                &error,
-            )?;
-            return Ok(ControlFlow::Break(pre_execution_failure_report(
-                stores,
-                options.identity.cook_id.clone(),
-                Vec::new(),
-                pre_execution_failure_details(
-                    lifecycle_store
-                        .read_record(&options.identity.initial_run_id)
-                        .ok()
-                        .as_ref(),
-                    &error,
-                ),
-                error,
-                Some(&options.identity.initial_run_id),
-            )));
-        }
+        };
+        upstream = observed.or(upstream);
     }
     if let Some(warning) = options.gates.lint_overlap_warning() {
         lifecycle_store.mutate_record(&options.identity.initial_run_id, |record| {
@@ -954,6 +961,7 @@ fn admit_cook_spine(
         recipe,
         verification_pending_continuation,
         notify_component,
+        upstream,
         _materialization_capacity,
         _runtime_generation,
     }))
@@ -1016,6 +1024,7 @@ pub(super) fn run_cook_spine(
         recipe,
         verification_pending_continuation,
         notify_component,
+        mut upstream,
         _materialization_capacity,
         _runtime_generation,
     } = match admission {
@@ -1129,6 +1138,7 @@ pub(super) fn run_cook_spine(
                     &options,
                     options.workspace.source_worktree_path.is_some()
                         && !cook_uses_explicit_cwd_workspace(&options),
+                    &mut upstream,
                 )?
             } else {
                 None
