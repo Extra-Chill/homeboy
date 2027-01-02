@@ -619,13 +619,13 @@ fn terminal_envelope_diagnostic(value: &serde_json::Value, stdout_bytes: usize) 
 /// runner secrets never reach a gate. An unresolvable component or declaration
 /// yields no names and the gate reports its own error, as before.
 fn gate_test_secret_env_names(
-    admitted_component_id: Option<&str>,
+    environment: &homeboy_agents::agent_task_gate::AgentTaskGateEnvironmentPolicy,
     cwd: &Path,
     gate_argv: &[String],
 ) -> Vec<String> {
     use homeboy_agents::agent_task_gate::{gate_test_secret_env_names, resolve_gate_component};
     gate_test_secret_env_names(
-        resolve_gate_component(admitted_component_id, cwd).as_ref(),
+        resolve_gate_component(environment, cwd).as_ref(),
         cwd,
         [gate_argv],
     )
@@ -1424,11 +1424,7 @@ fn execute_owned(
     control.checkpoint().map_err(gate_materialization_error)?;
     materialization_timing.complete(false);
     command = crate::lab_args::remap_lab_at_file_args(&command, &at_files);
-    let secret_env_names = gate_test_secret_env_names(
-        request.environment.admitted_component_id.as_deref(),
-        cwd,
-        &request.argv,
-    );
+    let secret_env_names = gate_test_secret_env_names(&request.environment, cwd, &request.argv);
     let mut options = lab_gate_exec_options(command, run_id, secret_env_names);
     if setup
         .as_ref()
@@ -2545,7 +2541,10 @@ mod secret_env_tests {
     fn unresolvable_admitted_component_declares_no_secret_names() {
         let dir = tempfile::tempdir().expect("cwd");
         assert!(gate_test_secret_env_names(
-            Some("homeboy-15824-no-such-component"),
+            &homeboy_agents::agent_task_gate::AgentTaskGateEnvironmentPolicy {
+                admitted_component_id: Some("homeboy-15824-no-such-component".into()),
+                ..Default::default()
+            },
             dir.path(),
             &[]
         )
@@ -2601,7 +2600,7 @@ mod secret_env_tests {
             let options = lab_gate_exec_options(
                 vec!["homeboy".to_string()],
                 "run",
-                gate_test_secret_env_names(Some("mono-root-19187"), root.path(), &argv),
+                gate_test_secret_env_names(&Default::default(), root.path(), &argv),
             );
             assert_eq!(options.secret_env_names, names);
         });

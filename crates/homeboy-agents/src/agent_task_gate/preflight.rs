@@ -257,6 +257,27 @@ pub(super) fn gate_target_preflight_error(
     error
 }
 
+pub(super) fn preflight_gate_argvs(
+    requirements: &[AgentTaskGateToolchainRequirement],
+) -> Vec<Vec<String>> {
+    requirements
+        .iter()
+        .flat_map(|requirement| {
+            if requirement.resolve_only {
+                requirement
+                    .probe_arguments
+                    .iter()
+                    .map(|gate| legacy_gate_argv(gate))
+                    .collect()
+            } else {
+                vec![std::iter::once(requirement.command.clone())
+                    .chain(requirement.probe_arguments.iter().cloned())
+                    .collect()]
+            }
+        })
+        .collect()
+}
+
 pub(super) fn preflight_gate_toolchains_local(
     cwd: &Path,
     policy: &AgentTaskGateEnvironmentPolicy,
@@ -280,15 +301,11 @@ pub(super) fn preflight_gate_toolchains_local(
     if prepare_runner_cache && !requirements.is_empty() {
         selected_environment.configure_rust_cache(cwd)?;
     }
-    // Probes run the gate commands they front, so carry those gates' secrets.
-    let gate_argvs: Vec<Vec<String>> = requirements
-        .iter()
-        .flat_map(|requirement| &requirement.probe_arguments)
-        .map(|probe| legacy_gate_argv(probe))
-        .collect();
-    let component = resolve_gate_component(policy.admitted_component_id.as_deref(), cwd);
-    selected_environment.configure_component_inputs(component.as_ref(), cwd, &gate_argvs)?;
-    if let Some(error) = selected_environment.pinned_extension_error() {
+    let gate_argvs = preflight_gate_argvs(requirements);
+    let component = resolve_gate_component(&policy, cwd);
+    if let Some(error) =
+        selected_environment.configure_component_inputs(component.as_ref(), cwd, &gate_argvs)?
+    {
         return Err(error);
     }
     // The deadline covers declared probe execution. Controller scheduling before
@@ -389,16 +406,12 @@ pub(super) fn preflight_gate_toolchains_local(
                     probe_failure_text(&stderr, &String::from_utf8_lossy(&output.stdout)),
                 )
             };
-            let reason = match selected_environment.unprovisioned_extensions.as_slice() {
-                [] => reason,
-                missing => format!(
-                    "{reason}; {MISSING_GATE_EXTENSIONS}(s) {}",
-                    missing
-                        .iter()
-                        .map(UnprovisionedExtension::diagnostic)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
+            let reason = match missing_extension_diagnostic(
+                &reason,
+                &selected_environment.report.unprovisioned_extensions,
+            ) {
+                Some(diagnostic) => format!("{reason}; {diagnostic}"),
+                None => reason,
             };
             let mut error = toolchain_preflight_error(
                 requirement,

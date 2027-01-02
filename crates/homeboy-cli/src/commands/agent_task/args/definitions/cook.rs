@@ -1057,12 +1057,6 @@ impl From<VerifyGateArgs> for VerifyGateOptions {
         let hydrate_dependencies = args.hydrates_dependencies();
         let gate_timeout_seconds = args.effective_gate_timeout_seconds();
         let gate_no_progress_timeout_seconds = args.effective_gate_no_progress_timeout_seconds();
-        let named_extensions = homeboy::agents::agent_task_gate::gate_test_extension_ids(
-            args.verify
-                .iter()
-                .chain(&args.private_verify)
-                .map(String::as_str),
-        );
         Self {
             verify: args.verify,
             verify_ci: args.verify_ci,
@@ -1116,7 +1110,7 @@ impl From<VerifyGateArgs> for VerifyGateOptions {
                 component_cwd: None,
                 extension_inputs: args.gate_extension_inputs,
                 extension_sources: Vec::new(),
-                named_extensions,
+                named_extensions: Vec::new(),
                 data_inputs: args.gate_inputs,
                 cpu_weights: args
                     .verify_weight

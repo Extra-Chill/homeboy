@@ -43,7 +43,7 @@ pub fn gate_test_secret_env_names<'a>(
     };
     add(admitted);
     for argv in gate_argvs {
-        for target in gate_test_targets(cwd, argv) {
+        for target in gate_review_targets(cwd, argv, false) {
             add(target.resolve(cwd).as_ref());
         }
     }
@@ -52,7 +52,7 @@ pub fn gate_test_secret_env_names<'a>(
 
 /// A component a gate's `homeboy test` invocation addresses.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum GateTestTarget {
+pub(super) enum GateReviewTarget {
     /// `homeboy review test <id>` (resolved from the gate tree, then registry).
     Id(String),
     /// The component at a directory (`cd <dir> && homeboy review test`, or
@@ -60,8 +60,8 @@ pub(crate) enum GateTestTarget {
     Directory(PathBuf),
 }
 
-impl GateTestTarget {
-    fn resolve(&self, cwd: &Path) -> Option<Component> {
+impl GateReviewTarget {
+    pub(super) fn resolve(&self, cwd: &Path) -> Option<Component> {
         match self {
             Self::Directory(dir) => resolve_at(dir),
             Self::Id(id) => {
@@ -89,11 +89,22 @@ fn resolve_at(dir: &Path) -> Option<Component> {
     homeboy_core::component::resolve_effective(None, Some(&dir.to_string_lossy()), None).ok()
 }
 
-/// The `homeboy test` targets one gate argv names.
-pub(crate) fn gate_test_targets(cwd: &Path, argv: &[String]) -> Vec<GateTestTarget> {
+/// The components a gate tests, optionally including lint targets.
+pub(super) fn gate_review_targets(
+    cwd: &Path,
+    argv: &[String],
+    include_lint: bool,
+) -> Vec<GateReviewTarget> {
     let mut targets = Vec::new();
     visit_gate_commands(cwd, argv, &mut |dir, words| {
-        command_targets(cwd, dir, words, &mut targets)
+        let Some((start, _)) = review_subcommand(words, include_lint) else {
+            return;
+        };
+        if let Some(target) = command_target(cwd, dir, &words[start..]) {
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
     });
     targets
 }
@@ -103,37 +114,35 @@ pub(crate) fn gate_test_targets(cwd: &Path, argv: &[String]) -> Vec<GateTestTarg
 pub(crate) fn is_component_review_test(program: &str) -> bool {
     let mut found = false;
     scan_script(Path::new("."), program, &mut |_, words| {
-        found |= test_subcommand(words).is_some_and(|(_, review)| review);
+        found |= review_subcommand(words, false).is_some_and(|(_, review)| review);
     });
     found
 }
 
-/// Extensions explicitly selected by a test gate, including replayed gates.
-pub fn gate_test_extension_ids<'a>(programs: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+/// Extension overrides named in this gate, not in the rest of the gate batch.
+pub(super) fn command_extension_ids(argv: &[String]) -> BTreeSet<String> {
     let mut ids = BTreeSet::new();
-    for program in programs {
-        scan_script(Path::new("."), program, &mut |_, words| {
-            let Some(args) = test_command_args(words) else {
-                return;
-            };
-            for (index, word) in args.iter().take_while(|word| *word != "--").enumerate() {
-                let id = word.strip_prefix("--extension=").or_else(|| {
-                    (word == "--extension")
-                        .then(|| args.get(index + 1).map(String::as_str))
-                        .flatten()
-                });
-                if let Some(id) = id.filter(|id| {
-                    !id.is_empty()
-                        && id
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-                }) {
-                    ids.insert(id.to_string());
-                }
+    visit_gate_commands(Path::new("."), argv, &mut |_, words| {
+        if words
+            .first()
+            .is_none_or(|word| program_name(word) != "homeboy")
+        {
+            return;
+        }
+        let mut args = words[1..]
+            .iter()
+            .map(String::as_str)
+            .take_while(|arg| *arg != "--");
+        while let Some(arg) = args.next() {
+            if let Some(id) = match arg {
+                "--extension" => args.next(),
+                _ => arg.strip_prefix("--extension="),
+            } {
+                ids.insert(id.to_owned());
             }
-        });
-    }
-    ids.into_iter().collect()
+        }
+    });
+    ids
 }
 
 /// Flags whose value is the directory a command operates in
@@ -218,7 +227,10 @@ fn directory_flag(words: &[String]) -> Option<&str> {
 /// command run from `cwd`.
 fn visit_gate_commands(cwd: &Path, argv: &[String], visit: &mut dyn FnMut(&Path, &[String])) {
     match shell_script(argv) {
-        Some(script) => scan_script(cwd, script, visit),
+        Some(script) => {
+            let (script, _) = crate::shell_heredoc::split_heredocs(script);
+            scan_script(cwd, &script, visit);
+        }
         None => visit(cwd, argv),
     }
 }
@@ -444,14 +456,17 @@ fn scan_script(cwd: &Path, script: &str, visit: &mut dyn FnMut(&Path, &[String])
 }
 
 fn simple_command(dir: &mut PathBuf, words: &[String], visit: &mut dyn FnMut(&Path, &[String])) {
-    let words: Vec<String> = words
-        .iter()
-        .skip_while(|word| {
-            matches!(word.as_str(), "exec" | "env" | "command" | "time")
-                || (word.contains('=') && !word.starts_with('-') && !word.starts_with('='))
-        })
-        .cloned()
-        .collect();
+    let mut words = words;
+    loop {
+        let Some(start) = super::gate_runtime::command_word_index(words) else {
+            return;
+        };
+        words = &words[start..];
+        if !matches!(words[0].as_str(), "exec" | "env" | "command" | "time") {
+            break;
+        }
+        words = &words[1..];
+    }
     let Some(program) = words.first() else {
         return;
     };
@@ -464,15 +479,12 @@ fn simple_command(dir: &mut PathBuf, words: &[String], visit: &mut dyn FnMut(&Pa
         }
         return;
     }
-    visit(dir, &words);
+    visit(dir, words);
 }
 
-/// Targets of one `homeboy [global flags] [review] test [<id>] [--path <dir>]`
-/// argv run from `dir`.
-fn command_targets(cwd: &Path, dir: &Path, words: &[String], targets: &mut Vec<GateTestTarget>) {
-    let Some(args) = test_command_args(words) else {
-        return;
-    };
+/// Target of one test or lint command, excluding runner passthrough arguments.
+fn command_target(cwd: &Path, dir: &Path, args: &[String]) -> Option<GateReviewTarget> {
+    let args = args.split(|arg| arg == "--").next()?;
     let path = args.iter().enumerate().find_map(|(index, arg)| {
         arg.strip_prefix("--path=").map(str::to_string).or_else(|| {
             (arg == "--path")
@@ -482,32 +494,25 @@ fn command_targets(cwd: &Path, dir: &Path, words: &[String], targets: &mut Vec<G
     });
     let id = args.first().filter(|arg| !arg.starts_with('-')).cloned();
     let in_tree = |path: PathBuf| contained(cwd, &path).then_some(path);
-    let target = match (path, id) {
-        (Some(path), _) => in_tree(normalize(&dir.join(path))).map(GateTestTarget::Directory),
-        (None, Some(id)) => Some(GateTestTarget::Id(id)),
-        (None, None) => in_tree(dir.to_path_buf()).map(GateTestTarget::Directory),
-    };
-    if let Some(target) = target.filter(|target| !targets.contains(target)) {
-        targets.push(target);
+    match (path, id) {
+        (Some(path), _) => in_tree(normalize(&dir.join(path))).map(GateReviewTarget::Directory),
+        (None, Some(id)) => Some(GateReviewTarget::Id(id)),
+        (None, None) => in_tree(dir.to_path_buf()).map(GateReviewTarget::Directory),
     }
 }
 
-fn test_command_args(words: &[String]) -> Option<&[String]> {
-    let (args_start, _) = test_subcommand(words)?;
-    Some(&words[args_start..])
-}
-
-/// Return the arguments' start and whether the command is `review test`.
-fn test_subcommand(words: &[String]) -> Option<(usize, bool)> {
+/// Return the arguments' start and whether the command uses `review`.
+fn review_subcommand(words: &[String], include_lint: bool) -> Option<(usize, bool)> {
     if program_name(words.first()?) != "homeboy" {
         return None;
     }
+    let matches_check = |word: &String| word == "test" || (include_lint && word == "lint");
     let mut previous_flag = false;
     for (index, word) in words.iter().enumerate().skip(1) {
-        if word == "review" && words.get(index + 1).is_some_and(|next| next == "test") {
+        if word == "review" && words.get(index + 1).is_some_and(matches_check) {
             return Some((index + 2, true));
         }
-        if word == "test" {
+        if matches_check(word) {
             return Some((index + 1, false));
         }
         if word.starts_with('-') {

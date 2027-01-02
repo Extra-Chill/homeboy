@@ -3,7 +3,7 @@ use homeboy_core::component::Component;
 use homeboy_core::extension::isolated_home::link_declared_home_paths;
 
 mod pinned_extension;
-pub(super) use pinned_extension::UnprovisionedExtension;
+pub(super) use pinned_extension::missing_extension_diagnostic;
 #[cfg(all(test, unix))]
 pub(super) use pinned_extension::TEST_SETUP_BINARY;
 use pinned_extension::*;
@@ -23,7 +23,6 @@ pub(super) struct SelectedGateEnvironment {
     /// Isolated HOME, when the policy isolates it.
     pub(super) isolated_home: Option<PathBuf>,
     pub(super) extension_sources: Vec<AgentTaskGateExtensionSource>,
-    pub(super) unprovisioned_extensions: Vec<UnprovisionedExtension>,
     // Remove private tooling state before releasing the target lease, including
     // on an early return before the gate starts.
     pub(super) _pooled_rust_overlay: Option<PooledRustOverlay>,
@@ -50,12 +49,23 @@ impl Drop for PooledRustOverlay {
 /// later gate, which may find the checkout moved or re-pointed. An
 /// unresolvable component is `None` and the gate reports its own error.
 pub fn resolve_gate_component(
-    admitted_component_id: Option<&str>,
+    policy: &AgentTaskGateEnvironmentPolicy,
     cwd: &Path,
 ) -> Option<Component> {
+    let component_path = match policy.component_cwd.as_deref() {
+        Some(relative) => {
+            let root = homeboy_core::git::repo_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+            if relative.is_empty() {
+                root
+            } else {
+                homeboy_core::resolve_contained_local_path(&root, relative, "component_cwd").ok()?
+            }
+        }
+        None => cwd.to_path_buf(),
+    };
     homeboy_core::component::resolve_effective(
-        admitted_component_id,
-        Some(&cwd.to_string_lossy()),
+        policy.admitted_component_id.as_deref(),
+        Some(&component_path.to_string_lossy()),
         None,
     )
     .ok()
@@ -75,21 +85,20 @@ impl SelectedGateEnvironment {
     /// already follows linked extension directories. Sibling non-extension
     /// directories under `extensions/` are shared assets (e.g. `scripts/`,
     /// `dependency-adapters/`) referenced by extensions and are linked too.
-    /// Ids already materialized from explicit `extension_inputs` are kept.
-    /// Expose the admitted component's linked extensions and declared test
-    /// secrets to the gate. Preflight probes and gate execution both call this,
-    /// so a nested `homeboy review test` resolves identically in each
-    /// (Extra-Chill/homeboy#16268).
+    /// Explicit inputs take precedence. Only a failed pin required by the
+    /// current gate prevents execution; sibling failures remain in the report.
+    /// Preflight and execution both use this setup, including test secrets.
     pub(super) fn configure_component_inputs(
         &mut self,
         component: Option<&Component>,
         cwd: &Path,
         gate_argvs: &[Vec<String>],
-    ) -> Result<()> {
+    ) -> Result<Option<Error>> {
         self.register_admitted_component(cwd)?;
-        self.configure_linked_extensions(component, cwd)?;
+        let required = required_extension_ids(component, &self.named_extensions, cwd, gate_argvs);
+        self.configure_linked_extensions(cwd, &required)?;
         self.carry_declared_secret_env(component, cwd, gate_argvs);
-        Ok(())
+        Ok(self.pinned_extension_error(&required))
     }
 
     /// Register the admitted component inside an isolated gate HOME, at the
@@ -241,8 +250,11 @@ impl SelectedGateEnvironment {
                 }
                 None => None, // A sibling can declare an extension this gate never uses.
             };
-            self.unprovisioned_extensions
-                .push(UnprovisionedExtension::new(id, source, failure));
+            self.report
+                .unprovisioned_extensions
+                .push(AgentTaskGateUnprovisionedExtension::new(
+                    id, source, failure,
+                ));
         }
     }
 
@@ -309,12 +321,16 @@ impl SelectedGateEnvironment {
         run_private_extension_setup(command, timeout, extensions)
     }
 
-    pub(super) fn pinned_extension_error(&self) -> Option<Error> {
+    fn pinned_extension_error(
+        &self,
+        required: &std::collections::BTreeSet<String>,
+    ) -> Option<Error> {
         let failures = self
+            .report
             .unprovisioned_extensions
             .iter()
-            .filter(|extension| extension.reason.is_some())
-            .map(UnprovisionedExtension::diagnostic)
+            .filter(|extension| extension.reason.is_some() && required.contains(&extension.id))
+            .map(AgentTaskGateUnprovisionedExtension::diagnostic)
             .collect::<Vec<_>>();
         (!failures.is_empty()).then(|| {
             Error::new(
@@ -326,15 +342,16 @@ impl SelectedGateEnvironment {
         })
     }
 
-    pub(super) fn configure_linked_extensions(
+    fn configure_linked_extensions(
         &mut self,
-        component: Option<&Component>,
         cwd: &Path,
+        required: &std::collections::BTreeSet<String>,
     ) -> Result<()> {
         let Some(home) = self.isolated_home.clone() else {
             return Ok(());
         };
-        let ids = declared_component_extension_ids(component, &self.named_extensions, cwd);
+        let mut ids = required.clone();
+        include_checkout_extensions(&mut ids, cwd);
         let Ok(host_extensions) = homeboy_core::paths::extensions() else {
             return Ok(());
         };
@@ -365,6 +382,10 @@ impl SelectedGateEnvironment {
                         .unwrap_or(&linked.destination)
                         .display()
                         .to_string(),
+                    pinned: self
+                        .extension_sources
+                        .iter()
+                        .any(|source| source.id == linked.id),
                     id: linked.id,
                     source: linked.source.display().to_string(),
                     source_revision: linked.source_revision,

@@ -184,7 +184,7 @@ fn consume_parenthesized(
 /// The first word that is neither an assignment, a redirection, nor a
 /// reserved word that introduces a command (`do`, `then`, `!`, ...). A bare
 /// redirect operator (`>`, `2>`, `&>`) takes the next word as its target.
-fn command_word_index(words: &[String]) -> Option<usize> {
+pub(super) fn command_word_index(words: &[String]) -> Option<usize> {
     let mut words = words.iter().enumerate().peekable();
     while words
         .next_if(|(_, word)| {

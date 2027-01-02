@@ -329,9 +329,10 @@ exit 2
     let mut selected = selected_gate_environment(&gates.gate_environment, None)
         .expect("isolated gate environment");
     selected
-        .configure_linked_extensions(
-            resolve_gate_component(Some("probe-root"), workspace.path()).as_ref(),
+        .configure_component_inputs(
+            resolve_gate_component(&gates.gate_environment, workspace.path()).as_ref(),
             workspace.path(),
+            &[],
         )
         .unwrap();
     assert_eq!(selected.report.linked_extensions.len(), 1);
@@ -462,13 +463,13 @@ exit 2
     )
     .unwrap();
     let revision = homeboy_core::extension::lifecycle::read_source_revision_at;
-    let component = resolve_gate_component(Some("probe-component"), workspace.path());
+    let component = resolve_gate_component(&gates.gate_environment, workspace.path());
     let mut policy = gates.gate_environment;
     for (expected, linked) in [(&pinned, false), (&newer, true)] {
         policy.extension_sources[0].revision = Some(expected.clone());
         let mut environment = selected_gate_environment(&policy, None).unwrap();
         environment
-            .configure_linked_extensions(component.as_ref(), workspace.path())
+            .configure_component_inputs(component.as_ref(), workspace.path(), &[])
             .unwrap();
         let gate_install = environment
             .isolated_home
@@ -523,7 +524,7 @@ impl PinnedGateFixture {
         let policy = AgentTaskGateEnvironmentPolicy {
             isolate_home: true,
             isolate_xdg: true,
-            named_extensions: vec!["pin-ext".into(), "missing-sibling".into()],
+            named_extensions: vec!["pin-ext".into()],
             extension_sources: vec![AgentTaskGateExtensionSource {
                 id: "pin-ext".into(),
                 source: format!("file://{}", repo.path().display()),
@@ -545,6 +546,35 @@ impl PinnedGateFixture {
             bin,
             policy,
         }
+    }
+
+    fn declare_sibling(&mut self) {
+        self.policy.named_extensions.clear();
+        homeboy_test_support::git::run(self.workspace.path(), &["init"]);
+        fs::write(
+            self.workspace.path().join("homeboy.json"),
+            r#"{"id":"root"}"#,
+        )
+        .unwrap();
+        let sibling = self.workspace.path().join("sub");
+        fs::create_dir(&sibling).unwrap();
+        fs::write(
+            sibling.join("homeboy.json"),
+            r#"{"id":"sibling","extensions":{"pin-ext":{}}}"#,
+        )
+        .unwrap();
+    }
+
+    fn install_host_extension(&self) -> PathBuf {
+        let host = homeboy_core::paths::extensions().unwrap().join("pin-ext");
+        fs::create_dir_all(&host).unwrap();
+        fs::write(
+            host.join("pin-ext.json"),
+            r#"{"id":"pin-ext","name":"Runner","version":"2.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(host.join(".source-revision"), "runner-revision").unwrap();
+        host
     }
 
     fn run(&self, command: &str) -> AgentTaskGateReport {
@@ -611,23 +641,93 @@ fn gate_pin_reuses_host_only_when_source_content_matches() {
 
 #[cfg(unix)]
 #[test]
-fn gate_pin_setup_failure_stops_before_gate_command() {
-    let fixture = PinnedGateFixture::new("echo setup-broke >&2; exit 23", 5);
-    let report = fixture.run("touch gate-started");
-    assert!(
-        !fixture.workspace.path().join("gate-started").exists(),
-        "{report:?}"
-    );
-    assert!(report.environment_unavailable(), "{report:?}");
-    let diagnostic = report.failure_evidence.unwrap().summary;
-    for expected in [
-        "pin-ext",
-        "exit code 23",
-        "setup-broke",
-        "homeboy extension install",
+fn a_needed_extension_that_cannot_be_provisioned_stops_the_gate() {
+    let mut fixture = PinnedGateFixture::new("echo setup-broke >&2; exit 23", 5);
+    fixture.declare_sibling();
+    // A mismatched install is not a substitute for a pin that failed setup.
+    fixture.install_host_extension();
+    for command in [
+        "touch gate-started; homeboy review test sibling",
+        "touch gate-started; (cd sub && homeboy --placement local review lint)",
+        "touch gate-started; homeboy review test --extension=pin-ext",
     ] {
-        assert!(diagnostic.contains(expected), "{diagnostic}");
+        let report = fixture.run(command);
+        assert!(
+            !fixture.workspace.path().join("gate-started").exists(),
+            "{report:?}"
+        );
+        assert!(report.environment_unavailable(), "{report:?}");
+        assert!(report.environment.linked_extensions.is_empty());
+        let diagnostic = report.failure_evidence.unwrap().summary;
+        for expected in [
+            "pin-ext",
+            "exit code 23",
+            "setup-broke",
+            "homeboy extension install",
+        ] {
+            assert!(diagnostic.contains(expected), "{diagnostic}");
+        }
     }
+    fixture.policy.admitted_component_id = Some("sibling".into());
+    fixture.policy.component_cwd = Some("sub".into());
+    let report = fixture.run("touch gate-started");
+    assert!(report.environment_unavailable(), "{report:?}");
+    assert!(!fixture.workspace.path().join("gate-started").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unrelated_siblings_extension_does_not_stop_a_gate() {
+    let mut fixture = PinnedGateFixture::new("echo setup-broke >&2; exit 23", 5);
+    fixture.declare_sibling();
+    let report = fixture.run("touch gate-started");
+    assert_eq!(report.status, AgentTaskGateStatus::Succeeded, "{report:?}");
+    assert!(fixture.workspace.path().join("gate-started").is_file());
+    let [missing] = report.environment.unprovisioned_extensions.as_slice() else {
+        panic!("expected one failed pin: {report:?}");
+    };
+    assert_eq!(missing.id, "pin-ext");
+    assert!(missing.reason.as_deref().unwrap().contains("setup-broke"));
+
+    // A dynamically invoked command can still hit the missing capability.
+    let report = fixture.run(r#"printf '%s\n' '{"success":false,"diagnostics":{"code":"validation.invalid_argument","message":"Component sibling has no linked extensions that provide test support, and 1 manifest(s) could not be read: pin-ext (The extension is not installed.)"}}'; exit 2"#);
+    let summary = report.failure_evidence.unwrap().summary;
+    assert!(summary.contains("setup-broke"), "{summary}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_controller_path_is_not_an_install_source_on_a_runner() {
+    let mut fixture = PinnedGateFixture::new("touch setup-ran", 5);
+    let host = fixture.install_host_extension();
+    fs::write(
+        host.join(".source-url"),
+        format!("file://{}", fixture.repo.path().display()),
+    )
+    .unwrap();
+    let command = r#"test -L "$HOME/.config/homeboy/extensions/pin-ext" && test ! -e "$HOME/.config/homeboy/extensions/pin-ext/setup-ran""#;
+    let policy = std::mem::take(&mut fixture.policy);
+    let mut discovered = policy.clone();
+    discovered.extension_sources.clear();
+    for controller in [&policy, &discovered] {
+        fixture.policy = runner_extension_policy(
+            controller,
+            fixture.workspace.path(),
+            &[legacy_gate_argv(command)],
+        );
+        assert!(fixture.policy.extension_sources.is_empty());
+        let report = fixture.run(command);
+        assert_eq!(report.status, AgentTaskGateStatus::Succeeded, "{report:?}");
+        let [linked] = report.environment.linked_extensions.as_slice() else {
+            panic!("expected the runner install: {report:?}");
+        };
+        assert_eq!(linked.source_revision.as_deref(), Some("runner-revision"));
+        assert!(!linked.pinned);
+    }
+    fixture.policy = policy;
+    fixture.policy.extension_sources[0].source = fixture.repo.path().display().to_string();
+    let report = fixture.run(r#"test -f "$HOME/.config/homeboy/extensions/pin-ext/setup-ran""#);
+    assert_eq!(report.status, AgentTaskGateStatus::Succeeded, "{report:?}");
 }
 
 #[cfg(unix)]

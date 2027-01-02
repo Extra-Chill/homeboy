@@ -880,9 +880,17 @@ match links the runner's installation and shared assets without rerunning
 setup. Otherwise the gate uses a private copy of the pin and runs its setup
 with the manifest's `executable.runtime.setup_timeout_seconds` (or the
 `HOMEBOY_EXTENSION_SETUP_TIMEOUT_SECONDS` override in the gate environment).
-If provisioning fails, the gate reports the extension, cause, and provision
-command before starting the verification command. This is an environment
-failure; Cook keeps the candidate for recovery.
+A failed pin stops the gate before the command starts only if the admitted
+component, a component the gate tests or lints, or the gate itself declares that
+extension. This is an environment failure; Cook keeps the candidate. For an
+unrelated sibling, the gate runs and records the extension, cause, and provision
+command in its environment report. If a capability error later names the
+missing extension, the gate includes the provisioning detail in the diagnosis.
+
+Controller-local install paths are not pins for Lab gates. The runner uses
+its own installation, if present, and reports it as unpinned. Local paths
+remain valid for gates on the controller, and explicit `--gate-extension-input`
+resources still travel as sealed inputs.
 
 Homeboy sets `TMPDIR`, `TMP`, and `TEMP` to a private [scratch lease](scratch.md)
 on the runner's runtime data volume and releases it when the gate ends.

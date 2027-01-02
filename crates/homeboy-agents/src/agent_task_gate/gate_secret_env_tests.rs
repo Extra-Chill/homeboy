@@ -57,7 +57,7 @@ fn gate_declares_secrets_for_the_component_its_test_command_targets() {
     homeboy_core::test_support::with_isolated_home(|home| {
         let root = monorepo_fixture(home.path());
         let admitted =
-            crate::agent_task_gate::resolve_gate_component(Some("mono-root-19187"), root.path());
+            crate::agent_task_gate::resolve_gate_component(&Default::default(), root.path());
         assert!(
             gate_test_secret_env_names(admitted.as_ref(), root.path(), []).is_empty(),
             "the admitted root declares no test secrets"
@@ -85,7 +85,7 @@ fn non_test_and_out_of_tree_commands_request_no_names() {
     homeboy_core::test_support::with_isolated_home(|home| {
         let root = monorepo_fixture(home.path());
         let admitted =
-            crate::agent_task_gate::resolve_gate_component(Some("mono-root-19187"), root.path());
+            crate::agent_task_gate::resolve_gate_component(&Default::default(), root.path());
         for script in [
             "( cd plugins/mono-events-19187 && homeboy lint )",
             "( cd plugins/mono-events-19187 ) && homeboy review test",
@@ -105,18 +105,19 @@ fn non_test_and_out_of_tree_commands_request_no_names() {
 #[test]
 fn shell_targets_follow_cd_and_subshell_scope() {
     let cwd = Path::new("/work");
-    let targets = gate_test_targets(
+    let targets = gate_review_targets(
         cwd,
         &crate::agent_task_gate::legacy_gate_argv(
             "cargo build && ( cd 'plugins/a' && FOO=1 homeboy review test ) ; homeboy test b; homeboy review test --path plugins/c",
         ),
+        false,
     );
     assert_eq!(
         targets,
         vec![
-            GateTestTarget::Directory(PathBuf::from("/work/plugins/a")),
-            GateTestTarget::Id("b".to_string()),
-            GateTestTarget::Directory(PathBuf::from("/work/plugins/c")),
+            GateReviewTarget::Directory(PathBuf::from("/work/plugins/a")),
+            GateReviewTarget::Id("b".to_string()),
+            GateReviewTarget::Directory(PathBuf::from("/work/plugins/c")),
         ]
     );
 }

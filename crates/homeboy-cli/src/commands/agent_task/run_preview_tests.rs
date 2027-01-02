@@ -1015,11 +1015,6 @@ fn single_component_extension_test_gate_is_inferred_scoped_and_previewed() {
             .collect();
         assert_eq!(inferred.len(), 1, "{preview}");
         assert_eq!(inferred[0]["command"], command);
-        // The isolated gate home receives the detected, unlinked extension.
-        assert_eq!(
-            homeboy::agents::agent_task_gate::gate_test_extension_ids([command]),
-            ["wordpress"]
-        );
 
         // An explicit gate stays in control.
         let mut explicit = args.clone();

@@ -549,7 +549,8 @@ pub(super) fn run_gate_argv(
             .or_else(|| supervision.map(|policy| policy.timeout))
             .unwrap_or(Duration::from_secs(1800))
             .as_secs();
-        let mut environment = with_controller_extension_sources(gate_environment, cwd);
+        let mut environment =
+            runner_extension_policy(gate_environment, cwd, std::slice::from_ref(&command_vec));
         // The auto policy belongs to the controller, not the runner request.
         environment.auto_offload = false;
         let request = placement::LabGateRequest {
@@ -896,13 +897,12 @@ pub(super) fn run_gate_argv_local(
     selected_environment.report.phase_name = Some(gate_phase_name(None, command, index));
     selected_environment.report.host_pressure_start = Some(telemetry::host_pressure());
     let verdict_started = Instant::now();
-    let component = resolve_gate_component(gate_environment.admitted_component_id.as_deref(), cwd);
-    selected_environment.configure_component_inputs(
+    let component = resolve_gate_component(&gate_environment, cwd);
+    if let Some(error) = selected_environment.configure_component_inputs(
         component.as_ref(),
         cwd,
         std::slice::from_ref(&command_vec),
-    )?;
-    if let Some(error) = selected_environment.pinned_extension_error() {
+    )? {
         let message = error.message;
         let evidence = AgentTaskGateFailureEvidence {
             classification: AgentTaskGateFailureClassification::Environment,
@@ -1187,13 +1187,25 @@ pub(super) fn run_gate_argv_local(
             },
         )
         .unwrap_or_else(|| {
-            gate_failure_evidence(
+            let mut evidence = gate_failure_evidence(
                 command,
                 exit_code,
                 &stdout,
                 &stderr,
                 cargo_selection.as_ref(),
-            )
+            );
+            if let Some(diagnostic) = failure_evidence::homeboy_gate_diagnostic(&stdout, &stderr)
+                .and_then(|diagnostic| {
+                    missing_extension_diagnostic(
+                        &diagnostic,
+                        &selected_environment.report.unprovisioned_extensions,
+                    )
+                })
+            {
+                evidence.summary.push_str("; ");
+                evidence.summary.push_str(&diagnostic);
+            }
+            evidence
         })
     });
 
