@@ -4,6 +4,15 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.580.15] - 2027-01-02
+
+### Changed
+- ask for a checkout's fixed facts once per operation
+
+### Fixed
+- reuse prepared gate extension pins
+- give a loaded host time to finish exec
+
 ## [0.580.14] - 2027-01-02
 
 ### Changed
