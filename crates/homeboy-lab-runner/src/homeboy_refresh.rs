@@ -16,7 +16,7 @@ use homeboy_core::error::{Error, Result};
 use homeboy_core::git::{run_git, run_git_output};
 use homeboy_core::output::MergeOutput;
 
-use super::connection::configured_runner_homeboy_build_identity;
+use super::connection::probe_configured_runner_homeboy_build_identity;
 use super::execution::exec_runner_maintenance;
 use super::execution::reserve_daemon_admission;
 use super::{
@@ -425,7 +425,6 @@ pub fn refresh_homeboy_binary(
     options: HomeboyBinaryRefreshOptions,
 ) -> Result<(HomeboyBinaryRefreshOutput, i32)> {
     let roots = &homeboy_core::paths::PathRoots::from_environment()?;
-    let _identities = super::connection::StagingIdentityScope::suspend();
     refresh_homeboy_binary_inner_in_roots(roots, options)
 }
 
@@ -1884,7 +1883,7 @@ fn refresh_promotion_authorities_in_roots(
         .settings
         .homeboy_path
         .as_deref()
-        .map(|path| configured_runner_homeboy_build_identity(&runner, path))
+        .map(|path| probe_configured_runner_homeboy_build_identity(&runner, path))
         .transpose()?
         .flatten()
         .and_then(|identity| homeboy_core::build_identity::parse(&identity))

@@ -34,46 +34,6 @@ pub(super) fn ssh_runner_connection(runner: &Runner) -> Result<(String, Server, 
     Ok((server_id, server, client))
 }
 
-type SshIdentityTarget = (String, String, u16, Option<String>);
-type StagingIdentities =
-    std::collections::HashMap<(Option<String>, String, SshIdentityTarget), RemoteHomeboyIdentity>;
-
-// The synchronous staging operation owns this scope; no observation survives it.
-// Nested offload calls share it. Refresh suspends it and resumes with empty evidence.
-thread_local! {
-    static STAGING_IDENTITIES: std::cell::RefCell<Option<StagingIdentities>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Shares successful runner identity reads for one synchronous operation.
-#[must_use]
-pub struct StagingIdentityScope(Option<bool>, std::marker::PhantomData<std::rc::Rc<()>>);
-
-impl StagingIdentityScope {
-    pub fn enter() -> Self {
-        let owner = STAGING_IDENTITIES.with(|slot| {
-            let mut slot = slot.borrow_mut();
-            let owner = slot.is_none();
-            slot.get_or_insert_with(Default::default);
-            owner.then_some(true)
-        });
-        Self(owner, std::marker::PhantomData)
-    }
-
-    /// Discard observed identities and resume with an empty scope on drop.
-    pub fn suspend() -> Self {
-        let resume = STAGING_IDENTITIES.with(|slot| slot.borrow_mut().take().map(|_| false));
-        Self(resume, std::marker::PhantomData)
-    }
-}
-
-impl Drop for StagingIdentityScope {
-    fn drop(&mut self) {
-        if let Some(clear) = self.0 {
-            STAGING_IDENTITIES.with(|slot| *slot.borrow_mut() = (!clear).then(Default::default));
-        }
-    }
-}
-
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct RemoteHomeboyIdentity {
     pub(super) version: String,
@@ -131,39 +91,6 @@ pub(super) fn bounded_remote_homeboy_identity_until(
     runner_id: Option<&str>,
     deadline: std::time::Instant,
 ) -> std::result::Result<RemoteHomeboyIdentity, String> {
-    let key = (
-        runner_id.map(str::to_owned),
-        homeboy.to_owned(),
-        (
-            client.user.clone(),
-            client.host.clone(),
-            client.port,
-            client.identity_file.clone(),
-        ),
-    );
-    if let Some(identity) = STAGING_IDENTITIES.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .and_then(|cache| cache.get(&key).cloned())
-    }) {
-        return Ok(identity);
-    }
-    let identity = probe_remote_homeboy_identity_until(client, homeboy, runner_id, deadline)?;
-    // Only an observed identity is reused; a failed probe is retried by the next stage.
-    STAGING_IDENTITIES.with(|slot| {
-        if let Some(cache) = slot.borrow_mut().as_mut() {
-            cache.insert(key, identity.clone());
-        }
-    });
-    Ok(identity)
-}
-
-fn probe_remote_homeboy_identity_until(
-    client: &SshClient,
-    homeboy: &str,
-    runner_id: Option<&str>,
-    deadline: std::time::Instant,
-) -> std::result::Result<RemoteHomeboyIdentity, String> {
     let command = remote_homeboy_identity_command(homeboy);
     let timeout = deadline.saturating_duration_since(std::time::Instant::now());
     if timeout.is_zero() {
@@ -202,7 +129,10 @@ fn remote_homeboy_identity_command(homeboy: &str) -> String {
 
 pub(super) fn parse_self_identity_output(output: &str) -> Option<RemoteHomeboyIdentity> {
     let body: Value = parse_json_from_mixed_stdout(output).ok()?;
-    let data = body.get("data").unwrap_or(&body);
+    parse_self_identity_body(body.get("data").unwrap_or(&body))
+}
+
+pub(super) fn parse_self_identity_body(data: &Value) -> Option<RemoteHomeboyIdentity> {
     let version = data["version"].as_str()?.trim();
     let display = data["display"]
         .as_str()
@@ -1105,55 +1035,6 @@ mod tests {
     use homeboy_core::server;
 
     use std::time::Instant;
-
-    #[test]
-    fn staging_identity_scope_keys_observations_and_retries_failures() {
-        crate::test_support::with_isolated_home(|home| {
-            let binary = home.path().join("homeboy");
-            let calls = home.path().join("calls");
-            homeboy_test_support::write_executable(&binary, format!(
-                "#!/bin/sh\necho probe >> '{}'\necho '{{\"version\":\"1.2.3\",\"display\":\"homeboy 1.2.3+first\"}}'\n", calls.display()), 0o755).unwrap();
-            server::create(
-                r#"{"id":"identity-lab","host":"localhost","user":"test"}"#,
-                false,
-            )
-            .unwrap();
-            let server = server::load("identity-lab").unwrap();
-            let mut client = SshClient::from_server(&server, "identity-lab").unwrap();
-            let path = binary.to_str().unwrap();
-            let scope = StagingIdentityScope::enter();
-            assert!(bounded_remote_homeboy_identity_until(
-                &client,
-                path,
-                Some("a"),
-                Instant::now()
-            )
-            .is_err());
-            // A failed probe is not reused: the next stage observes the identity.
-            assert!(bounded_remote_homeboy_identity(&client, path, Some("a")).is_ok());
-            assert!(bounded_remote_homeboy_identity(&client, path, Some("a")).is_ok());
-            assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 1);
-            drop(scope);
-            let _scope = StagingIdentityScope::enter();
-            assert!(bounded_remote_homeboy_identity(&client, path, Some("a")).is_ok());
-            {
-                let _nested = StagingIdentityScope::enter();
-                assert!(bounded_remote_homeboy_identity(&client, path, Some("a")).is_ok());
-            }
-            assert!(bounded_remote_homeboy_identity(&client, path, Some("a")).is_ok());
-            assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 2);
-            assert!(bounded_remote_homeboy_identity(&client, path, Some("b")).is_ok());
-            let other = home.path().join("other-homeboy");
-            std::fs::copy(&binary, &other).unwrap();
-            assert!(
-                bounded_remote_homeboy_identity(&client, other.to_str().unwrap(), Some("a"))
-                    .is_ok()
-            );
-            client.user = "other-target".to_string();
-            assert!(bounded_remote_homeboy_identity(&client, path, Some("a")).is_ok());
-            assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 5);
-        });
-    }
 
     #[test]
     fn bounded_status_records_a_timed_out_remote_daemon_probe() {

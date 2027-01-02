@@ -451,35 +451,9 @@ fn open_daemon_tunnel(
     ))
 }
 
-pub(super) fn daemon_http_identity(local_url: &str) -> std::result::Result<String, String> {
-    let response = daemon_http_body(local_url)?;
-    daemon_identity_from_body(&response.body)
-        .filter(|identity| !identity.trim().is_empty())
-        .map(|identity| identity.trim().to_string())
-        .ok_or_else(|| {
-            format!(
-                "remote daemon version response did not include a build identity; raw body: {}",
-                response_body_excerpt(&response.raw_body)
-            )
-        })
-}
-
-pub(super) fn daemon_http_version(local_url: &str) -> std::result::Result<String, String> {
-    let response = daemon_http_body(local_url)?;
-    daemon_version_from_body(&response.body)
-        .filter(|version| !version.trim().is_empty())
-        .map(|version| version.trim().to_string())
-        .ok_or_else(|| {
-            format!(
-                "remote daemon version response did not include a version; raw body: {}",
-                response_body_excerpt(&response.raw_body)
-            )
-        })
-}
-
-pub(crate) fn daemon_http_lab_handoff_capabilities(
+pub(crate) fn daemon_version_body_for_handoff(
     local_url: &str,
-) -> std::result::Result<(Vec<LabCapabilityVersion>, Option<u32>), String> {
+) -> std::result::Result<Value, String> {
     // Match the health-observation budget, but tolerate a briefly overloaded
     // daemon/tunnel before refusing admission. Only failed observations retry;
     // a successful response missing capabilities is a contract mismatch.
@@ -499,13 +473,15 @@ pub(crate) fn daemon_http_lab_handoff_capabilities(
             crate::readonly_probe::DEFAULT_READONLY_PROBE_TIMEOUT,
         );
     }
-    let response = response?;
-    let data = response.body.get("data").unwrap_or(&response.body);
+    response.map(|response| response.body)
+}
+
+pub(crate) fn daemon_handoff_from_body(
+    body: &Value,
+) -> std::result::Result<(Vec<LabCapabilityVersion>, Option<u32>), String> {
+    let data = body.get("data").unwrap_or(body);
     let version = serde_json::from_value(data["lab_contract_version"].clone()).unwrap_or(None);
-    Ok((
-        daemon_lab_handoff_capabilities_from_body(&response.body)?,
-        version,
-    ))
+    Ok((daemon_lab_handoff_capabilities_from_body(body)?, version))
 }
 
 pub(super) fn daemon_lab_handoff_capabilities_from_body(

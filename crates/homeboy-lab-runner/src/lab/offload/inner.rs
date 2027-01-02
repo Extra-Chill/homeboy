@@ -1080,64 +1080,6 @@ fn final_preflight_homeboy_path<'a>(
         .unwrap_or_else(|| remote_runner_homeboy_path(runner, "Lab offload preflight"))
 }
 
-/// Direct SSH status already probes the configured job binary while deriving
-/// stale-daemon diagnostics. Reuse that proof instead of requiring a second
-/// transient SSH probe during admission.
-fn configured_build_identity_for_admission<Probe>(
-    status: &RunnerStatusReport,
-    probe: Probe,
-) -> Result<Option<String>>
-where
-    Probe: FnOnce() -> Result<Option<String>>,
-{
-    if status
-        .session
-        .as_ref()
-        .is_some_and(|session| session.mode == RunnerTunnelMode::DirectSsh)
-    {
-        if let Some(identity) = &status.configured_job_binary_build_identity {
-            return Ok(Some(identity.clone()));
-        }
-    }
-    probe()
-}
-
-fn apply_direct_ssh_configured_identity_freshness(
-    status: &mut RunnerStatusReport,
-    runner_id: &str,
-    homeboy_path: &str,
-    configured_build_identity: Option<String>,
-) {
-    if !status
-        .session
-        .as_ref()
-        .is_some_and(|session| session.mode == RunnerTunnelMode::DirectSsh)
-        || status.admission_blocking_stale_daemon().is_some()
-    {
-        return;
-    }
-    let session = status.session.as_ref().expect("checked direct SSH session");
-    let active_identity = session.homeboy_build_identity.clone();
-    if configured_build_identity.is_none()
-        || configured_build_identity.as_deref() != active_identity.as_deref()
-    {
-        status.stale_daemon = Some(
-            RunnerStaleDaemonWarning::new(
-                runner_id,
-                session.homeboy_version.clone(),
-                session.homeboy_version.clone(),
-                active_identity,
-                configured_build_identity.clone(),
-            )
-            .with_identity_unverifiable(
-                runner_id,
-                homeboy_path,
-                configured_build_identity.is_none(),
-            ),
-        );
-    }
-}
-
 /// The daemon tuple that binds direct-SSH readiness evidence to one daemon
 /// generation. A reconnect may replace only the local tunnel, while a refresh
 /// changes this tuple and requires a new observation.
@@ -1262,19 +1204,7 @@ fn collect_direct_readiness_evidence(
         |runner, status, use_converged_path| {
             let homeboy_path =
                 direct_readiness_homeboy_path(runner, converged_homeboy_path, use_converged_path)?;
-            let configured_build_identity =
-                configured_build_identity_for_admission(status, || {
-                    configured_runner_homeboy_build_identity(runner, &homeboy_path)
-                })?;
-            // A fallback probe is authoritative for this collection too; retain
-            // it so the generation stamp and later command use the same identity.
-            status.configured_job_binary_build_identity = configured_build_identity.clone();
-            apply_direct_ssh_configured_identity_freshness(
-                status,
-                runner_id,
-                &homeboy_path,
-                configured_build_identity.clone(),
-            );
+            let configured_build_identity = status.configured_job_binary_build_identity.clone();
             Ok((
                 homeboy_path.clone(),
                 configured_build_identity,
@@ -1712,17 +1642,12 @@ pub(crate) fn run_lab_offload_inner(
             let homeboy_path =
                 final_preflight_homeboy_path(converged_homeboy_path.as_deref(), &runner)?
                     .to_string();
-            let configured_build_identity =
-                configured_build_identity_for_admission(&runner_status, || {
-                    configured_runner_homeboy_build_identity(&runner, &homeboy_path)
-                })?;
-            apply_direct_ssh_configured_identity_freshness(
-                &mut runner_status,
-                runner_id,
-                &homeboy_path,
-                configured_build_identity.clone(),
-            );
-            (homeboy_path, configured_build_identity, None, None)
+            (
+                homeboy_path,
+                runner_status.configured_job_binary_build_identity.clone(),
+                None,
+                None,
+            )
         };
     let require_exact_runner_version = require_exact_runner_version(&runner.settings);
     let mut runner_homeboy = lab_runner_homeboy_metadata(runner_id, &homeboy_path, &runner_status);
@@ -3115,41 +3040,6 @@ mod tests {
     }
 
     #[test]
-    fn direct_ssh_admission_reuses_matching_status_identity_when_a_second_probe_fails() {
-        // Admission reads the controller drain ledger; keep it hermetic.
-        let _home = homeboy_core::test_support::HomeGuard::new();
-        let identity = "homeboy 0.339.0+83a9bd058619";
-        let mut status = runner_status(true);
-        status.session = Some(admission_session(
-            RunnerTunnelMode::DirectSsh,
-            Some("http://127.0.0.1:7421"),
-            Some("lease-a"),
-        ));
-        status
-            .session
-            .as_mut()
-            .expect("direct session")
-            .homeboy_build_identity = Some(identity.to_string());
-        status.configured_job_binary_build_identity = Some(identity.to_string());
-
-        let configured = configured_build_identity_for_admission(&status, || {
-            Err(Error::internal_unexpected(
-                "transient second SSH probe failure",
-            ))
-        })
-        .expect("authoritative status evidence avoids a second probe");
-        apply_direct_ssh_configured_identity_freshness(
-            &mut status,
-            "homeboy-lab",
-            "/runner/homeboy",
-            configured,
-        );
-
-        require_available_lab_runner("homeboy-lab", &status, None, "cook")
-            .expect("matching authoritative status evidence admits the offload");
-    }
-
-    #[test]
     fn direct_readiness_retries_once_after_a_generation_change_and_admits_the_stable_generation() {
         // Admission reads the controller drain ledger; keep it hermetic.
         let _home = homeboy_core::test_support::HomeGuard::new();
@@ -3229,15 +3119,8 @@ mod tests {
             "homeboy-lab",
             test_direct_runner(),
             status.clone(),
-            |_, status, _| {
+            |_, _, _| {
                 collections += 1;
-                let configured = status.configured_job_binary_build_identity.clone();
-                apply_direct_ssh_configured_identity_freshness(
-                    status,
-                    "homeboy-lab",
-                    "/runner/homeboy",
-                    configured,
-                );
                 Ok(())
             },
             || Ok((test_direct_runner(), status.clone())),
@@ -3276,26 +3159,6 @@ mod tests {
 
         assert_eq!(collections, 2);
         assert!(error.message.contains("changed daemon generation twice"));
-    }
-
-    #[test]
-    fn direct_ssh_admission_without_configured_identity_fails_closed() {
-        let mut status = runner_status(true);
-        status.session = Some(admission_session(
-            RunnerTunnelMode::DirectSsh,
-            Some("http://127.0.0.1:7421"),
-            Some("lease-a"),
-        ));
-
-        let configured = configured_build_identity_for_admission(&status, || {
-            Err(Error::internal_unexpected(
-                "configured identity probe failed",
-            ))
-        })
-        .expect_err("failed fallback probe must reject the direct SSH admission");
-        assert!(configured
-            .message
-            .contains("configured identity probe failed"));
     }
 
     #[test]

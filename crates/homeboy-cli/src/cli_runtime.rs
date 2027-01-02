@@ -1478,10 +1478,6 @@ impl CliRuntime {
                     return std::process::ExitCode::from(2);
                 }
             };
-        // Keep placement and launch validation in one identity observation.
-        let _cook_identities = matches!(&cli.command, Commands::AgentTask(args)
-            if matches!(&args.command, commands::agent_task::AgentTaskCommand::Cook(cook) if !cook.preview))
-        .then(crate::runner::StagingIdentityScope::enter);
         let mut early_detach = new_cook_submission && cli.detach_after_handoff();
         // A new submission that waits runs the resource preflight before its
         // launch validation; a detached one leaves it to the step that runs it.
@@ -5079,7 +5075,7 @@ PATH="$COOK_TEST_REAL_PATH" exec git "$@"
 
     #[cfg(unix)]
     #[test]
-    fn new_cook_launch_reads_the_runner_identity_once() {
+    fn new_cook_launch_reads_the_runner_identity_from_the_daemon() {
         use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
         use std::time::Duration;
@@ -5163,7 +5159,13 @@ esac
                     let path = request.split_whitespace().nth(1);
                     let body = match path {
                         Some("/health") => serde_json::json!({"freshness": freshness}),
-                        Some("/version") => serde_json::json!({"version": "1.2.3"}),
+                        Some("/version") => serde_json::json!({
+                            "version": "1.2.3",
+                            "installed_homeboy": {
+                                "path": "/fixture/homeboy",
+                                "identity": {"version": "1.2.3", "display": "homeboy 1.2.3+fixture"},
+                            },
+                        }),
                         Some(homeboy_runner_contract::RUNNER_API_DESCRIBE_PATH) => {
                             serde_json::json!({"success": true, "data": {"body": {
                                 "schema": homeboy_runner_contract::RUNNER_SERVICE_OBSERVATION_SCHEMA,
@@ -5202,8 +5204,7 @@ esac
                     "true",
                 ]),
                 |runner| {
-                    // Independent readiness observations in the same launch invalidate
-                    // status probes, but share the successful binary identity observation.
+                    // Independent readiness observations should both use the daemon.
                     live_lab_readiness(runner)?;
                     live_lab_readiness(runner)
                 },
@@ -5215,7 +5216,10 @@ esac
                 homeboy::agents::agent_task_lifecycle::exact_record("fixture-identity-launch")
                     .unwrap();
             assert!(record.unmaterialized_admission().is_some());
-            assert_eq!(std::fs::read_to_string(reads).unwrap(), "probe\n");
+            assert!(
+                !reads.exists(),
+                "Cook launch must not probe identity over SSH"
+            );
         });
     }
 

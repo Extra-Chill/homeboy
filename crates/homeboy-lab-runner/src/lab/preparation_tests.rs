@@ -573,8 +573,8 @@ fn an_unreachable_runner_waits_and_an_incompatible_one_refuses() {
             serve_preflight_probe(&listener, "/version", &body.to_string());
         }
     });
-    let (capabilities, contract_version) =
-        crate::daemon_http_lab_handoff_capabilities(&responding).unwrap();
+    let body = crate::daemon_version_body_for_handoff(&responding).unwrap();
+    let (capabilities, contract_version) = crate::daemon_handoff_from_body(&body).unwrap();
     let mut no_session = status.clone();
     no_session.session = None;
     let mut handshake =

@@ -48,6 +48,7 @@ pub mod lifecycle_plan;
 
 mod controller_supervisor;
 pub mod gate_tool_lookup;
+mod installed_homeboy;
 mod lifetime;
 mod login_session;
 pub mod orchestration;
@@ -59,6 +60,7 @@ mod replacement_stop;
 mod restart_safe_jobs_tests;
 mod router;
 use controller_supervisor::dispatch_claimed_controller_job;
+pub use installed_homeboy::{RUNNER_DAEMON_STATE_DIR, RUNNER_SERVICE_BINARY_LINK};
 mod runner_consumers;
 pub mod runner_exec_driver;
 pub mod runner_exec_job;

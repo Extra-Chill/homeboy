@@ -971,7 +971,6 @@ pub(crate) fn promote_or_load_attempt_in_store(
             .into_guard("promote.recover.candidate")
     });
     let _git = homeboy_core::git::fixed_read_scope();
-    let _identities = crate::agent_task_gate::placement::runner_identity_scope();
     if let Some(promotion) = persisted_promotion_for_attempt_in_store(lifecycle_store, run_id)? {
         // Infrastructure deferral has no verdict to replay. Reverify the
         // fingerprint-bound candidate without invoking the provider again.

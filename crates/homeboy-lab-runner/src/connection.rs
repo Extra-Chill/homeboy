@@ -32,7 +32,7 @@ use super::{load, remote_runner_homeboy_path, Runner, RunnerKind};
 /// job store its predecessor wrote and re-adopts its jobs, whichever controller
 /// restarted it.
 pub(super) fn daemon_state_dir() -> String {
-    ".config/homeboy/runner-daemons/host".to_string()
+    homeboy_core::daemon::RUNNER_DAEMON_STATE_DIR.to_string()
 }
 
 // A reader may wait for an in-flight reconnect, but never indefinitely behind a
@@ -40,10 +40,7 @@ pub(super) fn daemon_state_dir() -> String {
 const CONTROLLER_PROXY_ENV: &str = "HOMEBOY_CONTROLLER_PROXY";
 #[path = "connection_daemon.rs"]
 mod connection_daemon;
-use connection_daemon::daemon_http_identity;
-use connection_daemon::{
-    connect_remote_daemon, daemon_http_freshness_with_timeout, daemon_http_version,
-};
+use connection_daemon::{connect_remote_daemon, daemon_http_freshness_with_timeout};
 use connection_daemon::{
     daemon_http_version_body_with_timeout, daemon_identity_from_body,
     daemon_runtime_loaded_paths_from_body, daemon_runtime_stale_paths_from_body,
@@ -869,10 +866,8 @@ pub(crate) fn status_for_admission(runner_id: &str) -> Result<RunnerStatusReport
     status_for_admission_with(runner_id, status, reach_runner)
 }
 
-/// Resolve the immutable identity of the executable that will start runner-side
-/// Homeboy jobs. Lab admission uses this instead of the controller build when
-/// validating a direct SSH daemon.
-pub(crate) fn configured_runner_homeboy_build_identity(
+/// Refresh decisions are about the executable itself, independent of the daemon.
+pub(crate) fn probe_configured_runner_homeboy_build_identity(
     runner: &Runner,
     homeboy: &str,
 ) -> Result<Option<String>> {
@@ -887,22 +882,48 @@ pub(crate) fn configured_runner_homeboy_build_identity(
     )
 }
 
-pub use remote_daemon::StagingIdentityScope;
-
 pub(crate) fn configured_runner_homeboy_handshake_evidence(
     runner: &Runner,
     homeboy: &str,
+    daemon_body: Option<&Value>,
 ) -> Result<
     Option<(
         homeboy_lab_contract::LabRuntimeIdentity,
         Vec<homeboy_lab_contract::LabCapabilityVersion>,
     )>,
 > {
-    let Some((_server_id, _server, client)) = resolve_ssh_runner(runner)? else {
+    configured_runner_homeboy_identity_until(
+        runner,
+        homeboy,
+        daemon_body,
+        Instant::now() + crate::readonly_probe::readonly_probe_timeout(),
+    )
+    .map(|identity| identity.and_then(|identity| identity.handoff))
+}
+
+/// Read the installed command, not the build serving `/version`. Only trust
+/// daemon evidence for the exact command this controller will dispatch.
+fn configured_runner_homeboy_identity_until(
+    runner: &Runner,
+    homeboy: &str,
+    daemon_body: Option<&Value>,
+    deadline: Instant,
+) -> Result<Option<RemoteHomeboyIdentity>> {
+    if runner.kind != RunnerKind::Ssh {
         return Ok(None);
-    };
-    bounded_remote_homeboy_identity(&client, homeboy, Some(&runner.id))
-        .map(|identity| identity.handoff)
+    }
+    if let Some(installed) = daemon_body
+        .map(|body| body.get("data").unwrap_or(body))
+        .and_then(|body| body.get("installed_homeboy"))
+        .filter(|installed| installed["path"].as_str() == Some(homeboy))
+    {
+        if let Some(identity) = parse_self_identity_body(&installed["identity"]) {
+            return Ok(Some(identity));
+        }
+    }
+    let (_, _, client) = ssh_runner_connection(runner)?;
+    bounded_remote_homeboy_identity_until(&client, homeboy, Some(&runner.id), deadline)
+        .map(Some)
         .map_err(|error| admission_probe_unavailable("runner_command", error))
 }
 
@@ -1731,28 +1752,29 @@ fn stale_daemon_warning_until(
         return Ok((None, None));
     }
     let homeboy = remote_runner_homeboy_path(runner, "runner status stale-daemon diagnostics")?;
-    let Some((_server_id, _server, client)) = resolve_ssh_runner(runner)? else {
-        return Ok((None, None));
-    };
-    // A failed probe read nothing, so there is nothing to compare. Substituting
-    // the session's own version here made the version comparison trivially true and
-    // published a fabricated "current version" alongside a vague unverifiable
-    // message, hiding the actual SSH failure (#11106).
-    let current_identity = match remote_daemon::bounded_remote_homeboy_identity_until(
-        &client,
+    let daemon_body = session.local_url.as_deref().and_then(|local_url| {
+        remaining_observation_budget(deadline)
+            .and_then(|timeout| daemon_http_version_body_with_timeout(local_url, timeout).ok())
+    });
+    let current_identity = match configured_runner_homeboy_identity_until(
+        runner,
         homeboy,
-        Some(&runner.id),
+        daemon_body.as_ref(),
         deadline,
     ) {
-        Ok(identity) => identity,
-        Err(probe_error) => {
+        Ok(Some(identity)) => identity,
+        Ok(None) => return Ok((None, None)),
+        Err(error) => {
+            let Some(probe_error) = error.details["probe_error"].as_str() else {
+                return Err(error);
+            };
             return Ok((
                 Some(RunnerStaleDaemonWarning::probe_failed(
                     &runner.id,
                     session.homeboy_version.clone(),
                     session.homeboy_build_identity.clone(),
                     homeboy,
-                    probe_error,
+                    probe_error.to_string(),
                 )),
                 None,
             ));
@@ -1760,10 +1782,6 @@ fn stale_daemon_warning_until(
     };
     let current_version = current_identity.version.clone();
     let configured_job_binary_build_identity = current_identity.build_identity.clone();
-    let daemon_body = session.local_url.as_deref().and_then(|local_url| {
-        remaining_observation_budget(deadline)
-            .and_then(|timeout| daemon_http_version_body_with_timeout(local_url, timeout).ok())
-    });
     let observed_session_version = daemon_body
         .as_ref()
         .and_then(daemon_version_from_body)
@@ -1831,22 +1849,27 @@ fn reconcile_session_metadata_with_observed_daemon(
         return Ok(());
     };
     let homeboy = remote_runner_homeboy_path(runner, "runner status metadata reconciliation")?;
-    let Some((_, _, client)) = resolve_ssh_runner(runner)? else {
+    let deadline = Instant::now() + crate::readonly_probe::readonly_probe_timeout();
+    let Ok(body) = daemon_version_body(local_url) else {
         return Ok(());
     };
-    let Ok(configured) = bounded_remote_homeboy_identity(&client, homeboy, Some(&runner.id)) else {
+    let (Some(observed_version), Some(observed_identity)) = (
+        daemon_version_from_body(&body),
+        daemon_identity_from_body(&body),
+    ) else {
         return Ok(());
     };
-    let Ok(observed_version) = daemon_http_version(local_url) else {
-        return Ok(());
-    };
-    let Ok(observed_identity) = daemon_http_identity(local_url) else {
-        return Ok(());
-    };
+    let configured =
+        match configured_runner_homeboy_identity_until(runner, homeboy, Some(&body), deadline) {
+            Ok(Some(identity)) => identity,
+            Ok(None) => return Ok(()),
+            Err(error) if error.details["probe_error"].is_string() => return Ok(()),
+            Err(error) => return Err(error),
+        };
     if !reconcile_session_metadata(
         current_session,
-        &observed_version,
-        &observed_identity,
+        observed_version,
+        observed_identity,
         &configured,
     ) {
         return Ok(());
@@ -2000,7 +2023,7 @@ pub fn statuses_indexed() -> Result<Vec<RunnerActiveJobsSnapshot>> {
 pub fn disconnect(runner_id: &str) -> Result<RunnerDisconnectReport> {
     service::detach_service_runner(runner_id)
 }
-pub(crate) use connection_daemon::daemon_http_lab_handoff_capabilities;
+pub(crate) use connection_daemon::{daemon_handoff_from_body, daemon_version_body_for_handoff};
 
 #[cfg(test)]
 mod status_read_purity_tests {
