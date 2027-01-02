@@ -2,6 +2,7 @@ use super::*;
 use homeboy_core::component::Component;
 use homeboy_core::extension::isolated_home::link_declared_home_paths;
 
+mod pin_source;
 mod pinned_extension;
 #[cfg(unix)]
 mod prepared_extension;
@@ -37,6 +38,8 @@ pub(super) struct SelectedGateEnvironment {
     pub(super) _rust_overlay: Option<tempfile::TempDir>,
     #[cfg(unix)]
     pub(super) prepared_extension_cache_root: PathBuf,
+    #[cfg(unix)]
+    pub(super) pin_source_cache_root: PathBuf,
     #[cfg(unix)]
     pub(super) _prepared_extensions: Vec<homeboy_core::engine::temp::SharedRuntimeCache>,
 }
@@ -218,6 +221,35 @@ impl SelectedGateEnvironment {
         explicit: &mut std::collections::BTreeSet<String>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<()> {
+        let mut phase = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
+            .into_guard("stage.extension_provisioning");
+        let mut counts = pin_source::PinCounts::default();
+        let result = self.provision_extensions(
+            host_extensions,
+            destination_root,
+            ids,
+            explicit,
+            cancelled,
+            &mut counts,
+        );
+        phase = phase
+            .with_attribute("current", counts.current as u64)
+            .with_attribute("cached", counts.cached as u64)
+            .with_attribute("fetched", counts.fetched as u64);
+        phase.complete(result.as_ref().map_or(true, |failed| *failed));
+        result.map(|_| ())
+    }
+
+    fn provision_extensions(
+        &mut self,
+        host_extensions: &Path,
+        destination_root: &Path,
+        ids: &std::collections::BTreeSet<String>,
+        explicit: &mut std::collections::BTreeSet<String>,
+        cancelled: &dyn Fn() -> bool,
+        counts: &mut pin_source::PinCounts,
+    ) -> Result<bool> {
+        let mut pending = Vec::new();
         for id in ids {
             if explicit.contains(id)
                 || id.is_empty()
@@ -243,16 +275,39 @@ impl SelectedGateEnvironment {
                         == Some(revision)
                 })
             {
+                counts.current += usize::from(source.is_some());
                 continue;
             }
+            pending.push((id, host, source));
+        }
+        #[cfg(unix)]
+        let mut staged = pin_source::stage_pins(
+            &self.pin_source_cache_root,
+            destination_root,
+            pending.iter().filter_map(|(_, _, source)| source.as_ref()),
+            counts,
+            cancelled,
+        )?;
+        let mut failed = false;
+        for (id, host, source) in pending {
             let failure = match source.as_ref() {
                 Some(source) => {
-                    match self.provision_recorded_extension(
-                        destination_root,
-                        &host,
-                        source,
-                        cancelled,
-                    ) {
+                    #[cfg(unix)]
+                    let cached = staged.remove(id);
+                    #[cfg(not(unix))]
+                    let cached: Option<Result<pin_source::StagedSource>> = None;
+                    let provisioned = cached
+                        .unwrap_or_else(|| pin_source::stage_private(destination_root, source))
+                        .and_then(|staged| {
+                            self.provision_recorded_extension(
+                                destination_root,
+                                &host,
+                                source,
+                                &staged.path(),
+                                cancelled,
+                            )
+                        });
+                    match provisioned {
                         Ok(true) => continue, // Link the matching runner install below.
                         Ok(false) => {
                             explicit.insert(id.clone());
@@ -263,6 +318,7 @@ impl SelectedGateEnvironment {
                         }
                         Err(error) => {
                             explicit.insert(id.clone()); // Never fall back for an unsatisfied pin.
+                            failed = true;
                             Some(error.to_string())
                         }
                     }
@@ -277,7 +333,7 @@ impl SelectedGateEnvironment {
                     failure,
                 ));
         }
-        Ok(())
+        Ok(failed)
     }
 
     fn provision_recorded_extension(
@@ -285,33 +341,28 @@ impl SelectedGateEnvironment {
         destination_root: &Path,
         host: &Path,
         source: &AgentTaskGateExtensionSource,
+        staged: &Path,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<bool> {
-        use homeboy_core::extension::lifecycle::materialize_extension_input;
-
-        fs::create_dir_all(destination_root)?;
-        // Keep staged shared assets separate: comparing/discarding this pin must
-        // not replace assets already selected for another gate extension.
-        let staged = tempfile::tempdir_in(destination_root)?;
         let id = &source.id;
-        materialize_extension_input(
-            staged.path(),
-            id,
-            &source.source,
-            source.revision.as_deref(),
-        )?;
-        let pinned = staged.path().join(id);
+        let pinned = staged.join(id);
         if host.is_dir() && same_installed_source(&pinned, host).unwrap_or(false) {
             return Ok(true);
         }
+        fs::create_dir_all(destination_root)?;
         if self._lookup_root.is_some() {
             place_pinned_extension(&pinned, destination_root, id, |from, to| {
-                Ok(fs::rename(from, to)?)
+                homeboy_core::io::copy_tree(
+                    from,
+                    to,
+                    "copy pin for gate lookup",
+                    homeboy_core::io::EntryPolicy::PreserveSymlinks,
+                )
             })?;
             return Ok(false);
         }
         #[cfg(unix)]
-        self.link_prepared_extension(staged.path(), destination_root, source, cancelled)?;
+        self.link_prepared_extension(staged, destination_root, source, cancelled)?;
         #[cfg(not(unix))]
         {
             let _ = cancelled;

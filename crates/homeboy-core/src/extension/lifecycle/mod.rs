@@ -47,7 +47,10 @@ mod sparse_clone;
 #[cfg(test)]
 mod sparse_clone_tests;
 
-pub use install_sources::materialize_extension_input;
+pub use install_sources::{
+    checkout_pinned_extension_source, materialize_checked_out_extension,
+    materialize_extension_input,
+};
 pub use maintenance::{update_all, update_all_for_release};
 mod release_revision;
 mod release_sweep;
@@ -55,7 +58,7 @@ mod release_sweep;
 mod release_sweep_tests;
 pub use refresh::{refresh, refresh_with_setup, RefreshResult};
 pub use release_revision::{
-    installed_precedes_running_release, installed_revisions_preceding_release,
+    installed_precedes_running_release, installed_revisions_preceding_release, is_object_id,
     is_product_extension_source,
 };
 pub use repair::{

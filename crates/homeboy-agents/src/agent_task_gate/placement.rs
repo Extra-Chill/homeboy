@@ -2221,20 +2221,20 @@ fn execute_with_context_and_resources(
         .then(|| DependencyHydrationRoots::from_environment(LAB_GATE_REUSED_DEPENDENCY_ROOTS_ENV))
         .flatten();
     let hydrated = needs_hydration && reused_roots.is_none();
-    let (setup, download_cache_leases, materialization) = if hydrated {
+    let (setup, download_cache_leases, mut timing) = if hydrated {
         let (((setup, leases), error), timing) =
             homeboy_engine_primitives::phase_timing::capture_spans(|| {
                 time_lab_gate_hydration(cwd, &environment, setup_limit, &request)
             });
-        let materialization = Some(serde_json::json!({"phase_spans": timing}));
         if let Some(error) = error {
             // Failed setup is non-execution evidence, not candidate blame (#16262).
             run_dir.finish(false);
+            let materialization = Some(json!({"phase_spans": timing}));
             return failed_lab_gate_setup_receipt(&request, context, setup, error, materialization);
         }
-        (setup, leases, materialization)
+        (setup, leases, timing)
     } else {
-        (Vec::new(), Vec::new(), None)
+        (Vec::new(), Vec::new(), Default::default())
     };
     let setup_paths = match &request.candidate {
         AgentTaskPromotionCandidate::Git { fingerprint } if !setup.is_empty() => {
@@ -2259,62 +2259,66 @@ fn execute_with_context_and_resources(
         );
     }
     let setup_elapsed = budget.elapsed();
-    let result = if request.preflight_only {
-        preflight_gate_toolchains_local(
-            cwd,
-            &environment,
-            &request.toolchains,
-            &request.package_artifacts,
-            Some(&invocation.context().tmp_dir),
-            supervision.timeout,
-            true,
-        )
-        .map(|()| {
-            AgentTaskGateReport::skipped(
-                format!("gate-{}", request.index),
-                vec![],
+    let (result, gate_timing) = homeboy_engine_primitives::phase_timing::capture_spans(|| {
+        if request.preflight_only {
+            preflight_gate_toolchains_local(
+                cwd,
+                &environment,
+                &request.toolchains,
+                &request.package_artifacts,
+                Some(&invocation.context().tmp_dir),
+                supervision.timeout,
+                true,
+            )
+            .map(|()| {
+                AgentTaskGateReport::skipped(
+                    format!("gate-{}", request.index),
+                    vec![],
+                    request.visibility,
+                    request.reveal_policy,
+                    "readiness-only",
+                )
+            })
+        } else {
+            let started = Instant::now();
+            // The runner admitted this gate; it gets a CPU share as a local gate
+            // gets its slot's, so its tools do not size to the whole host (#21172).
+            let share = homeboy_core::lab_capacity::cpu_share::CpuShare::acquire();
+            run_gate_argv_local(
+                cwd,
+                request.index,
+                request.argv.clone(),
+                &request.label,
                 request.visibility,
                 request.reveal_policy,
-                "readiness-only",
+                GateExecution {
+                    materialized_workspace: materialized.then_some(root),
+                    runtime_tmpdir: Some(&invocation.context().tmp_dir),
+                    timeout: Some(budget.limit),
+                    supervision: Some(&supervision),
+                    baseline_timeout_diagnostic: false,
+                    cpus: share.as_ref().map(|share| share.cpus()),
+                    queued: setup_elapsed,
+                },
+                &environment,
+                &request.package_artifacts,
+                request.declared_plan.as_ref(),
             )
-        })
-    } else {
-        let started = Instant::now();
-        // The runner admitted this gate; it gets a CPU share as a local gate
-        // gets its slot's, so its tools do not size to the whole host (#21172).
-        let share = homeboy_core::lab_capacity::cpu_share::CpuShare::acquire();
-        run_gate_argv_local(
-            cwd,
-            request.index,
-            request.argv.clone(),
-            &request.label,
-            request.visibility,
-            request.reveal_policy,
-            GateExecution {
-                materialized_workspace: materialized.then_some(root),
-                runtime_tmpdir: Some(&invocation.context().tmp_dir),
-                timeout: Some(budget.limit),
-                supervision: Some(&supervision),
-                baseline_timeout_diagnostic: false,
-                cpus: share.as_ref().map(|share| share.cpus()),
-                queued: setup_elapsed,
-            },
-            &environment,
-            &request.package_artifacts,
-            request.declared_plan.as_ref(),
-        )
-        .map(|mut report| {
-            if !report
-                .verdict
-                .as_ref()
-                .is_some_and(|verdict| verdict.reused)
-            {
-                report.environment.write_bytes = telemetry::writes_since(writes_before);
-            }
-            budget.name_limit(&mut report, started.elapsed(), setup_elapsed);
-            report
-        })
-    };
+            .map(|mut report| {
+                if !report
+                    .verdict
+                    .as_ref()
+                    .is_some_and(|verdict| verdict.reused)
+                {
+                    report.environment.write_bytes = telemetry::writes_since(writes_before);
+                }
+                budget.name_limit(&mut report, started.elapsed(), setup_elapsed);
+                report
+            })
+        }
+    });
+    timing.spans.extend(gate_timing.spans);
+    let materialization = (hydrated || !timing.is_empty()).then(|| json!({"phase_spans": timing}));
     // The setup mappings are live inputs until the gate command is reaped.
     drop(download_cache_leases);
     let result = result.and_then(|report| {

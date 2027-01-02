@@ -161,21 +161,28 @@ pub fn clone_repo_at_ref_with_timeout(
     revision: Option<&str>,
     timeout: Duration,
 ) -> Result<()> {
-    run_git_with_env_timeout(
+    clone_repo_at_ref_with_runner(url, target_dir, revision, |cwd, args, context| {
+        run_git_with_env_timeout(cwd, args, context, &[], timeout)
+    })
+}
+
+pub(crate) fn clone_repo_at_ref_with_runner(
+    url: &str,
+    target_dir: &Path,
+    revision: Option<&str>,
+    mut run: impl FnMut(&Path, &[&str], &str) -> Result<String>,
+) -> Result<()> {
+    run(
         Path::new("."),
         &["clone", BLOBLESS, url, &target_dir.to_string_lossy()],
         "git clone",
-        &[],
-        timeout,
     )?;
 
     if let Some(revision) = revision {
-        run_git_with_env_timeout(
+        run(
             target_dir,
             &["checkout", "--quiet", revision],
             "git checkout",
-            &[],
-            timeout,
         )?;
     }
 
@@ -308,8 +315,8 @@ pub fn run_git_output_with_env_timeout(
             context,
             env,
             timeout,
-            command::DEFAULT_CAPTURE_LIMIT_BYTES,
-            false,
+            (command::DEFAULT_CAPTURE_LIMIT_BYTES, false),
+            &|| Ok(()),
         )
     })
 }
@@ -322,10 +329,37 @@ pub fn run_git_complete_output_timeout(
     timeout: Duration,
     capture_limit: usize,
 ) -> Result<std::process::Output> {
-    let output =
-        run_git_bounded_output(git_root, args, context, &[], timeout, capture_limit, true)?;
+    let output = run_git_bounded_output(
+        git_root,
+        args,
+        context,
+        &[],
+        timeout,
+        (capture_limit, true),
+        &|| Ok(()),
+    )?;
     ensure_git_success(git_root, args, context, &output)?;
     Ok(output)
+}
+
+pub(crate) fn run_git_cancellable(
+    cwd: &Path,
+    args: &[&str],
+    context: &str,
+    timeout: Duration,
+    check_cancelled: &dyn Fn() -> Result<()>,
+) -> Result<String> {
+    let output = run_git_bounded_output(
+        cwd,
+        args,
+        context,
+        &[],
+        timeout,
+        (command::DEFAULT_CAPTURE_LIMIT_BYTES, true),
+        check_cancelled,
+    )?;
+    ensure_git_success(cwd, args, context, &output)?;
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 fn run_git_bounded_output(
@@ -334,9 +368,10 @@ fn run_git_bounded_output(
     context: &str,
     env: &[(String, String)],
     timeout: Duration,
-    capture_limit: usize,
-    require_complete: bool,
+    (capture_limit, require_complete): (usize, bool),
+    check_cancelled: &dyn Fn() -> Result<()>,
 ) -> Result<std::process::Output> {
+    check_cancelled()?;
     let mut command = git_command(git_root, args, env);
     command
         .stdin(std::process::Stdio::null())
@@ -358,10 +393,12 @@ fn run_git_bounded_output(
     })?;
     let started = Instant::now();
     let mut timed_out = false;
+    let mut cancellation = Ok(());
     let capture =
         command::wait_with_bounded_output_until_cancelled(&mut child, capture_limit, || {
+            cancellation = check_cancelled();
             timed_out = started.elapsed() >= timeout;
-            timed_out
+            cancellation.is_err() || timed_out
         })
         .map_err(|error| {
             Error::git_command_failed_with_details(
@@ -376,6 +413,8 @@ fn run_git_bounded_output(
                 },
             )
         })?;
+    cancellation?;
+    check_cancelled()?;
     let truncated = capture.capture.stdout.truncated || capture.capture.stderr.truncated;
     let output = capture.into_output();
     if timed_out || (require_complete && truncated) {

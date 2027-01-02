@@ -60,7 +60,8 @@ pub(super) fn follows_product_release_with(
     }
 }
 
-pub(super) fn is_object_id(revision: &str) -> bool {
+/// Whether the revision is a full Git object ID, not a branch or tag.
+pub fn is_object_id(revision: &str) -> bool {
     matches!(revision.len(), 40 | 64) && revision.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 

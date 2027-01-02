@@ -167,18 +167,13 @@ pub fn materialize_extension_input(
     let resolved = if super::is_git_url(source) || revision.is_some() {
         let scratch = tempfile::tempdir_in(extensions).map_err(io_error)?;
         let checkout = scratch.path().join("checkout");
-        // A linked extension can record a subdirectory of a local monorepo.
-        // Fetch the pin from its Git root, not from the extension subdirectory.
-        let local_root = (!super::is_git_url(source))
-            .then(|| git::get_git_root(source))
-            .transpose()?;
-        let checkout_source = local_root.as_deref().unwrap_or(source);
+        let checkout_source = checkout_source(source)?;
         clone_into_store(
             &checkout,
             &destination,
             &id,
             source,
-            checkout_source,
+            &checkout_source,
             revision,
         )?;
         return Ok(());
@@ -202,6 +197,59 @@ pub fn materialize_extension_input(
     };
     write_source_metadata(&destination, source, resolved);
     super::write_requested_source_ref(&destination, revision);
+    Ok(())
+}
+
+fn checkout_source(source: &str) -> Result<String> {
+    // A linked extension can record a subdirectory of a local monorepo.
+    if super::is_git_url(source) {
+        Ok(source.to_owned())
+    } else {
+        git::get_git_root(source)
+    }
+}
+
+/// Check out only the requested extensions and their shared assets at a full pin.
+pub fn checkout_pinned_extension_source(
+    checkout: &Path,
+    source: &str,
+    commit: &str,
+    ids: &[&str],
+    check_cancelled: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    if !super::is_object_id(commit) {
+        return Err(Error::invalid_argument(
+            "revision",
+            "expected a full commit ID",
+        ));
+    }
+    let ids = ids
+        .iter()
+        .map(|id| slugify_id(id))
+        .collect::<Result<Vec<_>>>()?;
+    let ids = ids.iter().map(String::as_str).collect::<Vec<_>>();
+    super::sparse_clone::checkout_pinned_extensions(
+        &checkout_source(source)?,
+        checkout,
+        commit,
+        &ids,
+        check_cancelled,
+    )
+}
+
+/// Extract one pin into its own store, including its sibling shared assets.
+pub fn materialize_checked_out_extension(
+    checkout: &Path,
+    extensions: &Path,
+    id: &str,
+    source: &str,
+    commit: &str,
+) -> Result<()> {
+    let id = slugify_id(id)?;
+    let destination = extensions.join(&id);
+    materialize_cloned_extension(checkout, &id, &destination, source, true)?;
+    write_source_metadata(&destination, source, Some(commit.to_ascii_lowercase()));
+    super::write_requested_source_ref(&destination, Some(commit));
     Ok(())
 }
 
@@ -830,9 +878,7 @@ pub(super) fn resolved_local_source_revision(
 ) -> Option<String> {
     git::head_sha(source).or_else(|| {
         revision
-            .filter(|value| {
-                matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-            })
+            .filter(|value| super::is_object_id(value))
             .map(str::to_string)
     })
 }
