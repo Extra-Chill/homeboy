@@ -106,7 +106,7 @@ default = []
 # smoke gate in docs/commands/agent-task.md runnable from a source checkout.
 test-support = ["homeboy-core/test-support", "homeboy-cli/test-support"]
 
-# Debug info is line tables only.
+# Omit debug information in dev and test builds.
 #
 # The default `debug = true` emits full DWARF: every variable, type, and lexical
 # scope. Measured on this workspace it is roughly a third of what a build
@@ -123,20 +123,17 @@ test-support = ["homeboy-core/test-support", "homeboy-cli/test-support"]
 # `codegen_to_LLVM_IR` roughly halve, while `type_check_crate` and
 # `MIR_borrow_checking` do not move at all.
 #
-# `false` is faster still and is deliberately not chosen. It emits no `.debug_*`
-# sections whatsoever, so a panic backtrace has no file or line for any frame.
-# `line-tables-only` keeps `.debug_line`, which is what a CI failure or an issue
-# report is actually read from, and gives up only debugger variable inspection.
-# Recover that for one session without editing this file:
-#
-#   RUSTFLAGS="-C debuginfo=2" cargo test -p <crate>
+# Panic messages still show the panic's file and line. With `RUST_BACKTRACE=1`,
+# a panic in a helper without `#[track_caller]` shows the calling functions but
+# not their file and line. Restore backtrace locations for one run with
+# `CARGO_PROFILE_DEV_DEBUG=line-tables-only`.
 #
 # This matters most in CI and on the VPS, where disk -- not RAM -- is the binding
 # constraint on how many builds can coexist.
 #
 # `[profile.test]` inherits from `[profile.dev]`, so this covers test builds too.
 [profile.dev]
-debug = "line-tables-only"
+debug = false
 
 # Hash and compression crates run at optimization even in dev/test builds.
 #
@@ -147,8 +144,8 @@ debug = "line-tables-only"
 #
 # Every cook integration test spawns the real binary, so each one paid ~44 s of
 # pure hashing. That is the dominant cost in the test gate's 2700 s budget
-# (#10687). Optimizing just these dependencies keeps our own crates fully
-# debuggable while removing the cost.
+# (#10687). Optimizing just these dependencies removes that cost without
+# raising the optimization level of our own crates.
 [profile.dev.package.sha2]
 opt-level = 3
 
