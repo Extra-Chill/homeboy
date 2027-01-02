@@ -158,6 +158,13 @@ mod tests {
         }
         fs::copy(source.join("src/lib.rs"), member.join("src/lib.rs"))
             .expect("copy identity crate source");
+        // This build doesn't use dev-dependencies, and the scratch workspace
+        // doesn't have the workspace dependencies they inherit.
+        let manifest = fs::read_to_string(source.join("Cargo.toml")).expect("read crate manifest");
+        let (manifest, _) = manifest
+            .split_once("[dev-dependencies]")
+            .expect("dev-dependencies are the manifest's last section");
+        fs::write(member.join("Cargo.toml"), manifest).expect("write member manifest");
         fs::write(
             root.join("Cargo.toml"),
             r#"[package]
