@@ -92,13 +92,9 @@ pub(crate) fn route_after_parse_with_provenance(
         .portability_contract()
         .lab_command()
         .is_some_and(|contract| contract.routing_policy.read_only_polling)
-        && homeboy::core::notification_route::current_resolution().is_some_and(|resolution| {
-            matches!(
-                resolution.classification.as_str(),
-                "explicit" | "environment"
-            )
-        })
-        && homeboy::core::notification_route::current().is_some()
+        // Only a route typed for this command. One inherited from the job that
+        // runs it belongs to that job, and polling from a job is normal.
+        && (cli.notification_transport.is_some() || cli.notification_route.is_some())
     {
         return Err(Error::validation_invalid_argument(
             "notification_route",
