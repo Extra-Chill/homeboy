@@ -144,6 +144,19 @@ pub(crate) fn committed_candidate(path: &str) -> Result<AgentTaskPromotionCandid
 
 /// Identify the Git workspace by HEAD and its final content tree.
 pub fn candidate_fingerprint(path: &str) -> Result<AgentTaskPromotionCandidate> {
+    observe_candidate(path, None)
+}
+
+/// Build the checkpoint from the applied immutable tree. Gate admission
+/// independently hashes the destination after the checkpoint callback.
+pub(super) fn applied_candidate(path: &str, tree: &str) -> Result<AgentTaskPromotionCandidate> {
+    observe_candidate(path, Some(tree))
+}
+
+fn observe_candidate(
+    path: &str,
+    applied_tree: Option<&str>,
+) -> Result<AgentTaskPromotionCandidate> {
     if let Some(candidate) = non_git_candidate(path)? {
         return Ok(candidate);
     }
@@ -162,7 +175,10 @@ pub fn candidate_fingerprint(path: &str) -> Result<AgentTaskPromotionCandidate> 
     for relative in &untracked {
         validate_untracked(path, relative)?;
     }
-    let tree = candidate_tree(path)?;
+    let tree = match applied_tree {
+        Some(tree) => tree.to_owned(),
+        None => candidate_tree(path)?,
+    };
     changed_files.sort();
     changed_files.dedup();
     git_candidate(path, head, changed_files, tree)
@@ -178,7 +194,7 @@ fn rev_parse(path: &str, revision: &str) -> Result<String> {
     .map(|bytes| text(bytes).trim().to_string())
 }
 
-fn git_candidate(
+pub(super) fn git_candidate(
     path: &str,
     head: String,
     changed_files: Vec<String>,

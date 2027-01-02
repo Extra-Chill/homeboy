@@ -941,6 +941,173 @@ fn passing_gate_writes_do_not_persist_in_the_destination() {
 }
 
 #[test]
+fn a_lab_only_gate_round_writes_no_controller_checkout() {
+    traced_gate_round(false, |before_gate, full_trace| {
+        assert!(!before_gate.is_empty());
+        assert_eq!(
+            full_trace.matches(" worktree add ").count(),
+            0,
+            "{full_trace}"
+        );
+        assert_eq!(full_trace.matches(" worktree remove ").count(), 0);
+        assert_eq!(full_trace.matches(" worktree prune").count(), 0);
+    });
+}
+
+#[test]
+fn a_gate_that_moves_to_the_controller_gets_its_own_checkout() {
+    traced_gate_round(true, |before_gate, full_trace| {
+        assert_eq!(before_gate.matches(" worktree add ").count(), 0);
+        assert_eq!(full_trace.matches(" worktree add ").count(), 1);
+        assert_eq!(full_trace.matches(" worktree remove ").count(), 1);
+    });
+}
+
+#[test]
+fn a_gate_round_hashes_the_candidate_once_before_the_first_gate() {
+    traced_gate_round(false, |before_gate, _| {
+        assert_eq!(before_gate.matches(" add -A").count(), 1, "{before_gate}");
+        assert_eq!(
+            before_gate.matches(" add --all").count(),
+            0,
+            "{before_gate}"
+        );
+    });
+}
+
+fn traced_gate_round(move_local: bool, check: impl FnOnce(&str, &str)) {
+    use crate::agent_task_gate::placement::{
+        active_transport, register_lab_gate_transport, LabGateReceipt, LabGateRequest,
+        LabGateTransport,
+    };
+    use crate::agent_task_gate::GateSupervision;
+    use homeboy_control_plane_contract::ControlPlaneGatePlacement;
+    use std::sync::{Arc, OnceLock};
+
+    struct Transport {
+        trace: PathBuf,
+        handed_out: Arc<OnceLock<String>>,
+        move_local: bool,
+        candidate: AgentTaskCandidate,
+    }
+    impl LabGateTransport for Transport {
+        fn execute(
+            &self,
+            cwd: &Path,
+            request: &LabGateRequest,
+            _: Option<&GateSupervision>,
+        ) -> Result<LabGateReceipt> {
+            let _ = self
+                .handed_out
+                .set(std::fs::read_to_string(&self.trace).unwrap());
+            let Value::Object(candidate) = serde_json::to_value(&request.candidate).unwrap() else {
+                panic!("missing Lab candidate")
+            };
+            assert_eq!(
+                candidate["fingerprint"]["head"],
+                self.candidate.candidate_sha
+            );
+            assert_eq!(candidate["fingerprint"]["tree"], self.candidate.tree_sha);
+            assert_eq!(git_head(cwd, "HEAD"), self.candidate.base_sha);
+            let mut error =
+                Error::invalid_argument("runner", "fixture did not start a remote command")
+                    .with_retryable(false);
+            if self.move_local {
+                error.details[crate::agent_task_gate::GATE_REPLACED_DETAIL] = json!(true);
+            }
+            Err(error)
+        }
+    }
+
+    fixture(|repo, candidate, store| {
+        let trace = tempfile::NamedTempFile::new().unwrap();
+        let handed_out = Arc::new(OnceLock::new());
+        let previous = active_transport();
+        register_lab_gate_transport(Arc::new(Transport {
+            trace: trace.path().into(),
+            handed_out: handed_out.clone(),
+            move_local,
+            candidate: candidate.clone(),
+        }));
+        let mut options = request(repo, Some(candidate.clone()));
+        options.gates.hydrate_dependencies = false;
+        options.gates.gate_environment.lab_runner = Some("trace-fixture-lab".into());
+        options.gates.verify = vec![format!(
+            "test \"$(git rev-parse HEAD)\" = {} && touch local-gate-output",
+            candidate.candidate_sha
+        )];
+        let placed = handed_out.clone();
+        let supervision = GateSupervision {
+            timeout: std::time::Duration::from_secs(30),
+            no_progress_timeout: std::time::Duration::from_secs(30),
+            heartbeat_interval: std::time::Duration::from_secs(1),
+            on_spawn: Arc::new(|_, _| Ok(())),
+            on_heartbeat: Arc::new(|_| Ok(())),
+            is_cancelled: Arc::new(|| false),
+            placement_override: Arc::new(move || {
+                (move_local && placed.get().is_some()).then_some(ControlPlaneGatePlacement::Local)
+            }),
+        };
+        let _trace = homeboy_core::test_support::EnvVarGuard::set("GIT_TRACE", trace.path());
+        let result = super::super::promote::with_gate_supervision(supervision, || {
+            super::super::promote::promote_with_checkpoint_in_observation_store(
+                options,
+                store,
+                None,
+                |_| Ok(()),
+            )
+        });
+        register_lab_gate_transport(previous);
+        let report = result.unwrap();
+        assert_eq!(
+            report.provenance["candidate_checkout"]["commit"],
+            candidate.candidate_sha
+        );
+        assert_eq!(
+            report.provenance["candidate_checkout"]["tree"],
+            candidate.tree_sha
+        );
+        let gate = &report.deterministic_gates[0];
+        if move_local {
+            assert_eq!(report.status, AgentTaskPromotionStatus::Applied, "{gate:?}");
+            assert_ne!(
+                gate.cwd.as_ref().unwrap().effective,
+                repo.display().to_string()
+            );
+        } else {
+            assert_eq!(
+                report.status,
+                AgentTaskPromotionStatus::Gate(GateVerdict::GateEnvironmentUnavailable)
+            );
+        }
+        assert!(!repo.join("local-gate-output").exists());
+        assert_eq!(git_head(repo, "HEAD"), candidate.base_sha);
+        assert_eq!(
+            git_head(repo, ":dirty"),
+            git_head(repo, &format!("{}:dirty", candidate.candidate_sha))
+        );
+        // Ignore admission commands before the destination's actual apply.
+        let start = |trace: &str| {
+            trace
+                .lines()
+                .position(|line| line.contains(" read-tree -u -m HEAD "))
+                .expect("candidate apply in Git trace")
+        };
+        let after_apply = |trace: &str| {
+            trace
+                .lines()
+                .skip(start(trace) + 1)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        check(
+            &after_apply(handed_out.get().expect("Lab dispatch")),
+            &after_apply(&std::fs::read_to_string(trace.path()).unwrap()),
+        );
+    });
+}
+
+#[test]
 fn recorded_tree_mismatch_is_a_typed_error_before_destination_mutation() {
     fixture(|repo, mut candidate, store| {
         candidate.tree_sha = git_head(repo, "HEAD^{tree}");

@@ -133,7 +133,14 @@ pub const GATE_REPLACED_DETAIL: &str = "gate_replaced";
 
 /// Process controls that differ between ordinary, durable, and immutable-base
 /// gate runs. Declared plans always supply a timeout at this boundary.
+pub(crate) struct PromotionGateSource<'a> {
+    pub candidate: &'a crate::agent_task_promotion::AgentTaskPromotionCandidate,
+    pub destination: &'a crate::agent_task_promotion::AgentTaskPromotionCandidate,
+    pub prepare_local: &'a dyn Fn(&AgentTaskGateEnvironmentPolicy) -> Result<PathBuf>,
+}
+
 struct GateExecution<'a> {
+    promotion_source: Option<&'a PromotionGateSource<'a>>,
     materialized_workspace: Option<&'a Path>,
     runtime_tmpdir: Option<&'a Path>,
     timeout: Option<Duration>,
@@ -2419,9 +2426,11 @@ use diagnostics::*;
 
 mod execution;
 mod shell_failure;
+#[cfg(test)]
+pub(crate) use execution::run_gate_command_with_policy_and_runtime_tmpdir_and_environment;
 use execution::*;
 pub(crate) use execution::{
-    cached_gate, run_gate_command_with_policy_and_runtime_tmpdir_and_environment,
+    cached_gate, run_declared_test_with_source, run_gate_command_with_source,
     run_gate_command_with_timeout, with_caller_regating_unavailable, without_failure_rerun,
 };
 pub use execution::{

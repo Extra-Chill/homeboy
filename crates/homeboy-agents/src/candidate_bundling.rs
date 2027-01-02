@@ -12,7 +12,7 @@ use homeboy_core::{paths, Error, Result};
 /// Held for the duration of one candidate materialization/bundling step.
 /// Dropping it lets the next queued step proceed.
 #[derive(Debug)]
-pub(crate) struct CandidateBundlingGuard {
+pub struct CandidateBundlingGuard {
     _lock: File,
 }
 
@@ -21,7 +21,8 @@ pub(crate) fn serialize_candidate_bundling() -> Result<CandidateBundlingGuard> {
     lock_candidate_bundling(None)
 }
 
-pub(crate) fn lock_candidate_bundling(
+/// Serialize controller bundle creation, checking for cancellation while queued.
+pub fn lock_candidate_bundling(
     checkpoint: Option<&dyn Fn() -> Result<()>>,
 ) -> Result<CandidateBundlingGuard> {
     use fs4::fs_std::FileExt;

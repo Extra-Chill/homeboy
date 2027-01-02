@@ -361,30 +361,28 @@ pub(crate) fn sync_gate_tree(
         {
             return Ok(None);
         }
-        let pinned = request.pinned_candidate_repository_with(
-            &cwd,
-            Some(&|| control.checkpoint()),
-            |path, args, action| control.run_git(path, args, action),
-        )?;
-        let root = pinned.root();
+        let _bundling =
+            homeboy_agents::agent_task_gate::placement::lock_candidate_bundling(Some(&|| {
+                control.checkpoint()
+            }))?;
         let (refs, prerequisites) = if cached.contains(&gate.base) {
-            (vec!["HEAD".to_owned()], vec![gate.base.clone()])
+            (vec![gate.head.clone()], vec![gate.base.clone()])
         } else if cached.contains(&gate.head) {
             (vec![gate.base.clone()], vec![gate.head.clone()])
         } else {
             (
-                super::super::git::controller_bundle_refs("HEAD", Some(&gate.base), &[]),
+                super::super::git::controller_bundle_refs(&gate.head, Some(&gate.base), &[]),
                 Vec::new(),
             )
         };
         let bundle = index.join("workspace.bundle");
-        super::super::git::validate_controller_git_bundle_source(root, control)?;
+        super::super::git::validate_controller_git_bundle_source(&cwd, control)?;
         // A candidate can exist only in this checkout. Export its exact objects
         // rather than requiring publication to origin (including for a thin
         // bundle when the runner already has the base).
-        super::super::git::hydrate_controller_bundle_range(root, &refs, &prerequisites, control)?;
+        super::super::git::hydrate_controller_bundle_range(&cwd, &refs, &prerequisites, control)?;
         let output = super::super::git::create_controller_bundle(
-            root,
+            &cwd,
             &bundle,
             &refs,
             &prerequisites,

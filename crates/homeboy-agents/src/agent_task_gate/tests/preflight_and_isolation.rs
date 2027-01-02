@@ -612,6 +612,7 @@ impl PinnedGateFixture {
             AgentTaskGateVisibility::Visible,
             AgentTaskGateRevealPolicy::FullEvidence,
             GateExecution {
+                promotion_source: None,
                 materialized_workspace: None,
                 runtime_tmpdir: None,
                 timeout: None,
@@ -755,6 +756,7 @@ fn a_reused_verdict_provisions_no_extension() {
             &gates,
             AgentTaskGateVisibility::Visible,
             AgentTaskGateRevealPolicy::FullEvidence,
+            None,
         )
     });
     assert!(preflight.unwrap().verdict.unwrap().reused);
