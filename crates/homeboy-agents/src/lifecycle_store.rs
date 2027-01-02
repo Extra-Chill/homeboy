@@ -2203,10 +2203,6 @@ impl AgentTaskLifecycleStore {
         // Terminal projection reads back the row this same commit just wrote,
         // self-healing its own resource projection if missing.
         let record = self.read_record(run_id)?;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if record.state().is_terminal() {
-            super::run_processes::release(&record.run_id);
-        }
         self.record_remote_run_span(&record);
         self.workspace_terminal_authority_store()
             .persist_terminal_from_record(&record)
@@ -2864,6 +2860,15 @@ pub(super) fn write_record_guarded(
                 )));
             }
         }
+    }
+    // Only the writer that committed the terminal edge releases the run.
+    // Use the before/after states from this guarded write, including when
+    // nested in a larger lifecycle transaction.
+    if applied
+        && record.state().is_terminal()
+        && !stored_state.is_some_and(RunExecutionState::is_terminal)
+    {
+        super::run_processes::release(&record.run_id);
     }
     snapshot_from_run(&resolve_run_payloads(&store, committed)?).map(GuardedRecordWrite::Committed)
 }

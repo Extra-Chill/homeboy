@@ -28,9 +28,8 @@ fn environ_attributed(pid: u32, run: &str) -> bool {
     std::fs::read(format!("/proc/{pid}/environ")).is_ok_and(|bytes| environ_matches(&bytes, run))
 }
 
-/// Whether any process carries the run's marker. Every write to a terminal
-/// record releases the run, almost always with nothing left to release, so
-/// this answers without spawning `ps`. An unreadable `/proc` means "maybe".
+/// Check for a run marker without spawning `ps`. An unreadable `/proc`
+/// means "maybe".
 #[cfg(target_os = "linux")]
 fn any_attributed(run: &str) -> bool {
     let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -57,6 +56,13 @@ fn observed(
     let (parent, start, uid) = homeboy_engine_primitives::process_table::linux_identity(row.pid)?;
     #[cfg(not(target_os = "linux"))]
     let (parent, start, uid) = (row.parent_pid, row.start, row.uid);
+    // nextest's subreaper adopts the detached fixture instead of init.
+    #[cfg(test)]
+    let parent = if FIXTURE_ORPHAN_PID.get() == Some(row.pid) {
+        1
+    } else {
+        parent
+    };
     Some(Process {
         pid: row.pid,
         parent,
@@ -164,12 +170,25 @@ fn signal(process: &Process, run: &str, uid: u32, protected: &HashSet<u32>, sign
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static RELEASE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static FIXTURE_ORPHAN_PID: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn release_checks() -> usize {
+    RELEASE_CHECKS.get()
+}
+
 /// Missing/unreadable process data fails closed; cleanup must not prevent
 /// durable terminalization. Only local env-inheriting orphan trees are released.
-pub(super) fn release(run: &str) {
+pub(crate) fn release(run: &str) {
     if run.is_empty() {
         return;
     }
+    #[cfg(test)]
+    RELEASE_CHECKS.set(RELEASE_CHECKS.get() + 1);
     #[cfg(target_os = "linux")]
     if !any_attributed(run) {
         return;

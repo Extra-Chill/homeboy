@@ -534,5 +534,6 @@ fn fence_cook_continuation_in_store(
         )),
         None,
     )?;
+    super::run_processes::release(run_id);
     Ok(Some(stall))
 }

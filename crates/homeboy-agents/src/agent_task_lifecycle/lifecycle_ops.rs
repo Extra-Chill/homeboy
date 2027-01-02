@@ -4672,11 +4672,16 @@ fn reconcile_resolved_run_state_in_store(
 ) -> Result<(AgentTaskRunRecord, AgentTaskRunnerProbePlan)> {
     // A candidate adoption whose owner process died is interrupted. Decided
     // from a fresh read under the store lock, not from a caller copy.
-    lifecycle_store.advance_when(
-        resolved_run_id,
-        AgentTaskAdvance::CandidateAdoption,
-        reconcile_candidate_adoption,
-    )?;
+    if lifecycle_store
+        .advance_when(
+            resolved_run_id,
+            AgentTaskAdvance::CandidateAdoption,
+            reconcile_candidate_adoption,
+        )?
+        .is_some()
+    {
+        super::run_processes::release(resolved_run_id);
+    }
     let mut record = lifecycle_store.read_record(resolved_run_id)?;
     if super::lifecycle_runner_projection::lost_observation_write(&record) {
         super::lab_handoff_reconciliation::observe_terminal_runner_record_in_store(

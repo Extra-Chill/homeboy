@@ -74,7 +74,11 @@ pub use run_annotations::RunAnnotation;
 use run_annotations::RunAnnotations;
 pub(crate) mod run_owner;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-mod run_processes;
+pub(crate) mod run_processes;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) mod run_processes {
+    pub(crate) fn release(_: &str) {}
+}
 pub mod runner_continuation;
 mod runner_exec;
 mod runner_job_terminal;

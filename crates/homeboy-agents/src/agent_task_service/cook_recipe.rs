@@ -2969,6 +2969,7 @@ fn transition_lifecycle_continuation(
         })
     })?;
     if transitioned {
+        agent_task_lifecycle::run_processes::release(&claim.continuation.run_id);
         Ok(())
     } else {
         Err(Error::internal_unexpected(
