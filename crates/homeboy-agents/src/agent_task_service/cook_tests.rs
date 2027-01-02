@@ -15956,10 +15956,7 @@ fn finalization_dossier_and_backend_hydration_use_explicit_lifecycle_store() {
         None,
     )
     .unwrap();
-    assert_eq!(
-        left.review_dossier.ai_assistance.model,
-        "fixture · route left-model"
-    );
+    assert_eq!(left.review_dossier.ai_assistance.model, "route left-model");
 
     let mut backend = RealAgentTaskPrFinalizationBackend;
     let left_proof = backend
@@ -16347,6 +16344,8 @@ fn green_retry_after_verified_no_change_attempt_finalizes_its_contribution_chain
         let unchanged_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
         let mut options = batch_cook_options(cook_id, Arc::new(AcceptedDetachedAttemptDispatcher));
         options.identity.initial_run_id = first_run_id.to_string();
+        options.identity.initial_plan.metadata["client_context"] =
+            serde_json::json!({"agent": "Franklin"});
         options.identity.initial_plan.tasks[0].executor.backend = "first-provider".to_string();
         options.identity.initial_plan.tasks[0].executor.model = Some("first-model".to_string());
         options.finalization.title.clear();
@@ -16365,6 +16364,7 @@ fn green_retry_after_verified_no_change_attempt_finalizes_its_contribution_chain
             "source_candidate_tree_sha": first_sha,
         });
         let mut green_plan = first_plan.clone();
+        green_plan.metadata["client_context"]["agent"] = serde_json::json!("Retry worker");
         green_plan.tasks[0].executor.backend = "third-provider".to_string();
         green_plan.tasks[0].executor.model = Some("third-model".to_string());
         green_plan.tasks[0].inputs["cook_loop"]["artifact_provenance"] = serde_json::json!({
@@ -16417,6 +16417,8 @@ fn green_retry_after_verified_no_change_attempt_finalizes_its_contribution_chain
             form["summary"] = serde_json::json!(summary);
             form["what_changed"] = serde_json::json!([change]);
             form["delivery"] = delivery;
+            aggregate.outcomes[0].metadata["served_models"] =
+                serde_json::json!([format!("{run_id}-served")]);
             agent_task_lifecycle::record_run_aggregate(run_id, plan, &aggregate).unwrap();
         }
         seed_review_form_aggregate(unchanged_run_id, &unchanged_plan);
@@ -16483,6 +16485,9 @@ fn green_retry_after_verified_no_change_attempt_finalizes_its_contribution_chain
         assert_binding_fails_closed("a drifted no-change binding fails closed");
         record_unchanged_promotion(&unchanged_promotion);
 
+        // Recovery projects the current attempt into its publication options.
+        options.identity.initial_run_id = green_run_id.to_string();
+        options.identity.initial_plan = green_plan;
         let mut backend = CaptureBackend::default();
         publish_cook_candidate(
             green_run_id,
@@ -16503,8 +16508,9 @@ fn green_retry_after_verified_no_change_attempt_finalizes_its_contribution_chain
             "Format the new assignment.",
             "Delivered: Split venue and address",
             "Delivered: Pass style checks",
-            "Implementation 1: first-provider · route first-model",
-            "Implementation 2: third-provider · route third-model",
+            "Tool: Homeboy Cook. Agent: Franklin. Runtime: Implementation 1: first-provider; Implementation 2: third-provider.",
+            "Implementation 1: cook-15923-no-change-chain-attempt-1-served (route first-model)",
+            "Implementation 2: cook-15923-no-change-chain-attempt-3-served (route third-model)",
         ] {
             assert!(
                 backend.body.contains(expected),

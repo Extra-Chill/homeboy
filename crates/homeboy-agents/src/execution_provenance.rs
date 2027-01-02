@@ -24,41 +24,24 @@ pub fn execution_provenance(record: &AgentTaskRunRecord) -> ExecutionProvenance 
     }
 }
 
-pub fn render_execution_provenance(provenance: &ExecutionProvenance) -> String {
-    if provenance.tool.is_empty() {
-        return "operator-finalized; no Homeboy provider execution".into();
+impl ExecutionProvenance {
+    pub(crate) fn runtime(&self) -> &str {
+        if self.tool.eq_ignore_ascii_case("pi") {
+            "Pi"
+        } else {
+            &self.tool
+        }
     }
-    let tool = if provenance.tool.eq_ignore_ascii_case("pi") {
-        "Pi"
-    } else {
-        &provenance.tool
-    };
-    let mut text = tool.to_string();
-    if !provenance.route.is_empty() {
-        text.push_str(&format!(" · route {}", provenance.route));
-    }
-    if !provenance.served_models.is_empty() {
-        text.push_str(&format!(
-            " · served {}",
-            provenance.served_models.join(", ")
-        ));
-    }
-    text
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn recorded_served_model_renders_with_dispatch_route() {
-        assert_eq!(
-            render_execution_provenance(&ExecutionProvenance {
-                tool: "pi".into(),
-                route: "cook-heavy".into(),
-                served_models: vec!["openai/gpt-6.1-sol".into()],
-            }),
-            "Pi · route cook-heavy · served openai/gpt-6.1-sol"
-        );
+    pub(crate) fn model_disclosure(&self) -> String {
+        match (self.served_models.is_empty(), self.route.is_empty()) {
+            (false, false) => format!("{} (route {})", self.served_models.join(", "), self.route),
+            (false, true) => self.served_models.join(", "),
+            (true, false) => format!("route {}", self.route),
+            (true, true) if self.tool.is_empty() => {
+                "operator-finalized; no Homeboy provider execution".into()
+            }
+            (true, true) => "not recorded".into(),
+        }
     }
 }

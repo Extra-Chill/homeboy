@@ -307,7 +307,7 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
     let mut durable_promotion = None;
     if options.manual_finalization {
         options.review_dossier.ai_assistance.model =
-            crate::execution_provenance::render_execution_provenance(&Default::default());
+            crate::execution_provenance::ExecutionProvenance::default().model_disclosure();
         durable_acceptance = validate_manual_finalization_policy(lifecycle_store, &options.run_id)?;
         if options.inherited_gate_evidence.is_some()
             || (options.normalized_gate_results.is_empty()

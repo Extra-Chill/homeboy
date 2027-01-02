@@ -1585,6 +1585,19 @@ fn stage_cook_admission_inputs(
         argv.push(arg.clone());
         index += 1;
     }
+    if !input_refs
+        .iter()
+        .any(|reference| reference.kind == "client-context")
+    {
+        if let Some(context) =
+            homeboy::agents::agent_task_dispatch_plan::capture_client_context_spec(None)?
+        {
+            let (token, reference) =
+                persist_admission_client_context(&root, &context, input_refs.len())?;
+            argv.extend(["--client-context".to_string(), token]);
+            input_refs.push(reference);
+        }
+    }
     if !has_run_id {
         argv.push("--run-id".to_string());
         argv.push(cook_id.to_string());
@@ -1784,6 +1797,13 @@ fn canonical_admission_file_reference(
             )
         })?;
         reject_secret_bearing_admission_content(flag, &content, true)?;
+        if flag == "--client-context" {
+            let context = homeboy::agents::agent_task_dispatch_plan::capture_client_context_spec(
+                Some(&content),
+            )?
+            .expect("explicit client context");
+            return persist_admission_client_context(root, &context, index);
+        }
         content
     } else {
         let content = crate::commands::agent_task::args::read_cook_gate_file(flag, path_value)?;
@@ -1798,6 +1818,16 @@ fn canonical_admission_file_reference(
         reference.path.clone()
     };
     Ok((rendered, reference))
+}
+
+fn persist_admission_client_context(
+    root: &Path,
+    context: &str,
+    index: usize,
+) -> homeboy::core::Result<(String, CookAdmissionInputRef)> {
+    reject_secret_bearing_admission_content("--client-context", context, true)?;
+    let reference = persist_admission_input(root, "client-context", context, index, None)?;
+    Ok((format!("@{}", reference.path), reference))
 }
 
 fn snapshot_admission_input(

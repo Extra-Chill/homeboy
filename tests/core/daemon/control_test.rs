@@ -1011,6 +1011,7 @@ fn daemon_environment_is_allowlisted_not_a_caller_session() {
         ("HOMEBOY_SESSION_THREAD_ID", "thread"),
         ("HOMEBOY_ACTIVE_RUN_ID", "run"),
         ("HOMEBOY_REQUESTER", "requester"),
+        ("HOMEBOY_AGENT", "agent"),
         ("ARBITRARY_SESSION_SECRET", "secret"),
         ("AWS_SECRET_ACCESS_KEY", "secret"),
         ("GITHUB_TOKEN", "secret"),

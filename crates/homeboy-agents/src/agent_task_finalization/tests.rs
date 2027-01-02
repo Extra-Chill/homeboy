@@ -2994,7 +2994,8 @@ pub(super) fn options() -> AgentTaskPrFinalizationOptions {
             verified_base: None,
             ai_assistance: crate::agent_task_review_dossier::AgentTaskReviewAiAssistance {
                 used: true,
-                tool: "Homeboy (Pi (GPT-5.5))".to_string(),
+                tool: "Pi".to_string(),
+                agent: None,
                 model: "GPT-5.5".to_string(),
                 cook_seconds: None,
                 contribution: String::new(),

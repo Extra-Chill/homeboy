@@ -1,13 +1,24 @@
-//! Opaque caller ownership captured before task transport or detachment.
+//! Caller ownership and display attribution captured before task transport or detachment.
 use homeboy_core::{Error, Result};
 use serde_json::{json, Value};
 
 pub fn capture(context: Value) -> Result<Value> {
-    capture_with_requester(
+    capture_with_environment(
         context,
         std::env::var("HOMEBOY_CALLER_CONTEXT").ok().as_deref(),
         std::env::var("HOMEBOY_REQUESTER").ok().as_deref(),
+        std::env::var("HOMEBOY_AGENT").ok().as_deref(),
     )
+}
+
+pub(crate) fn has_environment() -> bool {
+    [
+        "HOMEBOY_CALLER_CONTEXT",
+        "HOMEBOY_REQUESTER",
+        "HOMEBOY_AGENT",
+    ]
+    .into_iter()
+    .any(|key| std::env::var(key).is_ok_and(|value| !value.is_empty()))
 }
 
 /// Caller checkout on a dispatch request (not a persisted run record).
@@ -37,10 +48,11 @@ pub fn inherit_ownership(target: &mut Value, source: &Value) {
     }
 }
 
-pub fn capture_with_requester(
+fn capture_with_environment(
     mut context: Value,
     caller: Option<&str>,
     requester: Option<&str>,
+    agent: Option<&str>,
 ) -> Result<Value> {
     if context.is_null() {
         context = json!({});
@@ -53,18 +65,23 @@ pub fn capture_with_requester(
             None,
         )
     })?;
-    if !object.contains_key("requester") {
-        if let Some(requester) = requester.filter(|value| !value.is_empty()) {
-            object.insert("requester".into(), json!(requester));
+    for (field, ambient, description) in [
+        ("requester", requester, "opaque requester"),
+        ("agent", agent, "agent display name"),
+    ] {
+        if !object.contains_key(field) {
+            if let Some(value) = ambient.filter(|value| !value.is_empty()) {
+                object.insert(field.into(), json!(value));
+            }
         }
-    }
-    if let Some(requester) = object.get("requester") {
-        if !requester.as_str().is_some_and(|value| {
-            !value.is_empty() && value.len() <= 512 && !value.contains(['\r', '\n'])
+        if object.get(field).is_some_and(|value| {
+            !value.as_str().is_some_and(|value| {
+                !value.is_empty() && value.len() <= 512 && !value.contains(['\r', '\n'])
+            })
         }) {
             return Err(Error::validation_invalid_argument(
-                "requester",
-                "Use a single-line opaque requester of at most 512 bytes",
+                field,
+                format!("Use a single-line {description} of at most 512 bytes"),
                 None,
                 None,
             ));
@@ -103,47 +120,67 @@ pub fn capture_with_requester(
 mod tests {
     use super::*;
     #[test]
-    fn captures_generic_requester_environment_without_caller() {
+    fn captures_attribution_environment_without_caller() {
         let _lock = homeboy_core::test_support::env_lock();
         let _requester =
             homeboy_core::test_support::EnvVarGuard::set("HOMEBOY_REQUESTER", "opaque-user:42");
         let _caller = homeboy_core::test_support::EnvVarGuard::unset("HOMEBOY_CALLER_CONTEXT");
-        let context = capture(json!({})).unwrap();
-        assert_eq!(context["requester"], "opaque-user:42");
-        assert!(context.get("caller_context").is_none());
+        for (name, valid) in [
+            ("Franklin".into(), true),
+            ("é".repeat(256), true),
+            ("é".repeat(257), false),
+            ("Franklin\nPi".into(), false),
+        ] {
+            let _agent = homeboy_core::test_support::EnvVarGuard::set("HOMEBOY_AGENT", &name);
+            let context = capture(json!({}));
+            if valid {
+                assert_eq!(
+                    context.unwrap(),
+                    json!({"requester": "opaque-user:42", "agent": name})
+                );
+            } else {
+                assert!(context.is_err());
+            }
+        }
     }
 
     #[test]
-    fn requester_survives_serialization_and_worker_handoff() {
-        let context =
-            capture_with_requester(json!({}), Some("owner"), Some("opaque-user:42")).unwrap();
+    fn attribution_survives_serialization_and_worker_handoff() {
+        let context = capture_with_environment(
+            json!({}),
+            Some("owner"),
+            Some("opaque-user:42"),
+            Some("Franklin"),
+        )
+        .unwrap();
         let source = json!({"client_context": context});
         let serialized = serde_json::to_string(&source).unwrap();
         let source: Value = serde_json::from_str(&serialized).unwrap();
         let mut worker = json!({});
         inherit_ownership(&mut worker, &source);
-        let recaptured = capture_with_requester(
+        let recaptured = capture_with_environment(
             worker["client_context"].clone(),
             Some("worker"),
             Some("different-user"),
+            Some("different-agent"),
         )
         .unwrap();
-        assert_eq!(recaptured["requester"], "opaque-user:42");
-        assert_eq!(recaptured["caller_context"], "owner");
+        assert_eq!(recaptured, context);
     }
 
     #[test]
     fn active_scope_caller_capture_preserves_original_owner() {
-        let first = capture_with_requester(json!({"other": true}), Some("source-A"), None).unwrap();
+        let first =
+            capture_with_environment(json!({"other": true}), Some("source-A"), None, None).unwrap();
         assert_eq!(first["caller_context"], "source-A");
         assert_eq!(
-            capture_with_requester(first.clone(), Some("retry-B"), None).unwrap(),
+            capture_with_environment(first.clone(), Some("retry-B"), None, None).unwrap(),
             first
         );
         assert_eq!(
-            capture_with_requester(json!({}), None, None).unwrap(),
+            capture_with_environment(json!({}), None, None, None).unwrap(),
             json!({})
         );
-        assert!(capture_with_requester(json!({"caller_context": 12}), None, None).is_err());
+        assert!(capture_with_environment(json!({"caller_context": 12}), None, None, None).is_err());
     }
 }

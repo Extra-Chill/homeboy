@@ -839,6 +839,7 @@ fn configure_daemon_environment(
         "HOMEBOY_SESSION_THREAD_ID",
         "HOMEBOY_ACTIVE_RUN_ID",
         "HOMEBOY_REQUESTER",
+        "HOMEBOY_AGENT",
     ];
     const TEMP_ROOTS: &[&str] = &["TMPDIR", "TMP", "TEMP"];
     command.env_clear();

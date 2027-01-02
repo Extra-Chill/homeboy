@@ -690,13 +690,9 @@ fn dispatch_workspace_materialization(
     })
 }
 
-/// Freeze the caller's opaque identity before Cook hands admission to another process.
+/// Freeze the caller's context before Cook hands admission to another process.
 pub fn capture_client_context_spec(spec: Option<&str>) -> Result<Option<String>> {
-    if std::env::var("HOMEBOY_CALLER_CONTEXT")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .is_none()
-    {
+    if !crate::caller_context::has_environment() {
         return Ok(spec.map(str::to_string));
     }
     let raw = match spec {

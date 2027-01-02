@@ -4463,7 +4463,8 @@ fn cook_review_dossier_with_stores_and_review_form(
             // Deterministic: the orchestrator knows whether/what tool+model ran,
             // and attributes Homeboy as the harness that drove the change.
             used: true,
-            tool: lineage.tool,
+            tool: lineage.runtime,
+            agent: lineage.agent,
             model: lineage.model,
             cook_seconds,
             contribution: terminal_form.used_for.clone(),
@@ -4545,18 +4546,14 @@ pub(super) fn remediation_out_of_scope_changes(
 
 struct CookAiLineage {
     prior_run_ids: Vec<String>,
-    tool: String,
-    model: String,
-}
-
-struct CookAttemptExecution {
-    tool: String,
+    agent: Option<String>,
+    runtime: String,
     model: String,
 }
 
 struct CookContribution {
     run_id: String,
-    execution: CookAttemptExecution,
+    execution: crate::execution_provenance::ExecutionProvenance,
 }
 
 struct CookContributionSource {
@@ -4605,7 +4602,7 @@ pub(super) fn selected_outcome_for_attempt_in_store(
 fn cook_attempt_execution_in_store(
     lifecycle_store: &agent_task_lifecycle::AgentTaskLifecycleStore,
     run_id: &str,
-) -> Result<CookAttemptExecution> {
+) -> Result<crate::execution_provenance::ExecutionProvenance> {
     let plan = lifecycle_store.read_controller_plan(run_id)?;
     let record = lifecycle_store.read_record(run_id)?;
     // `candidate_adoption_recovery_outcome` only recognizes its own narrow set
@@ -4645,14 +4642,10 @@ fn cook_attempt_execution_in_store(
             ));
         }
         // Never executed: disclose the dispatched route from the plan alone.
-        let provenance = crate::execution_provenance::ExecutionProvenance {
+        return Ok(crate::execution_provenance::ExecutionProvenance {
             tool: task.executor.backend.clone(),
             route: task.executor.model().unwrap_or_default().to_string(),
             served_models: Vec::new(),
-        };
-        return Ok(CookAttemptExecution {
-            model: crate::execution_provenance::render_execution_provenance(&provenance),
-            tool: provenance.tool,
         });
     }
     let outcome = selected_outcome_for_attempt_in_store(lifecycle_store, run_id)?;
@@ -4668,11 +4661,7 @@ fn cook_attempt_execution_in_store(
             None,
         ));
     }
-    let provenance = crate::execution_provenance::execution_provenance(&record);
-    Ok(CookAttemptExecution {
-        model: crate::execution_provenance::render_execution_provenance(&provenance),
-        tool: provenance.tool,
-    })
+    Ok(crate::execution_provenance::execution_provenance(&record))
 }
 
 fn cook_contribution_source(
@@ -4922,30 +4911,37 @@ fn merge_contribution_forms(
     terminal.delivery = delivery;
 }
 
-fn substantive_lineage(contributions: Vec<CookContribution>) -> Result<CookAiLineage> {
+fn substantive_lineage(
+    contributions: Vec<CookContribution>,
+    agent: Option<String>,
+) -> Result<CookAiLineage> {
     let Some(terminal) = contributions.last() else {
         return Err(Error::internal_unexpected(
             "substantive Cook lineage has no authenticated contribution",
         ));
     };
     if contributions.len() == 1 {
-        let model = terminal.execution.model.clone();
         return Ok(CookAiLineage {
             prior_run_ids: Vec::new(),
-            tool: crate::agent_task_review_dossier::homeboy_tool_disclosure(
-                &terminal.execution.tool,
-            ),
-            model,
+            agent,
+            runtime: terminal.execution.runtime().to_string(),
+            model: terminal.execution.model_disclosure(),
         });
     }
-    let mut tools = Vec::new();
+    let mut runtimes = Vec::new();
     let mut models = Vec::new();
     for (index, contribution) in contributions.iter().enumerate() {
         let role = format!("Implementation {}", index + 1);
-        let tool =
-            crate::agent_task_review_dossier::homeboy_tool_disclosure(&contribution.execution.tool);
-        let model = contribution.execution.model.clone();
-        tools.push(format!("{role}: {tool}"));
+        let runtime = contribution.execution.runtime();
+        let model = contribution.execution.model_disclosure();
+        runtimes.push(format!(
+            "{role}: {}",
+            if runtime.is_empty() {
+                "not recorded"
+            } else {
+                runtime
+            }
+        ));
         models.push(format!("{role}: {model}"));
     }
     Ok(CookAiLineage {
@@ -4953,7 +4949,8 @@ fn substantive_lineage(contributions: Vec<CookContribution>) -> Result<CookAiLin
             .iter()
             .map(|contribution| contribution.run_id.clone())
             .collect(),
-        tool: tools.join("; "),
+        agent,
+        runtime: runtimes.join("; "),
         model: models.join("; "),
     })
 }
@@ -4998,11 +4995,15 @@ fn cook_ai_lineage_with_stores(
         }
     };
     attempts.truncate(terminal_index + 1);
-    substantive_lineage(substantive_contribution_chain(
-        lifecycle_store,
-        &attempts,
-        successful_run_id,
-    )?)
+    // Publication options may point to a retry. Attribute the caller of the
+    // original submission, not the worker or operator that resumed it.
+    let agent = attempts[0].plan.metadata["client_context"]["agent"]
+        .as_str()
+        .map(str::to_string);
+    substantive_lineage(
+        substantive_contribution_chain(lifecycle_store, &attempts, successful_run_id)?,
+        agent,
+    )
 }
 
 fn retry_descends_from_recipe(

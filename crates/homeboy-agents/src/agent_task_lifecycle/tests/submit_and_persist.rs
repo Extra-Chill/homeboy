@@ -341,6 +341,7 @@ fn queued_lab_admission_projects_its_verified_existing_checkout() {
             record.controller_record_for_test().client = Some(ClientContext {
                 caller_context: Some("lab-caller".into()),
                 requester: Some("opaque-user:42".into()),
+                agent: Some("Franklin".into()),
             });
         })
         .unwrap();
@@ -357,24 +358,17 @@ fn queued_lab_admission_projects_its_verified_existing_checkout() {
     );
     assert_eq!(record.provider_executions_consumed(), 0);
     let mut persisted = store.read_record("queued-lab").unwrap();
-    let requester = |record: &AgentTaskRunRecord| {
-        record
-            .controller_record()
-            .client
-            .as_ref()?
-            .requester
-            .clone()
-    };
-    assert_eq!(requester(&persisted).as_deref(), Some("opaque-user:42"));
-    persisted
+    let original = persisted.controller_record().client.clone().unwrap();
+    let client = persisted
         .controller_record_for_test()
         .client
         .as_mut()
-        .unwrap()
-        .requester = Some("worker-identity".into());
+        .unwrap();
+    client.requester = Some("worker-identity".into());
+    client.agent = Some("worker-agent".into());
     store.write_record(&persisted).unwrap();
     let kept = store.read_record("queued-lab").unwrap();
-    assert_eq!(requester(&kept).as_deref(), Some("opaque-user:42"));
+    assert_eq!(kept.controller_record().client.as_ref(), Some(&original));
 }
 
 #[test]

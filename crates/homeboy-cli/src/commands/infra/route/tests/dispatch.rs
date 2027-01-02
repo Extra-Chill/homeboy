@@ -3697,9 +3697,19 @@ fn admission_inputs_snapshot_all_arbitrary_text() {
         for (flag, value) in content {
             args.extend([flag.to_string(), value.to_string()]);
         }
+        let _agent = homeboy::core::test_support::EnvVarGuard::set("HOMEBOY_AGENT", "Franklin");
         let intent =
             build_cook_admission_inputs(&args, "text-replay", None).expect("text-backed intent");
         let serialized = serde_json::to_string(&intent).unwrap();
+        assert!(!serialized.contains("Franklin"));
+        let context = intent
+            .input_refs
+            .iter()
+            .find(|input| input.kind == "client-context")
+            .unwrap();
+        let captured: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&context.path).unwrap()).unwrap();
+        assert_eq!(captured["agent"], "Franklin");
         for (_, value) in content {
             assert!(!serialized.contains(value), "leaked {value}: {serialized}");
         }
