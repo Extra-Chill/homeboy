@@ -11,6 +11,14 @@ The reference is routing metadata, not a permission grant.
 [GitHub App publication](github-app-publication.md) for configuration and merge
 protection requirements.
 
+Set `HOMEBOY_AGENT` when starting a Cook to name the calling agent in the PR's
+AI disclosure. It is optional and accepts a single-line display name of up to
+512 bytes. Cook captures it as `client_context.agent` (an explicit value there
+takes precedence) and carries it through Lab handoff, detachment, retries, and
+finalization without setting it on the daemon. The name is display-only and
+grants no authority. If omitted, the disclosure shows the execution runtime
+and model without an `Agent` field.
+
 Controller workspace resolution publishes the authoritative repository and
 checkout in the plan’s `caller_workspace` request projection and seals it in
 the run’s Cook workspace binding. This binding is separate from a runner’s

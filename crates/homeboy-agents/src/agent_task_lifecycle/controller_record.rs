@@ -92,7 +92,7 @@ pub struct RecoveredBy {
     pub recovered_at: String,
 }
 
-/// Who asked for the run, as opaque references.
+/// Caller references and display attribution for the original submission.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientContext {
@@ -101,6 +101,9 @@ pub struct ClientContext {
     pub caller_context: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requester: Option<String>,
+    /// Display only; never used for ownership or authorization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 impl ClientContext {
@@ -111,11 +114,12 @@ impl ClientContext {
         Some(Self {
             caller_context: text("caller_context"),
             requester: text("requester"),
+            agent: text("agent"),
         })
         .filter(|client| *client != Self::default())
     }
 
-    /// Keep the caller and requester `stored` names, refusing another caller.
+    /// Keep stored ownership and attribution, refusing another caller.
     pub(crate) fn keep(&mut self, stored: &Self, run_id: &str) -> Result<()> {
         if let Some(owner) = &stored.caller_context {
             if self
@@ -134,6 +138,9 @@ impl ClientContext {
         }
         if stored.requester.is_some() {
             self.requester.clone_from(&stored.requester);
+        }
+        if stored.agent.is_some() {
+            self.agent.clone_from(&stored.agent);
         }
         Ok(())
     }

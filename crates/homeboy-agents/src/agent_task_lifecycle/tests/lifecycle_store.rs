@@ -464,6 +464,7 @@ fn active_scope_original_owner_survives_metadata_updates_and_cannot_be_reassigne
         Some(crate::agent_task_lifecycle::ClientContext {
             caller_context: Some(name.to_string()),
             requester: None,
+            agent: None,
         })
     };
     owned.controller_record_for_test().client = caller("source-A");

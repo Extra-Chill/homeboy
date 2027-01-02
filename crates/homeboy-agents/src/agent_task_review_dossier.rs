@@ -284,7 +284,10 @@ pub struct AgentTaskReviewVerifiedBase {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentTaskReviewAiAssistance {
     pub used: bool,
+    /// The execution runtime(s), not the Cook orchestrator.
     pub tool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cook_seconds: Option<u64>,
@@ -388,7 +391,7 @@ pub fn review_form_output_declaration(
                         "next_action": { "type": "string", "description": "What should happen next, and who does it." }
                     }
                 },
-                "used_for": { "type": "string", "description": "Describe the AI's contribution, not the expected result of controller gates." },
+                "used_for": { "type": "string", "description": "Describe only the work done for this Cook. Leave agent, model and tool names to Homeboy. Signatures in the task or tracker belong to their authors; do not copy them as your own. Do not report expected controller gate results." },
                 "evidence": { "type": "array", "description": "Describe observed evidence and its limits. An exit-zero command does not establish that tests ran; report skips or deferrals as such and leave controller gate results to Homeboy. Do not commit per-task evidence notes under evidence/ or docs/evidence/ (or elsewhere in the repository). Durable documentation belongs in the relevant docs page.", "items": {
                     "type": "object", "required": ["summary"], "properties": {
                         "summary": { "type": "string" }, "url": { "type": "string" }
@@ -861,23 +864,6 @@ fn review_form_gap(field: &str, problem: &str) -> Error {
         None,
         None,
     )
-}
-
-/// Compose the deterministic AI-assistance tool disclosure for a generated PR.
-///
-/// The tool string is orchestrator-owned (not AI-authored), which makes it the
-/// honest place to attribute the orchestrator that actually drove the change.
-/// Every PR Homeboy opens names Homeboy as the harness, wrapping the underlying
-/// provider disclosure: `Homeboy (Pi / openai/gpt-5.6-terra)`.
-///
-/// If the provider disclosure is already Homeboy-attributed (idempotent) or
-/// empty, it is passed through unchanged.
-pub fn homeboy_tool_disclosure(provider_disclosure: &str) -> String {
-    let provider = provider_disclosure.trim();
-    if provider.is_empty() || provider.starts_with("Homeboy") {
-        return provider.to_string();
-    }
-    format!("Homeboy ({provider})")
 }
 
 const VERIFICATION_REQUIRED: &str = "Verification requires a candidate-bound gate, --test-step COMMAND=>EXPECTED, a recorded targeted command, or a manual reviewer instruction";
@@ -1521,9 +1507,37 @@ fn render_ai_disclosure(ai: &AgentTaskReviewAiAssistance) -> String {
             )
         })
         .unwrap_or_default();
+    let agent = ai
+        .agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && !contains_operator_only_reference(name))
+        .map(|name| {
+            // Render the caller's display name as literal text, not PR markup.
+            let mut display = String::new();
+            for ch in name.chars() {
+                match ch {
+                    '&' => display.push_str("&amp;"),
+                    '<' => display.push_str("&lt;"),
+                    '@' => display.push_str("&#64;"),
+                    '\r' | '\n' => display.push(' '),
+                    '\\' | '`' | '*' | '_' | '[' | ']' | '~' => {
+                        display.push('\\');
+                        display.push(ch);
+                    }
+                    _ => display.push(ch),
+                }
+            }
+            format!(" Agent: {display}.")
+        })
+        .unwrap_or_default();
+    let runtime = if ai.tool.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" Runtime: {}.", prose(&ai.tool))
+    };
     format!(
-        "## AI disclosure\nTool: Homeboy Cook. Agent: {}. Model: {}.{cook_time}\n\n{contribution}, under the direction of the Cook requester. Homeboy reports controller verification separately from this account of the AI's work. A human reviews before merge.",
-        prose(&homeboy_tool_disclosure(&ai.tool)),
+        "## AI disclosure\nTool: Homeboy Cook.{agent}{runtime} Model: {}.{cook_time}\n\n{contribution}, under the direction of the Cook requester. Homeboy reports controller verification separately from this account of the AI's work. A human reviews before merge.",
         prose(&strip_model_tiers(&ai.model))
     )
 }
@@ -3078,6 +3092,7 @@ mod tests {
             ai_assistance: AgentTaskReviewAiAssistance {
                 used: true,
                 tool: "Pi".into(),
+                agent: None,
                 model: "openai/gpt-5.6-terra".into(),
                 cook_seconds: None,
                 contribution: String::new(),
@@ -3383,6 +3398,12 @@ mod tests {
         assert!(declaration.structural_schema["required"]
             .as_array()
             .is_some_and(|required| required.iter().any(|field| field == "completion")));
+
+        let contribution = declaration.structural_schema["properties"]["used_for"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(contribution.contains("Leave agent, model and tool names to Homeboy"));
+        assert!(contribution.contains("Signatures in the task or tracker belong to their authors"));
 
         let mut missing = valid_form();
         missing.completion = None;
@@ -3839,7 +3860,8 @@ mod tests {
         value.how_to_test.clear();
         value.ai_assistance = AgentTaskReviewAiAssistance {
             used: true,
-            tool: "Homeboy (pi)".into(),
+            tool: "Pi".into(),
+            agent: None,
             model: "anthropic-claude-opus-5-5".into(),
             cook_seconds: None,
             contribution: "Implemented the guard and its regression test.".into(),
@@ -3928,10 +3950,11 @@ mod tests {
         // Shell programs are retained in the run, not dumped into the body.
         assert!(!body.contains(gate_command.trim_end()));
         assert_eq!(body.matches("## AI disclosure").count(), 1);
-        for (cook_seconds, expected_line) in [
-            (Some(872), "Tool: Homeboy Cook. Agent: Homeboy (pi). Model: anthropic-claude-opus-5-5. Cook time: 14m32s."),
-            (None, "Tool: Homeboy Cook. Agent: Homeboy (pi). Model: anthropic-claude-opus-5-5."),
+        for (agent, cook_seconds, expected_line) in [
+            (Some("Franklin"), Some(872), "Tool: Homeboy Cook. Agent: Franklin. Runtime: Pi. Model: anthropic-claude-opus-5-5. Cook time: 14m32s."),
+            (None, None, "Tool: Homeboy Cook. Runtime: Pi. Model: anthropic-claude-opus-5-5."),
         ] {
+            value.ai_assistance.agent = agent.map(str::to_string);
             value.ai_assistance.cook_seconds = cook_seconds;
             let rendered = render_review_dossier(&value, &default_profile());
             assert_eq!(
@@ -4000,16 +4023,16 @@ mod tests {
             serde_json::from_slice(&persisted).expect("durable run read");
         assert_eq!(record.served_models, ["gpt-6.1-sol"]);
         let mut value = dossier();
-        value.ai_assistance.model = crate::execution_provenance::render_execution_provenance(
-            &crate::execution_provenance::ExecutionProvenance {
-                tool: "pi".into(),
-                route: "cook-heavy".into(),
-                served_models: record.served_models,
-            },
-        );
+        let execution = crate::execution_provenance::ExecutionProvenance {
+            tool: "pi".into(),
+            route: "roadie/cook-heavy".into(),
+            served_models: record.served_models,
+        };
+        value.ai_assistance.tool = execution.runtime().into();
+        value.ai_assistance.model = execution.model_disclosure();
         let body = render_review_dossier(&value, &default_profile());
         assert!(
-            body.contains("Pi · route cook-heavy · served gpt-6.1-sol"),
+            body.contains("Runtime: Pi. Model: gpt-6.1-sol (route roadie/cook-heavy)."),
             "{body}"
         );
         assert!(!body.contains("claude-opus-5-5"), "{body}");
@@ -4375,17 +4398,6 @@ mod tests {
         let mut value = dossier();
         value.source_relationships[0].reference = "https://evil.test/issues/1".into();
         assert!(value.validate(&default_profile()).is_err());
-    }
-
-    #[test]
-    fn homeboy_tool_disclosure_attributes_the_orchestrator() {
-        assert_eq!(
-            homeboy_tool_disclosure("Pi (openai/gpt-5.6-terra)"),
-            "Homeboy (Pi (openai/gpt-5.6-terra))"
-        );
-        // Idempotent and empty-safe.
-        assert_eq!(homeboy_tool_disclosure("Homeboy (Pi)"), "Homeboy (Pi)");
-        assert_eq!(homeboy_tool_disclosure(""), "");
     }
 
     #[test]

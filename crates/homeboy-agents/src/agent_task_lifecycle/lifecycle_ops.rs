@@ -2288,14 +2288,7 @@ where
 {
     let workspace_claim_store = lifecycle_store.workspace_claim_store();
     let mut normalized_plan = plan.clone();
-    if ["HOMEBOY_CALLER_CONTEXT", "HOMEBOY_REQUESTER"]
-        .iter()
-        .any(|key| {
-            std::env::var(key)
-                .ok()
-                .is_some_and(|value| !value.trim().is_empty())
-        })
-    {
+    if crate::caller_context::has_environment() {
         let context = crate::caller_context::capture(
             normalized_plan
                 .metadata

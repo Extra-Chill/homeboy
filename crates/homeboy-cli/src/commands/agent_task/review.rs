@@ -383,6 +383,7 @@ fn manual_finalization_options(
         ai_assistance: AgentTaskReviewAiAssistance {
             used: true,
             tool: String::new(),
+            agent: None,
             model: "operator-finalized; no Homeboy provider execution".to_string(),
             cook_seconds: None,
             contribution: String::new(),
