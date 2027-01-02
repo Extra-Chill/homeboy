@@ -1,5 +1,6 @@
 use super::*;
 use crate::process::{scope_cleanup_report, ProcessContainmentCleanupContext, PROCESS_SCOPE_ENV};
+use std::cell::RefCell;
 use std::os::unix::fs::symlink;
 use std::process::{Child, Command, Stdio};
 
@@ -70,6 +71,154 @@ fn scope_signal_refuses_reused_pid_without_claiming_replacement() {
     // detects a wrongly queued SIGKILL without racing a liveness poll.
     drop(replacement.0.stdin.take());
     assert!(replacement.0.wait().expect("reap replacement").success());
+}
+
+#[test]
+fn scope_discovery_finds_just_spawned_members_on_first_scan() {
+    let scope = uuid::Uuid::new_v4().to_string();
+    // Limit the scan to the child so unrelated procfs entries don't give it
+    // extra time to finish exec before discovery reads its environment.
+    let proc_root = tempfile::tempdir().expect("temp proc root");
+    for attempt in 0..128 {
+        let child = TestChild(
+            Command::new("sleep")
+                .arg("30")
+                .env(PROCESS_SCOPE_ENV, &scope)
+                .spawn()
+                .expect("spawn scope member"),
+        );
+        let pid = child.0.id();
+        let slot = proc_root.path().join(pid.to_string());
+        symlink(format!("/proc/{pid}"), &slot).expect("point slot at scope member");
+        let mut evidence = ScopeEvidence::default();
+        let targets =
+            discover_scope_in(proc_root.path(), &scope, &mut evidence).expect("discover member");
+        assert_eq!(targets.pids(), [pid], "spawn {attempt}");
+        fs::remove_file(&slot).expect("remove member slot");
+    }
+}
+
+fn fake_stat(state: &str, flags: u32, env: u64) -> Vec<u8> {
+    let mut fields = vec!["0".to_string(); 49];
+    fields[0] = state.to_string(); // Field 3.
+    fields[6] = flags.to_string(); // Field 9.
+    fields[47] = env.to_string(); // Field 50.
+    fields[48] = env.to_string(); // Field 51 (equal for an empty environment).
+    format!("1 (a name ) with spaces) {}", fields.join(" ")).into_bytes()
+}
+
+fn fake_proc(pids: &[u32]) -> tempfile::TempDir {
+    let root = tempfile::tempdir().expect("temp proc root");
+    for pid in pids {
+        fs::create_dir(root.path().join(pid.to_string())).expect("create process directory");
+    }
+    root
+}
+
+#[test]
+fn scope_discovery_retries_after_scanning_other_entries() {
+    let root = fake_proc(&[1, 2]);
+    let reads = RefCell::new(Vec::new());
+    let mut evidence = ScopeEvidence::default();
+    let targets = discover_scope_with(
+        root.path(),
+        "test",
+        &mut evidence,
+        |target, name| {
+            if name == c"stat" {
+                return Ok(fake_stat("S", 0, 0));
+            }
+            let mut reads = reads.borrow_mut();
+            let seen = reads.contains(&target.pid);
+            reads.push(target.pid);
+            if target.pid == 1 && seen {
+                Ok(format!("{PROCESS_SCOPE_ENV}=test\0").into_bytes())
+            } else if target.pid == 2 {
+                Ok(b"OTHER=value\0".to_vec())
+            } else {
+                Ok(Vec::new())
+            }
+        },
+        Duration::from_secs(1),
+    )
+    .expect("discover scope");
+    assert_eq!(targets.pids(), [1]);
+    let reads = reads.into_inner();
+    assert!(reads == [1, 2, 1] || reads == [2, 1, 1], "{reads:?}");
+    assert!(evidence.marker_observed);
+    assert_eq!(evidence.unreadable_environments, 0);
+}
+
+#[test]
+fn scope_discovery_resolves_empty_reads_without_wait_when_not_mid_exec() {
+    // A zero wait budget makes accidental deferral show up as unreadable,
+    // without relying on wall-clock timing.
+    for (stat, marker_on_reread, expected_reads) in [
+        (Ok(fake_stat("S", 0, 123)), false, 2),
+        (Ok(fake_stat("S", 0, 123)), true, 2),
+        (Ok(fake_stat("Z", 0, 0)), false, 1),
+        (Ok(fake_stat("S", 0x0020_0000, 0)), false, 1),
+        (Err(libc::ESRCH), false, 1),
+    ] {
+        let root = fake_proc(&[1]);
+        let reads = std::cell::Cell::new(0);
+        let mut evidence = ScopeEvidence::default();
+        let targets = discover_scope_with(
+            root.path(),
+            "test",
+            &mut evidence,
+            |_, name| {
+                if name == c"stat" {
+                    return stat.clone().map_err(io::Error::from_raw_os_error);
+                }
+                reads.set(reads.get() + 1);
+                Ok(if marker_on_reread && reads.get() == 2 {
+                    format!("{PROCESS_SCOPE_ENV}=test\0").into_bytes()
+                } else {
+                    Vec::new()
+                })
+            },
+            Duration::ZERO,
+        )
+        .expect("discover scope");
+        assert_eq!(reads.get(), expected_reads);
+        let expected_pids: &[u32] = if marker_on_reread { &[1] } else { &[] };
+        assert_eq!(targets.pids(), expected_pids);
+        assert_eq!(evidence.marker_observed, marker_on_reread);
+        assert_eq!(evidence.unreadable_environments, 0);
+    }
+}
+
+#[test]
+fn scope_discovery_counts_expired_exec_candidates_as_unreadable() {
+    let root = fake_proc(&[1, 2]);
+    let mut evidence = ScopeEvidence::default();
+    let targets = discover_scope_with(
+        root.path(),
+        "test",
+        &mut evidence,
+        |_, name| {
+            Ok(if name == c"stat" {
+                fake_stat("S", 0, 0)
+            } else {
+                Vec::new()
+            })
+        },
+        Duration::ZERO,
+    )
+    .expect("discover scope");
+    assert!(targets.is_empty());
+    assert!(!evidence.marker_observed);
+    assert_eq!(evidence.unreadable_environments, 2);
+    assert!(
+        !scope_cleanup_report(
+            &evidence,
+            &targets.pids(),
+            false,
+            ProcessContainmentCleanupContext::LeaderMayBeRunning,
+        )
+        .complete
+    );
 }
 
 #[test]
