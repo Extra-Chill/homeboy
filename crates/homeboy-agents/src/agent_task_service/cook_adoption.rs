@@ -497,6 +497,7 @@ pub fn adopt_cook_candidate(
                             repository_integrity_evidence: None,
                         },
                         &observation_store,
+                        None,
                         |checkpoint| {
                             let checkpoint = serde_json::to_value(checkpoint).map_err(|error| {
                                 Error::internal_json(
