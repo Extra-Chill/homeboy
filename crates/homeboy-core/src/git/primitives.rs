@@ -161,21 +161,28 @@ pub fn clone_repo_at_ref_with_timeout(
     revision: Option<&str>,
     timeout: Duration,
 ) -> Result<()> {
-    run_git_with_env_timeout(
+    clone_repo_at_ref_with_runner(url, target_dir, revision, |cwd, args, context| {
+        run_git_with_env_timeout(cwd, args, context, &[], timeout)
+    })
+}
+
+pub(crate) fn clone_repo_at_ref_with_runner(
+    url: &str,
+    target_dir: &Path,
+    revision: Option<&str>,
+    mut run: impl FnMut(&Path, &[&str], &str) -> Result<String>,
+) -> Result<()> {
+    run(
         Path::new("."),
         &["clone", BLOBLESS, url, &target_dir.to_string_lossy()],
         "git clone",
-        &[],
-        timeout,
     )?;
 
     if let Some(revision) = revision {
-        run_git_with_env_timeout(
+        run(
             target_dir,
             &["checkout", "--quiet", revision],
             "git checkout",
-            &[],
-            timeout,
         )?;
     }
 

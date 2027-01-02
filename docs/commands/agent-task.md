@@ -875,10 +875,12 @@ For a recorded extension pin, the gate links the runner's installation when
 its recorded revision matches. Otherwise it compares source files and declared
 shared assets (including executable bits and symlink targets) against the pin.
 On Unix, full commit pins use the host's shared runtime cache: missing pins from
-the same source and commit share one checkout, and later gates and verdict
-lookups can read the cached source without fetching. Branches, tags, and local
-sources without a commit are not cached. Failed fetches do not publish source.
-The extension provisioning span counts current, cached, and fetched pins. Host-only dependency directories, install metadata,
+the same source and commit share one checkout, and later gates and resolve-only
+toolchain preflights can read the cached source without fetching. A reused
+verdict returns without provisioning extensions. Branches, tags, and local
+sources without a commit are not cached. An unsuccessful checkout does not
+publish source. The extension provisioning span counts current, cached, and
+fetched pins. Host-only dependency directories, install metadata,
 and the Composer install lock do not count as source changes. A content
 match links the runner's installation and shared assets without rerunning
 setup. Otherwise, on Unix, Homeboy prepares the pin in a shared runtime cache

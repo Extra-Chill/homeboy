@@ -1,5 +1,6 @@
 use super::sparse_clone::{
-    clone_extension, clone_ids_with_runner, clone_with_history, clone_with_runner,
+    checkout_pinned_extensions, clone_extension, clone_ids_with_runner, clone_with_history,
+    clone_with_runner,
 };
 use homeboy_core::{error::Error, git};
 use std::path::Path;
@@ -273,6 +274,43 @@ fn sparse_setup_failure_retries_full_blobless_clone() {
         git_run(&target, &["config", "remote.origin.partialclonefilter"]).trim(),
         "blob:none"
     );
+}
+
+#[test]
+fn only_batched_pins_tolerate_missing_sparse_layouts() {
+    let repo = fixture();
+    let source = format!("file://{}", repo.path().display());
+    let commit = git::head_sha(repo.path()).unwrap();
+    git_run(
+        repo.path(),
+        &["commit", "--quiet", "--allow-empty", "-m", "new tip"],
+    );
+    let scratch = tempfile::tempdir().unwrap();
+
+    let install = scratch.path().join("install");
+    clone_with_history(
+        &source,
+        &install,
+        Some(&commit),
+        &["wordpress", "missing"],
+        &[],
+    )
+    .unwrap();
+    assert!(install.join("crates/unrelated/src/large").is_file());
+
+    let pin = scratch.path().join("single-pin");
+    checkout_pinned_extensions(&source, &pin, &commit, &["missing"], &|| Ok(())).unwrap();
+    assert!(pin.join("crates/unrelated/src/large").is_file());
+    assert_eq!(git::head_sha(&pin).as_deref(), Some(commit.as_str()));
+
+    let batch = scratch.path().join("batch");
+    checkout_pinned_extensions(&source, &batch, &commit, &["wordpress", "missing"], &|| {
+        Ok(())
+    })
+    .unwrap();
+    assert!(batch.join("extensions/wordpress/wordpress.json").is_file());
+    assert!(!batch.join("crates").exists());
+    assert!(!batch.join("extensions/missing").exists());
 }
 
 #[test]

@@ -642,12 +642,15 @@ impl PinFetchTrace {
         Self { file, _env: env }
     }
 
-    fn fetches(&self) -> usize {
+    fn transfers(&self) -> usize {
         fs::read_to_string(&self.file)
             .unwrap()
             .lines()
             .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-            .filter(|event| event["event"] == "cmd_name" && event["name"] == "fetch")
+            .filter(|event| {
+                event["event"] == "cmd_name"
+                    && matches!(event["name"].as_str(), Some("fetch" | "clone"))
+            })
             .count()
     }
 }
@@ -657,28 +660,7 @@ impl PinFetchTrace {
 fn gate_pin_source_is_fetched_once_for_two_gates() {
     use homeboy_engine_primitives::phase_timing::capture_spans;
 
-    let mut fixture = PinnedGateFixture::new("true", 5);
-    homeboy_test_support::git::run(fixture.workspace.path(), &["init"]);
-    homeboy_test_support::git::run(fixture.workspace.path(), &["config", "user.name", "Gate"]);
-    homeboy_test_support::git::run(
-        fixture.workspace.path(),
-        &["config", "user.email", "gate@example.test"],
-    );
-    homeboy_test_support::git::run(
-        fixture.workspace.path(),
-        &["commit", "--allow-empty", "-m", "base"],
-    );
-    let mut gates = VerifyGateOptions {
-        hydrate_dependencies: false,
-        ..Default::default()
-    };
-    fixture.policy.hydrate_rust_cache = false;
-    fixture.policy.hydrate_dependencies = false;
-    fixture.policy.variables.insert(
-        homeboy_engine_primitives::test_execution::SUITE_TIMEOUT_ENV.into(),
-        gates.gate_timeout().as_secs().to_string(),
-    );
-    gates.gate_environment = fixture.policy.clone();
+    let fixture = PinnedGateFixture::new("true", 5);
     let source = &fixture.policy.extension_sources[0];
     // Same files, different recorded revision: the gate must compare the pin
     // before selecting the runner install, without preparing a private copy.
@@ -700,10 +682,71 @@ fn gate_pin_source_is_fetched_once_for_two_gates() {
         assert_eq!(span.attributes["current"], 0);
         assert_eq!(span.attributes["cached"], cached);
         assert_eq!(span.attributes["fetched"], fetched);
-        assert_eq!(trace.fetches(), 1);
+        assert_eq!(trace.transfers(), 1);
     }
     fs::rename(fixture.repo.path(), fixture.bin.path().join("offline-repo")).unwrap();
-    let (report, timing) = capture_spans(|| {
+    let (result, timing) = capture_spans(|| {
+        super::super::preflight::preflight_gate_toolchains_local(
+            fixture.workspace.path(),
+            &fixture.policy,
+            &[AgentTaskGateToolchainRequirement {
+                command: "sh".into(),
+                probe_arguments: vec!["true".into()],
+                resolve_only: true,
+            }],
+            &[],
+            None,
+            Duration::from_secs(5),
+            false,
+        )
+    });
+    result.unwrap();
+    assert_eq!(
+        timing
+            .span("stage.extension_provisioning")
+            .unwrap()
+            .attributes["cached"],
+        1
+    );
+    assert_eq!(trace.transfers(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_reused_verdict_provisions_no_extension() {
+    use homeboy_engine_primitives::phase_timing::capture_spans;
+
+    let mut fixture = PinnedGateFixture::new("true", 5);
+    homeboy_test_support::git::init(fixture.workspace.path());
+    homeboy_test_support::git::run(
+        fixture.workspace.path(),
+        &["commit", "--allow-empty", "-m", "base"],
+    );
+    let mut gates = VerifyGateOptions {
+        hydrate_dependencies: false,
+        ..Default::default()
+    };
+    fixture.policy.hydrate_rust_cache = false;
+    fixture.policy.hydrate_dependencies = false;
+    fixture.policy.variables.insert(
+        homeboy_engine_primitives::test_execution::SUITE_TIMEOUT_ENV.into(),
+        gates.gate_timeout().as_secs().to_string(),
+    );
+    gates.gate_environment = fixture.policy.clone();
+    let source = &fixture.policy.extension_sources[0];
+    let host = fixture.install_host_extension();
+    fs::write(
+        host.join(".source-revision"),
+        source.revision.as_ref().unwrap(),
+    )
+    .unwrap();
+    let trace = PinFetchTrace::new(&fixture);
+    let first = fixture.run("true");
+    assert!(!first.verdict.unwrap().reused);
+    assert_eq!(trace.transfers(), 0);
+    // The verdict exists, but a fresh execution would now need to fetch the pin.
+    fs::remove_dir_all(host).unwrap();
+    let (preflight, timing) = capture_spans(|| {
         cached_gate(
             fixture.workspace.path(),
             1,
@@ -714,15 +757,12 @@ fn gate_pin_source_is_fetched_once_for_two_gates() {
             AgentTaskGateRevealPolicy::FullEvidence,
         )
     });
-    assert!(report.unwrap().verdict.unwrap().reused);
-    assert_eq!(
-        timing
-            .span("stage.extension_provisioning")
-            .unwrap()
-            .attributes["cached"],
-        1
-    );
-    assert_eq!(trace.fetches(), 1);
+    assert!(preflight.unwrap().verdict.unwrap().reused);
+    assert!(timing.span("stage.extension_provisioning").is_none());
+    let (local, timing) = capture_spans(|| fixture.run("true"));
+    assert!(local.verdict.unwrap().reused);
+    assert!(timing.span("stage.extension_provisioning").is_none());
+    assert_eq!(trace.transfers(), 0);
 }
 
 #[cfg(unix)]
@@ -749,12 +789,12 @@ fn gate_pins_of_one_source_share_one_fetch() {
     let trace = PinFetchTrace::new(&fixture);
     let report = fixture.run(r#"cd "$HOME/.config/homeboy/extensions" && test -f pin-ext/pin-ext.json && test -f other-ext/other-ext.json && test -x shared/lib/helper"#);
     assert_eq!(report.status, AgentTaskGateStatus::Succeeded, "{report:?}");
-    assert_eq!(trace.fetches(), 1);
+    assert_eq!(trace.transfers(), 1);
     // The entry is per extension, not per set of extensions in the gate.
     fixture.policy.named_extensions.pop();
     let report = fixture.run("echo one pin");
     assert_eq!(report.status, AgentTaskGateStatus::Succeeded, "{report:?}");
-    assert_eq!(trace.fetches(), 1);
+    assert_eq!(trace.transfers(), 1);
 }
 
 #[cfg(unix)]
@@ -768,15 +808,16 @@ fn gate_pin_failed_fetch_leaves_no_cached_source() {
     let report = fixture.run("touch gate-started");
     assert!(report.environment_unavailable(), "{report:?}");
     assert!(!fixture.workspace.path().join("gate-started").exists());
-    assert_eq!(trace.fetches(), 1);
+    // Both the sparse fetch and the full clone fallback fail while offline.
+    assert_eq!(trace.transfers(), 2);
     fs::rename(moved, fixture.repo.path()).unwrap();
     let report = fixture.run("touch gate-started");
     assert_eq!(report.status, AgentTaskGateStatus::Succeeded, "{report:?}");
     assert!(fixture.workspace.path().join("gate-started").is_file());
-    assert_eq!(trace.fetches(), 2);
+    assert_eq!(trace.transfers(), 3);
     let report = fixture.run("echo already cached");
     assert_eq!(report.status, AgentTaskGateStatus::Succeeded, "{report:?}");
-    assert_eq!(trace.fetches(), 2);
+    assert_eq!(trace.transfers(), 3);
 }
 
 #[cfg(unix)]

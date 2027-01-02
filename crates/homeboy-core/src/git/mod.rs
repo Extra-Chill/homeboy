@@ -147,8 +147,10 @@ pub use primitives::{
     run_git_remote_tracking_operation_until, run_git_trimmed, run_git_trimmed_with_env,
     run_git_with_env, run_git_with_env_timeout, stage_all, update_to_remote_default_branch,
 };
+pub(crate) use primitives::{
+    clone_repo_at_ref_with_runner, list_tracked_markdown_files, run_git_cancellable,
+};
 pub use primitives::{is_git_repo, is_tracked_path};
-pub(crate) use primitives::{list_tracked_markdown_files, run_git_cancellable};
 pub use primitives_query::{
     current_branch, head_sha, head_sha_short, head_sha_within, output_allow_empty, output_optional,
     output_optional_bytes, output_optional_within, remote_origin_url, remote_url, repo_root,

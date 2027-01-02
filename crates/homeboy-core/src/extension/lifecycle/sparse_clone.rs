@@ -75,14 +75,10 @@ fn clone_ids_with_history(
     previous: &[&str],
     mut run: impl FnMut(&Path, &[&str]) -> Result<String>,
 ) -> Result<()> {
-    let sparse = prepare_sparse_checkout(url, target, revision, ids, previous, &mut run);
-    if let Err(error) = sparse {
-        eprintln!("Sparse extension clone failed; falling back to full blobless clone: {error}");
-        if target.exists() {
-            std::fs::remove_dir_all(target).map_err(|error| {
-                Error::internal_io(error.to_string(), Some("clean sparse clone".into()))
-            })?;
-        }
+    if let Err(error) =
+        prepare_sparse_checkout(url, target, revision, ids, previous, false, &mut run)
+    {
+        discard_sparse_checkout(target, &error)?;
         git::clone_repo_at_ref_with_timeout(
             url,
             target,
@@ -100,15 +96,54 @@ pub(super) fn checkout_pinned_extensions(
     ids: &[&str],
     check_cancelled: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
-    prepare_sparse_checkout(url, target, Some(commit), ids, &[], |cwd, args| {
+    let run = |cwd: &Path, args: &[&str], context: &str| {
         git::run_git_cancellable(
             cwd,
             args,
-            "prepare pinned extension source",
+            context,
             super::EXTENSION_SOURCE_PREPARE_TIMEOUT,
             check_cancelled,
         )
-    })
+    };
+    if let Err(error) = prepare_sparse_checkout(
+        url,
+        target,
+        Some(commit),
+        ids,
+        &[],
+        ids.len() > 1,
+        |cwd, args| run(cwd, args, "prepare pinned extension source"),
+    ) {
+        check_cancelled()?;
+        discard_sparse_checkout(target, &error)?;
+        git::clone_repo_at_ref_with_runner(url, target, Some(commit), run)?;
+    }
+    let resolved = run(
+        target,
+        &["rev-parse", "--verify", "HEAD"],
+        "verify pinned extension source",
+    )?;
+    verify_commit(commit, resolved.trim())
+}
+
+fn discard_sparse_checkout(target: &Path, error: &Error) -> Result<()> {
+    eprintln!("Sparse extension clone failed; falling back to full blobless clone: {error}");
+    if target.exists() {
+        std::fs::remove_dir_all(target).map_err(|error| {
+            Error::internal_io(error.to_string(), Some("clean sparse clone".into()))
+        })?;
+    }
+    Ok(())
+}
+
+fn verify_commit(commit: &str, resolved: &str) -> Result<()> {
+    if !commit.eq_ignore_ascii_case(resolved) {
+        return Err(Error::invalid_argument(
+            "revision",
+            "Git resolved a different commit than requested",
+        ));
+    }
+    Ok(())
 }
 
 fn prepare_sparse_checkout(
@@ -117,6 +152,7 @@ fn prepare_sparse_checkout(
     revision: Option<&str>,
     ids: &[&str],
     previous: &[&str],
+    allow_missing_ids: bool,
     mut run: impl FnMut(&Path, &[&str]) -> Result<String>,
 ) -> Result<()> {
     let target_path = target.to_string_lossy();
@@ -171,11 +207,8 @@ fn prepare_sparse_checkout(
     };
     let resolved = run(target, &["rev-parse", "--verify", head])?;
     let revision = resolved.trim();
-    if commit.is_some_and(|commit| !commit.eq_ignore_ascii_case(revision)) {
-        return Err(Error::invalid_argument(
-            "revision",
-            "Git resolved a different commit than requested",
-        ));
+    if let Some(commit) = commit {
+        verify_commit(commit, revision)?;
     }
     let tree = run(target, &["ls-tree", "-r", "--name-only", "-z", revision])?;
     let files: Vec<_> = tree.split('\0').filter(|s| !s.is_empty()).collect();
@@ -203,7 +236,13 @@ fn prepare_sparse_checkout(
             .iter()
             .find(|root| files.contains(&format!("{root}{id}/{id}.json").as_str()))
         else {
-            continue; // Report absent extensions individually during extraction.
+            if allow_missing_ids {
+                continue; // Report absent pins individually during extraction.
+            }
+            return Err(Error::internal_io(
+                format!("No sparse layout found for extension {id}"),
+                None,
+            ));
         };
         let extension_path = format!("{root}{id}");
         if !paths.contains(&extension_path) {
