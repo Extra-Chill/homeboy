@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.580.22] - 2027-01-02
+
+### Changed
+- add only the new commits to the cached gate history when the base moves
+
 ## [0.580.21] - 2027-01-02
 
 ### Changed
