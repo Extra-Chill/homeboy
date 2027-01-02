@@ -199,6 +199,7 @@ fn status_by_id(args: StatusArgs) -> CmdResult<Value> {
 }
 
 fn status_once(args: StatusArgs) -> CmdResult<Value> {
+    let _git = homeboy::core::git::fixed_read_scope();
     // Status never waits on the lifecycle lock. A writer holding it may be
     // about to change what this read returns, so the projection is the last
     // committed one and names whose write it did not wait for (#20091).

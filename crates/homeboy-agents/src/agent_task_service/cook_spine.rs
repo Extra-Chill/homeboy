@@ -999,6 +999,20 @@ pub(super) fn run_cook_spine(
     // Admission runs in its own stack frame, so its temporaries are released
     // before the attempt loop dispatches a provider through the deep
     // scheduler and lifecycle call chain below.
+    let admission = {
+        let _git = homeboy_core::git::fixed_read_scope();
+        admit_cook_spine(
+            store,
+            lifecycle_store,
+            resolve_cook_admission(
+                store,
+                lifecycle_store,
+                options,
+                replay_keeps_recorded_transport,
+            )?,
+            durable_observer,
+        )?
+    };
     let CookSpineAdmission {
         options,
         recipe,
@@ -1006,17 +1020,7 @@ pub(super) fn run_cook_spine(
         notify_component,
         _materialization_capacity,
         _runtime_generation,
-    } = match admit_cook_spine(
-        store,
-        lifecycle_store,
-        resolve_cook_admission(
-            store,
-            lifecycle_store,
-            options,
-            replay_keeps_recorded_transport,
-        )?,
-        durable_observer,
-    )? {
+    } = match admission {
         ControlFlow::Break(report) => return Ok(report),
         ControlFlow::Continue(admission) => admission,
     };
@@ -1110,6 +1114,7 @@ pub(super) fn run_cook_spine(
             if !needs_execution {
                 return Ok(());
             }
+            let git = homeboy_core::git::fixed_read_scope();
             let preparation = homeboy_engine_primitives::phase_timing::PhaseTimer::current()
                 .into_guard("cook.prepare_attempt");
             let record = lifecycle_store.read_record_bounded(&run_id)?;
@@ -1284,6 +1289,8 @@ pub(super) fn run_cook_spine(
             }
             failed_dispatch_plan = Some(dispatch_plan.clone());
             drop(preparation);
+            // Provider execution and handoff can outlive these checkout facts.
+            drop(git);
             if let Some(dispatcher) = &options.provider_transport.attempt_dispatcher {
                 admit_explicit_cook_workspace_before_provider(lifecycle_store, &options)?;
                 let dispatched = homeboy_engine_primitives::phase_timing::PhaseTimer::current()

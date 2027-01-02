@@ -20374,6 +20374,182 @@ impl AgentTaskExecutorAdapter for TestDeltaCandidate {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn a_cook_asks_git_where_its_checkout_is_only_once_per_operation() {
+    homeboy_core::test_support::with_isolated_home(|home| {
+        let (repository, mut options, _) = repro_cook_fixture("cook-fixed-git-reads", "exit 1");
+        options.gates.repro.clear();
+        options.provider_transport.attempt_dispatcher = None;
+        options.gates.hydrate_dependencies = false;
+        options.retry_policy.max_attempts = 1;
+        let gate_runs = home.path().join("gate-runs");
+        options
+            .gates
+            .gate_environment
+            .variables
+            .insert("GATE_RUNS".into(), gate_runs.display().to_string());
+        options.gates.verify =
+            vec!["echo ran >> \"$GATE_RUNS\"; grep -qx candidate tracked.txt".into()];
+
+        let real_git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|path| path.join("git"))
+            .find(|path| path.is_file())
+            .expect("real Git executable");
+        let bin = home.path().join("count-git");
+        std::fs::create_dir(&bin).unwrap();
+        let log = home.path().join("git-calls");
+        homeboy_test_support::write_executable(
+            &bin.join("git"),
+            "#!/bin/sh\nprintf '%s\\t%s\\n' \"$PWD\" \"$*\" >> \"$COOK_GIT_LOG\"\nexec \"$COOK_REAL_GIT\" \"$@\"\n",
+            0o755,
+        )
+        .unwrap();
+        use homeboy_core::test_support::EnvVarGuard;
+        let _log = EnvVarGuard::set("COOK_GIT_LOG", log.to_str().unwrap());
+        let _git = EnvVarGuard::set("COOK_REAL_GIT", real_git.to_str().unwrap());
+        let _path = EnvVarGuard::set(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+        );
+        let report = run_cook(CookContext::new(
+            options,
+            Arc::new(TestDeltaCandidate("candidate\n")),
+        ))
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(gate_runs).unwrap(),
+            "ran\n",
+            "{report:#?}"
+        );
+        let calls = std::fs::read_to_string(log).unwrap();
+        let mut checkout = std::collections::BTreeMap::new();
+        let mut objects = std::collections::BTreeMap::new();
+        let oid =
+            |arg: &str| matches!(arg.len(), 40 | 64) && arg.bytes().all(|b| b.is_ascii_hexdigit());
+        for line in calls.lines() {
+            let (cwd, command) = line.split_once('\t').unwrap();
+            if !std::path::Path::new(cwd).starts_with(repository.path()) {
+                continue;
+            }
+            let args: Vec<_> = command.split_whitespace().collect();
+            match args.as_slice() {
+                ["rev-parse", "--absolute-git-dir" | "--show-toplevel" | "--is-inside-work-tree"]
+                | ["rev-parse", "--path-format=absolute", "--git-path", "index"]
+                | ["rev-parse", "--git-path", "index"] => {
+                    *checkout.entry(line).or_insert(0) += 1;
+                }
+                ["merge-base", "--is-ancestor", a, b]
+                | ["merge-base", "--is-ancestor", "--", a, b]
+                    if oid(a) && oid(b) =>
+                {
+                    *objects.entry(line).or_insert(0) += 1;
+                }
+                ["rev-parse", .., last]
+                    if last
+                        .strip_suffix("^{tree}")
+                        .or_else(|| last.strip_suffix("^{commit}"))
+                        .is_some_and(oid) =>
+                {
+                    *objects.entry(line).or_insert(0) += 1;
+                }
+                _ => {}
+            }
+        }
+        assert!(!checkout.is_empty() && !objects.is_empty());
+        // The full trace includes Cook admission, dispatch preparation, the
+        // scheduler worker, promotion (which creates a gate checkout), and
+        // terminal reporting. No fixed answers are shared across dispatch.
+        assert!(checkout.values().all(|&n| n <= 5), "{checkout:#?}");
+        assert!(objects.values().all(|&n| n <= 4), "{objects:#?}");
+    });
+}
+
+#[test]
+fn a_recreated_worktree_gets_fresh_answers() {
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let (first, _, _) = repro_cook_fixture("first-git-reads", "exit 1");
+        let (second, _, _) = repro_cook_fixture("second-git-reads", "exit 1");
+        let checkout = first.path().join("source");
+        let path = checkout.to_str().unwrap();
+        let read = |args: &[&str]| homeboy_core::git::run_git_trimmed(&checkout, args).unwrap();
+        let dirs = || {
+            (
+                read(&["rev-parse", "--absolute-git-dir"]),
+                read(&["rev-parse", "--path-format=absolute", "--git-path", "index"]),
+                read(&["remote", "get-url", "origin"]),
+            )
+        };
+        let git = homeboy_core::git::fixed_read_scope();
+        let before = dirs();
+        // No Git removal command to invalidate the cached answers.
+        std::fs::remove_dir_all(&checkout).unwrap();
+        homeboy_core::git::run_git_trimmed(
+            second.path(),
+            &["worktree", "add", "--detach", path, "HEAD"],
+        )
+        .unwrap();
+        let after = dirs();
+        assert_ne!(before.0, after.0);
+        assert_ne!(before.1, after.1);
+        assert_ne!(before.2, after.2);
+        assert!(std::path::Path::new(&after.0).starts_with(second.path()));
+        drop(git);
+
+        // An external recreation between operations is not visible to the
+        // primitives; it relies on the previous scope having been dropped.
+        homeboy_test_support::git::run(second.path(), &["worktree", "remove", path]);
+        homeboy_test_support::git::run(first.path(), &["worktree", "prune"]);
+        homeboy_test_support::git::run(first.path(), &["worktree", "add", "--detach", path]);
+        let _git = homeboy_core::git::fixed_read_scope();
+        assert_eq!(dirs(), before);
+    });
+}
+
+#[test]
+fn provider_dispatch_does_not_reuse_fixed_git_answers() {
+    #[derive(Debug)]
+    struct RemoteChangingDispatcher(std::path::PathBuf);
+
+    impl AgentTaskCookAttemptDispatcher for RemoteChangingDispatcher {
+        fn durable_recipe(&self) -> Result<Value> {
+            AcceptedDetachedAttemptDispatcher.durable_recipe()
+        }
+
+        fn dispatch_attempt(
+            &self,
+            plan: AgentTaskPlan,
+            run_id: &str,
+            baseline: Option<&DerivedCookBaselineCapability>,
+        ) -> Result<()> {
+            let remote = || {
+                homeboy_core::git::run_git_trimmed(&self.0, &["remote", "get-url", "origin"])
+                    .unwrap()
+            };
+            let before = remote();
+            // This writer runs outside Homeboy's Git primitives, as an
+            // operator or provider process can during a dispatch.
+            homeboy_test_support::git::run(
+                &self.0,
+                &["remote", "set-url", "origin", "../changed-origin"],
+            );
+            assert_ne!(before, "../changed-origin");
+            assert_eq!(remote(), "../changed-origin");
+            AcceptedDetachedAttemptDispatcher.dispatch_attempt(plan, run_id, baseline)
+        }
+    }
+
+    homeboy_core::test_support::with_isolated_home(|_| {
+        let (repository, mut options, _) = repro_cook_fixture("dispatch-git-reads", "exit 1");
+        options.gates.repro.clear();
+        options.retry_policy.max_attempts = 1;
+        options.provider_transport.attempt_dispatcher =
+            Some(Arc::new(RemoteChangingDispatcher(repository.path().into())));
+        let result = run_cook(CookContext::new(options, Arc::new(UnusedExecutor))).unwrap();
+        assert_eq!(result.value.status, CookStatus::InFlight);
+    });
+}
+
 #[test]
 fn cook_test_delta_compares_a_mixed_base_and_only_blocks_new_failures() {
     for regression in [false, true] {

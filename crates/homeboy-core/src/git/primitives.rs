@@ -214,10 +214,7 @@ fn is_workdir_clean(path: &Path) -> bool {
 
 /// Check if a path is either not a git worktree or is a clean git worktree.
 pub fn is_workdir_clean_or_not_git(path: &Path) -> bool {
-    let inside_tree = Command::new("git")
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .current_dir(path)
-        .output();
+    let inside_tree = run_git_output(path, &["rev-parse", "--is-inside-work-tree"], "git");
 
     match inside_tree {
         Ok(output) if output.status.success() => is_workdir_clean(path),
@@ -304,15 +301,17 @@ pub fn run_git_output_with_env_timeout(
     env: &[(String, String)],
     timeout: Duration,
 ) -> Result<std::process::Output> {
-    run_git_bounded_output(
-        git_root,
-        args,
-        context,
-        env,
-        timeout,
-        command::DEFAULT_CAPTURE_LIMIT_BYTES,
-        false,
-    )
+    super::fixed_reads::read(git_root, args, env, || {
+        run_git_bounded_output(
+            git_root,
+            args,
+            context,
+            env,
+            timeout,
+            command::DEFAULT_CAPTURE_LIMIT_BYTES,
+            false,
+        )
+    })
 }
 
 /// Run Git under a deadline, rejecting truncated evidence on either stream.
@@ -495,6 +494,7 @@ pub fn git_command(
         .iter()
         .map(|arg| arg.as_ref().to_str().unwrap_or(""))
         .collect();
+    super::fixed_reads::invalidate(&transport_args);
     super::transport::apply_configured_transport(&mut command, git_root, &transport_args, env);
     command
 }
@@ -507,26 +507,28 @@ pub fn run_git_output_with_env(
     context: &str,
     env: &[(String, String)],
 ) -> Result<std::process::Output> {
-    let mut command = git_command(git_root, args, env);
-    command.stdin(std::process::Stdio::null());
-    command::isolate_process_tree(&mut command);
-    command.output().map_err(|e| {
-        let args = args
-            .iter()
-            .map(|arg| arg.as_ref().to_string_lossy())
-            .collect::<Vec<_>>();
-        let args = args.iter().map(|arg| arg.as_ref()).collect::<Vec<_>>();
-        Error::git_command_failed_with_details(
-            git_failure_message(context, &e.to_string()),
-            GitCommandFailedDetails {
-                command: git_command_display(&args),
-                cwd: git_cwd_display(git_root),
-                exit_code: None,
-                stdout: String::new(),
-                stderr: String::new(),
-                io_error: Some(e.to_string()),
-            },
-        )
+    super::fixed_reads::read(git_root, args, env, || {
+        let mut command = git_command(git_root, args, env);
+        command.stdin(std::process::Stdio::null());
+        command::isolate_process_tree(&mut command);
+        command.output().map_err(|e| {
+            let args = args
+                .iter()
+                .map(|arg| arg.as_ref().to_string_lossy())
+                .collect::<Vec<_>>();
+            let args = args.iter().map(|arg| arg.as_ref()).collect::<Vec<_>>();
+            Error::git_command_failed_with_details(
+                git_failure_message(context, &e.to_string()),
+                GitCommandFailedDetails {
+                    command: git_command_display(&args),
+                    cwd: git_cwd_display(git_root),
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    io_error: Some(e.to_string()),
+                },
+            )
+        })
     })
 }
 
@@ -849,7 +851,8 @@ pub(crate) fn list_tracked_markdown_files(path: &Path) -> Result<Vec<String>> {
 }
 
 pub fn is_git_repo(path: &str) -> bool {
-    command::succeeded_in(path, "git", &["rev-parse", "--git-dir"])
+    run_git_output(Path::new(path), &["rev-parse", "--git-dir"], "git")
+        .is_ok_and(|output| output.status.success())
 }
 
 /// Report whether `relative` (a repo-relative path) is committed/tracked in the

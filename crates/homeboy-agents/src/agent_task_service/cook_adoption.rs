@@ -161,6 +161,7 @@ pub fn adopt_cook_candidate(
     candidate_ref: &str,
     options: AgentTaskCandidateAdoptionOptions<'_>,
 ) -> Result<AgentTaskRunResult<AgentTaskCookReport>> {
+    let _git = homeboy_core::git::fixed_read_scope();
     let AgentTaskCandidateAdoptionOptions {
         attempt,
         ai_model,

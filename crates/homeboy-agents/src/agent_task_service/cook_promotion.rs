@@ -970,6 +970,7 @@ pub(crate) fn promote_or_load_attempt_in_store(
             .phase_timer(run_id)
             .into_guard("promote.recover.candidate")
     });
+    let _git = homeboy_core::git::fixed_read_scope();
     let _identities = crate::agent_task_gate::placement::runner_identity_scope();
     if let Some(promotion) = persisted_promotion_for_attempt_in_store(lifecycle_store, run_id)? {
         // Infrastructure deferral has no verdict to replay. Reverify the
@@ -3250,6 +3251,7 @@ pub(crate) fn publish_cook_candidate<B: AgentTaskPrFinalizationBackend + ?Sized>
         recipe: recipe_store,
         lifecycle: lifecycle_store,
     } = stores;
+    let _git = homeboy_core::git::fixed_read_scope();
     let recovery = matches!(
         scope_input,
         CookPublication::Recovery { .. } | CookPublication::Reverify(_)

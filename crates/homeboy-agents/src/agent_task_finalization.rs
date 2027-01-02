@@ -279,6 +279,7 @@ fn finalize_pr_with_backend_mode<B: AgentTaskPrFinalizationBackend + ?Sized>(
     incomplete_draft_prs: Option<&[String]>,
     checkpoint: impl FnOnce(Option<PublicationPush>) -> Result<()>,
 ) -> Result<AgentTaskPrFinalizationReport> {
+    let _git = homeboy_core::git::fixed_read_scope();
     // Everything before the commit: proof validation, base resolution, PR
     // lookup and target observation. Without a span this time was invisible
     // inside `publish.finalization` (#20431).
