@@ -4,6 +4,12 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.580.16] - 2027-01-02
+
+### Changed
+- reuse installs of pnpm workspaces between gates and Cooks
+- ask GitHub for each fact once while publishing
+
 ## [0.580.15] - 2027-01-02
 
 ### Changed
