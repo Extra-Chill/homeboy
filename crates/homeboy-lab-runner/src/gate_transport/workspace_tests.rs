@@ -632,10 +632,31 @@ impl GateHistoryFixture {
         .unwrap()
     }
 
-    fn checkout(&self, name: &str, base: &str) -> GateWorkspace {
+    fn git(&self, args: &[&str]) -> String {
+        homeboy_core::git::run_git_trimmed(self.repo.path(), args).unwrap()
+    }
+
+    fn commit(&self, name: &str) -> String {
+        fs::write(self.repo.path().join("content"), name).unwrap();
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-qm", name]);
+        self.git(&["rev-parse", "HEAD"])
+    }
+
+    fn history(&self) -> std::path::PathBuf {
+        self.cache().with_extension("gate-base").join("history.git")
+    }
+
+    fn packs(&self) -> std::collections::BTreeSet<std::path::PathBuf> {
+        fs::read_dir(self.history().join("objects/pack"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "idx"))
+            .collect()
+    }
+
+    fn materialize(&self, base: &str) -> Result<GateWorkspace> {
         let repo = self.repo.path();
-        fs::write(repo.join("content"), name).unwrap();
-        homeboy_test_support::git::run(repo, &["commit", "-qam", name]);
         let candidate =
             homeboy_agents::agent_task_promotion::candidate_fingerprint(repo.to_str().unwrap())
                 .unwrap();
@@ -648,13 +669,19 @@ impl GateHistoryFixture {
             "timeout_seconds": 30, "no_progress_timeout_seconds": 30,
         }))
         .unwrap();
-        let checkout =
-            materialize_gate_candidate(&request, repo, RUN_ID, &crate::WorkspaceControl::default())
-                .unwrap();
-        request
-            .verify_materialized_candidate(Path::new(&checkout.sync.remote_path))
-            .unwrap();
-        checkout
+        let checkout = materialize_gate_candidate(
+            &request,
+            repo,
+            RUN_ID,
+            &crate::WorkspaceControl::default(),
+        )?;
+        request.verify_materialized_candidate(Path::new(&checkout.sync.remote_path))?;
+        Ok(checkout)
+    }
+
+    fn checkout(&self, name: &str, base: &str) -> GateWorkspace {
+        self.commit(name);
+        self.materialize(base).unwrap()
     }
 }
 
@@ -719,11 +746,6 @@ fi
             .cache()
             .with_extension("gate-base")
             .join("history.git/objects/pack");
-        let old_pack = fs::read_dir(&packs)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .find(|path| path.extension().is_some_and(|ext| ext == "pack"))
-            .unwrap();
         let first_path = Path::new(&first.sync.remote_path);
         let private_index = fs::read_dir(first_path.join(".git/objects/pack"))
             .unwrap()
@@ -740,9 +762,141 @@ fi
         .unwrap();
         assert!(contents.starts_with(&head(&first)));
         assert!(contents.lines().any(|line| line == "non delta: 1 object"));
-        let _next = fixture.checkout("third", &head(&second));
-        assert!(!old_pack.exists(), "the replaced base's pack is retired");
-        homeboy_test_support::git::run(Path::new(&first.sync.remote_path), &["fsck", "--full"]);
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_newer_base_packs_only_its_new_commits() {
+    use std::os::unix::fs::MetadataExt;
+
+    crate::test_support::with_isolated_home(|_| {
+        let fixture = GateHistoryFixture::new();
+        fs::write(fixture.repo.path().join("stable"), "unchanged").unwrap();
+        let base = fixture.commit("starting base");
+        let first = fixture.materialize(&base).unwrap();
+        let first_path = Path::new(&first.sync.remote_path);
+        let stable = fixture.history().with_file_name("tree").join("stable");
+        let inode = fs::metadata(&stable).unwrap().ino();
+        let original = fixture.packs();
+        assert_eq!(original.len(), 1);
+
+        // The second move reuses a tree from the first incremental pack's
+        // parent. Its already packed objects must not be written again.
+        let mut packs = original.clone();
+        for (content, count) in [("brand new", 3), ("starting base", 1)] {
+            let tip = fixture.commit(content);
+            let checkout = fixture.materialize(&tip).unwrap();
+            let added = fixture.packs();
+            assert!(packs.is_subset(&added));
+            let new: Vec<_> = added.difference(&packs).collect();
+            assert_eq!(new.len(), 1);
+            let contents = fixture.git(&["verify-pack", "-v", new[0].to_str().unwrap()]);
+            assert!(
+                contents.lines().any(|line| line
+                    == format!(
+                        "non delta: {count} object{}",
+                        if count == 1 { "" } else { "s" }
+                    )),
+                "{contents}"
+            );
+            assert_eq!(fs::metadata(&stable).unwrap().ino(), inode);
+            assert_eq!(
+                fs::read_to_string(Path::new(&checkout.sync.remote_path).join("content")).unwrap(),
+                content
+            );
+            packs = added;
+        }
+
+        // Reaching the cap retires the old packs on the next move.
+        for (content, expected) in [("fourth pack", 4), ("compacted", 1)] {
+            let tip = fixture.commit(content);
+            let _checkout = fixture.materialize(&tip).unwrap();
+            assert_eq!(fixture.packs().len(), expected);
+        }
+        assert!(original.is_disjoint(&fixture.packs()));
+        assert_eq!(
+            fs::read_to_string(first_path.join("content")).unwrap(),
+            "starting base"
+        );
+        homeboy_test_support::git::run(first_path, &["fsck", "--full"]);
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn an_interrupted_base_update_is_never_used() {
+    use std::os::unix::fs::PermissionsExt;
+
+    crate::test_support::with_isolated_home(|home| {
+        let fixture = GateHistoryFixture::new();
+        let _first = fixture.materialize(&fixture.base).unwrap();
+        let history = fixture.history();
+        let tip = fixture.commit("next base");
+        let bin = home.path().join("interrupt-bin");
+        fs::create_dir(&bin).unwrap();
+        let git = bin.join("git");
+        let marker = home.path().join("interrupted");
+        fs::write(
+            &git,
+            r#"#!/bin/sh
+export PATH="$REAL_GIT_PATH"
+if [ "$1" = --work-tree=../tree ] && [ "$2" = read-tree ] && [ "$3" = -m ]; then
+    git "$@" || exit $?
+    test "$(cat HEAD)" = "$OLD_TIP" && test ! -e "$PUBLISHED_HISTORY" || exit 2
+    : > "$INTERRUPTED"
+    exit 1
+fi
+exec git "$@"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(git, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = std::env::var_os("PATH").unwrap();
+        std::env::set_var("REAL_GIT_PATH", &path);
+        std::env::set_var("OLD_TIP", &fixture.base);
+        std::env::set_var("PUBLISHED_HISTORY", &history);
+        std::env::set_var("INTERRUPTED", &marker);
+        std::env::set_var(
+            "PATH",
+            std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap(),
+        );
+        let interrupted = fixture.materialize(&tip);
+        std::env::set_var("PATH", path);
+        assert!(interrupted.is_err());
+        assert!(
+            marker.exists(),
+            "failed after updating the unpublished tree"
+        );
+        assert!(!history.exists());
+        for base in [&fixture.base, &tip] {
+            fixture.git(&["checkout", "--detach", base]);
+            let checkout = fixture.materialize(base).unwrap();
+            assert_eq!(checkout.sync.workspace_cleanliness, "gate_base_created");
+        }
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_base_without_shared_history_is_packed_new() {
+    crate::test_support::with_isolated_home(|_| {
+        let fixture = GateHistoryFixture::new();
+        let _old = fixture.materialize(&fixture.base).unwrap();
+        let old = fixture.packs();
+        fixture.git(&["switch", "--orphan", "replacement"]);
+        let tip = fixture.commit("unrelated root");
+        let checkout = fixture.materialize(&tip).unwrap();
+        assert_eq!(fixture.packs().len(), 1);
+        assert!(old.is_disjoint(&fixture.packs()));
+        let remote = Path::new(&checkout.sync.remote_path);
+        assert!(
+            homeboy_core::git::run_git_trimmed(remote, &["cat-file", "-e", &fixture.base]).is_err()
+        );
+        assert_eq!(
+            homeboy_core::git::run_git_trimmed(remote, &["rev-list", "HEAD"]).unwrap(),
+            tip
+        );
     });
 }
 
