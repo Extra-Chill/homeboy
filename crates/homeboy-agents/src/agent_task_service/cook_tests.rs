@@ -6036,31 +6036,9 @@ fn lab_preacceptance_failure_falls_back_before_ensuring_one_worktree() {
 fn lab_preacceptance_waits_through_transient_capacity_but_not_hard_refusals() {
     check_lab_preacceptance_wait([
         ("capacity_reached", usize::MAX, 1),
+        ("capacity_reached", 1, 2),
         ("stale_daemon", usize::MAX, 1),
     ]);
-}
-
-#[test]
-fn each_lab_preacceptance_try_enters_its_own_identity_scope() {
-    use crate::agent_task_gate::placement::TEST_RUNNER_IDENTITY_SCOPE;
-
-    struct Scope;
-    impl Drop for Scope {
-        fn drop(&mut self) {
-            assert!(PREACCEPTANCE_SCOPE_ACTIVE.replace(false));
-        }
-    }
-    TEST_RUNNER_IDENTITY_SCOPE.set(Some(|| {
-        assert!(!PREACCEPTANCE_SCOPE_ACTIVE.replace(true));
-        Box::new(Scope)
-    }));
-    check_lab_preacceptance_wait([("capacity_reached", 1, 2)]);
-    TEST_RUNNER_IDENTITY_SCOPE.set(None);
-    assert!(!PREACCEPTANCE_SCOPE_ACTIVE.get());
-}
-
-thread_local! {
-    static PREACCEPTANCE_SCOPE_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn check_lab_preacceptance_wait(cases: impl IntoIterator<Item = (&'static str, usize, usize)>) {
@@ -6087,9 +6065,6 @@ fn check_lab_preacceptance_wait(cases: impl IntoIterator<Item = (&'static str, u
             Some(&self.decision)
         }
         fn prepare_for_cook(&self) -> Result<()> {
-            if self.refusals == 1 {
-                assert!(PREACCEPTANCE_SCOPE_ACTIVE.get());
-            }
             if self.probes.fetch_add(1, Ordering::SeqCst) >= self.refusals {
                 return Ok(());
             }
@@ -6125,7 +6100,6 @@ fn check_lab_preacceptance_wait(cases: impl IntoIterator<Item = (&'static str, u
                         .detail
                         .is_some_and(|detail| detail.contains("cannot accept jobs"))
                 {
-                    assert!(!PREACCEPTANCE_SCOPE_ACTIVE.get());
                     waits.fetch_add(1, Ordering::SeqCst);
                 }
                 Ok(())

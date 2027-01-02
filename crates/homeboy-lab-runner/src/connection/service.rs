@@ -88,7 +88,7 @@ WantedBy=default.target
 
 /// The stable binary link the unit executes, relative to `$HOME`.
 pub(crate) fn service_binary_link() -> String {
-    ".local/share/homeboy/runner-service/host/homeboy".to_string()
+    homeboy_core::daemon::RUNNER_SERVICE_BINARY_LINK.to_string()
 }
 
 #[cfg(test)]

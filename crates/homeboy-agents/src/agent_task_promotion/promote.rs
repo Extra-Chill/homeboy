@@ -2428,7 +2428,6 @@ fn run_promotion_gate_round(
     // checkout or the admitted package directory.
     let root = homeboy_core::git::repo_root(worktree_path);
     let worktree_path = root.as_deref().unwrap_or(worktree_path);
-    let _identities = crate::agent_task_gate::placement::runner_identity_scope();
     let mut operation = || {
         // Gates and their dependency setup run in the destination, but their
         // writes belong to the gate round, not the candidate. Every round,
@@ -3954,64 +3953,6 @@ mod lab_gate_binding_tests {
         });
     }
 
-    const IDENTITY_PROBE: &str = "resolve.readonly_probe.runner_homeboy_identity";
-
-    thread_local! {
-        // Mirrors the Lab runner's staging scope: successful observations live
-        // only while the outermost guard is held on this thread.
-        static OBSERVED: std::cell::RefCell<Option<std::collections::BTreeSet<String>>> =
-            const { std::cell::RefCell::new(None) };
-    }
-
-    struct ObservedScope(bool);
-    impl Drop for ObservedScope {
-        fn drop(&mut self) {
-            if self.0 {
-                OBSERVED.with(|slot| *slot.borrow_mut() = None);
-            }
-        }
-    }
-
-    /// A Lab runner whose admission observes the runner identity, as the
-    /// native transport does for each preflight and gate command.
-    struct IdentityProbingTransport {
-        previous: Arc<dyn crate::agent_task_gate::placement::LabGateTransport>,
-    }
-
-    impl crate::agent_task_gate::placement::LabGateTransport for IdentityProbingTransport {
-        fn declared_runner(&self, command: &str) -> Result<Option<String>> {
-            self.previous.declared_runner(command)
-        }
-        fn execute(
-            &self,
-            cwd: &Path,
-            request: &crate::agent_task_gate::placement::LabGateRequest,
-            supervision: Option<&crate::agent_task_gate::GateSupervision>,
-        ) -> Result<crate::agent_task_gate::placement::LabGateReceipt> {
-            if !request.runner_id.starts_with("identity-round-") {
-                return self.previous.execute(cwd, request, supervision);
-            }
-            let cached = OBSERVED.with(|slot| {
-                let mut slot = slot.borrow_mut();
-                let cached = slot
-                    .as_ref()
-                    .is_some_and(|observed| observed.contains(&request.runner_id));
-                if let Some(observed) = slot.as_mut() {
-                    observed.insert(request.runner_id.clone());
-                }
-                cached
-            });
-            if !cached {
-                homeboy_engine_primitives::phase_timing::PhaseTimer::current().finish(
-                    IDENTITY_PROBE,
-                    std::time::Instant::now(),
-                    false,
-                );
-            }
-            local_lab_receipt(cwd, request, supervision)
-        }
-    }
-
     /// Run a Lab gate request in `cwd` and return the receipt the runner
     /// would have returned for it.
     fn local_lab_receipt(
@@ -4063,80 +4004,7 @@ mod lab_gate_binding_tests {
         })
     }
 
-    /// #16503: a gate round observes each runner's Homeboy identity once,
-    /// across its toolchain admission and every gate command; the next round
-    /// observes it again.
-    #[test]
-    fn one_gate_round_probes_each_runner_identity_once() {
-        use crate::agent_task_gate::placement;
-        with_git_candidate(|repo, store| {
-            placement::register_lab_gate_transport(Arc::new(IdentityProbingTransport {
-                previous: placement::active_transport(),
-            }));
-            placement::TEST_RUNNER_IDENTITY_SCOPE.with(|scope| {
-                scope.set(Some(|| {
-                    Box::new(ObservedScope(OBSERVED.with(|slot| {
-                        let mut slot = slot.borrow_mut();
-                        let owner = slot.is_none();
-                        slot.get_or_insert_with(Default::default);
-                        owner
-                    })))
-                }))
-            });
-            let candidate =
-                crate::agent_task_promotion::candidate_fingerprint(&repo.display().to_string())
-                    .unwrap();
-            let snapshot = crate::agent_task_promotion::tests::candidate_snapshot::snapshot(
-                repo,
-                &run_git_trimmed(repo, &["rev-parse", "HEAD"]).unwrap(),
-                "gate-test",
-            );
-            for (round, runner) in ["identity-round-a", "identity-round-b"]
-                .into_iter()
-                .cycle()
-                .take(4)
-                .enumerate()
-            {
-                let run = store
-                    .start_run(
-                        homeboy_core::observation::NewRunRecordBuilder::new("agent-task").build(),
-                    )
-                    .unwrap();
-                let _timing = homeboy_core::observation::phase_context::for_run(store, &run.id);
-                let options: AgentTaskPromotionRequest = serde_json::from_value(json!({
-                    "source":"{}", "source_run_id":run.id, "to_worktree":"fixture", "gates":{
-                        "verify":["true", "true", "true"], "hydrate_dependencies":false,
-                        "gate_environment":{"lab_runner":runner, "hydrate_rust_cache":false}
-                    }
-                }))
-                .unwrap();
-                let report =
-                    run_promotion_gates(&options, repo, Some(&candidate), Some(&snapshot), store)
-                        .unwrap();
-                assert_eq!(report.deterministic_gates.len(), 3, "round {round}");
-                assert!(report
-                    .deterministic_gates
-                    .iter()
-                    .all(|gate| gate.status == AgentTaskGateStatus::Succeeded));
-                let spans = store.phase_spans(&run.id).unwrap().spans;
-                let admission = spans
-                    .iter()
-                    .filter(|span| span.id == "admit.gate_toolchains")
-                    .count();
-                assert_eq!(admission, 0, "round {round} sends no readiness handoff");
-                assert_eq!(
-                    spans
-                        .iter()
-                        .filter(|span| span.id == IDENTITY_PROBE)
-                        .count(),
-                    1,
-                    "round {round} probes runner `{runner}` once"
-                );
-            }
-        });
-    }
-
-    const ADMISSION_WAIT_RUNNER: &str = "identity-round-admission-wait";
+    const ADMISSION_WAIT_RUNNER: &str = "publication-admission-wait";
     const ADMISSION_WAIT_RUN: &str = "reverify-admission-wait";
     static WAITING_RECORD: std::sync::Mutex<
         Option<crate::agent_task_lifecycle::AgentTaskRunRecord>,
@@ -4144,7 +4012,7 @@ mod lab_gate_binding_tests {
 
     /// A Lab runner that holds the gate in its capacity queue, reporting the
     /// structured admission wait as the native transport does, then runs it.
-    struct AdmissionWaitingTransport(IdentityProbingTransport);
+    struct AdmissionWaitingTransport(Arc<dyn crate::agent_task_gate::placement::LabGateTransport>);
 
     impl crate::agent_task_gate::placement::LabGateTransport for AdmissionWaitingTransport {
         fn declared_runner(&self, command: &str) -> Result<Option<String>> {
@@ -4177,7 +4045,7 @@ mod lab_gate_binding_tests {
                         .read_record(ADMISSION_WAIT_RUN)?,
                 );
                 // The runner, not this controller, spawns the admitted gate.
-                return self.0.execute(cwd, request, None);
+                return local_lab_receipt(cwd, request, None);
             }
             self.0.execute(cwd, request, supervision)
         }
@@ -4258,9 +4126,7 @@ mod lab_gate_binding_tests {
         use crate::agent_task_gate::placement;
         with_git_candidate(|repo, store| {
             placement::register_lab_gate_transport(Arc::new(AdmissionWaitingTransport(
-                IdentityProbingTransport {
-                    previous: placement::active_transport(),
-                },
+                placement::active_transport(),
             )));
             let fixture =
                 ReverificationFixture::new(repo, ADMISSION_WAIT_RUN, ADMISSION_WAIT_RUNNER);

@@ -735,7 +735,6 @@ fn admit_cook_spine(
         })?;
         eprintln!("Cook gate admission warning: {warning}");
     }
-    let gate_identities = crate::agent_task_gate::placement::runner_identity_scope();
     if options.gates.has_npm_run_declaration() {
         let gate_workspace = options
             .workspace
@@ -810,7 +809,6 @@ fn admit_cook_spine(
             || Ok(options.gates.preflight(gate_workspace)),
         )?
     };
-    drop(gate_identities);
     let preflight = defer_gate_preflight_transport_failure(preflight);
     if let Err(error) = preflight {
         let error = with_pre_execution_phase(error, "gate_toolchain_preflight");

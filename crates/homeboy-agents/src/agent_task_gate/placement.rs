@@ -1118,42 +1118,6 @@ pub(crate) fn declared_runner(command: &str) -> Result<Option<String>> {
     active_transport().declared_runner(command)
 }
 
-/// Guard factory for the Lab runner's operation-local identity observations.
-pub type RunnerIdentityScope = fn() -> Box<dyn std::any::Any>;
-static RUNNER_IDENTITY_SCOPE: std::sync::RwLock<Option<[RunnerIdentityScope; 2]>> =
-    std::sync::RwLock::new(None);
-
-pub fn register_runner_identity_scope(enter: RunnerIdentityScope, suspend: RunnerIdentityScope) {
-    *RUNNER_IDENTITY_SCOPE
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some([enter, suspend]);
-}
-
-#[cfg(test)]
-thread_local! {
-    pub(crate) static TEST_RUNNER_IDENTITY_SCOPE: std::cell::Cell<Option<RunnerIdentityScope>> = const { std::cell::Cell::new(None) };
-}
-
-/// Hold for one gate round, admission pass or promotion attempt: each runner's
-/// Homeboy identity is then probed once. Refresh still suspends the scope.
-pub(crate) fn runner_identity_scope() -> Option<Box<dyn std::any::Any>> {
-    #[cfg(test)]
-    if let Some(enter) = TEST_RUNNER_IDENTITY_SCOPE.with(std::cell::Cell::get) {
-        return Some(enter());
-    }
-    let scopes = *RUNNER_IDENTITY_SCOPE
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    scopes.map(|[enter, _]| enter())
-}
-
-fn suspend_runner_identity_scope() -> Option<Box<dyn std::any::Any>> {
-    let scopes = *RUNNER_IDENTITY_SCOPE
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    scopes.map(|[_, suspend]| suspend())
-}
-
 struct Unavailable;
 impl LabGateTransport for Unavailable {
     fn execute(
@@ -1282,14 +1246,12 @@ fn execute_through_substrate_waits_within(
     let mut skewed = false;
     let accepted_job_unsettled = std::cell::Cell::new(false);
     loop {
-        let suspended_identities = std::cell::RefCell::new(None);
         let mut waiting_since = None;
         let error = match homeboy_core::substrate_wait::wait_through(
             WAIT_LABEL,
             deadline,
             || cancelled() || accepted_job_unsettled.get(),
             |error, _, delay| {
-                *suspended_identities.borrow_mut() = suspend_runner_identity_scope();
                 if let Some(policy) = supervision {
                     let now = chrono::Utc::now();
                     let reason =
@@ -1318,7 +1280,6 @@ fn execute_through_substrate_waits_within(
                 Ok(())
             },
             || {
-                drop(suspended_identities.borrow_mut().take());
                 // While skewed, re-observe the runner build before spending
                 // another gate run on a receipt it cannot bind.
                 if skewed {
@@ -1344,7 +1305,6 @@ fn execute_through_substrate_waits_within(
             Ok(receipt) => return Ok(receipt),
             Err(error) => error,
         };
-        drop(suspended_identities);
         // A job that may still own the gate must settle before we can submit
         // again, even if the operator has requested a different placement.
         if accepted_job_unsettled.get() {

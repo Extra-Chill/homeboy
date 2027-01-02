@@ -1453,6 +1453,13 @@ All command output is wrapped in the global JSON envelope described in the [JSON
 
 ## Bounded Read-Only Probes
 
+Connected runner daemons report the installed Homeboy identity in `/version`,
+separately from the build serving the request. The daemon re-reads the identity
+when the file behind the runner service link changes. If the daemon cannot
+report the controller's configured executable (including older daemons), the
+controller uses the bounded SSH identity probe. Connect and refresh still probe
+the executable directly for lifecycle decisions.
+
 `runner status`, `runs list --include-active-runner-jobs`, and `agent-task
 status` are read-only inspection commands. Every remote probe they issue is
 bounded by a wall-clock deadline (default 15s per probe, overridable with

@@ -54,10 +54,10 @@ pub fn direct_runner_capability_handshake_with_controller(
         source_revision: controller.git_commit.clone().unwrap_or_default(),
         clean: controller.git_dirty == Some(false),
     };
-    let command_evidence = crate::configured_runner_homeboy_handshake_evidence(runner, homeboy)?;
     let Some(session) = status.session.as_ref() else {
         let (runner_command, runner_command_capabilities) =
-            command_evidence.unwrap_or_else(|| (controller_identity.clone(), Vec::new()));
+            crate::configured_runner_homeboy_handshake_evidence(runner, homeboy, None)?
+                .unwrap_or_else(|| (controller_identity.clone(), Vec::new()));
         return Ok(LabCapabilityHandshake {
             controller: controller_identity.clone(),
             required_capabilities: required_lab_handoff_capabilities(),
@@ -77,10 +77,15 @@ pub fn direct_runner_capability_handshake_with_controller(
     let local_url = session.local_url.as_deref().ok_or_else(|| {
         crate::connection::admission_probe_unavailable("daemon_version", "session has no local URL")
     })?;
-    let (daemon_capabilities, daemon_contract_version) =
-        crate::daemon_http_lab_handoff_capabilities(local_url).map_err(|error| {
-            crate::connection::admission_probe_unavailable("daemon_version", error)
-        })?;
+    let body = crate::daemon_version_body_for_handoff(local_url)
+        .map_err(|error| crate::connection::admission_probe_unavailable("daemon_version", error))?;
+    let (daemon_capabilities, daemon_contract_version) = crate::daemon_handoff_from_body(&body)
+        .map_err(|error| crate::connection::admission_probe_unavailable("daemon_version", error))?;
+    let command_evidence = crate::configured_runner_homeboy_handshake_evidence(
+        runner,
+        homeboy,
+        status.connected.then_some(&body),
+    )?;
     let daemon = LabRuntimeIdentity {
         build_identity: session.homeboy_build_identity.clone().unwrap_or_default(),
         lab_contract_version: daemon_contract_version,

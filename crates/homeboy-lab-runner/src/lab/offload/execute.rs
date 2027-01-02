@@ -24,7 +24,6 @@ pub(crate) fn record_synced_remapped_workspace_entry(
 }
 
 pub fn execute_lab_offload(request: LabOffloadRequest<'_>) -> Result<LabOffloadOutcome> {
-    let _identities = crate::connection::StagingIdentityScope::enter();
     let placement = request.placement_decision.requested;
     // A *pinned* runner is a caller's authority to leave this machine. A
     // *policy-selected* default runner is not — it is only a preference, and

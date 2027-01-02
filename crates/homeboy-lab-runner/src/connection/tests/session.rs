@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
+use std::path::Path;
 
 use crate::RunnerDaemonVerification;
 
@@ -967,9 +968,19 @@ fn read_fixture_request_until(
     }
 }
 
-#[test]
-fn status_admission_uses_one_runner_observation_of_the_current_session() {
-    crate::test_support::with_isolated_home(|_| {
+fn with_connected_identity_runner(advertise_installed: bool, check: impl FnOnce(&Path, &Path)) {
+    crate::test_support::with_isolated_home(|home| {
+        use homeboy_core::daemon::{RUNNER_DAEMON_STATE_DIR, RUNNER_SERVICE_BINARY_LINK};
+        let _state = homeboy_core::test_support::EnvVarGuard::set(
+            paths::DAEMON_STATE_DIR_ENV,
+            home.path().join(RUNNER_DAEMON_STATE_DIR),
+        );
+        let binary = home.path().join("configured-homeboy");
+        let calls = home.path().join("identity-calls");
+        write_identity_fixture(&binary, &calls, "installed");
+        let link = home.path().join(RUNNER_SERVICE_BINARY_LINK);
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&binary, link).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
         listener
             .set_nonblocking(true)
@@ -980,7 +991,7 @@ fn status_admission_uses_one_runner_observation_of_the_current_session() {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_server = std::sync::Arc::clone(&stop);
         let version = homeboy_product_identity::product_version().to_string();
-        let build = homeboy_core::build_identity::current().display;
+        let build = format!("homeboy {version}+serving");
         let server = std::thread::spawn(move || {
             let deadline = std::time::Instant::now() + Duration::from_secs(30);
             while !stop_server.load(std::sync::atomic::Ordering::Acquire)
@@ -1018,10 +1029,19 @@ fn status_admission_uses_one_runner_observation_of_the_current_session() {
                         }},
                     })
                 } else {
-                    serde_json::json!({
+                    let mut body = serde_json::json!({
                         "version": version,
                         "build_identity": { "display": build },
-                    })
+                        "lab_contract_version": homeboy_lab_contract::LAB_CONTRACT_VERSION,
+                        "lab_handoff_capabilities": homeboy_lab_contract::required_lab_handoff_capabilities(),
+                    });
+                    if advertise_installed {
+                        // Exercise the real router and cache without asking the fixture
+                        // worker to own the daemon's lifecycle or job ledger.
+                        body["installed_homeboy"] = homeboy_core::daemon::route("GET", "/version")
+                            .body["installed_homeboy"].clone();
+                    }
+                    body
                 }
                 .to_string();
                 stream
@@ -1042,13 +1062,18 @@ fn status_admission_uses_one_runner_observation_of_the_current_session() {
         )
         .expect("create server");
         crate::create(
-            r#"{"id":"homeboy-lab","kind":"ssh","homeboy_path":"true"}"#,
+            &serde_json::json!({
+                "id": "homeboy-lab", "kind": "ssh", "homeboy_path": binary,
+                "concurrency_limit": 1,
+            })
+            .to_string(),
             false,
         )
         .expect("create runner");
         let mut session = direct_ssh_session("lease-live");
         session.homeboy_version = homeboy_product_identity::product_version().to_string();
-        session.homeboy_build_identity = Some(homeboy_core::build_identity::current().display);
+        session.homeboy_build_identity =
+            Some(format!("homeboy {}+serving", session.homeboy_version));
         session.local_url = Some(format!("http://{address}"));
         session.local_port = Some(address.port());
         session.tunnel_pid = Some(std::process::id());
@@ -1056,6 +1081,117 @@ fn status_admission_uses_one_runner_observation_of_the_current_session() {
             capture_tunnel_process_start_identity(session.tunnel_pid).unwrap();
         write_session(&session).expect("write session");
 
+        check(&binary, &calls);
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        server.join().expect("daemon server");
+    });
+}
+
+fn write_identity_fixture(path: &Path, calls: &Path, revision: &str) {
+    let body = serde_json::json!({
+        "version": "1.2.3", "display": format!("homeboy 1.2.3+{revision}"),
+        "git_commit": revision, "git_dirty": false,
+        "lab_contract_version": homeboy_lab_contract::LAB_CONTRACT_VERSION,
+        "lab_handoff_capabilities": homeboy_lab_contract::required_lab_handoff_capabilities(),
+    });
+    homeboy_test_support::write_executable(path, format!(
+        "#!/bin/sh\n[ \"$*\" = 'self identity' ] || exit 1\nprintf 'identity\\n' >> {}\nprintf '%s\\n' {}\n",
+        posix_quote_arg(calls.to_str().unwrap()), posix_quote_arg(&body.to_string()),
+    ), 0o755).unwrap();
+}
+
+#[test]
+fn a_connected_runner_gives_its_installed_build_without_ssh() {
+    with_connected_identity_runner(true, |binary, calls| {
+        let report = status("homeboy-lab").unwrap();
+        assert_eq!(
+            report.configured_job_binary_build_identity.as_deref(),
+            Some("homeboy 1.2.3+installed")
+        );
+        let runner = crate::load("homeboy-lab").unwrap();
+        let handshake = crate::lab::offload::metadata::direct_runner_capability_handshake(
+            &runner,
+            &report,
+            binary.to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            handshake.runner_command.build_identity,
+            "homeboy 1.2.3+installed"
+        );
+        assert_ne!(
+            handshake.runner_command.build_identity,
+            handshake.daemon.build_identity
+        );
+        assert!(homeboy_lab_contract::negotiate_lab_capability_handshake(&handshake).compatible);
+        assert_eq!(
+            std::fs::read_to_string(calls).unwrap().lines().count(),
+            1,
+            "only the daemon's first observation runs the command"
+        );
+    });
+}
+
+#[test]
+fn a_replaced_runner_binary_is_seen_while_the_daemon_keeps_running() {
+    with_connected_identity_runner(true, |binary, calls| {
+        let before = status("homeboy-lab").unwrap();
+        assert_eq!(
+            before.configured_job_binary_build_identity.as_deref(),
+            Some("homeboy 1.2.3+installed")
+        );
+        let replacement = binary.with_extension("next");
+        write_identity_fixture(&replacement, calls, "replaced");
+        std::fs::rename(replacement, binary).unwrap();
+        let after = status("homeboy-lab").unwrap();
+        assert_eq!(
+            after.configured_job_binary_build_identity.as_deref(),
+            Some("homeboy 1.2.3+replaced")
+        );
+        let before = before.session.unwrap();
+        let after = after.session.unwrap();
+        assert_eq!(after.remote_daemon_lease_id, before.remote_daemon_lease_id);
+        assert_eq!(after.homeboy_build_identity, before.homeboy_build_identity);
+        assert_eq!(std::fs::read_to_string(calls).unwrap().lines().count(), 2);
+    });
+}
+
+#[test]
+fn an_older_daemon_falls_back_to_the_ssh_probe() {
+    with_connected_identity_runner(false, |_, calls| {
+        let report = status("homeboy-lab").unwrap();
+        assert!(report.connected);
+        assert_eq!(
+            report.configured_job_binary_build_identity.as_deref(),
+            Some("homeboy 1.2.3+installed")
+        );
+        assert_eq!(std::fs::read_to_string(calls).unwrap().lines().count(), 1);
+    });
+}
+
+#[test]
+fn a_waiting_cook_starts_no_identity_probe_per_check() {
+    with_connected_identity_runner(true, |_, calls| {
+        for _ in 0..3 {
+            let readiness = crate::lab_runner_readiness_for_admission("homeboy-lab").unwrap();
+            assert_eq!(
+                readiness.state,
+                crate::LabRunnerReadinessState::CapacityBlocked,
+                "{readiness:?}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(calls).unwrap().lines().count(),
+            1,
+            "capacity polls reuse the daemon's observation"
+        );
+    });
+}
+
+#[test]
+fn status_admission_uses_one_runner_observation_of_the_current_session() {
+    with_connected_identity_runner(false, |binary, _| {
+        std::fs::remove_file(binary).unwrap();
         let report = status_until(
             "homeboy-lab",
             std::time::Instant::now() + Duration::from_secs(30),
@@ -1082,9 +1218,6 @@ fn status_admission_uses_one_runner_observation_of_the_current_session() {
             )
             .accepts_jobs
         );
-
-        stop.store(true, std::sync::atomic::Ordering::Release);
-        server.join().expect("daemon server");
     });
 }
 
