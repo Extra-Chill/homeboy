@@ -11,16 +11,9 @@
 //! limits the refused connections read back as *runner unavailability*, which
 //! then cascades into the staleness/availability logic.
 //!
-//! ### Why SSH multiplexing did not already prevent this
-//!
-//! `ssh_args::client_connection_args` does inject
-//! `ControlMaster=auto` / `ControlPath` / `ControlPersist` — but only when
-//! `SshClient::auth` is `Some`, and `SshClient::from_server` only populates
-//! `auth` only for servers with an explicit managed-session mode. Both key-only
-//! and password-recovery sessions can opt in; an unconfigured runner still gets
-//! no `ControlPath` and every probe is a full TCP connect plus key exchange plus
-//! a login shell. This module bounds that residual storm at the source — fewer
-//! connections beats cheaper connections.
+//! Managed SSH sessions reduce connection setup, but uncached probes still
+//! consume runner resources and can require individual connections. This module
+//! bounds the probe load independently of whether a shared master is live.
 //!
 //! ### What this module guarantees
 //!

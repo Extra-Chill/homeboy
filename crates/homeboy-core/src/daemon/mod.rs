@@ -1374,6 +1374,13 @@ pub(super) fn daemon_scope_for_state_path(state_path: &Path) -> crate::api_jobs:
     crate::api_jobs::DaemonScope::from_state_dir(state_path.parent().unwrap_or(state_path))
 }
 
+/// The last published generation, including a stopped daemon's lease if present.
+pub(crate) fn published_generation() -> Result<Option<String>> {
+    Ok(validate_lease_file(&crate::paths::daemon_state_file()?)?
+        .state
+        .map(|state| state.lease_id))
+}
+
 pub fn read_status() -> Result<DaemonStatus> {
     read_status_for_state_path(crate::paths::daemon_state_file()?)
 }

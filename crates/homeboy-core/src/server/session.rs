@@ -1,7 +1,7 @@
 use crate::error::{Error, Result};
 use serde::Serialize;
 
-use super::ServerAuth;
+use super::Server;
 
 pub const PERSIST_SCOPE: &str =
     "local OpenSSH ControlMaster idle lifetime; not a remote server policy";
@@ -10,10 +10,12 @@ pub const PERSIST_SCOPE: &str =
 pub struct ManagedSshSession {
     pub control_path: String,
     pub persist: String,
+    #[serde(skip)]
+    pub runner: bool,
 }
 
 impl ManagedSshSession {
-    pub fn from_auth(auth: &ServerAuth) -> Self {
+    pub fn from_auth(auth: &super::ServerAuth) -> Self {
         Self {
             control_path: expand_control_path(
                 auth.session
@@ -22,7 +24,14 @@ impl ManagedSshSession {
                     .unwrap_or("~/.ssh/controlmasters/%h-%p-%r"),
             ),
             persist: auth.session.persist.clone(),
+            runner: false,
         }
+    }
+
+    pub(super) fn from_server(server: &Server) -> Option<Self> {
+        let mut session = Self::from_auth(server.auth.as_ref()?);
+        session.runner = server.runner.is_some();
+        Some(session)
     }
 }
 
@@ -35,8 +44,7 @@ pub struct ManagedSshSessionOutput {
     pub exit_code: i32,
 }
 
-pub fn ensure_control_path_parent(control_path: &str) -> Result<()> {
-    let path = std::path::Path::new(control_path);
+pub(super) fn ensure_control_path_parent(path: &std::path::Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|err| {
             Error::internal_io(

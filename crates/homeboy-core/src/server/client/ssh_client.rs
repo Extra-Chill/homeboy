@@ -22,12 +22,14 @@ use super::local_exec::{
     execute_local_command_with_piped_stdin_and_timeout, execute_local_command_with_stdin,
     execute_local_command_with_stdin_and_timeout, piped_stdin_file, spawn_stdin_pump, StdinSource,
 };
+use super::runner_session::BATCH_TIMEOUT;
 use super::{CommandOutput, SshClient};
+
+const MANAGED_SESSION_OPERATION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Sentinel terminating the secret-env block streamed over the SSH channel's
 /// stdin. Chosen to never collide with an env var name or a `NAME=VALUE` line.
 pub(crate) const SECRET_ENV_STDIN_SENTINEL: &str = "__HOMEBOY_SECRET_ENV_END__";
-const MANAGED_SESSION_OPERATION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Values at or below this length are `export`ed as before. Above it, Linux's
 /// `MAX_ARG_STRLEN` (32 pages, 128KiB) makes `export`ing the value unsafe: it
@@ -304,7 +306,7 @@ impl SshClient {
             );
         }
 
-        let session = server.auth.as_ref().map(ManagedSshSession::from_auth);
+        let session = ManagedSshSession::from_server(server);
 
         Ok(Self {
             host: server.host.clone(),
@@ -395,83 +397,80 @@ impl SshClient {
         )
     }
 
-    pub(super) fn build_session_control_args(&self, operation: &str) -> Result<Vec<String>> {
-        let session = self.auth.as_ref().ok_or_else(|| {
+    fn managed_session(&self) -> Result<&ManagedSshSession> {
+        self.auth.as_ref().ok_or_else(|| {
             Error::validation_invalid_argument(
                 "auth.mode",
                 "Server is not configured for managed SSH sessions",
                 None,
                 Some(vec![
-                    "Run: homeboy server set <server> --json '{\"auth\":{\"mode\":\"key_plus_password_controlmaster\",\"persist\":\"4h\"}}'".to_string(),
-                    "Then run: homeboy server connect <server>".to_string(),
+                    "Run: homeboy server connect <server> after configuring server auth"
+                        .to_string(),
                 ]),
             )
-        })?;
+        })
+    }
 
-        let mut args = Vec::new();
-
-        if let Some(identity_file) = &self.identity_file {
-            args.push("-i".to_string());
-            args.push(identity_file.clone());
-            // A configured identity is the identity. Without this, ssh still
-            // walks every key the agent holds before reaching -i, and an agent
-            // with as many keys as the server's MaxAuthTries (6 by default)
-            // exhausts the budget first: the host is reachable and the key is
-            // correct, but authentication never gets to try it (#14881).
-            args.push("-o".to_string());
-            args.push("IdentitiesOnly=yes".to_string());
-        }
-
-        if self.port != 22 {
-            args.push("-p".to_string());
-            args.push(self.port.to_string());
-        }
-
+    fn session_args(&self) -> Result<Vec<String>> {
+        let mut args = super::super::ssh_args::client_connection_args(
+            &self.user,
+            &self.host,
+            self.port,
+            self.identity_file.as_deref(),
+            None,
+            SshArgOptions {
+                interactive: true, // No deploy-scoped mux or noninteractive defaults.
+                port_flag: Some(SshPortFlag::Lowercase),
+                ..SshArgOptions::default()
+            },
+        );
         args.extend([
             "-S".to_string(),
-            session.control_path.clone(),
-            "-O".to_string(),
-            operation.to_string(),
-            format!("{}@{}", self.user, self.host),
+            self.managed_session()?.control_path.clone(),
         ]);
-
         Ok(args)
     }
 
-    pub(crate) fn build_session_connect_args(&self) -> Result<Vec<String>> {
-        let session = self.auth.as_ref().ok_or_else(|| {
-            Error::validation_invalid_argument(
-                "auth.mode",
-                "Server is not configured for managed SSH sessions",
-                None,
-                Some(vec![
-                    "Run: homeboy server set <server> --json '{\"auth\":{\"mode\":\"key_plus_password_controlmaster\",\"persist\":\"4h\"}}'".to_string(),
-                    "Then run: homeboy server connect <server>".to_string(),
-                ]),
-            )
-        })?;
+    pub(super) fn build_session_control_args(&self, operation: &str) -> Result<Vec<String>> {
+        let mut args = self.session_args()?;
+        args.extend([
+            "-O".to_string(),
+            operation.to_string(),
+            self.session_target(),
+        ]);
+        Ok(args)
+    }
 
-        ensure_control_path_parent(&session.control_path)?;
+    fn session_target(&self) -> String {
+        format!("{}@{}", self.user, self.host)
+    }
 
-        let mut args = Vec::new();
-
-        if let Some(identity_file) = &self.identity_file {
-            args.push("-i".to_string());
-            args.push(identity_file.clone());
-            // A configured identity is the identity. Without this, ssh still
-            // walks every key the agent holds before reaching -i, and an agent
-            // with as many keys as the server's MaxAuthTries (6 by default)
-            // exhausts the budget first: the host is reachable and the key is
-            // correct, but authentication never gets to try it (#14881).
-            args.push("-o".to_string());
-            args.push("IdentitiesOnly=yes".to_string());
+    pub(super) fn resolve_session_socket(&self, batch: bool) -> Result<Option<std::path::PathBuf>> {
+        let mut args = self.session_args()?;
+        args.extend(["-G".to_string(), self.session_target()]);
+        let output = self.run_session_ssh(args, BATCH_TIMEOUT, true, false, "ssh");
+        if !output.success
+            || (batch
+                && output.stdout.lines().any(|line| {
+                    line.strip_prefix("proxycommand ")
+                        .or_else(|| line.strip_prefix("proxyjump "))
+                        .is_some_and(|value| value != "none")
+                }))
+        {
+            // A proxy runs a user-configured command (or another ssh) whose
+            // authentication and prompt settings we do not control.
+            return Ok(None);
         }
+        Ok(output.stdout.lines().find_map(|line| {
+            line.strip_prefix("controlpath ")
+                .filter(|path| *path != "none")
+                .map(Into::into)
+        }))
+    }
 
-        if self.port != 22 {
-            args.push("-p".to_string());
-            args.push(self.port.to_string());
-        }
-
+    pub(super) fn open_managed_session(&self, batch: bool) -> Result<ManagedSshSessionOutput> {
+        let session = self.managed_session()?;
+        let mut args = self.session_args()?;
         args.extend([
             "-M".to_string(),
             "-N".to_string(),
@@ -479,26 +478,66 @@ impl SshClient {
             "-o".to_string(),
             "ControlMaster=yes".to_string(),
             "-o".to_string(),
-            format!("ControlPath={}", session.control_path),
-            "-o".to_string(),
             format!("ControlPersist={}", session.persist),
-            format!("{}@{}", self.user, self.host),
         ]);
-
-        Ok(args)
+        if batch {
+            for option in [
+                "BatchMode=yes",
+                "ConnectTimeout=2",
+                "ConnectionAttempts=1",
+                "NumberOfPasswordPrompts=0",
+                "StrictHostKeyChecking=yes",
+                "UpdateHostKeys=no",
+                "IdentityAgent=none",
+                "AddKeysToAgent=no",
+                "PKCS11Provider=none",
+                "SecurityKeyProvider=none",
+                "IgnoreUnknown=UseKeychain",
+                "UseKeychain=no",
+                "PermitLocalCommand=no",
+                "KnownHostsCommand=none",
+                "ClearAllForwardings=yes",
+            ] {
+                args.extend(["-o".to_string(), option.to_string()]);
+            }
+        }
+        args.push(self.session_target());
+        let timeout = if batch {
+            BATCH_TIMEOUT
+        } else {
+            MANAGED_SESSION_OPERATION_TIMEOUT
+        };
+        let output = self.run_session_ssh(args, timeout, batch, batch, "ssh");
+        Ok(self.session_output(output, true))
     }
 
     pub fn connect_managed_session(&self) -> Result<ManagedSshSessionOutput> {
         if self.is_local {
             return Ok(self.local_managed_session_output(true));
         }
-
-        let args = self.build_session_connect_args()?;
-        let output = self.run_managed_session_command(args, true);
+        let session = self.managed_session()?;
+        let mut lock = self.lock_runner_session()?;
+        if lock.is_none() {
+            ensure_control_path_parent(std::path::Path::new(&session.control_path))?;
+        }
+        let output = if let Some(lock) = &mut lock {
+            let check = self.check_session(BATCH_TIMEOUT)?;
+            let output = if check.live {
+                check
+            } else {
+                self.open_managed_session(false)?
+            };
+            // A failed explicit attempt permits auto-open again, after the same
+            // cooldown as an unsuccessful automatic attempt.
+            lock.write(if output.live { "" } else { "retry" })?;
+            output
+        } else {
+            self.open_managed_session(false)?
+        };
+        drop(lock);
         if output.exit_code == 0 {
             return Ok(output);
         }
-
         Ok(self.with_per_command_connect_fallback(output, self.execute("true")))
     }
 
@@ -522,39 +561,34 @@ impl SshClient {
         if self.is_local {
             return Ok(self.local_managed_session_output(true));
         }
+        let timeout = if self.managed_session()?.runner {
+            BATCH_TIMEOUT
+        } else {
+            MANAGED_SESSION_OPERATION_TIMEOUT
+        };
+        self.check_session(timeout)
+    }
 
+    pub(super) fn check_session(&self, timeout: Duration) -> Result<ManagedSshSessionOutput> {
         let args = self.build_session_control_args("check")?;
-        Ok(self.run_managed_session_command(args, true))
+        Ok(self.run_managed_session_command_with_program(args, true, timeout, "ssh"))
     }
 
     pub fn disconnect_managed_session(&self) -> Result<ManagedSshSessionOutput> {
         if self.is_local {
             return Ok(self.local_managed_session_output(false));
         }
-
+        let mut lock = self.lock_runner_session()?;
+        if let Some(lock) = &mut lock {
+            lock.disconnect()?;
+        }
         let args = self.build_session_control_args("exit")?;
-        Ok(self.run_managed_session_command(args, false))
-    }
-
-    fn run_managed_session_command(
-        &self,
-        args: Vec<String>,
-        expect_live_on_success: bool,
-    ) -> ManagedSshSessionOutput {
-        self.run_managed_session_command_with_timeout(
+        Ok(self.run_managed_session_command_with_program(
             args,
-            expect_live_on_success,
+            false,
             MANAGED_SESSION_OPERATION_TIMEOUT,
-        )
-    }
-
-    pub(super) fn run_managed_session_command_with_timeout(
-        &self,
-        args: Vec<String>,
-        expect_live_on_success: bool,
-        timeout: Duration,
-    ) -> ManagedSshSessionOutput {
-        self.run_managed_session_command_with_program(args, expect_live_on_success, timeout, "ssh")
+            "ssh",
+        ))
     }
 
     pub(super) fn run_managed_session_command_with_program(
@@ -564,42 +598,57 @@ impl SshClient {
         timeout: Duration,
         program: impl AsRef<std::ffi::OsStr>,
     ) -> ManagedSshSessionOutput {
-        let target = args.last().cloned().unwrap_or_default();
-        let control_path = args
-            .windows(2)
-            .find_map(|pair| (pair[0] == "-S").then(|| pair[1].clone()))
-            .or_else(|| {
-                args.iter()
-                    .find_map(|arg| arg.strip_prefix("ControlPath=").map(str::to_string))
-            })
-            .unwrap_or_default();
+        let output = self.run_session_ssh(args, timeout, true, false, program);
+        self.session_output(output, expect_live_on_success)
+    }
+
+    fn run_session_ssh(
+        &self,
+        args: Vec<String>,
+        timeout: Duration,
+        unattended: bool,
+        discard_output: bool,
+        program: impl AsRef<std::ffi::OsStr>,
+    ) -> CommandOutput {
         let mut command = Command::new(program);
-        command
-            .args(&args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        command.args(args);
+        if discard_output {
+            // The persistent child must not hold the controller's pipes open.
+            command.stdout(Stdio::null()).stderr(Stdio::null());
+        } else {
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        }
+        if unattended {
+            command
+                .stdin(Stdio::null())
+                .env("SSH_ASKPASS_REQUIRE", "never")
+                .env("LC_ALL", "C");
+        }
         crate::server::process_cleanup::configure_process_group_cleanup(&mut command);
-        let output = execute_command_with_stdin_timeout(command, None, timeout);
+        execute_command_with_writer_factory(
+            command,
+            None,
+            timeout,
+            Duration::from_millis(2),
+            |_, _| (std::sync::mpsc::channel().1, None),
+        )
+    }
+
+    fn session_output(&self, output: CommandOutput, expect_live: bool) -> ManagedSshSessionOutput {
         let mut stderr = output.stderr;
         if output.timed_out {
-            if !stderr.is_empty() && !stderr.ends_with('\n') {
-                stderr.push('\n');
-            }
+            let control_path = &self.auth.as_ref().expect("managed session").control_path;
             stderr.push_str(&format!(
-                "Managed SSH control operation timed out during mux control; target={target}; configured_host={}; control_path={control_path}.",
-                self.host,
+                "\nManaged SSH control operation timed out during mux control; target={}; configured_host={}; control_path={control_path}.",
+                self.session_target(), self.host,
             ));
         }
-        let stdout = output.stdout;
-        let exit_code = output.exit_code;
-        let success = exit_code == 0;
-
         ManagedSshSessionOutput {
             session: self.output_session_config(),
-            live: success && expect_live_on_success,
-            stdout,
+            live: output.success && expect_live,
+            stdout: output.stdout,
             stderr,
-            exit_code,
+            exit_code: output.exit_code,
         }
     }
 
@@ -1120,17 +1169,23 @@ pub(super) fn execute_command_with_stdin_timeout(
     stdin: Option<&[u8]>,
     timeout: Duration,
 ) -> CommandOutput {
-    execute_command_with_writer_factory(cmd, stdin, timeout, |pipe, bytes| {
-        let (writer_tx, writer_rx) = std::sync::mpsc::channel();
-        let writer = bytes.zip(pipe).map(|(bytes, mut pipe)| {
-            let bytes = bytes.to_vec();
-            thread::spawn(move || {
-                let result = pipe.write_all(&bytes);
-                let _ = writer_tx.send(result.map_err(|error| error.kind()));
-            })
-        });
-        (writer_rx, writer)
-    })
+    execute_command_with_writer_factory(
+        cmd,
+        stdin,
+        timeout,
+        Duration::from_millis(25),
+        |pipe, bytes| {
+            let (writer_tx, writer_rx) = std::sync::mpsc::channel();
+            let writer = bytes.zip(pipe).map(|(bytes, mut pipe)| {
+                let bytes = bytes.to_vec();
+                thread::spawn(move || {
+                    let result = pipe.write_all(&bytes);
+                    let _ = writer_tx.send(result.map_err(|error| error.kind()));
+                })
+            });
+            (writer_rx, writer)
+        },
+    )
 }
 
 pub(super) fn execute_command_with_stdin_source_timeout(
@@ -1342,6 +1397,7 @@ mod bounded_probe_tests {
         client.auth = Some(ManagedSshSession {
             control_path: "/tmp/homeboy-control".to_string(),
             persist: "1h".to_string(),
+            runner: false,
         });
 
         let args = client.build_ssh_args_with_multiplexing(Some("printf ok"), false, true);
@@ -1388,6 +1444,7 @@ pub(super) fn execute_command_with_writer_factory<Factory>(
     mut cmd: Command,
     stdin: Option<&[u8]>,
     timeout: Duration,
+    poll_interval: Duration,
     writer_factory: Factory,
 ) -> CommandOutput
 where
@@ -1456,7 +1513,7 @@ where
                 status = Some(observed);
                 break;
             }
-            Ok(None) if started.elapsed() < timeout => thread::sleep(Duration::from_millis(25)),
+            Ok(None) if started.elapsed() < timeout => thread::sleep(poll_interval),
             Ok(None) => {
                 timed_out = true;
                 let deadline = Instant::now() + PROCESS_CLEANUP_ALLOWANCE;

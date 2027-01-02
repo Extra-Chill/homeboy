@@ -489,7 +489,7 @@ mod tests {
 
             assert!(merge(Some("sandbox"), r#"{"auth":{"persist":null}}"#, &[]).is_err());
             let server = load("sandbox").expect("reload configured server");
-            let session = ManagedSshSession::from_auth(server.auth.as_ref().expect("auth"));
+            let session = ManagedSshSession::from_server(&server).expect("auth");
             assert_eq!(session.persist, "1h");
         });
     }

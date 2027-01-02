@@ -25,14 +25,7 @@ pub struct SshArgOptions<'a> {
 }
 
 pub(crate) fn client_ssh_args(client: &SshClient, options: SshArgOptions<'_>) -> Vec<String> {
-    let mut args = client_connection_args(
-        &client.user,
-        &client.host,
-        client.port,
-        client.identity_file.as_deref(),
-        client.auth.as_ref(),
-        options,
-    );
+    let mut args = client_option_args(client, options);
     args.push(format!("{}@{}", client.user, client.host));
     if let Some(command) = options.command {
         args.push(command.to_string());
@@ -41,6 +34,9 @@ pub(crate) fn client_ssh_args(client: &SshClient, options: SshArgOptions<'_>) ->
 }
 
 pub fn client_option_args(client: &SshClient, options: SshArgOptions<'_>) -> Vec<String> {
+    if !options.disable_multiplexing {
+        client.ensure_runner_session();
+    }
     client_connection_args(
         &client.user,
         &client.host,
@@ -52,7 +48,7 @@ pub fn client_option_args(client: &SshClient, options: SshArgOptions<'_>) -> Vec
 }
 
 pub fn server_option_args(server: &Server, options: SshArgOptions<'_>) -> Vec<String> {
-    let session = server.auth.as_ref().map(ManagedSshSession::from_auth);
+    let session = ManagedSshSession::from_server(server);
     client_connection_args(
         &server.user,
         &server.host,
@@ -73,7 +69,7 @@ pub fn shell_join_args(args: &[String]) -> String {
         .join(" ")
 }
 
-fn client_connection_args(
+pub(super) fn client_connection_args(
     user: &str,
     host: &str,
     port: u16,
@@ -119,8 +115,8 @@ fn client_connection_args(
         push_option(&mut args, "ControlMaster=no");
         push_option(&mut args, "ControlPath=none");
     } else if let Some(session) = session {
-        // A managed session is established explicitly by `server connect`. Command
-        // clients attach to that socket rather than starting a competing master.
+        // The session lifecycle owns master creation. Command clients attach to
+        // its socket if available, or connect individually.
         // `-o ControlPath` is understood by both ssh and scp; scp's `-S` means
         // the SSH executable path rather than the control socket.
         push_option(&mut args, format!("ControlPath={}", session.control_path));
@@ -191,6 +187,7 @@ mod tests {
             auth: Some(ManagedSshSession {
                 control_path: "/tmp/control path".to_string(),
                 persist: "4h".to_string(),
+                runner: false,
             }),
             is_local: false,
             env: HashMap::new(),
@@ -232,6 +229,7 @@ mod tests {
             auth: Some(ManagedSshSession {
                 control_path: control_path.to_string_lossy().to_string(),
                 persist: "4h".to_string(),
+                runner: false,
             }),
             is_local: false,
             env: HashMap::new(),

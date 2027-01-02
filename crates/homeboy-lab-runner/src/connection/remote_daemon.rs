@@ -574,11 +574,19 @@ mod proxy_forward_tests {
     use std::time::Duration;
 
     #[test]
-    fn tunnel_args_enable_server_alive_probes() {
-        let server: homeboy_core::server::Server =
-            serde_json::from_str(r#"{"host":"lab.example","user":"runner"}"#).unwrap();
+    fn ssh_tunnel_owns_its_connection_and_enables_keepalives() {
+        let server: homeboy_core::server::Server = serde_json::from_value(serde_json::json!({
+            "host": "lab.example", "user": "runner", "runner": {},
+            "auth": { "mode": "key_controlmaster", "control_path": "/tmp/lab-control", "persist": "24h" }
+        })).unwrap();
         let args = tunnel_ssh_option_args(&server);
-        for option in ["ServerAliveInterval=15", "ServerAliveCountMax=3"] {
+        assert!(!args.iter().any(|arg| arg.contains("/tmp/lab-control")));
+        for option in [
+            "ServerAliveInterval=15",
+            "ServerAliveCountMax=3",
+            "ControlPath=none",
+            "ControlMaster=no",
+        ] {
             assert!(
                 args.windows(2)
                     .any(|pair| pair[0] == "-o" && pair[1] == option),

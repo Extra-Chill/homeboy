@@ -8,6 +8,7 @@ pub mod delegated;
 mod host;
 mod local_exec;
 mod resource_monitor;
+mod runner_session;
 mod ssh_client;
 #[cfg(test)]
 mod tests;

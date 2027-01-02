@@ -269,6 +269,8 @@ on stderr, or `--full` without `--human` for complete JSON evidence.
 `status: "error"` means the runner is not ready and exits with status `1`; `ok`
 and non-blocking `warn` reports exit `0`. The command has no report-only mode.
 
+For an SSH runner, `ssh.shared_connection` reports whether its configured shared SSH master is live. A missing master is informational; it is not the daemon tunnel and does not make the runner unhealthy by itself.
+
 For a connected SSH runner, `homeboy.store_schema` compares the schema recorded
 in the daemon's observation store with the running daemon executable and the
 configured `homeboy_path` (or `homeboy` on PATH). Doctor uses the store path

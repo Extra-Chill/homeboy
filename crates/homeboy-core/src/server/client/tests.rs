@@ -419,6 +419,7 @@ fn injected_stdin_write_failure_kills_a_term_ignoring_child_without_leaking_secr
         command,
         Some(secret.as_bytes()),
         Duration::from_secs(2),
+        Duration::from_millis(25),
         |pipe, _| {
             drop(pipe);
             let (tx, rx) = std::sync::mpsc::channel();
@@ -828,33 +829,113 @@ fn managed_session_config_adds_controlmaster_args() {
     }
 }
 
+#[cfg(unix)]
+fn with_runner_ssh(fixture: impl FnOnce(&SshClient, &std::path::Path)) {
+    crate::test_support::with_isolated_home(|home| {
+        use crate::engine::shell::quote_path;
+        let root = home.path();
+        let socket = root.join("control");
+        let server: Server = serde_json::from_value(serde_json::json!({
+            "host": "runner.example.test", "user": "deploy", "runner": {},
+            "auth": { "mode": "key_plus_password_controlmaster", "control_path": socket, "persist": "24h" }
+        })).unwrap();
+        let path = std::env::join_paths(
+            std::iter::once(root.to_path_buf())
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        let _path = crate::test_support::EnvVarGuard::set("PATH", path);
+        let _daemon =
+            crate::test_support::EnvVarGuard::set("HOMEBOY_DAEMON_STATE_DIR", root.join("daemon"));
+        homeboy_test_support::write_executable(
+            &root.join("ssh"),
+            &format!(
+                r#"#!/bin/sh
+cd {}
+case " $* " in
+  *' -G '*) printf 'controlpath %s/control\n' "$PWD" ;;
+  *' -O check '*)
+    [ -f control ] && exit 0
+    [ ! -S control ] || echo "Control socket connect($PWD/control): Connection refused" >&2
+    exit 255 ;;
+  *' -O exit '*) rm -f control ;;
+  *' -M '*)
+    printf '%s\n' "$*" >> masters
+    [ ! -S control ] || exit 255
+    case " $* " in *' BatchMode=yes '*) [ ! -e needs-prompt ] || exit 255 ;; esac
+    touch control ;;
+  *)
+    case " $* " in *" ControlPath=$PWD/control "*' ControlMaster=no '*) ;; *) exit 1 ;; esac
+    if [ -f control ]; then echo shared; else echo single; fi ;;
+esac
+"#,
+                quote_path(&root.to_string_lossy())
+            ),
+            0o755,
+        )
+        .unwrap();
+        fixture(&SshClient::from_server(&server, "runner").unwrap(), root);
+    });
+}
+
+#[cfg(unix)]
 #[test]
-fn managed_session_connect_builds_master_command() {
-    let client = SshClient {
-        host: "bastion.example.test".to_string(),
-        user: "deploy".to_string(),
-        port: 22,
-        identity_file: Some("/tmp/key".to_string()),
-        auth: Some(ManagedSshSession {
-            control_path: "/tmp/homeboy-test-control".to_string(),
-            persist: "10m".to_string(),
-        }),
-        is_local: false,
-        env: HashMap::new(),
-    };
+fn a_runner_command_opens_the_configured_session_once() {
+    with_runner_ssh(|client, root| {
+        // A genuine Unix socket with no listener, as left by a dead master.
+        drop(std::os::unix::net::UnixListener::bind(root.join("control")).unwrap());
+        for _ in 0..2 {
+            assert_eq!(client.execute_without_retry("true").stdout.trim(), "shared");
+        }
+        let attempts = std::fs::read_to_string(root.join("masters")).unwrap();
+        assert_eq!(attempts.lines().count(), 1);
+        for option in [
+            "-N",
+            "-f",
+            "ControlMaster=yes",
+            "ControlPersist=24h",
+            "BatchMode=yes",
+            "ConnectTimeout=2",
+            "StrictHostKeyChecking=yes",
+            "IdentityAgent=none",
+            "UseKeychain=no",
+        ] {
+            assert!(
+                attempts.split_whitespace().any(|arg| arg == option),
+                "missing {option}: {attempts}"
+            );
+        }
+        assert!(client.check_managed_session().unwrap().live);
+    });
+}
 
-    let args = client.build_session_connect_args().expect("args");
+#[cfg(unix)]
+#[test]
+fn a_session_that_needs_a_prompt_falls_back_to_single_connections() {
+    with_runner_ssh(|client, root| {
+        std::fs::write(root.join("needs-prompt"), "").unwrap();
+        for _ in 0..2 {
+            assert_eq!(client.execute_without_retry("true").stdout.trim(), "single");
+        }
+        let attempts = std::fs::read_to_string(root.join("masters")).unwrap();
+        assert_eq!(attempts.lines().count(), 1);
+        assert!(!client.check_managed_session().unwrap().live);
+    });
+}
 
-    assert!(args.contains(&"-M".to_string()));
-    assert!(args.contains(&"-N".to_string()));
-    assert!(args.contains(&"-f".to_string()));
-    assert!(args.contains(&"ControlMaster=yes".to_string()));
-    assert!(args.contains(&"ControlPath=/tmp/homeboy-test-control".to_string()));
-    assert!(args.contains(&"ControlPersist=10m".to_string()));
-    assert_eq!(
-        args.last().map(String::as_str),
-        Some("deploy@bastion.example.test")
-    );
+#[cfg(unix)]
+#[test]
+fn an_explicit_disconnect_is_not_undone() {
+    with_runner_ssh(|client, root| {
+        assert!(client.connect_managed_session().unwrap().live);
+        assert_eq!(client.disconnect_managed_session().unwrap().exit_code, 0);
+        assert_eq!(client.execute_without_retry("true").stdout.trim(), "single");
+        let attempts = std::fs::read_to_string(root.join("masters")).unwrap();
+        assert_eq!(attempts.lines().count(), 1);
+        assert!(!attempts.contains("BatchMode=yes"));
+        assert!(client.connect_managed_session().unwrap().live);
+        assert_eq!(client.execute_without_retry("true").stdout.trim(), "shared");
+    });
 }
 
 #[cfg(unix)]
@@ -945,6 +1026,7 @@ fn managed_alias_reuses_its_controlpath_and_bounds_mux_control() {
         auth: Some(ManagedSshSession {
             control_path: "/tmp/homeboy-%h-%p-%r".to_string(),
             persist: "4h".to_string(),
+            runner: false,
         }),
         is_local: false,
         env: HashMap::new(),
@@ -1088,6 +1170,7 @@ fn local_managed_session_client() -> SshClient {
         auth: Some(ManagedSshSession {
             control_path: "/tmp/homeboy-local-control".to_string(),
             persist: "10m".to_string(),
+            runner: false,
         }),
         is_local: true,
         env: HashMap::new(),
