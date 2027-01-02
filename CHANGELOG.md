@@ -4,6 +4,14 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.580.9] - 2027-01-02
+
+### Changed
+- batch extension release checks and overlap runner acquisition
+
+### Fixed
+- retry scope discovery during Linux exec
+
 ## [0.580.8] - 2027-01-02
 
 ### Fixed
