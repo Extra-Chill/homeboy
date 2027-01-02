@@ -34,6 +34,7 @@ tempfile = "3.14"
 libc = "0.2"
 
 [dev-dependencies]
+homeboy-workspace-features = { workspace = true }
 homeboy-test-support = { path = "../homeboy-test-support" }
 
 homeboy-core = { version = "0.1.0", path = "../homeboy-core", features = ["test-support"] }

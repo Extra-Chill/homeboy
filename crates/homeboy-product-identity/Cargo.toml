@@ -16,4 +16,5 @@ path = "src/lib.rs"
 serde = { version = "1.0", features = ["derive"] }
 
 [dev-dependencies]
+homeboy-workspace-features = { workspace = true }
 tempfile = "3.14"

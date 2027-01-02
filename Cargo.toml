@@ -21,6 +21,12 @@ members = ["crates/homeboy-*", "crates/contracts/homeboy-*"]
 # refuses to build ("current package believes it's in a workspace").
 exclude = ["extensions"]
 
+[workspace.dependencies]
+# Inherit this only in dev-dependencies, so release resolution stays unchanged.
+homeboy-workspace-features = { path = "crates/homeboy-workspace-features", features = ["workspace-tests"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
+syn = "2"
+
 [package]
 name = "homeboy"
 version = "0.580.22"
@@ -76,6 +82,7 @@ tempfile = "3.14"
 clap = { version = "4.5", features = ["derive", "env", "string"] }
 
 [dev-dependencies]
+homeboy-workspace-features = { workspace = true }
 homeboy-upgrade = { path = "crates/homeboy-upgrade" }
 homeboy-test-support = { path = "crates/homeboy-test-support" }
 

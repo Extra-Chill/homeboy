@@ -30,6 +30,7 @@ libc = "0.2"
 sha2 = "0.10.9"
 
 [dev-dependencies]
+homeboy-workspace-features = { workspace = true }
 homeboy-test-support = { path = "../homeboy-test-support" }
 
 tempfile = "3.14"

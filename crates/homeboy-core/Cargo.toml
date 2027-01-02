@@ -68,4 +68,7 @@ rustix = { version = "1", features = ["fs", "process"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_Threading"] }
 
 [dev-dependencies]
+# Match the core feature set used when downstream crates are tested separately.
+homeboy-core = { path = ".", features = ["test-support"] }
+homeboy-workspace-features = { workspace = true }
 homeboy-test-support = { path = "../homeboy-test-support" }

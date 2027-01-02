@@ -63,6 +63,7 @@ regex = "1"
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+homeboy-workspace-features = { workspace = true }
 pulldown-cmark = { version = "0.13", default-features = false }
 homeboy-test-support = { path = "../homeboy-test-support" }
 # Enable homeboy-core's shared hermetic test fixtures for this crate's test build.
