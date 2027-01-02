@@ -16417,8 +16417,10 @@ fn green_retry_after_verified_no_change_attempt_finalizes_its_contribution_chain
             form["summary"] = serde_json::json!(summary);
             form["what_changed"] = serde_json::json!([change]);
             form["delivery"] = delivery;
-            aggregate.outcomes[0].metadata["served_models"] =
-                serde_json::json!([format!("{run_id}-served")]);
+            aggregate.outcomes[0].metadata["served_models"] = serde_json::json!([format!(
+                "{}-served",
+                plan.tasks[0].executor.model().unwrap()
+            )]);
             agent_task_lifecycle::record_run_aggregate(run_id, plan, &aggregate).unwrap();
         }
         seed_review_form_aggregate(unchanged_run_id, &unchanged_plan);
@@ -16509,8 +16511,8 @@ fn green_retry_after_verified_no_change_attempt_finalizes_its_contribution_chain
             "Delivered: Split venue and address",
             "Delivered: Pass style checks",
             "Tool: Homeboy Cook. Agent: Franklin. Runtime: Implementation 1: first-provider; Implementation 2: third-provider.",
-            "Implementation 1: cook-15923-no-change-chain-attempt-1-served (route first-model)",
-            "Implementation 2: cook-15923-no-change-chain-attempt-3-served (route third-model)",
+            "Implementation 1: first-model-served (route first-model)",
+            "Implementation 2: third-model-served (route third-model)",
         ] {
             assert!(
                 backend.body.contains(expected),
