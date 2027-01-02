@@ -219,14 +219,21 @@ pub(super) fn select_gate_environment(
     #[cfg(unix)]
     let share_caches = executes_workload && !matches!(verdict::injected_data_root(), Some(None));
     #[cfg(unix)]
-    let prepared_extension_cache_root = if share_caches && policy.isolate_home {
+    let pin_source_cache_root = if policy.isolate_home {
         match verdict::injected_data_root() {
             Some(Some(data)) => data.join("runtime/tmp"),
-            _ => match homeboy_core::paths::hermetic_runtime_root() {
+            Some(None) => root.to_owned(),
+            None => match homeboy_core::paths::hermetic_runtime_root() {
                 Some(root) => root,
                 None => homeboy_core::engine::temp::runtime_tmp_root()?,
             },
         }
+    } else {
+        root.to_owned()
+    };
+    #[cfg(unix)]
+    let prepared_extension_cache_root = if share_caches && policy.isolate_home {
+        pin_source_cache_root.clone()
     } else {
         // In-memory test stores may provision a pin for this gate, but must
         // not populate a persistent cache on the operator's host.
@@ -315,6 +322,8 @@ pub(super) fn select_gate_environment(
         _download_caches: download_caches,
         #[cfg(unix)]
         prepared_extension_cache_root,
+        #[cfg(unix)]
+        pin_source_cache_root,
         #[cfg(unix)]
         _prepared_extensions: Vec::new(),
         report,

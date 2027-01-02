@@ -872,9 +872,13 @@ admission reject `--isolate-gate-home false` or `--isolate-gate-xdg false` for
 Lab gates before starting a provider attempt.
 
 For a recorded extension pin, the gate links the runner's installation when
-its recorded revision matches. If revisions differ, it fetches the pin and
-compares source files and declared shared assets (including executable bits
-and symlink targets). Host-only dependency directories, install metadata,
+its recorded revision matches. Otherwise it compares source files and declared
+shared assets (including executable bits and symlink targets) against the pin.
+On Unix, full commit pins use the host's shared runtime cache: missing pins from
+the same source and commit share one checkout, and later gates and verdict
+lookups can read the cached source without fetching. Branches, tags, and local
+sources without a commit are not cached. Failed fetches do not publish source.
+The extension provisioning span counts current, cached, and fetched pins. Host-only dependency directories, install metadata,
 and the Composer install lock do not count as source changes. A content
 match links the runner's installation and shared assets without rerunning
 setup. Otherwise, on Unix, Homeboy prepares the pin in a shared runtime cache
@@ -889,7 +893,7 @@ Only one gate builds an entry at a time. Both setup and waiting for the builder
 are bounded by `executable.runtime.setup_timeout_seconds` (or the
 `HOMEBOY_EXTENSION_SETUP_TIMEOUT_SECONDS` override). Failed setup never publishes
 a ready entry. A retry refreshes the source but keeps the private HOME so a
-partial download can resume. Resolve-only previews do not populate the cache.
+partial download can resume. Resolve-only lookups do not prepare installations.
 
 A failed pin stops the gate before the command starts only if the admitted
 component, a component the gate tests or lints, or the gate itself declares that

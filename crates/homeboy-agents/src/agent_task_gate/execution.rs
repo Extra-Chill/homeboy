@@ -454,8 +454,28 @@ pub(crate) fn cached_gate(
         plan,
         true,
     );
-    verdict::GateVerdict::prepare(cwd, &process, &policy, &selected.report, plan, None)?
-        .passed(index, visibility, reveal)
+    let report =
+        verdict::GateVerdict::prepare(cwd, &process, &policy, &selected.report, plan, None)?
+            .passed(index, visibility, reveal)?;
+    if policy.isolate_home && !policy.extension_sources.is_empty() {
+        let mut lookup =
+            select_gate_environment(&policy, None, GateEnvironmentUse::ResolveOnly).ok()?;
+        let component = resolve_gate_component(&policy, cwd);
+        let foreground = homeboy_core::foreground_wait::current();
+        let cancelled = || {
+            foreground
+                .as_ref()
+                .is_some_and(|scope| scope.stop_requested().is_some())
+        };
+        if lookup
+            .configure_component_inputs(component.as_ref(), cwd, &[argv.to_vec()], &cancelled)
+            .ok()?
+            .is_some()
+        {
+            return None;
+        }
+    }
+    Some(report)
 }
 
 /// The literal revision a gate program pins with `HOMEBOY_LINT_BASE=<rev>`.
@@ -888,11 +908,13 @@ pub(super) fn run_gate_argv_local(
         declared_plan,
         statement_trace.as_ref().map(|_| command_vec.as_slice()),
     );
-    if let Some(report) = verdict
+    let mut passed = verdict
         .as_ref()
-        .and_then(|verdict| verdict.passed(index, visibility, reveal_policy))
-    {
-        return Ok(report);
+        .and_then(|verdict| verdict.passed(index, visibility, reveal_policy));
+    if gate_environment.extension_sources.is_empty() {
+        if let Some(report) = passed.take() {
+            return Ok(report);
+        }
     }
     selected_environment.report.phase_name = Some(gate_phase_name(None, command, index));
     selected_environment.report.host_pressure_start = Some(telemetry::host_pressure());
@@ -950,6 +972,9 @@ pub(super) fn run_gate_argv_local(
             reveal_policy,
             selected_environment.report.clone(),
         ));
+    }
+    if let Some(report) = passed {
+        return Ok(report);
     }
     let materialized = execution.materialized_workspace.and_then(|root| {
         let relative = cwd.strip_prefix(root).ok()?;

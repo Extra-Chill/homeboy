@@ -135,7 +135,6 @@ pub use pr_refresh::{
     normalize_pr_ref, pr_refresh, PrRefreshCheck, PrRefreshOptions, PrRefreshOutput,
     PrRefreshStrategy,
 };
-pub(crate) use primitives::list_tracked_markdown_files;
 pub use primitives::{
     clone_repo, clone_repo_at_ref, clone_repo_at_ref_with_timeout, commit_staged_with_author,
     component_path_prefix_in, default_branch_name, default_remote_branch,
@@ -149,6 +148,7 @@ pub use primitives::{
     run_git_with_env, run_git_with_env_timeout, stage_all, update_to_remote_default_branch,
 };
 pub use primitives::{is_git_repo, is_tracked_path};
+pub(crate) use primitives::{list_tracked_markdown_files, run_git_cancellable};
 pub use primitives_query::{
     current_branch, head_sha, head_sha_short, head_sha_within, output_allow_empty, output_optional,
     output_optional_bytes, output_optional_within, remote_origin_url, remote_url, repo_root,
