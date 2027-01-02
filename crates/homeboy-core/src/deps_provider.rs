@@ -557,6 +557,12 @@ pub(crate) struct AdapterDependencyProvider {
     adapter: InstalledDependencyAdapter,
 }
 
+struct AdapterCacheLayout {
+    outputs: Vec<DependencyInstallOutput>,
+    key_files: Vec<PathBuf>,
+    after_restore: Option<DependencyProviderCommand>,
+}
+
 impl AdapterDependencyProvider {
     fn load_local(path: &Path) -> Result<Vec<Self>> {
         let Some(declaration) = read_component_deps_declaration(path)? else {
@@ -684,6 +690,7 @@ impl AdapterDependencyProvider {
     fn after_restore(
         &self,
         install: &DependencyProviderCommand,
+        member_replay: Option<String>,
     ) -> Option<DependencyProviderCommand> {
         let manager = self.adapter.package_manager();
         if manager.after_restore_install {
@@ -699,10 +706,7 @@ impl AdapterDependencyProvider {
         // the declared ones the package defines, in install order (for example
         // a postinstall that downloads assets, or an npm `prepare` that builds
         // the workspace packages the gates import).
-        let scripts = manager
-            .after_restore_scripts
-            .iter()
-            .filter(|script| manifest["scripts"][script.as_str()].is_string())
+        let scripts = workspace::declared_scripts(&manifest, &manager.after_restore_scripts)
             .collect::<Vec<_>>();
         let program = match manager.id.as_str() {
             "yarn" if yarn_berry(root) => "yarn",
@@ -711,42 +715,48 @@ impl AdapterDependencyProvider {
             _ => return None,
         };
         let run = |script: &String| vec![program.to_owned(), "run".to_owned(), script.clone()];
-        let mut prefix = String::new();
+        if program != "pnpm" {
+            match scripts.as_slice() {
+                [] => return None,
+                [script] => {
+                    return Some(DependencyProviderCommand::new(
+                        program,
+                        vec!["run".to_owned(), (*script).clone()],
+                        root.clone(),
+                    ))
+                }
+                _ => {}
+            }
+        }
+        let commands = member_replay
+            .into_iter()
+            .chain(
+                scripts
+                    .iter()
+                    .map(|script| homeboy_engine_primitives::shell::quote_args(&run(script))),
+            )
+            .collect::<Vec<_>>();
+        if commands.is_empty() {
+            return None;
+        }
+        let mut shell = String::new();
         if program == "pnpm" {
             if crate::deps::tool_preflight::pnpm_uses_package_manager_range(root) {
-                prefix.push_str(crate::deps::tool_preflight::PNPM_RANGE_COREPACK_OVERRIDE);
+                shell.push_str("export COREPACK_ENABLE_PROJECT_SPEC=0; ");
             }
-            // Replay exactly the declared install lifecycle, not pnpm run's implicit hooks.
-            prefix.push_str("npm_config_enable_pre_post_scripts=false pnpm_config_enable_pre_post_scripts=false ");
+            // Do not run pnpm's implicit pre/post hooks or install dependencies again.
+            shell.push_str("export npm_config_enable_pre_post_scripts=false pnpm_config_enable_pre_post_scripts=false npm_config_verify_deps_before_run=false pnpm_config_verify_deps_before_run=false; ");
         }
-        match scripts.as_slice() {
-            [] => None,
-            [script] if prefix.is_empty() => Some(DependencyProviderCommand::new(
-                program,
-                vec!["run".to_owned(), (*script).clone()],
-                root.clone(),
-            )),
-            scripts => Some(DependencyProviderCommand::new(
-                "sh",
-                vec![
-                    "-c".to_owned(),
-                    scripts
-                        .iter()
-                        .map(|script| {
-                            format!(
-                                "{prefix}{}",
-                                homeboy_engine_primitives::shell::quote_args(&run(script))
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" && "),
-                ],
-                root.clone(),
-            )),
-        }
+        shell.push_str(&commands.join(" && "));
+        Some(DependencyProviderCommand::new(
+            "sh",
+            vec!["-c".to_owned(), shell],
+            root.clone(),
+        ))
     }
 
-    fn cache_layout(&self) -> Result<(Vec<DependencyInstallOutput>, Vec<PathBuf>)> {
+    fn cache_layout(&self, install: &DependencyProviderCommand) -> Result<AdapterCacheLayout> {
+        let mut member_replay = None;
         let mut outputs = self.install_outputs()?;
         let mut key_files = self.adapter.cache_key_files();
         let manager = self.adapter.package_manager().id.as_str();
@@ -756,7 +766,11 @@ impl AdapterDependencyProvider {
             // node_modules layout.
             if yarn_berry(root) {
                 if !yarn_node_modules_linker(root) {
-                    return Ok((Vec::new(), Vec::new()));
+                    return Ok(AdapterCacheLayout {
+                        outputs: Vec::new(),
+                        key_files: Vec::new(),
+                        after_restore: self.after_restore(install, None),
+                    });
                 }
                 // Yarn commands use this alongside node_modules/.yarn-state.yml.
                 outputs.push(DependencyInstallOutput {
@@ -779,20 +793,28 @@ impl AdapterDependencyProvider {
                         key_files.push(input);
                     }
                 }
-                key_files.extend(
-                    members
-                        .iter()
-                        .map(|dir| root.join(dir).join("package.json")),
-                );
-                outputs.extend(members.iter().map(|dir| DependencyInstallOutput {
-                    path: dir.join("node_modules").display().to_string(),
-                    kind: DependencyInstallOutputKind::OptionalDirectory,
-                }));
+                if manager == "pnpm" {
+                    member_replay = workspace::pnpm_member_replay(
+                        &members,
+                        &self.adapter.package_manager().after_restore_scripts,
+                    );
+                }
+                for (dir, _) in members {
+                    key_files.push(root.join(&dir).join("package.json"));
+                    outputs.push(DependencyInstallOutput {
+                        path: dir.join("node_modules").display().to_string(),
+                        kind: DependencyInstallOutputKind::OptionalDirectory,
+                    });
+                }
             } else {
                 key_files.clear();
             }
         }
-        Ok((outputs, key_files))
+        Ok(AdapterCacheLayout {
+            outputs,
+            key_files,
+            after_restore: self.after_restore(install, member_replay),
+        })
     }
 
     fn hydration_plan(
@@ -813,7 +835,6 @@ impl AdapterDependencyProvider {
         if install.requires_lockfile && !self.adapter.has_declared_lockfile() {
             return Ok(None);
         }
-        let (outputs, cache_key_files) = self.cache_layout()?;
         let reusable =
             manager
                 .commands
@@ -833,7 +854,11 @@ impl AdapterDependencyProvider {
                 });
         let install_success_exit_codes = install.success_codes();
         let install = self.install_command(install);
-        let after_restore = self.after_restore(&install);
+        let AdapterCacheLayout {
+            outputs,
+            key_files: cache_key_files,
+            after_restore,
+        } = self.cache_layout(&install)?;
         Ok(Some(DependencyProviderHydrationPlan {
             provider_id: manager.id.clone(),
             adapter_id: Some(self.adapter.id.clone()),
@@ -1233,8 +1258,8 @@ struct AdapterProjectSignals {
 #[derive(Debug, Clone, Deserialize)]
 struct AdapterPackageManager {
     id: String,
-    /// Root lifecycle scripts to replay after an output-cache restore, in
-    /// the order the install runs them.
+    /// Lifecycle scripts to replay after an output-cache restore, in install
+    /// order. npm and Yarn Berry replay the root; pnpm also replays members.
     #[serde(default)]
     after_restore_scripts: Vec<String>,
     #[serde(default)]
@@ -2079,9 +2104,12 @@ impl ExtensionDependencyProvider {
                             && adapter.adapter.install_path == plan.install.cwd
                     })
             {
-                (plan.outputs, plan.cache_key_files) = adapter.cache_layout()?;
+                AdapterCacheLayout {
+                    outputs: plan.outputs,
+                    key_files: plan.cache_key_files,
+                    after_restore: plan.after_restore,
+                } = adapter.cache_layout(&plan.install)?;
                 plan.adapter_id = Some(adapter.adapter.id.clone());
-                plan.after_restore = adapter.after_restore(&plan.install);
                 if plan.download_cache.is_none() {
                     plan.download_cache = adapter.download_cache();
                 }

@@ -1,12 +1,12 @@
 //! Workspace membership and the checkout inputs needed to cache Node installs.
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 pub(super) struct CacheInputs {
-    pub members: Vec<PathBuf>,
+    pub members: Vec<(PathBuf, Value)>,
     pub files: Vec<PathBuf>,
 }
 
@@ -89,7 +89,7 @@ pub(super) fn npm_root(member: &Path, lockfiles: &[String]) -> Option<PathBuf> {
 
 /// Unrecognized patterns or unreadable member manifests opt out rather than
 /// caching only part of an install. Exclusions apply regardless of order.
-fn members(root: &Path, patterns: &[Value], pnpm: bool) -> Option<Vec<PathBuf>> {
+fn members(root: &Path, patterns: &[Value], pnpm: bool) -> Option<Vec<(PathBuf, Value)>> {
     let mut includes = Vec::new();
     let mut excludes = Vec::new();
     for pattern in patterns {
@@ -122,7 +122,7 @@ fn members(root: &Path, patterns: &[Value], pnpm: bool) -> Option<Vec<PathBuf>> 
         case_sensitive: pnpm,
         ..match_options(true)
     };
-    let mut members = BTreeSet::new();
+    let mut members = BTreeMap::new();
     for pattern in includes {
         let literal = !pattern.contains(['*', '?', '[']);
         let candidates = if pnpm {
@@ -192,10 +192,61 @@ fn members(root: &Path, patterns: &[Value], pnpm: bool) -> Option<Vec<PathBuf>> 
             {
                 return None;
             }
-            members.insert(relative.to_path_buf());
+            members.insert(relative.to_path_buf(), manifest);
         }
     }
     Some(members.into_iter().collect())
+}
+
+/// Let pnpm order the full graph, including edges through packages without
+/// scripts. Each selected member finishes its whole lifecycle before a
+/// dependent starts. A regex passed to recursive `run` would instead use
+/// manifest key order for the scripts within each member.
+pub(super) fn pnpm_member_replay(
+    members: &[(PathBuf, Value)],
+    stages: &[String],
+) -> Option<String> {
+    use homeboy_engine_primitives::shell::quote_args;
+    let mut cases = Vec::new();
+    for (path, manifest) in members {
+        let relative = format!("./{}", path.display());
+        let commands = declared_scripts(manifest, stages)
+            .map(|stage| {
+                quote_args(&[
+                    "pnpm".into(),
+                    "--dir".into(),
+                    relative.clone(),
+                    "run".into(),
+                    stage.clone(),
+                ])
+            })
+            .collect::<Vec<_>>();
+        if !commands.is_empty() {
+            // Launch from the workspace root so pnpm sets INIT_CWD as install does.
+            cases.push(format!(
+                "\"$1\"/{}) cd \"$1\" && {} ;;",
+                quote_args(&[path.display().to_string()]),
+                commands.join(" && ")
+            ));
+        }
+    }
+    if cases.is_empty() {
+        return None;
+    }
+    let script = format!("case \"$(pwd -P)\" in\n{}\nesac", cases.join("\n"));
+    Some(format!(
+        "pnpm --recursive --include-workspace-root --sort --no-reverse --bail --workspace-concurrency=1 exec -- sh -c {} sh \"$(pwd -P)\"",
+        quote_args(&[script])
+    ))
+}
+
+pub(super) fn declared_scripts<'a>(
+    manifest: &'a Value,
+    stages: &'a [String],
+) -> impl Iterator<Item = &'a String> {
+    stages
+        .iter()
+        .filter(|stage| manifest["scripts"][stage.as_str()].is_string())
 }
 
 /// Expand pnpm's directory globs without walking linked directories or the
@@ -354,11 +405,11 @@ fn check_setting(root: &Path, key: &str, value: &Value) -> Option<()> {
         "enableglobalvirtualstore" | "virtualstoreonly" | "ignoreworkspace" | "ignorescripts" => {
             off()
         }
-        "enablemodulesdir" | "sharedworkspacelockfile" => on(),
+        "enablemodulesdir" | "sharedworkspacelockfile" | "recursiveinstall" => on(),
         "modulesdir" => is("node_modules"),
         "nodelinker" => is("isolated") || is("hoisted"),
         "pnpmfile" => is(".pnpmfile.cjs") || is("./.pnpmfile.cjs"),
-        "globalpnpmfile" | "lockfiledir" | "workspacepackages" => false,
+        "globalpnpmfile" | "lockfiledir" | "workspacepackages" | "filter" | "filterprod" => false,
         _ => true,
     };
     valid.then_some(())

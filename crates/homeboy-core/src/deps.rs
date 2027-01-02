@@ -3908,6 +3908,8 @@ pwd -P > vendor/composer/installed.php
                 ("packages/a/package.json", "not json"),
                 (".npmrc", "virtual-store-dir=/outside"),
                 (".npmrc", "virtual-store-dir=${VIRTUAL_STORE}"),
+                (".npmrc", "recursive-install=false"),
+                (".npmrc", "filter=fixture"),
             ] {
                 let project = tempfile::tempdir().unwrap();
                 pnpm_workspace_fixture(project.path());
@@ -4012,6 +4014,111 @@ esac
                     "{change:?}: {outcome:?}"
                 );
             }
+        });
+    }
+
+    #[test]
+    fn a_restored_pnpm_install_runs_the_member_install_scripts() {
+        crate::test_support::with_isolated_home(|_| {
+            use std::fs;
+            let bin = tempfile::tempdir().unwrap();
+            for (name, script) in [
+                ("node", "#!/bin/sh\necho v24.0.0\n"),
+                (
+                    "pnpm",
+                    r#"#!/bin/sh
+set -eu
+case "$*" in
+    --version) echo 10.0.0 ;;
+    'install --frozen-lockfile')
+        mkdir -p node_modules packages/a/node_modules
+        touch node_modules/dep packages/a/node_modules/dep
+        ;;
+    '--recursive --include-workspace-root --sort --no-reverse --bail --workspace-concurrency=1 exec -- sh -c '*)
+        shift 8
+        # Simulate pnpm visiting the full graph with a dependency before its consumer.
+        for dir in nested/deep/leaf packages/a .; do
+            (cd "$dir" && "$@") || exit $?
+        done
+        ;;
+    '--dir ./nested/deep/leaf run preinstall') touch nested/deep/leaf/ready ;;
+    '--dir ./nested/deep/leaf run postinstall')
+        test -f nested/deep/leaf/ready
+        touch nested/deep/leaf/generated
+        ;;
+    '--dir ./packages/a run postinstall')
+        test -f packages/a/node_modules/dep
+        test -f nested/deep/leaf/generated
+        test "${FAIL_MEMBER:-0}" = 0 || exit 23
+        touch packages/a/generated
+        ;;
+    'run postinstall') test -f packages/a/generated; touch root-generated ;;
+    'run prepare') test -f root-generated ;;
+    *) exit 64 ;;
+esac
+"#,
+                ),
+            ] {
+                homeboy_test_support::write_executable(bin.path().join(name), script, 0o755)
+                    .unwrap();
+            }
+            let mut policy = DependencyHydrationPolicy::default();
+            policy.environment.set.insert(
+                "PATH".into(),
+                format!(
+                    "{}:{}",
+                    bin.path().display(),
+                    std::env::var("PATH").unwrap()
+                ),
+            );
+            let hydrate = |policy: &DependencyHydrationPolicy| {
+                let project = tempfile::tempdir().unwrap();
+                pnpm_workspace_fixture(project.path());
+                for (path, manifest) in [
+                    (
+                        "packages/a",
+                        r#"{"name":"a","dependencies":{"leaf":"workspace:*"},"scripts":{"postinstall":"generate"}}"#,
+                    ),
+                    (
+                        "nested/deep/leaf",
+                        r#"{"name":"leaf","scripts":{"postinstall":"generate","preinstall":"prepare-inputs"}}"#,
+                    ),
+                ] {
+                    fs::write(project.path().join(path).join("package.json"), manifest).unwrap();
+                }
+                let outcome = hydrate_declared_dependencies(project.path(), "fixture", ".", policy)
+                    .unwrap()
+                    .remove(0);
+                (project, outcome)
+            };
+            let (_, installed) = hydrate(&policy);
+            assert_eq!(
+                installed.status,
+                DependencyHydrationStatus::Succeeded,
+                "{installed:?}"
+            );
+            let (restored, reused) = hydrate(&policy);
+            assert_eq!(
+                reused.status,
+                DependencyHydrationStatus::Reused,
+                "{reused:?}"
+            );
+            assert_eq!(reused.reason, "lockfile_output_cache_hit");
+            assert!(restored.path().join("packages/a/generated").is_file());
+            assert!(restored.path().join("root-generated").is_file());
+
+            policy
+                .environment
+                .set
+                .insert("FAIL_MEMBER".into(), "1".into());
+            let (restored, failed) = hydrate(&policy);
+            assert_eq!(
+                failed.status,
+                DependencyHydrationStatus::Failed,
+                "{failed:?}"
+            );
+            assert_eq!(failed.exit_code, Some(23));
+            assert!(!restored.path().join("root-generated").exists());
         });
     }
 
