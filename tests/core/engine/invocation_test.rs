@@ -174,19 +174,9 @@ fn value_for_optional(env: &[(String, String)], key: &str) -> Option<String> {
 
 #[cfg(unix)]
 fn spawn_isolated_sleep() -> std::process::Child {
-    use std::os::unix::process::CommandExt;
-
-    let mut command = std::process::Command::new("sh");
-    command.args(["-c", "sleep 30"]);
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setpgid(0, 0) == 0 {
-                Ok(())
-            } else {
-                Err(std::io::Error::last_os_error())
-            }
-        });
-    }
+    let mut command = std::process::Command::new("sleep");
+    command.arg("30");
+    homeboy_engine_primitives::command::isolate_process_tree(&mut command);
     command.spawn().expect("spawn isolated sleep")
 }
 

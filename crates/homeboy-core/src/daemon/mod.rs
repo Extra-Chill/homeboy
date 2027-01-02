@@ -5296,8 +5296,6 @@ mod tests {
 
     use crate::test_support::with_isolated_home;
     #[cfg(unix)]
-    use std::os::unix::process::CommandExt;
-    #[cfg(unix)]
     use std::process::Command;
     use std::sync::Arc;
 
@@ -6821,14 +6819,7 @@ mod tests {
                     "sleep 0.1"
                 };
                 command.args(["-c", script]);
-                unsafe {
-                    command.pre_exec(|| {
-                        if libc::setpgid(0, 0) != 0 {
-                            return Err(std::io::Error::last_os_error());
-                        }
-                        Ok(())
-                    });
-                }
+                homeboy_engine_primitives::command::isolate_process_tree(&mut command);
                 let mut child = command.spawn().map_err(|error| {
                     Error::internal_io(error.to_string(), Some("spawn test child".to_string()))
                 })?;

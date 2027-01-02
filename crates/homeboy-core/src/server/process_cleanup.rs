@@ -33,16 +33,7 @@ static CLEANUP_SIGNALS_INSTALLED: std::sync::Once = std::sync::Once::new();
 #[cfg(unix)]
 pub(crate) fn configure_process_group_cleanup(cmd: &mut Command) {
     prepare_cleanup_signals();
-    use std::os::unix::process::CommandExt;
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setpgid(0, 0) == 0 {
-                Ok(())
-            } else {
-                Err(std::io::Error::last_os_error())
-            }
-        });
-    }
+    homeboy_engine_primitives::command::isolate_process_tree(cmd);
 }
 
 #[cfg(target_os = "linux")]

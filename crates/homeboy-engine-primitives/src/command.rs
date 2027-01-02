@@ -2425,18 +2425,13 @@ fn capture_tail_with_live_snapshot(
     })
 }
 
+/// Make the child its own process-group leader before exec on Unix without
+/// adding a hook that would prevent `posix_spawn`.
 pub fn isolate_process_tree(command: &mut Command) {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setpgid(0, 0) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        command.process_group(0);
     }
 
     #[cfg(not(unix))]
@@ -4536,17 +4531,9 @@ mod tests {
     #[cfg(all(unix, not(target_os = "linux")))]
     #[test]
     fn signalling_a_zombie_only_process_group_is_not_an_error() {
-        use std::os::unix::process::CommandExt;
         let mut command = Command::new("/bin/sh");
         command.args(["-c", "exit 0"]);
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setpgid(0, 0) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        isolate_process_tree(&mut command);
         let mut child = command.spawn().expect("spawn group leader");
         let pid = child.id();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -4921,16 +4908,47 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn isolated_spawn_reports_root_exec_failure() {
-        let mut command = Command::new("/no/such/homeboy-execution-supervisor-probe");
+    fn an_isolated_child_leads_its_own_process_group() {
+        let mut command = Command::new("/bin/sh");
+        // Keep the child alive until we have checked its group, without a sleep.
         command
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
+            .args(["-c", "read -r line || exit 0"])
+            .stdin(std::process::Stdio::piped());
         isolate_process_tree(&mut command);
-        let error = command
-            .spawn()
-            .expect_err("root exec failure must fail spawn, not return a live supervisor");
-        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        let mut child = command.spawn().expect("spawn isolated child");
+        let pid = child.id() as libc::pid_t;
+        let pgid = unsafe { libc::getpgid(pid) };
+        // wait closes the stdin pipe, releasing the child before we assert.
+        assert!(child.wait().expect("reap child").success());
+        assert_eq!(pgid, pid, "the process group must be ready at spawn return");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn isolated_spawn_reports_root_exec_failure() {
+        let dir = tempfile::tempdir().expect("create test directory");
+        for (program, cwd) in [
+            (dir.path().join("missing-program"), dir.path().to_path_buf()),
+            ("/bin/sh".into(), dir.path().join("missing-cwd")),
+        ] {
+            let mut command = Command::new(&program);
+            command
+                .arg("-c")
+                .arg("exit 0")
+                .current_dir(&cwd)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            isolate_process_tree(&mut command);
+            let error = command
+                .output()
+                .expect_err("missing program or cwd must fail to spawn");
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::NotFound,
+                "{program:?} in {cwd:?}"
+            );
+        }
     }
 
     #[cfg(unix)]
