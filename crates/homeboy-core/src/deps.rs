@@ -2614,6 +2614,7 @@ fn combine_provider_statuses(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
 
@@ -2981,7 +2982,7 @@ esac
                 .join("cache-dependency-download-706e706d")
                 .display()
                 .to_string();
-            for (lockfile, script_cache, overrides, expected) in [
+            for (case, (lockfile, script_cache, overrides, expected)) in [
                 (
                     "pnpm-lock.yaml",
                     false,
@@ -3019,7 +3020,10 @@ esac
                     BTreeMap::from([("npm_config_cache".into(), "~/.npm".into())]),
                     BTreeMap::from([("npm_config_cache", "~/.npm")]),
                 ),
-            ] {
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 let project = tempfile::tempdir().unwrap();
                 let path = project.path();
                 std::fs::write(
@@ -3028,7 +3032,8 @@ esac
                 )
                 .unwrap();
                 std::fs::write(path.join("package.json"), r#"{"name":"fixture"}"#).unwrap();
-                std::fs::write(path.join(lockfile), "{}").unwrap();
+                // Give each case a distinct key so it measures the install environment.
+                std::fs::write(path.join(lockfile), format!(r#"{{"fixture":{case}}}"#)).unwrap();
                 if lockfile == "pnpm-lock.yaml" {
                     std::fs::write(path.join("pnpm-workspace.yaml"), "packages: []").unwrap();
                 }
@@ -3796,6 +3801,217 @@ pwd -P > vendor/composer/installed.php
                 std::fs::read_to_string(format!("{}.scripts", installs.display())).unwrap(),
                 "postinstall\n"
             );
+        });
+    }
+
+    fn pnpm_workspace_fixture(root: &Path) {
+        use std::fs;
+        let adapter: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../extensions/nodejs/dependency-adapters/examples/nodejs.json"
+        ))
+        .unwrap();
+        fs::write(
+            root.join("homeboy.json"),
+            serde_json::json!({"id":"fixture", "deps":adapter}).to_string(),
+        )
+        .unwrap();
+        for (name, contents) in [
+            ("package.json", r#"{"name":"fixture","scripts":{"postinstall":"generate-client","prepare":"build"},"dependencies":{"dep":"1.0.0"},"pnpm":{"patchedDependencies":{"legacy":"patches/legacy.patch"}}}"#),
+            ("pnpm-workspace.yaml", "packages: ['!packages/excluded', './packages/*', 'nested/**/leaf']\npatchedDependencies:\n  dep@1.0.0: patches/dep.patch\n"),
+            ("pnpm-lock.yaml", "lockfileVersion: '9.0'\npatchedDependencies:\n  dep@1.0.0: {hash: test, path: patches/dep.patch}\n"),
+            (".npmrc", "virtual-store-dir=node_modules/.pnpm\n"),
+            (".pnpmfile.cjs", "module.exports = {}\n"),
+            ("packages/a/package.json", r#"{"name":"a"}"#),
+            ("packages/excluded/package.json", r#"{"name":"excluded"}"#),
+            ("nested/deep/leaf/package.json", r#"{"name":"leaf"}"#),
+            ("patches/dep.patch", "dep patch"),
+            ("patches/legacy.patch", "legacy patch"),
+        ] {
+            let file = root.join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, contents).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_pnpm_workspace_declares_member_inputs_and_outputs() {
+        crate::test_support::with_isolated_home(|_| {
+            let project = tempfile::tempdir().unwrap();
+            pnpm_workspace_fixture(project.path());
+            let plan = dependency_install_plan(project.path()).unwrap();
+            assert_eq!(plan.len(), 1);
+            assert_eq!(plan[0].provider_id, "pnpm");
+            let inputs = plan[0]
+                .cache_key_files
+                .iter()
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            assert_eq!(
+                inputs,
+                [
+                    "package.json",
+                    "pnpm-lock.yaml",
+                    "pnpm-workspace.yaml",
+                    ".npmrc",
+                    ".pnpmfile.cjs",
+                    "nested/deep/leaf/package.json",
+                    "packages/a/package.json",
+                    "patches/dep.patch",
+                    "patches/legacy.patch",
+                ]
+                .map(PathBuf::from)
+                .into_iter()
+                .collect()
+            );
+            assert_eq!(
+                plan[0]
+                    .outputs
+                    .iter()
+                    .map(|output| (output.path.as_str(), output.kind))
+                    .collect::<Vec<_>>(),
+                [
+                    ("node_modules", DependencyInstallOutputKind::Directory),
+                    (
+                        "nested/deep/leaf/node_modules",
+                        DependencyInstallOutputKind::OptionalDirectory
+                    ),
+                    (
+                        "packages/a/node_modules",
+                        DependencyInstallOutputKind::OptionalDirectory
+                    ),
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn an_unresolvable_pnpm_workspace_is_not_cached() {
+        crate::test_support::with_isolated_home(|_| {
+            use std::fs;
+            for (file, contents) in [
+                ("pnpm-workspace.yaml", "packages: ["),
+                ("pnpm-workspace.yaml", "packages: ['packages/{a,b}']"),
+                ("pnpm-workspace.yaml", "packages: ['packages/missing']"),
+                ("pnpm-workspace.yaml", "packages: ['../outside']"),
+                (
+                    "pnpm-workspace.yaml",
+                    "packages: [packages/a]\nvirtualStoreDir: ../outside",
+                ),
+                (
+                    "pnpm-workspace.yaml",
+                    "packages: [packages/a]\nenableGlobalVirtualStore: true",
+                ),
+                (
+                    "pnpm-workspace.yaml",
+                    "packages: [packages/a]\npatchedDependencies: {dep: patches/missing.patch}",
+                ),
+                ("packages/a/package.json", "not json"),
+                (".npmrc", "virtual-store-dir=/outside"),
+                (".npmrc", "virtual-store-dir=${VIRTUAL_STORE}"),
+            ] {
+                let project = tempfile::tempdir().unwrap();
+                pnpm_workspace_fixture(project.path());
+                fs::write(project.path().join(file), contents).unwrap();
+                let plan = dependency_install_plan(project.path()).unwrap();
+                assert_eq!(plan.len(), 1, "{file}: {contents}");
+                assert!(plan[0].cache_key_files.is_empty(), "{file}: {contents}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_restored_pnpm_install_runs_the_root_install_scripts() {
+        crate::test_support::with_isolated_home(|_| {
+            use std::fs;
+            let bin = tempfile::tempdir().unwrap();
+            for (name, script) in [
+                ("node", "#!/bin/sh\necho v24.0.0\n"),
+                (
+                    "pnpm",
+                    r#"#!/bin/sh
+set -eu
+case "$*" in
+    --version) echo 10.0.0 ;;
+    'install --frozen-lockfile')
+        mkdir -p node_modules packages/a/node_modules generated
+        echo dep > node_modules/dep
+        ln -s ../../../node_modules/dep packages/a/node_modules/dep
+        echo install > generated/scripts
+        ;;
+    'run postinstall'|'run prepare')
+        test -f packages/a/node_modules/dep
+        mkdir -p generated
+        echo "$2" >> generated/scripts
+        ;;
+    *) exit 64 ;;
+esac
+"#,
+                ),
+            ] {
+                homeboy_test_support::write_executable(bin.path().join(name), script, 0o755)
+                    .unwrap();
+            }
+            let mut policy = DependencyHydrationPolicy::default();
+            policy.environment.set.insert(
+                "PATH".into(),
+                format!(
+                    "{}:{}",
+                    bin.path().display(),
+                    std::env::var("PATH").unwrap()
+                ),
+            );
+            let hydrate = |change: Option<(&str, &str)>| {
+                let project = tempfile::tempdir().unwrap();
+                pnpm_workspace_fixture(project.path());
+                if let Some((file, contents)) = change {
+                    fs::write(project.path().join(file), contents).unwrap();
+                }
+                let outcome =
+                    hydrate_declared_dependencies(project.path(), "fixture", ".", &policy)
+                        .unwrap()
+                        .remove(0);
+                (project, outcome)
+            };
+            let (_, first) = hydrate(None);
+            assert_eq!(
+                first.status,
+                DependencyHydrationStatus::Succeeded,
+                "{first:?}"
+            );
+            let (restored, second) = hydrate(None);
+            assert_eq!(
+                second.status,
+                DependencyHydrationStatus::Reused,
+                "{second:?}"
+            );
+            assert_eq!(second.reason, "lockfile_output_cache_hit");
+            assert_eq!(
+                fs::read_to_string(restored.path().join("generated/scripts")).unwrap(),
+                "postinstall\nprepare\n"
+            );
+            assert_eq!(
+                fs::read_to_string(restored.path().join("packages/a/node_modules/dep")).unwrap(),
+                "dep\n"
+            );
+            assert!(!restored
+                .path()
+                .join("nested/deep/leaf/node_modules")
+                .exists());
+            for change in [
+                (
+                    "packages/a/package.json",
+                    r#"{"name":"a","version":"2.0.0"}"#,
+                ),
+                ("pnpm-lock.yaml", "lockfileVersion: '9.0'\n# changed"),
+                ("patches/dep.patch", "updated patch"),
+            ] {
+                let (_, outcome) = hydrate(Some(change));
+                assert_eq!(
+                    outcome.status,
+                    DependencyHydrationStatus::Succeeded,
+                    "{change:?}: {outcome:?}"
+                );
+            }
         });
     }
 

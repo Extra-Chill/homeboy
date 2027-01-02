@@ -20,6 +20,7 @@
   "package_managers": [
     {
       "id": "pnpm",
+      "after_restore_scripts": ["preinstall", "install", "postinstall", "preprepare", "prepare", "postprepare"],
       "download_cache": {
         "env": "npm_config_store_dir",
         "additional_env": ["pnpm_config_store_dir"],
