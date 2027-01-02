@@ -40,7 +40,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: Extra-Chill/homeboy-action
-          ref: a820e7c60eeb1267c62958c2f394c5eeef378c1c
+          ref: ef5839b23df99ae2a006cb0fa60e8b02a3f533fa
           path: .homeboy-action
 
       - name: Build candidate and save source cache
