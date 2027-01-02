@@ -4,6 +4,11 @@ All notable changes to Homeboy CLI are documented in this file.
 
 (This file is embedded into the CLI binary and is also viewable via `homeboy changelog`.)
 
+## [0.580.17] - 2027-01-02
+
+### Changed
+- pack a repository's history once per base, not for every gate checkout
+
 ## [0.580.16] - 2027-01-02
 
 ### Changed
