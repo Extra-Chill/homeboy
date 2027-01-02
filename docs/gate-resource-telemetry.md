@@ -25,17 +25,23 @@ separate sample count because gates need not acquire a Cargo target.
 
 ## Lab checkout copy volume
 
-Git-backed Lab gate checkouts write a private pack containing the pinned head's
-history, not the runner's entire object cache. The runner compacts the cache
-when it accumulates four packs or when the second-largest pack is at least half
-the size of the largest. Compaction retains existing objects so that in-flight
-thin bundles can still use them.
+Git-backed Lab gate checkouts reuse a read-only pack of the cached base's
+history. A checkout hard-links its own copy of the pack files (or copies them
+if linking fails) and writes a private pack for objects reachable only from
+its pinned head, not from its base. The checkout needs no alternates or cache
+access. Replacing the cached base retires its pack without affecting checkouts
+that already use it. The runner still compacts its separate object cache when
+it accumulates four packs or when the second-largest pack is at least half the
+size of the largest. Compaction retains objects for in-flight thin bundles
+and gate checkouts.
 
 The `gate.lab.materialize.checkout` span records `usage.io_write_bytes` with
 source `gate_checkout_logical_copy`: the apparent bytes of the copied base
-files and the new pack files, not physical disk writes. Reflinks can reduce
-physical writes; cache maintenance, bundle transfer, and patch application are
-not part of this byte count. Older runners report checkout time only.
+files, the new candidate pack files, and any base pack files that had to be
+copied. Hard-linked files contribute zero bytes. This is not a physical disk
+write measurement: reflinks can reduce physical writes. Cache maintenance,
+bundle transfer, and patch application are not part of the byte count. Older
+runners may report checkout time only.
 
 ## Example and cohort comparison
 

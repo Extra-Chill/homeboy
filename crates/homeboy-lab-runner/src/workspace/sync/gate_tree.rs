@@ -571,52 +571,103 @@ fn compact_object_cache(cache: &Path, control: &WorkspaceControl) -> Result<()> 
     Ok(())
 }
 
-/// Write the full closure of the pinned head (including its base ancestry),
-/// but not other cached histories. Reuse compression without sharing files or
-/// teaching the job about the cache. Writing the indexed pack directly also
-/// avoids transferring it through upload-pack and indexing it a second time.
-fn write_private_objects(
+const PACK_DIR: &str = "objects/pack";
+
+/// Pack just the requested closure or range, without external delta bases.
+/// Git writes an indexed, read-only pack directly into the destination.
+fn pack_objects(
     cache: &Path,
-    source: &Path,
-    head: &str,
+    git_dir: &Path,
+    tip: &str,
+    incremental: Option<(&str, &[std::ffi::OsString])>,
     control: &WorkspaceControl,
-) -> Result<u64> {
+) -> Result<()> {
     let mut revisions = crate::staging_temp::file().map_err(io)?;
-    writeln!(revisions, "{head}").map_err(io)?;
-    let packs = fs::canonicalize(source.join(".git/objects/pack")).map_err(io)?;
-    let prefix = packs.join("pack");
-    let action = "pack private gate objects";
+    writeln!(revisions, "{tip}").map_err(io)?;
+    let objects = fs::canonicalize(git_dir.join("objects")).map_err(io)?;
+    let mut command = homeboy_core::git::git_command(
+        cache,
+        &[
+            "pack-objects",
+            "--quiet",
+            "--revs",
+            "--window=0",
+            "--delta-base-offset",
+        ],
+        &[],
+    );
+    if let Some((base, base_packs)) = incremental {
+        writeln!(revisions, "^{base}").map_err(io)?;
+        // A revert can reuse objects from older ancestors that revision
+        // exclusion alone still selects. Skip those already in the base pack.
+        // Only this packing process sees the cache as an alternate.
+        let cache_objects = cache.join("objects");
+        let path = cache_objects
+            .to_str()
+            .ok_or_else(|| io("invalid gate cache path"))?;
+        command.env("GIT_OBJECT_DIRECTORY", &objects);
+        command.env(
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\"")),
+        );
+        command.args(base_packs.iter().map(|name| {
+            let mut arg = std::ffi::OsString::from("--keep-pack=");
+            arg.push(name);
+            arg
+        }));
+    }
+    command.arg(objects.join("pack/pack"));
+    let action = "pack gate objects";
     child_output(
-        control.output_with_stdin(
-            &mut homeboy_core::git::git_command(
-                cache,
-                &[
-                    "pack-objects",
-                    "--quiet",
-                    "--revs",
-                    "--window=0",
-                    "--delta-base-offset",
-                    prefix
-                        .to_str()
-                        .ok_or_else(|| io("invalid gate pack path"))?,
-                ],
-                &[],
-            ),
-            revisions.reopen().map_err(io)?,
-            action,
-        )?,
+        control.output_with_stdin(&mut command, revisions.reopen().map_err(io)?, action)?,
         action,
-    )?;
-    logical_file_bytes(&packs, control)
+    )
 }
 
-// Count apparent file lengths, not physical writes: cp may reflink the base.
+fn install_base_pack(
+    base_git: &Path,
+    source_git: &Path,
+    control: &WorkspaceControl,
+) -> Result<(u64, Vec<std::ffi::OsString>)> {
+    let packs = source_git.join(PACK_DIR);
+    fs::create_dir(source_git).map_err(io)?;
+    fs::create_dir_all(&packs).map_err(io)?;
+    let mut linked = 0;
+    let mut base_packs = Vec::new();
+    for entry in fs::read_dir(base_git.join(PACK_DIR)).map_err(io)? {
+        control.checkpoint()?;
+        let entry = entry.map_err(io)?;
+        // Share only Git's immutable pack files, never refs, config or the worktree index.
+        let metadata = entry.path().symlink_metadata().map_err(io)?;
+        if !metadata.is_file() || !metadata.permissions().readonly() {
+            return Err(io(
+                "cached gate history must contain only read-only pack files",
+            ));
+        }
+        let name = entry.file_name();
+        if entry.path().extension().is_some_and(|ext| ext == "pack") {
+            base_packs.push(name.clone());
+        }
+        let target = packs.join(name);
+        if fs::hard_link(entry.path(), &target).is_ok() {
+            linked += metadata.len();
+        } else {
+            fs::copy(entry.path(), target).map_err(io)?;
+        }
+    }
+    Ok((linked, base_packs))
+}
+
+// Count apparent file lengths; the filesystem may reflink the working tree.
 fn logical_file_bytes(path: &Path, control: &WorkspaceControl) -> Result<u64> {
     let mut bytes = 0;
     for entry in fs::read_dir(path).map_err(io)? {
         control.checkpoint()?;
         let entry = entry.map_err(io)?;
-        let metadata = entry.metadata().map_err(io)?;
+        if entry.file_name() == ".git" {
+            continue;
+        }
+        let metadata = entry.path().symlink_metadata().map_err(io)?;
         if metadata.is_dir() {
             bytes += logical_file_bytes(&entry.path(), control)?;
         } else if metadata.is_file() {
@@ -640,12 +691,14 @@ pub(super) fn assemble(
     }
     let cache = Path::new(&root.summary.object_cache);
     let directory = input.join(index.to_string());
-    let lock = lock_cache(cache, control)?;
+    let bundle = directory.join("workspace.bundle");
     if let Some(install) = &root.install_git {
-        let bundle = directory.join("workspace.bundle");
         if super::super::snapshot::snapshot_file_sha256(&bundle, control)? != install.sha256 {
             return Err(io("gate bundle digest mismatch"));
         }
+    }
+    let lock = lock_cache(cache, control)?;
+    if root.install_git.is_some() {
         init_cache(cache, control)?;
         control.read_git_evidence(
             cache,
@@ -667,7 +720,8 @@ pub(super) fn assemble(
     compact_object_cache(cache, control)?;
     let source = directory.join("source");
     // Keep one base per repository. Its name is stable across baseline and
-    // candidate passes; the index and HEAD prove which base it actually holds.
+    // candidate passes; HEAD identifies its history and the copied files are
+    // hashed before running the gate.
     let base = cache.with_extension("gate-base");
     let git = |path: &Path, args: &[&str]| control.read_git_evidence(path, args);
     let base_tree = git(cache, &["rev-parse", &format!("{}^{{tree}}", gate.base)])?;
@@ -678,41 +732,62 @@ pub(super) fn assemble(
     {
         return Err(io("cached gate base is not a directory"));
     }
-    if !base.is_dir()
-        || fs::read_to_string(base.join(".git/HEAD"))
-            .ok()
-            .as_deref()
-            .map(str::trim)
-            != Some(&gate.base)
+    let base_git = base.join("history.git");
+    if fs::read_to_string(base_git.join("HEAD"))
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        != Some(&gate.base)
     {
         let cache_parent = cache
             .parent()
             .ok_or_else(|| io("gate cache has no parent"))?;
         let stage = tempfile::tempdir_in(cache_parent).map_err(io)?;
         let staged_base = stage.path().join("base");
-        fs::create_dir(&staged_base).map_err(io)?;
-        git(&staged_base, &["init", "-q"])?;
-        fs::write(staged_base.join(".git/HEAD"), format!("{}\n", gate.base)).map_err(io)?;
-        fs::write(
-            staged_base.join(".git/objects/info/alternates"),
-            format!("{}\n", cache.join("objects").display()),
-        )
-        .map_err(io)?;
-        git(&staged_base, &["read-tree", "--reset", "-u", &gate.base])?;
+        let staged_git = staged_base.join("history.git");
+        fs::create_dir_all(&staged_git).map_err(io)?;
+        git(&staged_git, &["init", "--bare", "-q"])?;
+        fs::write(staged_git.join("HEAD"), format!("{}\n", gate.base)).map_err(io)?;
+        pack_objects(cache, &staged_git, &gate.base, None, control)?;
+        fs::create_dir(staged_base.join("tree")).map_err(io)?;
+        git(
+            &staged_git,
+            &[
+                "--work-tree=../tree",
+                "read-tree",
+                "--reset",
+                "-u",
+                &gate.base,
+            ],
+        )?;
         if base.exists() {
             fs::remove_dir_all(&base).map_err(io)?;
         }
         fs::rename(&staged_base, &base).map_err(io)?;
         base_created = true;
     }
-    copy_tree(&base, &source, control)?;
-    // Never run Git using metadata from a reused checkout (hooks, excludes,
-    // config, alternates, refs, or stat cache).
-    fs::remove_dir_all(source.join(".git")).map_err(io)?;
-    let base_bytes = logical_file_bytes(&source, control)?;
-    git(&source, &["init", "-q"])?;
-    let object_bytes = write_private_objects(cache, &source, &gate.head, control)?;
+    // The lock keeps the replaceable base stable while copying its working
+    // tree and acquiring links to its history. Nothing below needs that base
+    // directory once both are installed.
+    copy_tree(&base.join("tree"), &source, control)?;
+    let source_git = source.join(".git");
+    let (linked_bytes, base_packs) = install_base_pack(&base_git, &source_git, control)?;
     drop(lock);
+
+    let base_bytes = logical_file_bytes(&source, control)?;
+    // Initialize fresh metadata around the installed pack files. Concurrent
+    // cache compaction retains objects even after their refs have moved.
+    git(&source, &["init", "-q"])?;
+    if gate.head != gate.base {
+        pack_objects(
+            cache,
+            &source_git,
+            &gate.head,
+            Some((&gate.base, &base_packs)),
+            control,
+        )?;
+    }
+    let object_bytes = logical_file_bytes(&source_git.join(PACK_DIR), control)? - linked_bytes;
     // Force fresh hashing, including ignored/untracked entries. This also
     // detects same-size edits whose mtime was restored.
     git(&source, &["add", "-f", "-A"])?;
