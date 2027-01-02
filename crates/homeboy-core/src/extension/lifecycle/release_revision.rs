@@ -121,8 +121,11 @@ pub(super) fn guard_replacement_with(
 
 type RevisionComparisons<'a> = HashMap<&'a str, Result<(bool, bool)>>;
 
+// Cover routine upgrades between recent releases without fetching years of history.
+const RECENT_HISTORY: &str = "--shallow-since=3.weeks";
+
 /// (Installed precedes target, target precedes installed). Both directions
-/// share one history fetch; no trees or checkout are needed for the guard.
+/// share a scratch history; no trees or checkout are needed for the guard.
 pub(super) fn compare_to_target<'a>(
     source: &str,
     target: &str,
@@ -172,30 +175,70 @@ pub(super) fn compare_to_target<'a>(
     } else {
         run(&["init"])?;
     }
-    let fetch = |revisions: &[&str]| {
-        let mut args = vec!["fetch", "--no-tags", "--filter=tree:0", "--", source];
-        args.extend_from_slice(revisions);
+    let fetch = |revisions: &[&str], limit: Option<&str>| {
+        let mut args = vec!["fetch", "--no-tags", "--filter=tree:0"];
+        args.extend(limit);
+        args.extend(["--", source]);
+        // Keep the tips as negotiation refs so a follow-up fetch can reuse
+        // the objects we already have rather than relying on FETCH_HEAD.
+        let refs: Vec<_> = revisions
+            .iter()
+            .map(|sha| format!("{sha}:refs/compare/{sha}"))
+            .collect();
+        args.extend(refs.iter().map(String::as_str));
         run(&args)
+    };
+    let repo = scratch.path().to_string_lossy();
+    let compare = |revision: &str| -> Result<(bool, bool)> {
+        let behind = git::is_ancestor(&repo, revision, target)?;
+        let ahead = !behind && git::is_ancestor(&repo, target, revision)?;
+        Ok((behind, ahead))
     };
     let mut batch = vec![target];
     batch.extend(valid.iter().copied());
-    let retry_individually = fetch(&batch).is_err();
-    if retry_individually {
-        fetch(&[target])?;
+    if fetch(&batch, Some(RECENT_HISTORY)).is_ok() {
+        valid.retain(|revision| match compare(revision) {
+            // Shallow boundaries can hide ancestry, but cannot invent it.
+            Ok(relation) if relation != (false, false) => {
+                history.insert(*revision, Ok(relation));
+                false
+            }
+            _ => true,
+        });
+        if valid.is_empty() {
+            return Ok(history);
+        }
+        batch.truncate(1);
+        batch.extend(valid.iter().copied());
     }
-    let repo = scratch.path().to_string_lossy();
-    for revision in valid.iter().copied() {
+
+    // A date-limited fetch can fail for old or missing revisions, or on a
+    // transport without shallow support. Fall back in the same repository.
+    let fetch_full = |revisions: &[&str]| {
+        let shallow = git::is_shallow_repository(scratch.path())?;
+        fetch(revisions, shallow.then_some("--unshallow"))?;
+        if shallow && git::is_shallow_repository(scratch.path())? {
+            return Err(Error::invalid_argument(
+                "revision",
+                "Cannot compare extension revisions: source history remains shallow",
+            ));
+        }
+        Ok(())
+    };
+    let retry_individually = fetch_full(&batch).is_err();
+    if retry_individually {
+        fetch_full(&[target])?;
+    }
+    for revision in valid {
         let comparison = (|| {
             if retry_individually {
                 // A fetch of the target already supplies its ancestors. Only
                 // retry objects not present after the failed batch.
                 if run(&["cat-file", "-e", &format!("{revision}^{{commit}}")]).is_err() {
-                    fetch(&[revision])?;
+                    fetch_full(&[revision])?;
                 }
             }
-            let behind = git::is_ancestor(&repo, revision, target)?;
-            let ahead = !behind && git::is_ancestor(&repo, target, revision)?;
-            Ok((behind, ahead))
+            compare(revision)
         })()
         .map_err(|error: Error| {
             Error::invalid_argument(
